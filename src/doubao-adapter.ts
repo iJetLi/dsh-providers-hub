@@ -27,6 +27,12 @@
  * @module src/doubao-adapter.ts
  */
 
+import {
+  deleteDoubaoConversation,
+  doubaoConversationKeyOf,
+  getDoubaoConversation,
+  setDoubaoConversation,
+} from './doubao-conversation.js'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
@@ -166,15 +172,57 @@ export function doubaoTextDeltaOf(data: string): string {
 /**
  * 从一帧里抽业务错误码（流内错误也在 200 的响应里）。
  */
+/**
+ * 会话失效/被删的上游业务码（2026-11-29，issue #194 实测）。
+ *
+ * 接入会话复用后这一格**必然发生**：会话过期、用户在网页端删掉它、或换设备。
+ */
+export const DOUBAO_CONVERSATION_GONE_CODE = 718013001
+
+/**
+ * ★★ 从 `SSE_ACK` 帧里取 `ack_client_meta.conversation_id`（issue #194）。
+ *
+ * 帧形状（报障者实测）：
+ * ```
+ * event: SSE_ACK
+ * data: {"ack_client_meta":{"conversation_id":"38000000000000004","section_id":"…"}}
+ * ```
+ * ⚠️ 只取 `conversation_id` —— 实测 `section_id` / `last_message_index` /
+ * `local_conversation_id` 续聊时**都可以不传**。
+ *
+ * ⚠️ 形状不符一律返 `undefined`（不猜、不抛）：ACK 是**增强信息**，
+ * 解析失败不该让整轮对话挂掉 —— 那就退化成「这轮没记住会话」，下一轮再建。
+ */
+export function doubaoAckConversationIdOf(data: string): string | undefined {
+  let parsed: unknown
+  try { parsed = JSON.parse(data) } catch { return undefined }
+  if (typeof parsed !== 'object' || parsed === null) return undefined
+  const meta = (parsed as { ack_client_meta?: unknown }).ack_client_meta
+  if (typeof meta !== 'object' || meta === null) return undefined
+  const id = (meta as { conversation_id?: unknown }).conversation_id
+  return typeof id === 'string' && id.trim().length > 0 ? id.trim() : undefined
+}
 export function doubaoStreamErrorOf(data: string): { code: number; message: string } | undefined {
   let parsed: unknown
   try { parsed = JSON.parse(data) } catch { return undefined }
   if (typeof parsed !== 'object' || parsed === null) return undefined
-  const record = parsed as { code?: unknown; msg?: unknown; message?: unknown }
-  const code = typeof record.code === 'number' ? record.code : 0
+  /**
+   * ⚠️⚠️ **必须也读 `error_code` / `error_msg`**（2026-11-29，GitHub issue #194）。
+   *
+   * 上游的部分错误帧用的是 `error_code` / `error_msg`，而这里原来只认
+   * `code` / `message` / `msg` ⇒ 那种帧被**当成「不是错误」吞掉** ⇒ 零正文 ⇒
+   * 落 `EMPTY_RESPONSE`（在 `DEFAULT_RETRYABLE_CODES` 里）⇒ **账号数 × 宿主 5 次白重发**。
+   *
+   * 这个缺口在「每轮新建会话」时代不常触发，但一旦接入会话复用，
+   * **会话过期/被删就必然发生**（`error_code === 718013001`）⇒ 必须先补上。
+   */
+  const record = parsed as { code?: unknown; msg?: unknown; message?: unknown; error_code?: unknown; error_msg?: unknown }
+  const code = typeof record.code === 'number' ? record.code
+    : typeof record.error_code === 'number' ? record.error_code : 0
   if (code === 0) return undefined
   const message = typeof record.message === 'string' ? record.message
-    : typeof record.msg === 'string' ? record.msg : ''
+    : typeof record.msg === 'string' ? record.msg
+      : typeof record.error_msg === 'string' ? record.error_msg : ''
   return { code, message: message.length > 0 ? message : 'code ' + code }
 }
 
@@ -187,15 +235,52 @@ function resolveRemoteModel(model: string, catalog: readonly DoubaoRemoteModel[]
 }
 
 /** 构造对话请求体。 */
+/**
+ * ★★ **会话复用 + 增量发送**（2026-11-29，GitHub issue #194）。
+ *
+ * ## 为什么需要 `session`
+ *
+ * 报障原文：`conversation_id` 恒空、`need_create_conversation` 恒 `true`
+ * ⇒ **每轮在豆包侧新建会话** ⇒ ① 上下文只能每轮重塞、反复触发压缩；
+ * ② 会话列表被灌满。
+ *
+ * 而 `need_create_conversation` 是**硬开关**（报障者实测）：
+ * 传了 `conversation_id` 但这一位仍是 `true` 时，服务端**无视它另建新会话**。
+ *
+ * ## 为什么同时要裁剪 `messages`
+ *
+ * **只复用会话、但每轮仍压全量，会让同一份历史进上下文两次** —— 报障者让模型列出
+ * 「本次对话里见过的用户消息原文」，复用+全量时同一条被列了**两次**；
+ * 复用+只发增量时正常。
+ *
+ * ⇒ **两条必须一起改**：只加复用 ⇒ 重复；只发增量 ⇒ 丢上下文。
+ *
+ * ## 裁剪规则
+ *
+ * - `session === undefined`（首轮 / 过期 / 失效）⇒ **全量** + `need_create_conversation: true`
+ * - 命中 ⇒ `messages.slice(sentMessageCount)`；**裁完为空**（条数对不上）⇒ **退回全量**
+ *   （宁可重复也不能丢上下文 —— 丢上下文是静默的质量塌陷，重复至少是可见的）
+ */
 export function buildDoubaoChatBody(
   options: GenerateOptions,
   remote: DoubaoRemoteModel,
+  session?: { readonly conversationId: string; readonly sentMessageCount: number },
 ): string {
-  const messages = normalizeHarnessMessages(options.messages as unknown as readonly HarnessMessageLike[])
+  const allMessages = normalizeHarnessMessages(options.messages as unknown as readonly HarnessMessageLike[])
+  /**
+   * ⚠️ 只在**会话命中且条数对得上**时裁增量。
+   * `sentMessageCount` 超过实际条数 ⇒ 缓存与实际分叉（换了会话/被压缩过）⇒ 走全量。
+   */
+  const hit = session !== undefined
+    && session.conversationId.length > 0
+    && session.sentMessageCount > 0
+    && session.sentMessageCount < allMessages.length
+  const messages = hit ? allMessages.slice(session.sentMessageCount) : allMessages
   // 豆包网页端用 content_block 承载文本；把整段历史压成一条 user 消息。
   // ⚠️ 这会丢掉多轮角色边界，但是**保守方向**：不谎报协议不支持的能力。
   const parts: string[] = []
-  if (options.system !== undefined) parts.push(contentToText(options.system))
+  // ⚠️ `system` 只在**全量**那一轮发：会话命中时服务端已记着它，重复发会再占一次上下文。
+  if (options.system !== undefined && !hit) parts.push(contentToText(options.system))
   for (const message of messages) {
     const text = contentToText(message.content)
     if (text.length === 0) continue
@@ -219,8 +304,12 @@ export function buildDoubaoChatBody(
   }
   return JSON.stringify({
     client_meta: {
-      local_conversation_id: 'local_' + String(Date.now()),
-      conversation_id: '',
+      local_conversation_id: hit
+        ? 'local_' + session!.conversationId
+        : 'local_' + String(Date.now()),
+      // ⚠️ 命中时带上去的 `conversation_id` **必须**配 `need_create_conversation: false`，
+      //    否则服务端会无视它另建新会话（报障者实测的硬开关语义）。
+      conversation_id: hit ? session!.conversationId : '',
       bot_id: DOUBAO_BOT_ID,
       last_section_id: '',
       last_message_index: null,
@@ -242,7 +331,7 @@ export function buildDoubaoChatBody(
       agent_mode: agentMode,
       need_deep_think: needDeepThink,
       scene_type: 0,
-      need_create_conversation: true,
+      need_create_conversation: !hit,
       conversation_init_option: { need_ack_conversation: true },
       conversation_init_ext: { model_item_key: remote.key, reasoning_effort: reasoningEffort, mode_id: modeId },
       sse_recv_event_options: { support_chunk_delta: true },
@@ -618,11 +707,28 @@ export class DoubaoAdapter extends LlmAdapter {
     if (slots.length === 0) {
       throw new LlmError('豆包：还没有可用的账号。请在 Jet Hub 的豆包卡片上扫码登录。', 'MISSING_CREDENTIAL')
     }
-    const body = buildDoubaoChatBody(options, remote)
     let lastError: LlmError | undefined
     for (const slot of slots) {
       options.signal?.throwIfAborted()
       if (typeof slot.credential.cookie !== 'string' || slot.credential.cookie.length === 0) continue
+      /**
+       * ★★ **每个账号用自己的会话缓存**（2026-11-29，issue #194）。
+       *
+       * 键 = `accountId + sessionId`：同一账号的不同会话必须**分开**，
+       * 否则两个对话会共用一个 `conversation_id` ⇒ 上下文互相污染（比每轮新建更糟）。
+       */
+      const conversationKey = doubaoConversationKeyOf(slot.accountId, options.sessionId)
+      const cachedConversation = getDoubaoConversation(conversationKey)
+      const nextSentMessageCount = normalizeHarnessMessages(
+        options.messages as unknown as readonly HarnessMessageLike[],
+      ).length
+      const body = buildDoubaoChatBody(
+        options,
+        remote,
+        cachedConversation === undefined
+          ? undefined
+          : { conversationId: cachedConversation.conversationId, sentMessageCount: cachedConversation.sentUserCount },
+      )
       const url = DOUBAO_WEB_BASE_URL + DOUBAO_CHAT_PATH + '?' + doubaoQuery(slot.credential).toString()
       let raw: string
       try {
@@ -710,6 +816,36 @@ export class DoubaoAdapter extends LlmAdapter {
       const tracker = new DoubaoTextTracker()
       const chunks: StreamChunk[] = []
       for (const frame of frames) {
+        /**
+         * ★★ **`SSE_ACK` 里回传的 `conversation_id` 必须存下来**（2026-11-29，issue #194）。
+         *
+         * 报障原文：本适配器「从不解析 `SSE_ACK` 里回传的 `conversation_id`」
+         * ⇒ 下一轮只能再传空串 + `need_create_conversation: true` ⇒ **又新建一个会话**
+         * ⇒ 上下文永远无法跨轮复用（每轮重塞全量、反复触发网页端压缩），
+         * 且用户自己的会话列表被灌满孤立会话。
+         *
+         * 帧形状（报障者实测）：
+         * ```
+         * event: SSE_ACK
+         * data: {"ack_client_meta":{"conversation_id":"38000000000000004","section_id":"…"}}
+         * ```
+         * ⚠️ 只需 `conversation_id`：实测 `section_id` / `last_message_index` /
+         * `local_conversation_id` **都可以不传**。
+         *
+         * ⚠️ 存在这里（而不是等 `tracker.hasAnswer`）是**刻意的**：ACK 一到就说明
+         * **会话已建、消息已收**——即便本轮应答后来失败，那条 user 消息上游也已经记着，
+         * 下次该发增量。等「成功」再存会让失败那轮的消息下次被重发一遍。
+         */
+        if (frame.event === 'SSE_ACK') {
+          const ackConversationId = doubaoAckConversationIdOf(frame.data)
+          if (ackConversationId !== undefined) {
+            setDoubaoConversation(conversationKey, {
+              conversationId: ackConversationId,
+              // 记「这一轮发出去时的消息条数」——下次从这里开始裁增量。
+              sentUserCount: nextSentMessageCount,
+            })
+          }
+        }
         const streamError = doubaoStreamErrorOf(frame.data)
         if (streamError !== undefined) {
           /**
@@ -720,6 +856,20 @@ export class DoubaoAdapter extends LlmAdapter {
            * **正是唯一能让用户行动的那句话**。数字码对用户毫无意义。
            */
           const detail = streamError.message.length > 0 ? `：${streamError.message}` : ''
+          /**
+           * ⚠️⚠️ **`718013001` = 会话失效/被删**（2026-11-29，issue #194）。
+           *
+           * 接入会话复用后这一格**必然发生**（会话过期、用户在网页端删掉它）。
+           * 处置：**删缓存 + 抛 `INVALID_REQUEST`**（不在 `DEFAULT_RETRYABLE_CODES` 里）
+           * ⇒ 下一轮自动新建会话，而不是把同一个失效 id 白重发 5 次。
+           */
+          if (streamError.code === DOUBAO_CONVERSATION_GONE_CODE) {
+            deleteDoubaoConversation(conversationKey)
+            throw new LlmError(
+              `豆包：会话已失效（上游 ${streamError.code}${detail}），已自动新建会话，请重试一次`,
+              'INVALID_REQUEST',
+            )
+          }
           throw new LlmError(`豆包：上游错误 ${streamError.code}${detail}`, 'SERVER')
         }
         for (const chunk of tracker.push(frame)) chunks.push(chunk)
