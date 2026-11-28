@@ -13,7 +13,7 @@ deepseek-harness 插件：统一管理多个 AI 编程服务的账号，并把�
 的模型选择器。支持**多账号池**（同一服务登录多个账号，按可用性自动选号）与
 **凭据静默续期**（到期前自动刷新，无需再次打开浏览器）。
 
-- **29 个 provider 路由**，外加 1 个**聚合**路由（见下）
+- **34 个 provider 路由**，外加 1 个**聚合**路由（见下）
 - 登录、状态、续期、积分领取**全部在 Jet Hub 设置页完成**，不注册任何斜杠命令
 - 附带一个**本机 OpenAI 兼容网关**，供其它客户端复用已登录账号
 
@@ -39,6 +39,7 @@ deepseek-harness 插件：统一管理多个 AI 编程服务的账号，并把�
 - [用量徽标与 Token 用量](#用量徽标与-token-用量)
 - [模型选择器里的活动徽标](#模型选择器里的活动徽标)
 - [配置项](#配置项)
+- [账号备份与迁移](#账号备份与迁移)
 - [开发](#开发)
 
 ---
@@ -376,8 +377,9 @@ service.bat install -Mode bootstrap  -BundleDir <产物目录> -Profile prod   :
 
 - 关闭后**宿主也不再自动拉起** CodeArts / OfficeAce 的**无痕窗口**（这两家的授权页在
   华为云 SSO 域，普通窗口可能复用上一个账号的登录态 ⇒ 建议手动在**无痕 / 隐私窗口**打开）。
-- 通过插件自己接管浏览器读取登录态的渠道（豆包 / 百智云 / 超级麦吉 / MonkeyCode /
-  Marvis）**没有**可复制的授权链接 —— 它们**不受**这个开关影响。
+- 不走外部浏览器授权链接的渠道（如百智云 / 超级麦吉 / MonkeyCode / Marvis 的内置窗口登录，
+  以及豆包 / Today / AgnesCode / 魔搭 / 七牛云 / Loomy 等粘贴凭据、本机导入或验证码登录）
+  **没有**可复制的授权链接 —— 它们**不受**这个开关影响。
 - 偏好落在宿主侧（`$DSH_HOME/jet-hub/login-preferences.json`），重启后保持；设置页改完
   立即生效（不需要重启）。
 - ⚠️ 若「设置 → 插件」里的客户端已更新、而宿主进程仍是旧代码，开关会显示
@@ -409,7 +411,7 @@ service.bat install -Mode bootstrap  -BundleDir <产物目录> -Profile prod   :
 
 ## 支持的渠道
 
-29 个 provider 路由（按协议源流分组排序），互不覆盖，可同时使用。
+34 个 provider 路由（按协议源流分组排序），互不覆盖，可同时使用。
 
 | id | 渠道 | 登录方式 | 积分能力 |
 |---|---|---|---|
@@ -444,6 +446,9 @@ service.bat install -Mode bootstrap  -BundleDir <产物目录> -Profile prod   :
 | `baizhi` | 百智云 | 浏览器登录（备用：粘贴 Key） | 余额 + 每日签到 |
 | `agnescode` | AgnesCode | 导入本机桌面客户端登录态（Windows DPAPI） | 余额（订阅积分池；**无签到**） |
 | `agnescodeintl` | AgnesCode（国际版） | 同上（共用实现，`*.agnes-ai.com`） | 余额（订阅积分池；**无签到**） |
+| `doubao` | 豆包（字节跳动） | 粘贴浏览器 Cookie | 余额（含套餐到期日）+ 每日签到（默认参与自动签到，可关） |
+| `today` | Today（国内版） | 粘贴浏览器 Cookie（`todayai.cn`） | 余额（套餐剩余百分比 + 重置时刻；**无签到**） |
+| `todayintl` | Today（国际版） | 粘贴浏览器 Cookie / 邮箱验证码（`today.ai`） | 余额（套餐剩余百分比 + 重置时刻；**无签到**） |
 
 各渠道的能力与限制要点：
 
@@ -577,7 +582,7 @@ service.bat install -Mode bootstrap  -BundleDir <产物目录> -Profile prod   :
   多出一个空账号而原账号额度不变）。**当前要刷新请删除该账号后重新登录一次。**
   ⚠️ 模型**倍率跨度极大**（0.013 ~ 2.8，**215 倍**），故倍率直接写进模型展示名
   （`模型名 · x倍率`），选型时看名字即可。
-  ⚠️ **图片输入未实测**，面板会明确报「暂不支持图片输入」而不是静默丢掉。
+  ⚠️ **图片输入按模型分流**：仅上游声明 `multimodal: true` 的模型支持收图，`multimodal: false` 的模型会显式报错拦截（避免上游静默忽略图片并编造答案）。
   ⚠️ **该渠道不产生限流标记**（也不会被限流探针测出东西），故「重测 / 重置」这组
   按钮对它**整组不渲染** —— 渲染出来只会是点不动的死控件。
 - **`doubao`（豆包 / 字节）**：粘一次浏览器 Cookie 即可登录；每日签到、额度查询与文本对话
@@ -598,8 +603,20 @@ service.bat install -Mode bootstrap  -BundleDir <产物目录> -Profile prod   :
   额度：读 `POST /alice/commerce/sale/subscription/overview/`（面板同款接口），
   金额是带千分位的字符串（`"4,003"`）、到期时间是毫秒；分类总额只在
   「总额 − 已用 == 剩余」算术自洽时采用，否则明确标 `totalKnown: false`，不编分母。
+  模型与聚合：模型目录、多轮会话复用（按账号 + `sessionId` 缓存 `conversation_id`
+  并增量发送）以及 `aggregate` 聚合路由（唯一扣费包 `end_time` 参与临期排序、
+  目录倍率规整为 `· x{n}`）均已接通；仅支持文本输入。
   ⚠️ 设备身份由 `accountKey`（= `sessionid`）**确定性派生**出 19 位数字设备号
   ⇒ 多账号各自独立，不共享「每设备每天一次」的签到配额。
+- **`today` / `todayintl`（Today 国内版 / 国际版）**：两站账号体系、Cookie 与套餐配额相互独立
+  （`today` 对应 `todayai.cn`，`todayintl` 对应 `today.ai`），共用同一套实现并在各自面板独立管理。
+  登录：两站均支持在面板粘贴浏览器 `__Secure-better-auth.session_token`（或整段 `Cookie:` 请求头
+  / Copy as cURL）；`todayintl` 国际版额外支持**邮箱验证码（OTP）**登录（国内版 `todayai.cn` 上游已停用邮箱验证码）。
+  会话 Cookie 无 refresh 端点，请求期会在内存按需换取短寿命 API JWT。
+  额度与目录：由 `GET /v1/pricing/status` 实时下发（模型清单随账号套餐变化，冷启动保留 3 条已知模型兜底）；
+  面板展示套餐剩余百分比与 `resetAt` 重置时刻（**无签到**接口），两站均已接入 `aggregate` 聚合路由。
+  对话与限制：走上游私有轮询协议（切换模型 → 发送消息 → 轮询回复），按账号与历史前缀复用 `threadId`，
+  支持 DSML 工具调用桥接；仅支持文本输入（带图片请求会显式报错拒绝）。
 
 ### 限流中断后自动继续
 
@@ -656,7 +673,7 @@ ZCode 与魔搭**相反**：默认**不**参加全局自动签到。可在「渠
 
 ### 锁定永久积分
 
-`buddy` / `workbuddy` / `loomy` 提供「**锁定永久积分**」按钮，用来保住不会马上
+`buddy` / `workbuddy` / `lobsterai` / `qoder` / `qodercn` / `trae` / `loomy` / `minimax` / `minimaxintl` / `officeace` / `astudio` / `autoclaw` / `autoclawintl` / `magicrew` / `magicrewintl` 共 15 家提供「**锁定永久积分**」按钮，用来保住不会马上
 作废的积分。判定规则：距扣费截止不足 15 天的算**临时**（优先消耗），其余算永久。
 锁定后只消耗临时积分，用完则明确报错而不是偷偷烧掉永久积分。
 
@@ -748,9 +765,12 @@ codearts、cline 等都有）。聚合路由把「同一个真实模型」在各
 时才切换（已输出的内容收不回来，拼接会产生畸形回答）。
 
 **参与轮换的渠道**：`buddy` / `workbuddy` / `loomy` / `codearts` / `zcode` /
-`lobsterai` / `trae` / `accio` / `officeace` 九家。其余渠道**暂不参与**（插件对
-它们的额度到期时刻没有可靠信息，宁可少一个候选，不可把未知当可用）—— 它们仍可
-**直连**正常使用。
+`lobsterai` / `trae` / `accio` / `officeace` / `modelscope` / `autoclaw` /
+`autoclawintl` / `qoder` / `qodercn` / `astudio` / `minimax` / `minimaxintl` /
+`magicrew` / `magicrewintl` / `monkeycode` / `monkeycodeintl` / `baizhi` /
+`marvis` / `agnescode` / `agnescodeintl` / `today` / `todayintl` / `doubao`
+共 **28 家**。其余渠道**暂不参与**（插件对它们的额度到期时刻没有可靠信息，宁可少一个
+候选，不可把未知当可用）—— 它们仍可**直连**正常使用。
 
 ⚠️ **真正决定「某渠道在不在轮换里」的是一张编译期清单**
 （`src/aggregate-expiry.ts` 的 `WIRED_EXPIRY_PROVIDERS`），**不是**
@@ -790,14 +810,14 @@ codearts、cline 等都有）。聚合路由把「同一个真实模型」在各
 
 ### 没有临期信息的渠道：默认不参与，可逐条打开
 
-对那 7 家**没有可靠到期时刻**的渠道（`qoder` / `qodercn` / `cline` / `raccoon` /
-`minimax` / `gemini` / `opencode`），2026-10-15 起你可以在聚合面板里**逐条手工打开**
-它们的候选，打开后它们**真的参与轮换**（排在所有能算出临期的候选**之后** ——
-它们之间没有可比较的到期时间，那种混合顺序是**正常**的，不是缺陷）。
+对目前未接入临期折算的 6 家渠道（`cline` / `codely` / `gemini` / `opencode` /
+`qiniu` / `raccoon`），你可以在聚合面板里**逐条手工打开**它们的候选，打开后它们
+**真的参与轮换**（排在所有能算出临期的候选**之后** —— 它们之间没有可比较的到期时间，
+那种混合顺序是**正常**的，不是缺陷）。
 
 - **默认态是「不参与」**：插件对它们的配额一无所知，默认放行会把失败留给你；
 - 顶部有 **「拒绝非临期」** 一键按钮，把所有没有临期折算的渠道**恢复成默认不参与**
-  （已接入的九家**不受影响** —— 它们的手工打开是有意义的）；
+  （已接入的 28 家**不受影响** —— 它们的手工打开是有意义的）；
 - ⚠️ **没有「一键全部放行」**：配额未知的渠道被批量放行会把失败留给你，
   故只提供逐条打开 + 一键恢复默认这一对操作。
 
@@ -839,7 +859,7 @@ codearts、cline 等都有）。聚合路由把「同一个真实模型」在各
 codearts 上都是 1M，那么 `aggregate` 下选它也声明 1M（与直连一致）。⚠️ 若某次
 请求恰好被路由到窗口更小的候选，由**失败切换**兜住（上游报超长 ⇒ 换下一个候选）。
 
-**思考档位**：声明各渠道档位的**并集**（官方中文名），默认 `high` —— 与你选的
+**思考档位**：声明各渠道档位的**并集**（官方中文名），适配器基础默认为 `high`（开启全局「默认最强思考档」策略时自动抬到 `max`，默认开）—— 与你选的
 档位会**逐候选翻译**到目标渠道（精确命中就原样下发，写法不同就就近落到同族，
 目标没有这一族就**不下发**该字段让它走自己的默认）。
 
@@ -868,7 +888,7 @@ codearts 上都是 1M，那么 `aggregate` 下选它也声明 1M（与直连一�
 
 | | `aggregate/auto` | `jet-hub-auto/auto` |
 |---|---|---|
-| 候选渠道 | **9 家**（`WIRED_EXPIRY_PROVIDERS`） | **5 家**（`AUTO_PROVIDERS` 硬编码：`codearts` / `loomy` / `zcode` / `buddy` / `workbuddy`） |
+| 候选渠道 | **28 家**（`WIRED_EXPIRY_PROVIDERS`） | **5 家**（`AUTO_PROVIDERS` 硬编码：`codearts` / `loomy` / `zcode` / `buddy` / `workbuddy`） |
 | 尊重「拒绝轮换」开关 | ✅ | ❌ 不读拒绝表 |
 | 「收下请求却零输出」目标级冷却 | ❌ 无 | ✅ 有（`zero-output-guard.ts`，issue IKJW31） |
 | **候选级失败切换** | ✅ 某渠道失败时按候选序**换下一个重试** | ❌ **不换**：上游报错即整轮失败（只对「零输出」这一种情形改道） |
@@ -1129,12 +1149,10 @@ lobsterai（模型目录每行 `limitedFree` 四件套的**绝对时刻**窗口�
 
 > **宿主版本影响的是哪一半（0.2.2 起才有 `LlmModelInfo.badge`）：**
 >
-> | 宿主 | 本插件的渠道（buddy / workbuddy / qoder / qodercn） | 其它插件的渠道 |
+> | 宿主 | 本插件的活动徽标渠道（buddy / workbuddy / qoder / qodercn / trae / lobsterai） | 其它插件的渠道 |
 > |---|---|---|
 > | ≥ 0.2.2（**实测**） | 胶囊 + 悬停长说明 | 它们自己下发的胶囊（由我们代画） |
-> | < 0.2.2（**未实测**，按代码推） | 同上 —— 本插件的胶囊与悬停走槽位 + 自有候选表,
-> | | 不读宿主 badge 字段 | 只有名字：宿主白名单里没有 `badge` 这个键,
-> | | | 数据到不了选择器，我们也就无从代画 |
+> | < 0.2.2（**未实测**，按代码推） | 同上 —— 本插件的胶囊与悬停走槽位 + 自有候选表，不读宿主 badge 字段 | 只有名字：宿主白名单里没有 `badge` 这个键，数据到不了选择器，我们也就无从代画 |
 >
 > 也就是说：本插件自己的活动徽标**不依赖**宿主版本 —— 它走的是槽位 +
 > 自己的候选表。依赖 0.2.2 的只有「替兄弟插件把短标签画出来」这一半。
@@ -1228,7 +1246,8 @@ lobsterai（模型目录每行 `limitedFree` 四件套的**绝对时刻**窗口�
 | `DSH_OPENAI_GATEWAY_API_KEY` | 自动生成 | 网关 Bearer 密钥 |
 | `DSH_REASONING_LOOP_GUARD` | 开启 | 思考死循环守卫总开关 |
 | `DSH_REASONING_LOOP_AUTO_RESUME` | 开启 | 中止后是否自动补一句「继续」并重跑 |
-| `DSH_REASONING_LOOP_AUTO_RESUME_MAX` | `2` | 连续自动续跑上限（最大 `10`）|| `DSH_TRAE_CHANNELS` | `solo_work_lite,solo_agent_remote` | TRAE 要拉取的通道，**顺序即优先级** |
+| `DSH_REASONING_LOOP_AUTO_RESUME_MAX` | `2` | 连续自动续跑上限（最大 `10`）|
+| `DSH_TRAE_CHANNELS` | `solo_work_lite,solo_agent_remote` | TRAE 要拉取的通道，**顺序即优先级** |
 | `DSH_TRAE_MAX_COMPLETION_TOKENS` | `64000` | TRAE 单次输出上限（设 `0` 关闭收敛）|
 
 更多 provider 专属变量（如 `DSH_ZCODE_INTERNAL_CARRIER`、
@@ -1246,7 +1265,8 @@ Jet Hub 设置页底部的**备份**区提供导出 / 导入，用于两种情�
 > ⚠️ **Qoder 的网页会话 Cookie 也在里面**（`<credentialRef>_web` 是独立凭据条目，
 > 随账号一起导出）。它**能登录你的官网账号** ⇒ 分享备份文件之前先想清楚；只想迁移
 > 模型与积分的话，先在设置页点「清除会话」再导出。
-与 DSH 版本无关 —— 导入时按**当前版本**的存储契约重建，因此天然跨版本。
+
+备份文件与 DSH 版本无关 —— 导入时按**当前版本**的存储契约重建，因此天然跨版本。
 
 - **加密在浏览器侧完成**（PBKDF2 + AES-GCM），RPC 只收发明文载荷，明文与口令
   都不经过宿主持久化与日志。可选加密，不勾选即导出明文。
@@ -1300,12 +1320,15 @@ Jet Hub 设置页底部的**备份**区提供导出 / 导入，用于两种情�
 
 | 字段 | 哪些 provider 的凭据里有 |
 |---|---|
-| `user_id` | CodeBuddy / WorkBuddy / LobsterAI / Raccoon / ZCode |
+| `user_id` | CodeBuddy / WorkBuddy / LobsterAI / Raccoon / ZCode / Today（若有） |
 | `uid` | Qoder（含中国版）/ TRAE |
 | `userid` | Loomy |
-| `account_id` | Cline / MiniMax |
+| `account_id` | Cline（MiniMax 虽预留该键但真实令牌非 JWT、恒缺，退回按 `id` 判重） |
+| `access_key_id` | CodeArts |
 | `sub` | Gemini（OIDC `sub`；**不取 `email`** —— 它会随改邮箱而变） |
 | `api_key` | OpenCode（**仅账号槽**） |
+
+未包含上表顶层字段的渠道（如粘贴 Cookie / API Key / 本机会话导入类渠道）自动退回按账号 `id` 判重。
 
 ⚠️ **Gemini 只认 `sub`，不认 `email`**：两者都在它的凭据里，但 `sub` 是 OIDC 的
 **稳定主体标识**（换邮箱、改昵称都不变，上游就拿它当账号 id），而 `email` 会随用户
