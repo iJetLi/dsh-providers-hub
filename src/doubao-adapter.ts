@@ -80,8 +80,24 @@ export const DOUBAO_DISPLAY_NAME = '豆包（Doubao）'
  * ⚠️ **只在远端读取失败时使用**，且这是快照（上游加模型后不会自动更新）。
  * 值来自实测响应，不是猜的。
  */
+/**
+ * **豆包渠道的保守上下文窗口兜底**（GitHub issue #200）。
+ *
+ * ⚠️ **这不是实测值**，是「宁可偏小也不要不可用」的假设：
+ * DSH 的压缩预检要求 `context.contextWindow` 是**正整数**，缺失就抛
+ * `no context capacity`（模型切换直接失败）。
+ *
+ * 取值 128K 的理由：豆包网页端主流模型实测窗口在 128K~256K 量级，
+ * 取 128K 是**下界** —— 容量算小了最坏结果是稍早触发压缩，算大了才会真的超限。
+ *
+ * ⚠️ 上游下发 `model_extra_params.total_window_size` 时**一律以远端为准**，
+ * 这个常量只在读不到时生效。
+ */
+export const DOUBAO_CONTEXT_WINDOW_FALLBACK = 128_000
+
 export const DOUBAO_FALLBACK_MODELS: readonly DoubaoRemoteModel[] = [
   { key: '0', name: '豆包 快速', modeId: '1', tags: [] },
+
   { key: '3', name: '豆包 专家', modeId: '1', tags: [] },
   { key: '9', name: '豆包 2.1 Auto', modeId: '3', tags: ['小额免费'] },
   { key: 'seed-lite-7b', name: '豆包 2.1 Lite', modeId: '3', tags: ['限时优惠 0.01x'] },
@@ -676,9 +692,40 @@ export class DoubaoAdapter extends LlmAdapter {
     return resolveRemoteModel(model, this.remoteModels)
   }
 
+  /**
+   * ★★ **必须返回 `context.contextWindow`**（2026-11-29，GitHub issue #200）。
+   *
+   * ## 报障
+   *
+   * 在 DSH 中切换到豆包渠道的模型时**直接失败**：
+   *
+   * ```
+   * Cannot switch to doubao/<model>: context compaction failed:
+   * compaction-basic: no context capacity for doubao/<model>;
+   * configure contextWindow on that adapter model
+   * ```
+   *
+   * 失败发生在**发送任何请求之前的压缩预检阶段** ⇒ 豆包渠道的模型
+   * **完全无法通过模型切换选用**（不是偶发、不是某个模型）。
+   *
+   * ## 为什么这里必须给值、而不能像 2026-11-23 那样留 `undefined`
+   *
+   * 那次修的是「`contextWindow ?? 131_072` 把一个**没有依据的数字**当成实测值」——
+   * 方向对（不许虚构）。但如果就此返回 `undefined`，DSH 压缩引擎在容量检查处
+   * **直接抛错**，等于把「虚构」换成了「不可用」，**更糟**。
+   *
+   * ⇒ 正确形态是 issue 里说的：**远端真实值优先，缺失时走保守兜底**。
+   *   兜底必须**明确命名 + 注明性质**（{@link DOUBAO_CONTEXT_WINDOW_FALLBACK}），
+   *   让读者知道「这是保守假设，不是实测」，而不是又一次把假设伪装成事实。
+   */
   private resolvedModel(provider: string, model: DoubaoRemoteModel): LlmResolvedModelInfo {
     const { reasoning } = this.toCatalogEntry(model)
     return { provider, id: model.key, name: model.name, inputModalities: ['text'],
+      /**
+       * 远端 `model_extra_params.total_window_size` 优先；读不到才用兜底。
+       * 两者都是**正整数**（DSH 硬要求），保证模型切换不被预检拦下。
+       */
+      context: { contextWindow: model.contextWindow ?? DOUBAO_CONTEXT_WINDOW_FALLBACK },
       ...(reasoning === undefined ? {} : { reasoning }) }
   }
 

@@ -314,6 +314,22 @@ export interface DoubaoRemoteModel {
   readonly tags: readonly string[]
   /** 只在模型菜单明确公开档位时存在；不声明默认值，避免隐式开启推理。 */
   readonly reasoning?: { readonly efforts: readonly { readonly id: string; readonly name: string }[] }
+  /**
+   * ★★ **上游下发的上下文窗口总量**（`model_extra_params.total_window_size`）。
+   *
+   * ⚠️⚠️ **这个字段曾经被整个丢弃**（GitHub issue #200）：`brief_list` 响应里
+   * `model_extra_params.total_window_size` 是豆包网页端**实际使用的窗口量**，
+   * 而解析时从未读取 ⇒ 适配器即使想用远端真实值也**没有数据来源**。
+   *
+   * 后果不只是「少一个数字」：DSH 的模型切换 / 自动压缩**要求 `context.contextWindow`
+   * 是正整数**，缺失时压缩引擎在容量检查处直接抛
+   * `no context capacity for doubao/<model>`，**请求根本没机会发出**
+   * ⇒ 豆包渠道的所有模型**完全无法通过模型切换选用**。
+   *
+   * ⇒ 保留它，让 {@link DoubaoAdapter.resolvedModel} 优先用**远端真实值**，
+   *   缺失时才走保守兜底。
+   */
+  readonly contextWindow?: number
 }
 
 function doubaoReasoningEfforts(value: unknown): DoubaoRemoteModel['reasoning'] | undefined {
@@ -349,6 +365,8 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
     readonly menuMode: DoubaoModeId | undefined
     readonly defaultMode: DoubaoModeId | undefined
     readonly reasoning: DoubaoRemoteModel['reasoning']
+    /** 上游窗口总量（`model_extra_params.total_window_size`，issue #200）。 */
+    readonly contextWindow: number | undefined
   }
   const found = new Map<string, Appearance[]>()
   const visit = (node: unknown, menuMode?: DoubaoModeId, reasoningEnabled = false): void => {
@@ -370,6 +388,8 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
         menuMode: mode,
         defaultMode: doubaoModeId(record.default_mode),
         reasoning: enabled ? doubaoReasoningEfforts(record.reasoning_effort_config) : undefined,
+        // ★★ 上游的窗口总量（issue #200）：此前整个字段被丢弃。
+        contextWindow: doubaoTotalWindowSize(record.model_extra_params),
       })
       found.set(id, rows)
     }
@@ -377,6 +397,11 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
   }
   visit(payload)
   return [...found].map(([key, rows]) => {
+    /**
+     * 多个候选取**首个有值的**（同一 key 的候选通常是同一模型的不同入口，
+     * 窗口量一致；真不一致时取首个而不是最小值 —— 取最小会把可用容量压到最保守，
+     * 反而让本可以用的长上下文模型被拒绝）。 */
+    const contextWindow = rows.find((row) => row.contextWindow !== undefined)?.contextWindow
     const menu = rows.filter((row) => row.menuMode !== undefined)
     const candidates = menu.length > 0 ? menu : rows
     const modeOf = (row: Appearance): DoubaoModeId => row.menuMode ?? row.defaultMode ?? '1'
@@ -396,10 +421,30 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
       modeId,
       tags: display.find((row) => row.tags.length > 0)?.tags ?? [],
       ...(sameEfforts ? { reasoning } : {}),
+      ...(contextWindow === undefined ? {} : { contextWindow }),
     }
   })
 }
 
+/**
+ * ★★ 从 `model_extra_params` 里取**上游真实窗口总量**（GitHub issue #200）。
+ *
+ * 上游形态（`brief_list` 的 `entry_list` 里）：
+ * ```
+ * model_extra_params: { total_window_size: 262144, ... }
+ * ```
+ *
+ * ⚠️ 三种「读不到」都要返 `undefined`，**绝不造数**：
+ * 非对象 / 字段缺席 / 值不是正数。调用方据此决定是否走保守兜底 ——
+ * 这个函数**不负责兜底**，只负责如实转述上游。
+ */
+export function doubaoTotalWindowSize(value: unknown): number | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const raw = (value as { total_window_size?: unknown }).total_window_size
+  const parsed = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : Number.NaN
+  if (!Number.isFinite(parsed) || parsed <= 0) return undefined
+  return Math.floor(parsed)
+}
 /**
  * 解析标签列表。
  *
