@@ -703,6 +703,39 @@ export class DoubaoAdapter extends LlmAdapter {
 
   private async *streamWithModel(options: GenerateOptions, remote: DoubaoRemoteModel): AsyncIterable<StreamChunk> {
     options.signal?.throwIfAborted()
+    /**
+     * ⚠️⚠️ **带工具就当场报错，绝不静默丢弃**（2026-11-29，Gitee IKYQ5C）。
+     *
+     * ## 现场（报障者证据链完整）
+     *
+     * DSH 会话 `session-dc4f9fa8` 里，宿主把 **106 个工具定义**（序列化 73,581 B）塞进
+     * `options.tools`；本适配器**一个都不上行**（下面的 `buildDoubaoChatBody` 只读
+     * `system` / `messages`），但**也没有任何人告诉模型「你没有工具」**。
+     *
+     * 于是三件事同时为真：
+     * 1. 宿主管家把工具塞进来；
+     * 2. 适配器**静默丢弃**；
+     * 3. 8,537 字符的 system prompt 仍在教模型「用 read 工具读文件、用 glob 找文件」。
+     *
+     * ⇒ 模型据训练分布**编了一份「已完成」的执行摘要**（246 字，声称写完文件、
+     *   跑过桌面与移动端截图自检），而本机**零产出**、会话里 **`tool-call` 块 0 个**。
+     *
+     * ## 为什么报错比「继续」好
+     *
+     * 现状是**最坏的形态**：请求成功、回复体面、用户以为活干完了。
+     * 报错至少给的是**可行动的信息**（换渠道，或在无工具场景用豆包）。
+     *
+     * 与文件头 L24「本适配器不向模型声明 tools，避免让模型『以为能调用』而实际不能」
+     * 同源 —— 但那句只活在注释里，**从未变成可执行的判定**。这里把它落成门禁。
+     */
+    const toolCount = Array.isArray(options.tools) ? options.tools.length : 0
+    if (toolCount > 0) {
+      throw new LlmError(
+        `豆包：本渠道只支持纯文本对话，不支持工具调用（本次请求携带了 ${toolCount} 个工具定义）。`
+        + `请换用支持工具调用的渠道；若只是想让豆包回答问题，请在无工具的场景下使用。`,
+        'INVALID_REQUEST',
+      )
+    }
     const slots = await this.options.slots()
     if (slots.length === 0) {
       throw new LlmError('豆包：还没有可用的账号。请在 Jet Hub 的豆包卡片上扫码登录。', 'MISSING_CREDENTIAL')
