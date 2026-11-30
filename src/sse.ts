@@ -85,6 +85,57 @@ export async function readWithIdleTimeout(
 export function hasUsableToolName(name: unknown): name is string {
   return typeof name === 'string' && name.trim().length > 0
 }
+/**
+ * ★★★ **把「同一段重复 N 次」的工具名归一化成一次**（GitHub #201，2026-11-30）。
+ *
+ * ## 真实报障（三张图，跨 3 家 provider/模型，同一个 bug）
+ *
+ * | provider / 模型 | 宿主报错 |
+ * |---|---|
+ * | codebuddy | `Tool "GrepGrepGrep" does not exist` |
+ * | codearts / glm-5.3-flash | `Tool "GrepGrep…(15 次)" does not exist` |
+ * | raccoon / sn-kimi-k3-1-pro | `Tool "SkillSkillSkillSkillSkill" does not exist` |
+ *
+ * ## 为什么必须修、且修在这一处
+ *
+ * 我逐条核过三条累加路径（`openai-compat.ts` / `buddy-adapter.ts` /
+ * `codely-adapter.ts` 的 tool-call 组装）：**全部是「只允许非空覆盖」**，
+ * 即 `block.name = call.function.name`（**赋值，不是 `+=`**），**没有一处拼接**。
+ *
+ * ⇒ `"GrepGrepGrep"` **是上游真的这么下发的**（模型把工具名写成重复形态、
+ *   或上游把 name 重复下发）。但**宿主不认这个名字** ⇒ 整轮工具调用失败，
+ *   用户看到 `Tool "Grep"不存在`，模型反复重试仍失败。
+ *
+ * ⇒ 修法：**不动「拼」的地方（没有拼），而是把明显畸形的重名还原**。
+ *   判据只认「整串 = 同一个原子的整数次重复」，**绝不猜测**（例如
+ *   `Read` 不是任何东西的重复 ⇒ 原样返回，不做模糊匹配）。
+ *
+ * ## 为什么安全
+ *
+ * - 真实工具名**不会是同一个词的重复**（`ReadRead` 不是任何一家注册的工具名）。
+ * - 归一化只在「**能整除且商 ≥ 2**」时发生；单次出现的名字**逐字节不变**。
+ * - 与 `hasUsableToolName` 一样，这是**纯函数、无副作用**，不改变「有名字/没名字」的判定。
+ */
+export function collapseRepeatedToolName(name: string): string {
+  const trimmed = name.trim()
+  if (trimmed.length === 0) return name
+  // 找一个原子 P（长度 L），使整串 = P 重复 k 次（k ≥ 2）。取**最短**的原子
+  // （k 最大）—— 这样 `GrepGrep` → `Grep`，而不是把 `GrepGrep` 当成 `GrepGrep`×1。
+  for (let len = 1; len <= Math.floor(trimmed.length / 2); len += 1) {
+    if (trimmed.length % len !== 0) continue
+    const atom = trimmed.slice(0, len)
+    let repeated = true
+    for (let i = len; i < trimmed.length; i += len) {
+      if (trimmed.slice(i, i + len) !== atom) { repeated = false; break }
+    }
+    if (repeated) {
+      // ⚠️ 原子本身若「又是重复」（如 `abab` 是 `ab`×2），最短长度已先命中 `ab`，
+      //    不会走到这里。直接返回该原子即为最短重复单元。
+      return atom
+    }
+  }
+  return name
+}
 
 /**
  * 判断一次响应是否为「零内容块」的退化补全，并给出 DSH 约定的 finish reason。

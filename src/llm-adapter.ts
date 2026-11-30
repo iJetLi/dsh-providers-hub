@@ -46,7 +46,7 @@ import { collectImages, contentToText, detailFieldText, serializeMessages } from
  * 0.1.5 形状等价」，判据与实现份数无关，故保留原导入路径即可。
  */
 export { serializeMessages }
-import { createBlankReasoningSuppressor, createDsmlMarkerNormalizer, createReasoningLoopDetector, fixDsmlMarkers, hasUsableToolName, isReasoningLoopGuardEnabled, isTruncatedArguments, normalizeToolArguments, readWithIdleTimeout, reasoningLoopFailure, resolveEmptyResponseReason, resolveToolPairing, stripCourseLeakFromHistoryContent, stripCourseLeakIfEnabled } from './sse.js'
+import { collapseRepeatedToolName, createBlankReasoningSuppressor, createDsmlMarkerNormalizer, createReasoningLoopDetector, fixDsmlMarkers, hasUsableToolName, isReasoningLoopGuardEnabled, isTruncatedArguments, normalizeToolArguments, readWithIdleTimeout, reasoningLoopFailure, resolveEmptyResponseReason, resolveToolPairing, stripCourseLeakFromHistoryContent, stripCourseLeakIfEnabled } from './sse.js'
 import { planSessionTitleThinking } from './session-title.js'
 import type { CodeArtsCredential } from './types.js'
 import {
@@ -3902,7 +3902,7 @@ export class CodeArtsAdapter extends LlmAdapter {
             // 直接覆盖会把首个分片解析出的真实工具名清空，导致
             // `unknown tool ""`。只有非空名字才允许更新。
             if (typeof call.function?.name === 'string' && call.function.name.length > 0) {
-              block.name = call.function.name
+              block.name = collapseRepeatedToolName(call.function.name)
             }
             const fragment = call.function?.arguments ?? ''
             block.text += fragment
