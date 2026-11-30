@@ -3,7 +3,7 @@
 > **本包原名 `dsh-codearts-auth`**（`0.2.0-rc.11` 起改名）。老用户的 DSH profile 里
 > 还锁着旧名时，**插件会加载失败并被自动禁用**（宿主报 `N entry did not activate`，
 > 界面里也就看不到它）—— 升级前先看
-> 升级前先看 [从旧包名 `dsh-codearts-auth` 升级](#14-从旧包名-dsh-codearts-auth-升级)。
+> 升级前先看 [从旧包名 `dsh-codearts-auth` 升级](#15-从旧包名-dsh-codearts-auth-升级)。
 
 > **使用声明**：本项目仅供学习研究使用，请遵守各服务提供方的服务条款。
 
@@ -45,7 +45,7 @@ deepseek-harness 插件：统一管理多个 AI 编程服务的账号，并把�
 
 ## 1. 安装与升级
 
-该包尚未发布到 npm registry。提供两种安装方式；从旧包名 `dsh-codearts-auth` 升级的老用户请优先阅读 [1.4 从旧包名 `dsh-codearts-auth` 升级](#14-从旧包名-dsh-codearts-auth-升级)。
+该包尚未发布到 npm registry。提供两种安装方式；从旧包名 `dsh-codearts-auth` 升级的老用户请优先阅读 [1.5 从旧包名 `dsh-codearts-auth` 升级](#15-从旧包名-dsh-codearts-auth-升级)。
 
 ### 1.1 方式一：从 git 仓库安装（推荐）
 
@@ -125,7 +125,28 @@ dsh plugin --profile <name> install <path-to-this-repo>
 `commands` 和 `llm` 服务。
 
 
-### 1.4 从旧包名 `dsh-codearts-auth` 升级
+### 1.4 版本、tag 与 Release（GitHub #203）
+
+**每个发布点都会打一个与 `package.json` 的 `version` 逐字对应的注释 tag**
+（形如 `v0.2.1-rc.5`），并在 GitHub 侧生成对应的 Release（RC 版本标记为 pre-release）。
+
+**tag 的用处是「装指定版本」** —— 安装命令可以把 `#<ref>` 写在仓库地址后面：
+
+```sh
+dsh plugin --profile <name> add "https://gitee.com/iJetLi/deepseek-harness-codearts.git#v0.2.1-rc.5"
+```
+
+⚠️ 不写 `#<ref>` 时拉的是**默认分支的当前 HEAD**（会随每次 `add` 漂移）。
+
+⚠️ **升级前先看 Release 说明**：本插件的行为差异很多来自上游协议（各渠道的模型清单、
+签名头、错误码），Release 正文按 `fix(...)` / `feat(...)` 归类列出该版本修了什么，
+出问题时可据此回退到上一个 tag。
+
+⚠️ **pnpm 11 的 `allowBuilds` 键里带 commit**（见 §1.1 第 2 步）：
+换成 tag 安装后，那个键里的 commit 会变 —— 报错里会给新的键，照抄替换即可；
+嫌麻烦就用 `dangerouslyAllowAllBuilds: true`。
+
+### 1.5 从旧包名 `dsh-codearts-auth` 升级
 
 本包在 `0.2.0-rc.11` 把包名从 `dsh-codearts-auth` 改成了 `dsh-providers-hub`。
 **仓库里改完了不代表你的机器上改完了** —— DSH 是在 **profile** 里按**包名字符串**
