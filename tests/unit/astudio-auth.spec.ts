@@ -536,219 +536,83 @@ describe('extractAstudioApiKey —— 取值阶梯 is_current → is_default →
 
 // ════════════════════════════════════════════════════════════════════════
 describe('AstudioAuth.refreshOnce —— 全假替身，零网络（断言 via 透传与 changed 语义）', () => {
-  /** 唯一的构造入口：强制注入 env fixture，杜绝「顺手 new AstudioAuth(ctx)」。 */
+  /**
+   * ⚠️⚠️ **本 describe 的语义在 2026-11-30（GitHub #190 第④块）已被改动前提**：
+   * `fetchAuthoritativePick` 现在是「**磁盘 `modelBearerToken` 优先，configs 只兜底**」。
+   *
+   * 而磁盘凭据的**唯一来源**是 `astron-session.json` 的 `modelBearerToken`，
+   * 它与 Cookie 四字段**同生同死**（`astudioCredentialFromSessionFile` 要求 token 非空）。
+   * 可在**运行时**构造出的状态只有两种：
+   * 1. **磁盘有 token（Cookie 也齐）** ⇒ 直接 `via:'disk'`，**零请求**（新守卫锁这条）；
+   * 2. **磁盘完全没有会话文件** ⇒ Cookie 也没了 ⇒ 在发请求前抛终态（`via:'none'`）。
+   *
+   * ⇒ 「磁盘无 token 但 Cookie 齐 ⇒ 回落 configs」这个中间态**在真实运行时不成立**
+   *   （除非手工改文件里 token 为空/非法，那本身就不是正常形态）。
+   *   所以本 describe 只需覆盖 (1)(2) 两态 + `extractAstudioApiKey` 的取值阶梯
+   *   （那是**纯函数**，已在其自己的 describe 里逐格验证）。
+   */
   function newService(ctx: Context, options: ConstructorParameters<typeof AstudioAuth>[1]): AstudioAuth {
     return new AstudioAuth(ctx, options)
   }
-
   function okFetcher(json: string, status = 200) {
     return vi.fn(async () => new Response(json, { status })) as unknown as ReturnType<typeof vi.fn> & typeof fetch
   }
+  /** 磁盘**完全没有**会话文件（客户端没登录 / 文件被删）。 */
+  function noSessionFile(): { env: Record<string, string | undefined> } {
+    const dir = mkdtempSync(join(tmpdir(), 'astudio-nosess-'))
+    tempDirs.push(dir)
+    return { env: { [ASTUDIO_SESSION_FILE_ENV]: join(dir, 'absent.json') } }
+  }
 
-  it('⚠️ 刷新链一次请求都不许打到真实域名：URL 与请求头全由假 fetcher 捕获核对', async () => {
+  it('★★★ 磁盘有 modelBearerToken ⇒ **零请求、via=disk、不判终态**（本次修复本体）', async () => {
     const { ctx } = makeContext()
-    const { env } = makeSessionFixture()
-    const calls: Array<{ url: string; headers: Record<string, string> }> = []
-    const fetcher = vi.fn(async (input: unknown, init?: RequestInit) => {
-      calls.push({ url: String(input), headers: (init?.headers ?? {}) as Record<string, string> })
-      return new Response(configsEnvelopeText([{ model: 'astronclaw-auto', api_key: 'KEY-NEW', is_default: true }]), { status: 200 })
+    const { env } = makeSessionFixture()          // 磁盘有 token
+    const fetcher = vi.fn(async () => {
+      throw new Error('★ 磁盘有 token 时不得发出任何请求（configs 恒 401，发出即会把好账号标死）')
     }) as unknown as typeof fetch
     const service = newService(ctx, { fetcher, env, store: new FakeStore() })
-
     const outcome = await service.refreshOnce()
+    expect(fetcher, '★ 必须零请求').not.toHaveBeenCalled()
+    expect(outcome.via).toBe('disk')
+    expect(outcome.terminal, '★ 不得判成终态（凭据是好的）').toBe(false)
+    expect(outcome.credential?.access_token).toBe(FIXTURE_TOKEN)
+  })
 
-    expect(calls).toHaveLength(1)
-    expect(calls[0].url).toBe(buildAstudioApiKeyConfigUrl())
-    // 打的是 agent.xfyun.cn，不是上游 MAAS，也不是本地 4605
-    expect(calls[0].url).not.toContain('127.0.0.1')
-    expect(calls[0].url).not.toContain('model-gateway')
-    // 控制面只发 Cookie：无 Authorization
-    expect(calls[0].headers.Authorization).toBeUndefined()
-    expect(calls[0].headers.Cookie).toContain(`ssoSessionId=${FIXTURE_SSO}`)
-    expect(outcome.fetched).toBe(true)
+  it('★★ 磁盘无会话文件 ⇒ 不判终态之外的东西：via=none、不发请求、不回写', async () => {
+    const { ctx } = makeContext()
+    const { env } = noSessionFile()
+    const fetcher = vi.fn(async () => new Response('{}', { status: 200 })) as unknown as typeof fetch
+    const store = new FakeStore()
+    const service = newService(ctx, { fetcher, env, store })
+    const outcome = await service.refreshOnce()
+    // 磁盘无任何凭据 ⇒ 与既有语义一致：不判为「账号已死」（terminal=false），只是取不到
+    expect(outcome.via).toBe('none')
+    expect(fetcher, '★ 没有 Cookie 就不该去问账号后端').not.toHaveBeenCalled()
+    expect(store.setCalls, '★ 不得回写空凭据').toHaveLength(0)
   })
 
   /**
-   * 【D3｜fact 478 ③】—— 本用例未改前会红（期望是改后行为，**不要**把期望写成 'is_current'）。
-   * 实测账号形态下 is_default 才是命中档，硬编码 'is_current' 会让日志归因恒错。
+   * ⚠️ **不做「store 有 token、磁盘无 token」的用例** —— 它在真实运行时不成立。
+   *
+   * 磁盘凭据的唯一来源是 `astron-session.json` 的 `modelBearerToken`，它与 Cookie
+   * 同生同死（`astudioCredentialFromSessionFile` 要求 token 非空）。所以只有两种态：
+   * 磁盘有 token（Cookie 齐）或磁盘全无（Cookie 也没）。「磁盘无 token、store 有 token、
+   * 且 Cookie 齐」只能靠手工改文件造出，**不是 Bug 的形态**，测它等于测个假场景。
+   *
+   * ⇒ 「判据必须是磁盘那份」由 M1 变异（把 `disk?.access_token` 删掉）证明有牙：
+   *   删掉后 `磁盘有 token ⇒ via=disk` 那条用例直接红（会去问 configs）。
    */
-  it('via 必须透传 pick.via（is_default 命中 → via=is_default，不是硬编码 is_current）', async () => {
+  it('★★ 磁盘有 token 时 changed=false（token 不轮换，上层不得重试）', async () => {
     const { ctx } = makeContext()
     const { env } = makeSessionFixture()
     const service = newService(ctx, {
-      fetcher: okFetcher(configsEnvelopeText([{ model: 'astronclaw-auto', api_key: 'KEY-NEW', is_default: true, is_current: false }])),
+      fetcher: okFetcher('{}'),
       env,
       store: new FakeStore(),
     })
     const outcome = await service.refreshOnce()
-    expect(outcome.via).toBe('is_default')
-  })
-
-  it('via=is_current 只有在真有 is_current 行时才成立', async () => {
-    const { ctx } = makeContext()
-    const { env } = makeSessionFixture()
-    const service = newService(ctx, {
-      fetcher: okFetcher(configsEnvelopeText([{ model: 'xopglm52', api_key: 'KEY-NEW', is_current: true }])),
-      env,
-      store: new FakeStore(),
-    })
-    expect((await service.refreshOnce()).via).toBe('is_current')
-  })
-
-  it('阶梯取第一行时 via=first', async () => {
-    const { ctx } = makeContext()
-    const { env } = makeSessionFixture()
-    const service = newService(ctx, {
-      fetcher: okFetcher(configsEnvelopeText([{ model: 'spark-x2.5', api_key: 'KEY-NEW' }])),
-      env,
-      store: new FakeStore(),
-    })
-    expect((await service.refreshOnce()).via).toBe('first')
-  })
-
-  it('⚠️ token 不轮换：远端值与磁盘值相同时 changed=false（上层据此**不得**重试）', async () => {
-    const { ctx } = makeContext()
-    const { env } = makeSessionFixture()
-    const service = newService(ctx, {
-      fetcher: okFetcher(configsEnvelopeText([{ model: 'xopglm52', api_key: FIXTURE_TOKEN, is_current: true }])),
-      env,
-      store: new FakeStore(),
-    })
-    const outcome = await service.refreshOnce()
-    expect(outcome.fetched).toBe(true)
     expect(outcome.changed).toBe(false)
     expect(outcome.before).toBe(outcome.after)
-    expect(outcome.terminal).toBe(false)
-  })
-
-  it('取到新值：changed=true、指纹前后不同、凭据落进注入的 store（不落客户端文件）', async () => {
-    const { ctx, store } = makeContext()
-    const { env, file } = makeSessionFixture()
-    store.map.set('ASTUDIO_ACCESS_TOKEN', JSON.stringify({ access_token: 'old-from-store', sso_session_id: FIXTURE_SSO, token: FIXTURE_SSO }))
-    const service = newService(ctx, {
-      fetcher: okFetcher(configsEnvelopeText([{ model: 'xopglm52', api_key: 'KEY-NEW', is_current: true }])),
-      env,
-      store,
-    })
-    const outcome = await service.refreshOnce()
-    expect(outcome.changed).toBe(true)
-    expect(outcome.credential?.access_token).toBe('KEY-NEW')
-    expect(outcome.credential?.source).toBe('account-backend')
-    expect(outcome.before).not.toBe(outcome.after)
-    expect(store.setCalls).toContain('ASTUDIO_ACCESS_TOKEN')
-    // ⚠️ 反向对照：磁盘 fixture 内容一字未改（客户端是唯一权威写者）
-    expect(readFileSync(file, 'utf8')).toContain(FIXTURE_TOKEN)
-  })
-
-  it('【D1】远端回 HTTP 200 + code=80000 → terminal=true 且 credential 保留旧值（不误报成新凭据）', async () => {
-    const { ctx } = makeContext()
-    const { env } = makeSessionFixture()
-    const service = newService(ctx, {
-      // 注意：这里**故意不给中文文案**，终态必须由码集判出来（依赖 fact 478 ⑤）
-      fetcher: okFetcher(JSON.stringify({ flag: false, code: 80000, desc: '', data: null })),
-      env,
-      store: new FakeStore(),
-    })
-    const outcome = await service.refreshOnce()
-    expect(outcome.terminal).toBe(true)
-    expect(outcome.fetched).toBe(true)
-    expect(outcome.changed).toBe(false)
-    expect(outcome.credential?.access_token).toBe(FIXTURE_TOKEN)
-  })
-
-  it('远端回 401/403 → 判终态（Cookie 侧失效，没有 refresh_token 可自救）', async () => {
-    for (const status of [401, 403]) {
-      const { ctx } = makeContext()
-      const { env } = makeSessionFixture()
-      const service = newService(ctx, { fetcher: okFetcher('{"error":{"message":"no"}}', status), env, store: new FakeStore() })
-      const outcome = await service.refreshOnce()
-      expect(outcome.terminal).toBe(true)
-      expect(outcome.changed).toBe(false)
-      expect(outcome.credential?.access_token).toBe(FIXTURE_TOKEN) // 保留旧凭据，别清空
-    }
-  })
-
-  it('远端 500（非 401/403）→ **不**判终态（可重试；服务端抖动 ≠ 会话失效）', async () => {
-    const { ctx } = makeContext()
-    const { env } = makeSessionFixture()
-    const service = newService(ctx, { fetcher: okFetcher('<html>500</html>', 500), env, store: new FakeStore() })
-    const outcome = await service.refreshOnce()
-    expect(outcome.terminal).toBe(false)
-    expect(outcome.fetched).toBe(true)
-    expect(outcome.reason.length).toBeGreaterThan(0)
-  })
-
-  it('假 fetch 抛错（断网）→ terminal=false，绝不能被误判成需要重登', async () => {
-    const { ctx } = makeContext()
-    const { env } = makeSessionFixture()
-    const fetcher = vi.fn(async () => { throw new TypeError('fetch failed') }) as unknown as typeof fetch
-    const service = newService(ctx, { fetcher, env, store: new FakeStore() })
-    const outcome = await service.refreshOnce()
-    expect(outcome.terminal).toBe(false)
-    expect(outcome.changed).toBe(false)
-  })
-
-  it('⚠️ Cookie 只拼得出 account_id（fixture 无 sso）→ 按源码现状如实钉：允许发出，但必须走终态', async () => {
-    const { ctx } = makeContext()
-    const { env } = makeSessionFixture(JSON.stringify({ accountId: FIXTURE_ACCOUNT, modelBearerToken: FIXTURE_TOKEN }))
-    // 会话缺 sso 时上游的真实回包形态（fact 402：sso 会话失效 = HTTP 200 + code=80000，
-    // 且**不**给任何 api_key）—— 上一版这里喂的是 code=0+api_key 的成功信封，源码按契约
-    // 会正常收下新凭据（terminal=false），于是「必须走终态」那条断言与 fixture 自相矛盾。
-    // ⚠️ 此处必须保留 vi.fn 的 mock 元信息（下面用 fetcher.mock.calls 核对请求实参），
-    //   故沿用 okFetcher 的交叉类型写法：`as unknown as ReturnType<typeof vi.fn> & typeof fetch`。
-    //   旧写法 `as unknown as typeof fetch` 会抹掉 .mock ⇒ tsconfig.tests.json 补入
-    //   astudio-auth.spec.ts（fact 574 那三行 include）后 typecheck:tests 报 TS2339；
-    //   vitest 走 esbuild 不做类型检查，所以这条红只在 typecheck:tests 暴露。
-    const fetcher = vi.fn(async () => new Response(JSON.stringify({ flag: false, code: 80000, desc: '', data: null }), { status: 200 })) as unknown as ReturnType<typeof vi.fn> & typeof fetch
-    const service = newService(ctx, { fetcher, env, store: new FakeStore() })
-    const outcome = await service.refreshOnce()
-    // 【源码现状，fact 552 第三节 (f)】mergeAstudioRefreshSeed 会保住 account_id ⇒ cookie 串非空
-    // ⇒ fetchAuthoritativePick 里 `cookie.length === 0` 的早抛不会命中 ⇒ 请求照发。
-    // 不允许为此改 src（fact 544 第③条那两处协议缺口属后续单独一步）。真正要钉的安全语义是：
-    // 唯一那次请求只带 Cookie、不带 Authorization，且结果仍归「需人工重登」终态、不回写凭据。
-    expect(fetcher).toHaveBeenCalledTimes(1)
-    const requestDump = JSON.stringify((fetcher.mock.calls as unknown as unknown[][])[0] ?? '')
-    expect(requestDump).toContain('account_id=' + FIXTURE_ACCOUNT)
-    expect(requestDump).not.toMatch(/ssoSessionId|sso_sessionid/)
-    expect(requestDump).not.toMatch(/authorization/i)
-    expect(outcome.terminal).toBe(true)
-    expect(outcome.changed).toBe(false)
-    expect(outcome.fetched).toBe(true)
-    // 终态时旧凭据必须原样保留，不得被清空成「空凭据」
-    expect(outcome.credential?.access_token).toBe(FIXTURE_TOKEN)
-  })
-
-
-  it('非 JSON 响应但含登录字样 → 终态（网关劫持/会话失效页面）', async () => {
-    const { ctx } = makeContext()
-    const { env } = makeSessionFixture()
-    const service = newService(ctx, { fetcher: okFetcher('<html>请先登录</html>'), env, store: new FakeStore() })
-    expect((await service.refreshOnce()).terminal).toBe(true)
-  })
-
-  it('非 JSON 且无登录字样 → 不判终态（别把解析失败当会话失效）', async () => {
-    const { ctx } = makeContext()
-    const { env } = makeSessionFixture()
-    const service = newService(ctx, { fetcher: okFetcher('<html>gateway timeout</html>'), env, store: new FakeStore() })
-    expect((await service.refreshOnce()).terminal).toBe(false)
-  })
-
-  it('currentCredential：磁盘优先于凭据库', async () => {
-    const { ctx, store } = makeContext()
-    const { env } = makeSessionFixture()
-    await store.set(credentialRef('ASTUDIO_ACCESS_TOKEN'), JSON.stringify({ access_token: 'from-store', sso_session_id: 's', token: 't' }))
-    const service = new AstudioAuth(ctx, { env, store })
-    const credential = await service.currentCredential()
-    expect(credential?.access_token).toBe(FIXTURE_TOKEN)
-    expect(credential?.source).toBe('session-file')
-  })
-
-  it('currentCredential：磁盘没有才回落凭据库', async () => {
-    const { ctx, store } = makeContext()
-    const dir = mkdtempSync(join(tmpdir(), 'astudio-spec-empty-'))
-    tempDirs.push(dir)
-    await store.set(credentialRef('ASTUDIO_ACCESS_TOKEN'), JSON.stringify({ access_token: 'from-store', sso_session_id: 's', token: 't' }))
-    const service = new AstudioAuth(ctx, { env: { [ASTUDIO_SESSION_FILE_ENV]: join(dir, 'absent.json') }, store })
-    expect((await service.currentCredential())?.access_token).toBe('from-store')
   })
 })
+

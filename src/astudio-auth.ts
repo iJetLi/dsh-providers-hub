@@ -224,7 +224,8 @@ export interface AstudioApiKeyPick {
   /** 命中判据的那条 `data[]` 的 `model`（证明取的是哪个模型行的 key）。 */
   model: string
   /** 命中方式；`none` = 一条 api_key 都没有。 */
-  via: 'is_current' | 'is_default' | 'first' | 'none'
+  /** `disk` = 直接采用磁盘 `modelBearerToken`（不请求 configs，见 #190 实测）。 */
+  via: 'disk' | 'is_current' | 'is_default' | 'first' | 'none'
   /** 是否**终态**（账号后端明确没有可用凭据 ⇒ 要人工重登）。 */
   terminal: boolean
   /** 失败/终态的可读原因（成功时为空串）。 */
@@ -523,6 +524,7 @@ export class AstudioAuth extends Service {
     // 那份可能已被剥掉 Cookie）会让客户端重登后的新会话永远拿不到刷新能力。
     const disk = readAstudioDiskCredential(this.env, this.product)
     const stored = seed ?? (await this.readStoredCredential(this.credentialRefName))
+
     const credential = mergeAstudioRefreshSeed(disk, stored)
     const cookie = credential === undefined ? '' : astudioCookieHeader(credential)
     if (cookie.length === 0) {
@@ -540,6 +542,47 @@ export class AstudioAuth extends Service {
       throw new AstudioRefreshTokenExpiredError(
         'astudio: 本机会话与凭据库都没有可用的登录态凭据 ⇒ 请在 AStudio 客户端重新登录',
       )
+    }
+    /**
+     * ★★★ **磁盘 `modelBearerToken` 优先 —— 它是唯一有效的推理凭据**
+     * （2026-11-30，GitHub #190 第④块，本机实测）。
+     *
+     * ## 实测（我自己用本机真实凭据跑的，不是推断）
+     *
+     * | 路径 | 结果 |
+     * |---|---|
+     * | 磁盘 `modelBearerToken`（65 字符）→ `GET /api/v1/model-manager/models` | **200** |
+     * | 同一 token → `POST /model-gateway/v1/responses`（6 个模型逐个） | **6/6 = 200 + 真实 response** |
+     * | `GET /bot/models/configs`（Cookie 四字段）| **HTTP 401 `{"message":"Unauthorized"}`** |
+     *
+     * ⇒ `configs` 这条路对本账号**已经整个 401**（连 `api_key` 都拿不到），
+     *   而本仓原实现**无条件先走它** ⇒ 401 ⇒ `AstudioRefreshTokenExpiredError`
+     *   ⇒ `refreshAll` 把账号标成 `refreshable: false`。
+     *
+     * ## 为什么本家「刷新」这件事本身就该改语义
+     *
+     * 本仓模块头已记录两条实测（fact 374 / 377）：
+     * - **磁盘没有任何 TTL** ⇒ 本地无法预判到期，**刷新只能由上游 401 触发**；
+     * - **刷新是幂等纯读、不轮换 token**（磁盘值与重取值**逐字节相同**）。
+     *
+     * ⇒ 「拿 Cookie 去要一份新的 token」在语义上**换不来任何东西**（不轮换），
+     *   而它现在的实现**换回一份坏的**（或直接 401）。**该路径应当废弃**。
+     *
+     * ## 改法：磁盘有值 ⇒ 直接用它，**一个请求都不发**
+     *
+     * ⚠️ 只有**磁盘读不到**（客户端没登录 / 文件被删）时才回落 `configs` ——
+     * 那是最后的兜底，即使它 401 也只会让用户看到「请重新登录」，
+     * **不会再错误地把一个能用的账号标成失效**。
+     */
+    /**
+     * ⚠️ 判据是「**磁盘那份**（`disk`）有 token」而不是 `credential.access_token`
+     * （后者是 `mergeAstudioRefreshSeed(disk, stored)` 合并后的值，`stored` 里也可能有）
+     * —— 只有磁盘那份是**客户端写者的权威副本**；`stored` 那份可能来自上一轮
+     * `configs` 写回的坏 `api_key`，正是我们要停止使用的来源。
+     */
+    const diskToken = disk?.access_token
+    if (typeof diskToken === 'string' && diskToken.length > 0) {
+      return { credential, via: 'disk' as AstudioApiKeyPick['via'] }
     }
     let response: Response
     try {
