@@ -1616,8 +1616,49 @@ export function astudioCatalogToFallback(
  *   但它同时是内核 `modelInfo` 的必填字段 ⇒ 只能在**这份精简视图**里省，
  *   `AstudioCatalogModel.raw` 必须留全量（见其注释）。
  */
+/**
+ * ★★ **`zhipu/*` 必须剔除 —— 它是「目录头」副作用，不是真模型**（2026-11-30，GitHub #190）。
+ *
+ * ## 报障者的实测（同一 `modelBearerToken`，只改请求头）
+ *
+ * | 请求头 | 目录条数 |
+ * |---|---|
+ * | 无 `clientType` / `studioVersion` | 6 条（**无 zhipu**）|
+ * | `clientType:21` + `studioVersion:3.6.4` | 9 条 ⚠ 多出 `zhipu/glm-5.3`、`zhipu/glm-5.3-flash` |
+ * | `clientType:21` + `studioVersion:3.7.1` | 9 条 ⚠ 同样多出 |
+ *
+ * ⇒ 那两个头会触发上游目录**额外下发两条 `zhipu/*`**；而**推理网关不接受它们**：
+ *
+ * ```
+ * modelBearerToken + zhipu/glm-5.3 → 连接被切断（terminated，非 4xx/5xx）
+ * ```
+ *
+ * ⇒ 这正是账本里「`zhipu/glm-5.3` 大量失败」的成因：本插件带着那两个头拉目录，
+ *   把网关**不支持的模型**放进了候选。
+ *
+ * ## 为什么修在这里（而不是去掉那两个头）
+ *
+ * 那两个头**不是可选的**：抬 `studioVersion` 之前修 `API_KEY_DISABLED` 时确认过
+ * 目录/控制面都靠它们（且 `3.6.4` 与 `3.7.1` **都**会触发 ⇒ 抬版本不会让它们消失）。
+ * ⇒ 头保留，**只在模型可见性这一处把副作用产出的 id 剔掉**。
+ *
+ * ⚠️ 剔除按 **前缀**（`zhipu/`），不是按具体 id：上游若再下发 `zhipu/其他`，
+ * 同样会被剔 —— 因为它们的行为一样（网关不认）。
+ */
+const ASTUDIO_UNSUPPORTED_MODEL_PREFIXES = ['zhipu/'] as const
+
+/** 该模型 id 是否是「目录头副作用」产出的、网关不支持的 id。 */
+export function isAstudioUnsupportedModelId(id: string): boolean {
+  const lower = id.toLowerCase()
+  return ASTUDIO_UNSUPPORTED_MODEL_PREFIXES.some((prefix) => lower.startsWith(prefix))
+}
+
 export function astudioVisibleModels(
   models: readonly AstudioCatalogModel[],
 ): AstudioCatalogModel[] {
-  return models.filter((model) => model.visibility !== 'hide' && model.id.length > 0)
+  return models.filter((model) =>
+    model.visibility !== 'hide'
+    && model.id.length > 0
+    // ★★ 剔除网关不接受的 `zhipu/*`（见上）。
+    && !isAstudioUnsupportedModelId(model.id))
 }
