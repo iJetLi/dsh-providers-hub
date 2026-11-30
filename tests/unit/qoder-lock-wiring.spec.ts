@@ -355,11 +355,28 @@ describe('★ Qoder：`index.ts` 的接线（源码级，守纯文本形态的�
    * （全局正则会命中别人家，正是刚修掉的那类无牙）。
    */
   it('★★ 两站的 fetchBalance 闭包必须透传 product 形参（不得写死对方站点）', () => {
+    /**
+     * ⚠️⚠️ **2026-12-01（PR #205）修正本用例的第三格：中国版不再传按账号 fetcher**。
+     *
+     * 原判据要求两站都写成 `fetchQoderCreditBalance(credential, product, await fetcher…)`。
+     * PR #205 把中国版改成 2 参形态，理由是「中国版直连 160ms 就通，本不需要代理」
+     * —— 这与本文件上方记录的实测一致（被 SNI 阻断的只有**国际版** `openapi.qoder.sh`）。
+     *
+     * ⚠️ 更要紧的一条（我核过实现）：`fetcherForQoderCredential` 内部用 **`QODER.id`**
+     * 反查账号（`pool.findAccountIdByCredential(QODER.id, …)`）⇒ 把它喂给 **CN** 选号器时，
+     * 反查命中的是**国际版**账号、取到的也是**国际版渠道**的出口配置 = **跨站串台**。
+     * 所以「两站都传」不但没必要，还会把 CN 流量导到国际版出口。
+     *
+     * ⇒ 判据改为**分站断言**（比原来更强：原来只管「传没传」，现在管「传对了没」）：
+     *   - 国际版 `qoderBalanceSelector`：**必须**传按账号 fetcher（SNI 阻断，不传就恒超时）
+     *   - 中国版 `qoderCnBalanceSelector`：**必须不传**（传了就是串到国际版出口）
+     * 两站共同点不变：**必须透传 `product` 形参**、**不得出现对方站点常量**。
+     */
     const cases = [
-      ['qoderBalanceSelector', 'QODER', 'QODER_CN'],
-      ['qoderCnBalanceSelector', 'QODER_CN', 'QODER'],
+      ['qoderBalanceSelector', 'QODER', 'QODER_CN', true],
+      ['qoderCnBalanceSelector', 'QODER_CN', 'QODER', false],
     ] as const
-    for (const [name, own, other] of cases) {
+    for (const [name, own, other, needsAccountFetcher] of cases) {
       const start = indexCode.indexOf(`const ${name} = new BuddyBalanceSelector({`)
       expect(start, `找不到 ${name}`).toBeGreaterThan(-1)
       const block = indexCode.slice(start, indexCode.indexOf('\n  })', start))
@@ -374,8 +391,18 @@ describe('★ Qoder：`index.ts` 的接线（源码级，守纯文本形态的�
       // 「有没有这半行字」= 无牙。改为切到下一个 4 空格缩进的属性/注释为止。
       const line = block.match(/fetchBalance:[\s\S]*?(?=\n {4}\S)/)
       expect(line, `${name} 必须注入 fetchBalance`).not.toBeNull()
+      // 两站共同：必须透传 `product` 形参（写死站点常量会打到对方 host）。
       expect(line![0], `${name} 的 fetchBalance 必须透传 product 形参`)
-        .toMatch(/\(credential, product\)\s*=>\s*fetchQoderCreditBalance\(credential, product,/)
+        .toMatch(/\(credential, product\)\s*=>\s*fetchQoderCreditBalance\(credential, product/)
+      if (needsAccountFetcher) {
+        // 国际版：必须按账号取出口（否则 SNI 阻断 ⇒ 恒 10.7s 超时 ⇒ 余额恒 null）。
+        expect(line![0], `★ ${name}（国际版）必须按账号取出口代理`)
+          .toMatch(/fetchQoderCreditBalance\(credential, product, await fetcherForQoderCredential\(credential\)\)/)
+      } else {
+        // 中国版：必须**不**传按账号 fetcher（传了会把 CN 流量导到国际版出口 = 跨站串台）。
+        expect(line![0], `★ ${name}（中国版）不得传按账号 fetcher（会跨站串台到国际版出口）`)
+          .not.toMatch(/fetcherForQoderCredential/)
+      }
       expect(line![0], `★ ${name} 的 fetchBalance 不得写死 ${other}（会打到对方站点，余额恒 null）`)
         .not.toContain(`${other}`)
     }

@@ -318,7 +318,7 @@ import type { OpencodeCredential } from './opencode.js'
 import { MODELS_DEV_TTL_MS, primeModelsDev, refreshModelsDev } from './models-dev-cache.js'
 import { invalidateOpencodeCapabilities } from './opencode-capability.js'
 import { closeAllProxyDispatchers } from './opencode-proxy.js'
-import { initNetworkConfig } from './network-config.js'
+import { PROXY_SUPPORTED_CHANNELS, getActiveNetworkConfig, initNetworkConfig, resolveEffectiveProxy } from './network-config.js'
 import { activateNetworkPanelSettings } from './network-settings-rpc.js'
 import {
   clearChannelAccountProxyLookups,
@@ -1292,6 +1292,41 @@ export function apply(ctx: Context): void {
   )
   // ⚠️ 启动期一次性加载并校验网络/代理配置（仅格式校验 + fail-fast，不探网络连通性）
   initNetworkConfig({ home: resolveJetHubHome(ctx), logger: ctx.logger })
+
+  /**
+   * ★★★ **升级迁移告警：进程级 `HTTP(S)_PROXY` 不再是出口代理来源**（PR #205）。
+   *
+   * ## 为什么必须有（正向审计 M2）
+   *
+   * 改造前 `src/monkeycode-http.ts` 的 `envProxyFor()` **读 `HTTPS_PROXY` / `NO_PROXY`**，
+   * 这是旧版给 **`monkeycodeintl`** 配代理的**唯一**手段（改造后该文件 0 处 `process.env`）。
+   * 而新旧行为差异**不会**在任何一方报错：用户升级后国际版直接连不上，日志零字。
+   *
+   * 本仓的红线就是「**静默失效最坏**」⇒ 启动时说一句。
+   *
+   * ⚠️ 措辞必须写明「不再读取」而不是「请设置它」—— 后者会把人导向一条**已失效**的路
+   *    （同 `src/qoder-credits.ts` 那条 remedy 的教训）。
+   */
+  {
+    const envProxy = (process.env.HTTPS_PROXY ?? process.env.https_proxy
+      ?? process.env.HTTP_PROXY ?? process.env.http_proxy ?? '').trim()
+    if (envProxy.length > 0) {
+      const net = getActiveNetworkConfig()
+      // 只在「确实没有任何渠道/全局代理配置」时才吵：已经迁好的用户不该看到它。
+      const anyConfigured = PROXY_SUPPORTED_CHANNELS.some((channel) => {
+        return resolveEffectiveProxy(net, channel, '', { targetUrl: 'https://example.invalid/' }).mode === 'proxy'
+      })
+      if (!anyConfigured) {
+        ctx.logger.warn(
+          '[jet-hub] 检测到进程环境里的 HTTP(S)_PROXY，但本插件**不再读取**进程级代理变量'
+          + '（避免国内渠道误走代理、以及跨渠道共用连接池）。'
+          + '需要给海外渠道配出口代理请改用：Jet Hub 设置 →「网络与代理」，'
+          + `或 \`$DSH_HOME/network.yaml\` 的 \`defaults.proxy\` / \`C2A_PROXY_<渠道>\`。`
+          + `（影响渠道：${PROXY_SUPPORTED_CHANNELS.join(' / ')}）`,
+        )
+      }
+    }
+  }
 
   const service = new CodeArtsAuth(ctx)
   const pool = new AccountPool(ctx)
@@ -3190,6 +3225,16 @@ export function apply(ctx: Context): void {
     product: QODER_CN,
     readCreditWindow: safeCreditWindowReader(pool),
     resolveCredential: resolveQoderCredentialByRef,
+    // ⚠️⚠️ **中国版（qodercn）刻意不传按账号 fetcher**（PR #205 的既定设计，
+    // 已由 `tests/unit/qoder-proxy.spec.ts` 的「两条腿按账号取出口，CN 保持直连」锁定）。
+    //
+    // 依据（本仓实测记录，见上方国际版那段长注释）：国际版 `openapi.qoder.sh` 被 SNI
+    // 阻断 ⇒ 必须走代理；**中国版直连 160ms 就通**，本不需要代理。
+    //
+    // ⚠️⚠️ 更关键的一条：`fetcherForQoderCredential` 内部用 **`QODER.id`** 反查账号
+    // （`pool.findAccountIdByCredential(QODER.id, …)`）⇒ 把它喂给 CN 选号器时，反查
+    // 命中的是**国际版**账号、取到的也是**国际版渠道**的出口配置 —— 那是跨站串台，
+    // 比「CN 直连」更糟。所以这里**不能**为了「两站对称」而给它加 fetcher。
     fetchBalance: async (credential, product) =>
       fetchQoderCreditBalance(credential, product),
     fetchBalanceDetailed: async (credential, product) =>

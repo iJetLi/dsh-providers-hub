@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   BUILTIN_NO_PROXY,
@@ -44,6 +45,98 @@ describe('network-config：YAML/ENV 启动期加载、fail-fast 校验与三级�
         targetUrl: 'https://oauth2.googleapis.com/token',
       })
       expect(route).toEqual({ mode: 'direct', source: 'none', forcedDirect: false })
+    }
+  })
+
+  /**
+   * ⚠️⚠️ **上面那条用例抓不到「代码偷读 `process.env`」**（PR #205 正向审计 M3 实测）：
+   * 它只把 `HTTP_PROXY/HTTPS_PROXY/…` 塞进 `loadNetworkConfig` 的 **options.env**，
+   * 而实现只读 `*_PROXY` 之外的 `C2A_*` ⇒ 断言恒真。
+   * 审计员的变异验证：在 `defaultProxy` 处插入
+   * `process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY` 作为全局默认，**不设环境变量**
+   * 时 7/7 全绿（漏洞可发布）；只有真把 `HTTPS_PROXY` 放进**测试进程环境**才红。
+   *
+   * ⇒ 本条补上那个洞：**用 `vi.stubEnv` 真改进程环境**，再断言路由仍是 `direct`。
+   * 这是 PR 的核心安全声明（README §8.3「严禁也不读取进程级 HTTP_PROXY…」）的唯一
+   * 能失败在 CI 上的守卫。
+   */
+  /**
+   * ★★★ **源码级守卫：网络层绝不允许出现对进程级代理变量的任何引用**（PR #205）。
+   *
+   * ## 为什么必须有这条（正向审计 M3 的实测）
+   *
+   * 原本只有一条**运行期**用例（把 `HTTP_PROXY` 塞进 `options.env`），审计员把它变异成
+   * 「实现偷读 `process.env.HTTPS_PROXY`」后：**不设环境变量时 7/7 全绿**（漏洞可发布），
+   * 只有真把变量放进**测试进程环境**才红 ⇒ 在默认 CI 里形同不存在。
+   *
+   * 我按同一变异再试了「运行期 + `vi.stubEnv` + 检查序列化配置」三种写法，
+   * **仍然抓不到**（因为 `defaultProxy` 若被塞进一个**未解析的字符串**，下游会静默忽略，
+   * 路由照样 `direct`）。⇒ 运行期断言天生够不着这个洞。
+   *
+   * ⇒ 判据落到**源码文本**：这两份实现里**不得出现** `process.env.HTTP_PROXY` 之类的引用。
+   * 它是「绝不读进程级代理」这条声明的**唯一能失败在 CI 上**的守卫；变异（加一行
+   * `?? process.env.HTTPS_PROXY`）立刻红。
+   *
+   * ⚠️ 只查这几个精确名字，不查泛泛的 `process.env` —— 实现里合法地用
+   * `process.env.C2A_*`、`process.env.DSH_HOME` 等，过度断言会制造假红。
+   */
+  it('★★★ 源码级：网络层不得出现 process.env.HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NODE_USE_ENV_PROXY', () => {
+    const networkDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src')
+    const files = ['network-config.ts', 'channel-http-client.ts', 'network-probe-rpc.ts']
+    const banned = /process\.env(\.\[?['"]?)(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|NODE_USE_ENV_PROXY)/
+    for (const file of files) {
+      const src = readFileSync(join(networkDir, file), 'utf8').split('\n')
+        // 去掉行注释，避免「注释里提到该变量」误伤（本仓注释里确实会解释为什么不用它）
+        .map((line) => {
+          const at = line.indexOf('//')
+          return at >= 0 ? line.slice(0, at) : line
+        })
+        .join('\n')
+      expect(src, `★★ ${file} 不得读取进程级代理变量（README §8.3 的硬声明）`).not.toMatch(banned)
+    }
+  })
+
+  it('★★★ 即使**进程环境**里真的有 HTTP(S)_PROXY / ALL_PROXY，也绝不采用（不是只看 options.env）', () => {
+    vi.stubEnv('HTTP_PROXY', 'http://127.0.0.1:7890')
+    vi.stubEnv('HTTPS_PROXY', 'http://127.0.0.1:7890')
+    vi.stubEnv('ALL_PROXY', 'socks5://127.0.0.1:1080')
+    vi.stubEnv('NO_PROXY', 'localhost')
+    vi.stubEnv('NODE_USE_ENV_PROXY', '1')
+    try {
+      // ⚠️⚠️ **必须给一份最小 network.yaml**：`defaultProxy` 的计算在「解析文档」
+      // 那条路径里；不建文件时它根本不执行 ⇒ 变异「偷读 process.env」实测仍全绿
+      // （正是审计员指出的同一类无牙）。这里只放一个无关字段把该路径逼出来。
+      const dir = makeTempConfigDir('defaults:\n  noProxy:\n    - example.internal\n')
+      // ⚠️ **不传 `env`**：让实现自己去拿默认来源（就是 `process.env`）——
+      // 只有这样才可能暴露「偷读进程环境」。
+      const cfg = loadNetworkConfig({ home: dir })
+      for (const channel of ['gemini', 'opencode', 'qoder', 'monkeycodeintl', 'workbuddy']) {
+        const route = resolveEffectiveProxy(cfg, channel, '', {
+          targetUrl: 'https://example.invalid/v1/models',
+        })
+        expect(route.mode, `★ ${channel} 不得因进程环境里的 HTTPS_PROXY 而变成代理`).toBe('direct')
+      }
+      /**
+       * ⚠️⚠️ **决定性的一条（比逐渠道断言更强）**：把整份已加载配置序列化，
+       * 断言**那个地址根本没进配置**。
+       *
+       * 逐渠道断言 `mode === 'direct'` 抓不到「读进来了但形状不对被忽略」的形态
+       * （实测：把 `?? process.env.HTTPS_PROXY` 直接拼进 `defaultProxy`，它是个**字符串**
+       * 而非解析后的对象 ⇒ 下游忽略 ⇒ 路由仍 direct ⇒ 逐渠道断言全绿 = 无牙）。
+       * 「环境里的代理地址是否出现在配置里」才是不依赖下游形状的判据。
+       */
+      expect(JSON.stringify(cfg), '★ 进程环境里的 127.0.0.1:7890 不得出现在任何配置字段里')
+        .not.toContain('127.0.0.1:7890')
+      expect(JSON.stringify(cfg), '★ 进程环境里的 socks5://127.0.0.1:1080 也不得出现')
+        .not.toContain('1080')
+
+      // 国内渠道同样必须是直连（且不是因为 noProxy 兜底才直连 —— 目标是非回环域名）。
+      const domestic = resolveEffectiveProxy(cfg, 'codearts', '', {
+        targetUrl: 'https://api.codearts.example.com/v1/chat/completions',
+      })
+      expect(domestic.mode, '★ 国内渠道不得继承任何代理').toBe('direct')
+    } finally {
+      vi.unstubAllEnvs()
     }
   })
 

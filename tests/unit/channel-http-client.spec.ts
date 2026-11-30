@@ -11,6 +11,7 @@ import {
   closeAllChannelTransports,
   evictAccountTransports,
   getChannelTransport,
+  resolveChannelRoute,
 } from '../../src/channel-http-client.js'
 import { loadNetworkConfig, setActiveNetworkConfig } from '../../src/network-config.js'
 
@@ -242,6 +243,20 @@ channels:
       })
       expect(res.status, ch).toBe(200)
       expect(await res.json(), ch).toEqual({ direct: true })
+    }
+    /**
+     * ⚠️⚠️ **上面那圈 `channelFetch` 断言抓不到「国内继承全局代理」**（正向审计 M4 实测）：
+     * 它打的是 `directServer.url` = `127.0.0.1:PORT`，而 `BUILTIN_NO_PROXY` 恒含
+     * `127.0.0.1` ⇒ 任何代理都会在 `applyNoProxy` 里被绕过成直连 ⇒ 断言恒真。
+     * 审计员变异「删掉 `resolveEffectiveProxy` 的国内早退」后该用例 **4/4 仍绿**。
+     *
+     * ⇒ 必须用一个**非回环**目标（`noProxy` 够不着）+ **路由解析**判据，
+     *   而不是真的发请求（`*.invalid` 不可解析，真发必失败）。
+     */
+    for (const ch of domestic) {
+      const route = resolveChannelRoute(ch, 'acc-1', `https://api.${ch}.invalid/ping`, { config: cfg })
+      expect(route.mode, `★ ${ch} 不得继承全局代理（判据必须用非回环目标，否则 noProxy 会掩掉）`)
+        .toBe('direct')
     }
     expect(proxyHits).toHaveLength(4)
   })
