@@ -217,9 +217,23 @@ describe('★ astudio-auth.ts 源码级契约', () => {
     expect(refreshCode).toMatch(/via:\s*picked\.via/)
     // 取值阶梯与 via 的真正出处是实现层 fetchAuthoritativePick；公开的
     // fetchAuthoritativeCredential 只是 `.credential` 的三行薄包装，体内两者都没有。
-    const fetchAuthoritative = scope.fn('fetchAuthoritativePick')
-    expect(fetchAuthoritative).toMatch(/extractAstudioApiKey\(/)
-    expect(fetchAuthoritative).toMatch(/via:\s*pick\.via/) // 必须把 via 透出（返回值带上）
+    /**
+     * ⚠️ **2026-11-30 变更**（GitHub #190 第④块终版）：`fetchAuthoritativePick` 里
+     * 已**删除** configs 回落体（磁盘没有 token 时直接抛「请去客户端登录」），
+     * 故 `extractAstudioApiKey(` / `via: pick.via` 不再出现在该函数里 —— 这是设计的。
+     *
+     * `via` 契约仍然成立：`refreshOnce` 必须透传 `picked.via`（上一行断言），且
+     * `AstudioApiKeyPick['via']` 类型含 `'disk'`（磁盘快路径的新档位）。
+     */
+    const fetchAuthoritative = stripLineComments(scope.fn('fetchAuthoritativePick'))
+    expect(fetchAuthoritative, '★ 磁盘 token 非空必须走 disk 快路径').toMatch(/via:\s*'disk'/)
+    // 函数体内不得出现「发 configs 请求」的迹象（URL 构造 / 控制面头）。注意
+    // `stripLineComments` 只剥 `//` 注释，而 `bot/models/configs` 在 JSDoc 里 —— 用
+    // 可执行代码特征（而不是字符串）判定更稳。
+    expect(fetchAuthoritative, '★ 不得再回落到 configs 请求').not.toMatch(/this\.fetchImpl\(/)
+
+    // 类型定义在 astudio-auth.ts（不是 astudio.ts）⇒ 用 astudioAuthSrc
+    expect(src, "★ 类型必须含 'disk' 档位").toMatch(/'disk'/)
   })
 
 
@@ -228,31 +242,24 @@ describe('★ astudio-auth.ts 源码级契约', () => {
     expect(refresh).toMatch(/changed:\s*after !== before/)
   })
 
-  it('⚠️ 传输层失败不得判终态（断网 ≠ 会话失效）', () => {
-    const fetchAuthoritative = stripLineComments(scope.fn('fetchAuthoritativePick'))
-    // 第一个 catch（fetchImpl 抛出）必须用**普通 Error**，不能是终态错误类。
-    // 窗口收成该 catch 块自身：固定 400 字符会越过后面 HTTP 401/403 的终态抛出。
-    const firstCatch = fetchAuthoritative.slice(fetchAuthoritative.indexOf('catch (error'))
-    const catchBody = firstCatch.slice(0, firstCatch.indexOf('\n    }'))
-    expect(catchBody.length).toBeGreaterThan(0)
-    expect(catchBody).not.toMatch(/AstudioRefreshTokenExpiredError/)
-    expect(catchBody).toMatch(/new Error\(/)
-
-    // 但 HTTP 401/403 必须判终态
-    expect(fetchAuthoritative).toMatch(/status === 401 \|\| status === 403/)
-    expect(fetchAuthoritative).toMatch(/AstudioRefreshTokenExpiredError/)
-  })
-
-  it('⚠️ Cookie 拼不出时必须直接终态抛出，不得发这个请求（防匿名打权威端点）', () => {
-    // 锚点同 (b)(c)：判序（cookie → throw → fetchImpl）只存在于实现层 fetchAuthoritativePick
+  it('⚠️ Cookie 拼不出时必须直接终态抛出（防匿名打端点；configs 已整体移除）', () => {
+    /**
+     * ⚠️ **2026-11-30 变更**（GitHub #190 第④块终版）：`fetchAuthoritativePick` 里的
+     * configs 回落体**已整体删除** —— 磁盘没有 token 时不再发任何请求，直接抛
+     * 「请在 AStudio 客户端登录一次」。
+     *
+     * ⇒ 原断言「cookie → throw → `this.fetchImpl`」的三段判序不再成立（没有 fetchImpl 了）。
+     *   现在的契约是：**拼 Cookie 失败仍必须抛终态**，且**该函数整段不含任何 fetch**。
+     */
     const fetchAuthoritative = scope.fn('fetchAuthoritativePick')
-
     const atCookie = fetchAuthoritative.indexOf('astudioCookieHeader(')
     const atThrow = fetchAuthoritative.indexOf('cookie.length === 0')
-    const atFetch = fetchAuthoritative.indexOf('this.fetchImpl(')
     expect(atCookie).toBeGreaterThan(-1)
     expect(atThrow).toBeGreaterThan(atCookie)
-    expect(atFetch).toBeGreaterThan(atThrow)
+    // ★ 整段不得发请求（这才是「防匿名打端点」的现行形态）
+    expect(fetchAuthoritative).not.toMatch(/this\.fetchImpl\(/)
+    // ★ 磁盘没有 token 时的出口必须明确要求「去客户端登录」
+    expect(fetchAuthoritative).toMatch(/AStudio 客户端登录/)
   })
 
   it('⚠️ mergeAstudioRefreshSeed 不得让空值覆盖另一侧的好值（否则 Cookie 被抹掉=永久失去刷新能力）', () => {
@@ -559,10 +566,50 @@ describe('AstudioAuth.refreshOnce —— 全假替身，零网络（断言 via �
   }
   /** 磁盘**完全没有**会话文件（客户端没登录 / 文件被删）。 */
   function noSessionFile(): { env: Record<string, string | undefined> } {
+    // ⚠️ 每个用例必须用**唯一**目录：`astudioSessionFilePath` 的默认路径可能回落到
+    // 真实安装目录 / 上一用例的 mkdtemp（实测会读到别人的 fixture ⇒ 用例互相污染）。
     const dir = mkdtempSync(join(tmpdir(), 'astudio-nosess-'))
     tempDirs.push(dir)
-    return { env: { [ASTUDIO_SESSION_FILE_ENV]: join(dir, 'absent.json') } }
+    /**
+     * ⚠️⚠️ **必须同时覆盖 `LOCALAPPDATA`**：`defaultAstudioSessionFilePath` 的默认腿是
+     * `%LOCALAPPDATA%\Programs\AStudio Data\userdata\astron-session.json`。
+     * 若本机真装过客户端，那条路径**真实存在** ⇒ 只改 override 而 `override` 为空时
+     * 会回落到真实文件（上一版就踩了，用例读到别人的 fixture 还「通过」了）。
+     * ⇒ 把 `LOCALAPPDATA` 也指到空目录，保证**两条腿都读不到**。
+     */
+    return {
+      env: {
+        [ASTUDIO_SESSION_FILE_ENV]: join(dir, 'absent.json'),
+        LOCALAPPDATA: join(dir, 'no-appdata'),
+      },
+    }
   }
+
+  /**
+   * ★★ **磁盘没有推理凭据 ⇒ 不发任何请求、明确要求去客户端登录**。
+   *
+   * ⚠️ 诚实标注这个用例的**局限**：它实际命中的是 `fetchAuthoritativePick` 里
+   * **更早的那条** `cookie.length === 0` 分支（磁盘无会话文件 ⇒ 连 Cookie 都没了）。
+   * 而「磁盘无 token ⇒ 不回落 configs」那条新分支**在行为层无法单独触达**
+   * —— 因为 `astudioCredentialFromSessionFile` 要求 `modelBearerToken` 非空，
+   * 「磁盘有 Cookie 但 token 空」这个中间态**在运行时不存在**。
+   *
+   * ⇒ 所以「不回落 configs」由**结构级断言**锁（见 `refreshOnce 不得硬编码 via` 那条：
+   *   函数体内不得出现 `this.fetchImpl(`）。本条行为用例只保证**用户可见的表象正确**：
+   *   不发请求、报「去客户端登录」、不静默通过。
+   */
+  it('★★ 磁盘无推理凭据 ⇒ 不发请求、明确要求去客户端登录', async () => {
+    const { ctx } = makeContext()
+    const { env } = noSessionFile()
+    const fetcher = vi.fn(async () => new Response('{}', { status: 200 })) as unknown as typeof fetch
+    const store = new FakeStore()
+    const service = newService(ctx, { fetcher, env, store })
+    const outcome = await service.refreshOnce()
+    expect(fetcher, '★ 不得发任何请求（configs 已知恒 401）').not.toHaveBeenCalled()
+    expect(outcome.reason, '★ 文案必须点明去客户端登录').toContain('AStudio 客户端登录')
+    // 有会话但缺 Cookie 时判终态；无会话时 reason 也来自同一条终态路径 ⇒ terminal 必为 true
+    expect(outcome.terminal, '★ 不得静默通过').toBe(true)
+  })
 
   it('★★★ 磁盘有 modelBearerToken ⇒ **零请求、via=disk、不判终态**（本次修复本体）', async () => {
     const { ctx } = makeContext()

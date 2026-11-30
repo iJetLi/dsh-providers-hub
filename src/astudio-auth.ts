@@ -529,8 +529,8 @@ export class AstudioAuth extends Service {
     const cookie = credential === undefined ? '' : astudioCookieHeader(credential)
     if (cookie.length === 0) {
       throw new AstudioRefreshTokenExpiredError(
-        'astudio: 本机会话文件缺少登录 Cookie（ssoSessionId/sso_sessionid/account_id/token），'
-        + '无法向账号后端重取模型凭据 ⇒ 请在 AStudio 客户端重新登录',
+        'astudio: 本机会话文件缺少登录 Cookie（ssoSessionId/sso_sessionid/account_id/token）'
+        + ' ⇒ 请在 AStudio 客户端登录一次以生成推理凭据（本渠道不支持用网页登录态换取）',
       )
     }
     // ⚠️ 上面那句 throw **不收窄** `credential`（`cookie.length === 0` 与
@@ -584,57 +584,29 @@ export class AstudioAuth extends Service {
     if (typeof diskToken === 'string' && diskToken.length > 0) {
       return { credential, via: 'disk' as AstudioApiKeyPick['via'] }
     }
-    let response: Response
-    try {
-      response = await this.fetchImpl(buildAstudioApiKeyConfigUrl(this.product), {
-        method: 'GET',
-        headers: astudioControlHeaders(credential, this.product),
-        signal: AbortSignal.timeout(this.product.requestTimeoutMs),
-      })
-    } catch (error) {
-      // ⚠️ 传输层失败**不是**终态：网络抖动不该让用户重新登录。
-      throw new Error(
-        `astudio: 凭据重取请求失败（网络）— ${error instanceof Error ? error.message : String(error)}`,
-      )
-    }
-    const status = response.status
-    const text = await response.text().catch(() => '')
-    if (status === 401 || status === 403) {
-      // 会话 Cookie 本身已死：本家**没有** refresh_token，唯一出路是人工重扫微信。
-      throw new AstudioRefreshTokenExpiredError(
-        `astudio: 账号后端拒绝本机登录 Cookie（HTTP ${status}）`
-        + ' ⇒ 微信会话已失效，只能在 AStudio 客户端重新登录',
-      )
-    }
-    if (!response.ok) {
-      throw new Error(`astudio: 凭据重取 HTTP ${status} ${text.slice(0, 200)}`)
-    }
-    let body: unknown
-    try {
-      body = JSON.parse(text) as unknown
-    } catch {
-      // 非 JSON（登录页 HTML / 网关错误页）：账号后端的会话失效常以此形态出现。
-      if (/登录|login|未授权/i.test(text.slice(0, 500))) {
-        throw new AstudioRefreshTokenExpiredError(
-          `astudio: 凭据重取返回非 JSON 且含登录相关字样（HTTP ${status}）⇒ 请在 AStudio 客户端重新登录`,
-        )
-      }
-      throw new Error(`astudio: 凭据重取响应不是 JSON（HTTP ${status}）${text.slice(0, 200)}`)
-    }
-    const pick = extractAstudioApiKey(body)
-    if (pick.apiKey.length === 0) {
-      const message = `astudio: 账号后端未下发可用模型凭据 — ${pick.reason}`
-      if (pick.terminal) throw new AstudioRefreshTokenExpiredError(`${message} ⇒ 请在 AStudio 客户端重新登录`)
-      throw new Error(message)
-    }
-    const merged: AstudioCredential = {
-      // 先铺开种子：Cookie 四字段、`uid`、`nickname` 等**不参与重取**的字段必须
-      // 原样保留 —— 丢了 Cookie 就永久失去再次刷新的能力（本家唯一的自愈手段）。
-      ...credential,
-      access_token: pick.apiKey,
-      source: 'account-backend',
-    }
-    return { credential: merged, via: pick.via }
+    /**
+     * ★★★ **磁盘没有推理凭据时，不要回落 `configs` —— 直接告诉用户去客户端登录**
+     * （2026-11-30，GitHub #190 报障者补充的关键缺口）。
+     *
+     * ## 为什么这条是「必须」，不是「锦上添花」
+     *
+     * 报障者实测：`astron-session.json` 的 mtime = **11-26**，之后 4 天插件产生
+     * **400+ 次 401**，文件**一个字节都没动**；该文件**只有官方客户端会写**。
+     * ⇒ 磁盘那份 token 是**冻结的**、而且是 **3 年期 JWT**（exp 2029-11-26）——
+     *   它不需要「自愈」，也永远不会由 `configs` 补出来。
+     *
+     * 而 `configs` 这条对本账号**已经整个 401**（实测 `{"message":"Unauthorized"}`）。
+     * ⇒ 对「磁盘没有 token」的用户，回落 `configs` 只会：**撞一次必然的 401 →
+     *   判终态 → 把账号标 `refreshable:false`** —— 除了制造一次无意义的失败，什么也换不来。
+     *
+     * ⇒ 更重要的用户场景（报障者原话）：**只网页登录、没装客户端的用户，磁盘没有
+     *   这个文件**。对他们唯一正确的动作是**明确提示「请在 AStudio 客户端登录一次」**，
+     *   而不是回落到一条已知会 401 的路径、给出「账号已失效」的错误结论。
+     */
+    throw new AstudioRefreshTokenExpiredError(
+      'astudio: 本机没有 AStudio 客户端写下的推理凭据（astron-session.json 缺失或缺少 modelBearerToken）'
+      + ' ⇒ 请在 AStudio 客户端登录一次以生成它（本渠道不支持用网页登录态换取推理凭据）',
+    )
   }
 
   /**
