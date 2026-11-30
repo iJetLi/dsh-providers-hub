@@ -243,8 +243,19 @@ describe('ClineAuth refreshAll', () => {
 
   it('只按 refreshable 过滤，**不看 enabled**（停用账号也要保持凭据新鲜）', async () => {
     const { ctx, credentials, pool } = makePoolCtx()
+    /**
+     * ⚠️ **两个账号必须是「不同上游账号」**（2026-11-30 后的新约束）。
+     *
+     * `addAccount` 现在按「上游账号身份」去重（`user_id` / `uid` / `account_id`…）。
+     * 本用例原本给两条用**同一份** `dueCredJson`（同一个 `user_id`）⇒ 会被正确
+     * 判成「同一账号登录两次」而**合并成一条**，于是 `refreshAll` 只刷 1 次。
+     *
+     * ⇒ 要测「停用账号也要刷」，两条必须真的是**两个账号** —— 给不同的 `user_id`。
+     *    （去重逻辑本身由 `account-pool-add-dedupe.spec.ts` 覆盖，此处不重复测。）
+     */
+    const otherAccountCredJson = JSON.stringify({ ...JSON.parse(dueCredJson), user_id: 'u-disabled-other' })
     await credentials.set('CLINE_ACCOUNT_ENABLED', dueCredJson)
-    await credentials.set('CLINE_ACCOUNT_DISABLED', dueCredJson)
+    await credentials.set('CLINE_ACCOUNT_DISABLED', otherAccountCredJson)
     await pool.addAccount({
       id: 'acc-enabled', provider: 'cline', nickname: 'a', enabled: true,
       credentialRef: 'CLINE_ACCOUNT_ENABLED', createdAt: 1, refreshable: true,
@@ -281,8 +292,10 @@ describe('ClineAuth refreshAll', () => {
 
   it('单账号失败不中断其余账号', async () => {
     const { ctx, credentials, pool } = makePoolCtx()
+    // ⚠️ 两个**不同上游账号**（`addAccount` 现按身份去重，同 user_id 会被合并）——
+    //    见上面「只按 refreshable 过滤」用例里的说明。
     await credentials.set('CLINE_ACCOUNT_1', dueCredJson)
-    await credentials.set('CLINE_ACCOUNT_2', dueCredJson)
+    await credentials.set('CLINE_ACCOUNT_2', JSON.stringify({ ...JSON.parse(dueCredJson), user_id: 'u-2' }))
     await pool.addAccount({
       id: 'a1', provider: 'cline', nickname: '1', enabled: true,
       credentialRef: 'CLINE_ACCOUNT_1', createdAt: 1, refreshable: true,

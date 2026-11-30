@@ -250,7 +250,7 @@ describe('DSH_ZCODE_SESSION_BALANCE 开关判据', () => {
 })
 
 /** 内存版 credentials + settings，供真实 `AccountPool` 使用。 */
-function makePool(): { pool: AccountPool } {
+async function makePool(): Promise<{ pool: AccountPool }> {
   const ctx = new Context()
   const credentials = new Map<string, string>()
   const settingsState: { value: unknown } = { value: undefined }
@@ -275,7 +275,21 @@ function makePool(): { pool: AccountPool } {
   const pool = new AccountPool(ctx as never)
   // 五个账号，凭据全部有效；账号 id 与 provider 走真实 zcode 形状。
   for (const [index, account] of ACCOUNTS.entries()) {
-    void pool.addAccount({
+    /**
+     * ⚠️ **先 set 凭据再 addAccount**（2026-11-30）：`addAccount` 现在会读凭据
+     * 取「上游账号身份」做同账号去重。凭据若在 `addAccount` 之后才写，会因
+     * 「读不到身份」而走保守放行 —— 本用例恰好还能过，但那是**靠运气**。
+     *
+     * ⚠️ 且这 5 条**必须各自有唯一身份**：本用例要 5 个**不同**账号。
+     * （zcode 凭据没有 `user_id`/`uid`/`account_id`，故天然不会误合并；
+     *   这里顺手把 zcode_jwt 设成各自唯一，语义上也更真实。）
+     */
+    credentials.set(`ZCODE_ACCOUNT_TEST_${index}`, JSON.stringify({
+      zcode_jwt: `jwt-${account.id}`,
+      device_mid: `mid-${account.id}`,
+      user_id: account.id,
+    }))
+    await pool.addAccount({
       id: account.id,
       provider: ZCODE.id,
       nickname: account.id,
@@ -284,10 +298,6 @@ function makePool(): { pool: AccountPool } {
       refreshable: false,
       createdAt: index + 1,
     } as never)
-    credentials.set(`ZCODE_ACCOUNT_TEST_${index}`, JSON.stringify({
-      zcode_jwt: `jwt-${account.id}`,
-      device_mid: `mid-${account.id}`,
-    }))
   }
   return { pool }
 }
@@ -298,14 +308,14 @@ describe('AccountPool.getAvailableAccountForSession', () => {
   })
 
   it('同一 sessionId 重复调用始终返回同一个账号', async () => {
-    const { pool } = makePool()
+    const { pool } = await makePool()
     const first = await pool.getAvailableAccountForSession('zcode', 'GLM-5.3-Flash', 'session-sticky')
     const second = await pool.getAvailableAccountForSession('zcode', 'GLM-5.3-Flash', 'session-sticky')
     expect(first?.entry.id).toBe(second?.entry.id)
   })
 
   it('不同 sessionId 分散到多个账号（不是永远第一个）', async () => {
-    const { pool } = makePool()
+    const { pool } = await makePool()
     const ids = new Set<string>()
     for (let index = 0; index < 30; index += 1) {
       const picked = await pool.getAvailableAccountForSession('zcode', 'GLM-5.3-Flash', `session-${index}`)
@@ -315,7 +325,7 @@ describe('AccountPool.getAvailableAccountForSession', () => {
   })
 
   it('没有 sessionId 时随机顺序：不同随机序列 ⇒ 首个账号可被换（多组量级断言，防 flake）', async () => {
-    const { pool } = makePool()
+    const { pool } = await makePool()
     // ⚠️ 2026-10-31 审计补（P2 flake）：恒定 0.99 下 Fisher-Yates 每轮
     // `floor(0.99*(i+1))` 都可等于 i ⇒ **零交换**，原「0.99 vs 0 首账号必不同」
     // 的断言偶发假红。改为多组 mock 序列**至少一组**换首账号 —— 「随机分摊」
@@ -331,7 +341,7 @@ describe('AccountPool.getAvailableAccountForSession', () => {
   })
 
   it('限流账号会被候选筛排除，即使 sessionId 哈希原本指向它', async () => {
-    const { pool } = makePool()
+    const { pool } = await makePool()
     const blocked = await pool.getAvailableAccountForSession('zcode', 'GLM-5.3-Flash', 'session-sticky')
     await pool.updateModelRateLimit(blocked!.entry.id, 'GLM-5.3-Flash', Date.now() + 3_600_000)
     const next = await pool.getAvailableAccountForSession('zcode', 'GLM-5.3-Flash', 'session-sticky')
@@ -340,14 +350,14 @@ describe('AccountPool.getAvailableAccountForSession', () => {
   })
 
   it('excludeAccountIds 排除哈希首选的账号，换下一个', async () => {
-    const { pool } = makePool()
+    const { pool } = await makePool()
     const first = await pool.getAvailableAccountForSession('zcode', 'GLM-5.3-Flash', 'session-exclude')
     const next = await pool.getAvailableAccountForSession('zcode', 'GLM-5.3-Flash', 'session-exclude', new Set([first!.entry.id]))
     expect(next?.entry.id).not.toBe(first!.entry.id)
   })
 
   it('★ 开关关闭（DSH_ZCODE_SESSION_BALANCE=0）时 resolver 回落手动顺序首个账号', async () => {
-    const { pool } = makePool()
+    const { pool } = await makePool()
     // 开着时这个 sessionId 不落在手动顺序第一个账号上（若落在，换一个肯定不落的）。
     const balanced = await pool.getAvailableAccountForSession('zcode', 'GLM-5.3-Flash', 'session-off')
     const manualFirst = await pool.getAvailableAccount('zcode', 'GLM-5.3-Flash')
@@ -406,7 +416,7 @@ describe('AccountPool.getAvailableAccountForSession', () => {
     // ⚠️ 判据位置须知：池的 `getAvailableAccountForSession` 本身**不读开关**
     // （读开关的是 resolver 的 poolSwitch 与 adapter 换号路径），故本用例经
     // `createCredentialResolver` 端到端：真实池 + 面板关闭 ⇒ session 方法零调用。
-    const { pool } = makePool()
+    const { pool } = await makePool()
     const sessionWrapped = vi.fn(
       (pool as unknown as {
         getAvailableAccountForSession: (...args: unknown[]) => Promise<unknown>
@@ -457,7 +467,7 @@ describe('AccountPool.getAvailableAccountForSession', () => {
     // 写入时的入参快照——变异形态遇「写 true 读 true」恒等，故必须配 ③）；
     // ③ 反复翻转最终值一致（无缓存陈旧）+ 重读恒为布尔（脏值穿透时回传入参
     // 会漏出非布尔）。
-    const { pool } = makePool()
+    const { pool } = await makePool()
 
     const rpcGetEnabled = (): boolean => pool.sessionBalanceEnabled()
     const rpcSetEnabled = async (enabled: boolean): Promise<boolean> => {
@@ -532,7 +542,7 @@ describe('AccountPool.getAvailableAccountForSession × 溢出均衡接线（★ 
    * **整个文件跑红**，且红的是「未越阈应落在亲和账号」那一格。
    */
   async function makeOverflowPool(): Promise<AccountPool> {
-    const { pool } = makePool()
+    const { pool } = await makePool()
     for (const account of ACCOUNTS) await pool.clearModelRateLimits(account.id)
     return pool
   }

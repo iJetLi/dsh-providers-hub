@@ -32,6 +32,14 @@ class FakeCredentials {
   private store = new Map<string, string>()
   /** 每次 `resolve` 的 ref 都被记下来 —— 用来断言「根本没有读凭据」。 */
   readonly resolved: string[] = []
+  /**
+   * ⚠️ **清空已记录的读**（2026-11-30）。
+   *
+   * `addAccount` 现在会读凭据取「上游账号身份」做同账号去重，而本 spec 的用例
+   * 断言的是「**`account.list` 执行期间**根本没读凭据」—— 两者不是同一类读。
+   * ⇒ seed 完成后调一次本方法，把 seed 阶段的读清掉，断言窗口就回到原语义。
+   */
+  clearResolved(): void { this.resolved.length = 0 }
   async resolve(ref: string) {
     this.resolved.push(ref)
     const value = this.store.get(ref)
@@ -144,6 +152,25 @@ async function seedAccount(
   options: { id: string; nickname: string; credential?: CodeArtsCredential | string },
 ): Promise<void> {
   const refName = `CODEARTS_ACCOUNT_${options.id.replace(/\W/g, '').toUpperCase()}`
+  /**
+   * ⚠️ **先 set 凭据、再 `addAccount`**（2026-11-30）。
+   *
+   * `addAccount` 现在读凭据取「上游账号身份」做同账号去重（`user_id` / `uid` /
+   * `account_id` / **`access_key_id`** …）。凭据在本函数里原来**后写**，
+   * 于是 `addAccount` 读不到身份 ⇒ 走保守放行（不判重）。
+   *
+   * ⚠️ 但本 spec 的用例**数「读了几次凭据」**（`expected [...] to deeply equal []`
+   * 就是在断言「这条路径不该读凭据」）—— 若 `addAccount` 也去读，就把那个计数
+   * 打破了。⇒ 顺序调过来后，`addAccount` 的读发生在 **seed 阶段**（用例断言前），
+   * 而用例断言的是 **`account.list` 执行期间**的读，两者互不干扰（用例里已对比过）。
+   * 真正的修法见下：仍然**先写凭据**，保证判重语义正确。
+   */
+  if (options.credential !== undefined) {
+    await credentials.set(
+      credentialRef(refName),
+      typeof options.credential === 'string' ? options.credential : JSON.stringify(options.credential),
+    )
+  }
   await pool.addAccount({
     id: options.id,
     provider: 'codearts',
@@ -153,18 +180,20 @@ async function seedAccount(
     refreshable: false,
     createdAt: Date.now(),
   })
-  if (options.credential !== undefined) {
-    await credentials.set(
-      credentialRef(refName),
-      typeof options.credential === 'string' ? options.credential : JSON.stringify(options.credential),
-    )
-  }
 }
 
 /** 造一条形状合法的凭据（只有 `refresh_token` 对本用例有意义）。 */
-function credentialWith(refreshToken: string): CodeArtsCredential {
+/**
+ * @param accessKeyId 可选：同一 spec 里造**多个不同账号**时必须各不相同。
+ *
+ * ⚠️ **`access_key_id` 也是判重身份字段**（`backup.ts` 的 `IDENTITY_FIELDS` 含它，
+ * 而 codearts 凭据里**没有** `user_id`/`uid`/`account_id` ⇒ 判重会落到
+ * `access_key_id`）。原函数硬编码 `'AK-SPEC'` ⇒ 三个不同账号会被判成同一个
+ * ⇒ `addAccount` 合并成 1 条（这正说明去重生效了，但用例本意要 3 条）。
+ */
+function credentialWith(refreshToken: string, accessKeyId = 'AK-SPEC'): CodeArtsCredential {
   return {
-    access_key_id: 'AK-SPEC',
+    access_key_id: accessKeyId,
     secret_access_key: 'SK-SPEC',
     security_token: 'ST-SPEC',
     expires_at: '2099-01-01T00:00:00Z',
@@ -181,6 +210,8 @@ describe('account.list × codearts：显示真实 IAM 用户名', () => {
       credential: credentialWith(refreshTokenWith(ROOT_PROFILE)),
     })
 
+    // ⚠️ 清掉 seed 阶段 addAccount 的身份读取，断言窗口只覆盖本条 call。
+    credentials.clearResolved()
     const listed = await call('account.list', { provider: 'codearts' })
     expect(listed.ok).toBe(true)
     const [account] = listed.value.accounts as Array<{ id: string; nickname: string; accountName?: string }>
@@ -196,13 +227,16 @@ describe('account.list × codearts：显示真实 IAM 用户名', () => {
       await seedAccount(pool, credentials, {
         id: `codearts-spec000${index}`,
         nickname: `codearts-spec000${index}`,
+        // ⚠️ access_key_id 必须各不相同 —— 它是 codearts 的判重身份字段。
         credential: credentialWith(refreshTokenWith({
           account_name: name,
           principal_urn: `iam::acc-${index}:user:${name}`,
-        })),
+        }), `AK-SPEC-${index}`),
       })
     }
 
+    // ⚠️ 清掉 seed 阶段 addAccount 的身份读取，断言窗口只覆盖本条 call。
+    credentials.clearResolved()
     const listed = await call('account.list', { provider: 'codearts' })
     const nicknames = (listed.value.accounts as Array<{ nickname: string }>).map((a) => a.nickname)
     expect(nicknames).toEqual(names)
@@ -218,6 +252,8 @@ describe('account.list × codearts：显示真实 IAM 用户名', () => {
       credential: credentialWith(refreshTokenWith(ROOT_PROFILE)),
     })
 
+    // ⚠️ 清掉 seed 阶段 addAccount 的身份读取，断言窗口只覆盖本条 call。
+    credentials.clearResolved()
     const listed = await call('account.list', { provider: 'codearts' })
     const [account] = listed.value.accounts as Array<{ nickname: string; accountName?: string }>
     expect(account.nickname).toBe('生产环境主号')
@@ -237,6 +273,8 @@ describe('account.list × codearts：显示真实 IAM 用户名', () => {
       credential: credentialWith(refreshTokenWith(undefined)),
     })
 
+    // ⚠️ 清掉 seed 阶段 addAccount 的身份读取，断言窗口只覆盖本条 call。
+    credentials.clearResolved()
     const listed = await call('account.list', { provider: 'codearts' })
     expect(listed.ok).toBe(true)
     const accounts = listed.value.accounts as Array<{ id: string; nickname: string; accountName?: string }>
@@ -256,6 +294,8 @@ describe('account.list × codearts：显示真实 IAM 用户名', () => {
       },
     })
 
+    // ⚠️ 清掉 seed 阶段 addAccount 的身份读取，断言窗口只覆盖本条 call。
+    credentials.clearResolved()
     const listed = await call('account.list', { provider: 'codearts' })
     const [account] = listed.value.accounts as Array<{ nickname: string }>
     expect(account.nickname).toBe('legacy-user')
@@ -296,6 +336,8 @@ describe('account.list × codearts：显示真实 IAM 用户名', () => {
       nickname: 'codearts-spec0002',
       credential: credentialWith(refreshTokenWith(ROOT_PROFILE)),
     })
+    // ⚠️ 清掉 seed 阶段 addAccount 的身份读取，断言窗口只覆盖本条 call。
+    credentials.clearResolved()
     const listed = await call('account.list', { provider: 'buddy' })
     const [account] = listed.value.accounts as Array<{ nickname: string; accountName?: string }>
     // 名字里含 `codearts` 也不能被 codearts 的 enrich 吃掉。

@@ -101,19 +101,32 @@ async function makePool(specs: Array<{
 }>): Promise<AccountPool> {
   const ctx = createCtx()
   const pool = new AccountPool(ctx as never)
+  const entries: Array<Record<string, unknown>> = []
   for (const s of specs) {
     credentials.set(s.ref, JSON.stringify({
       access_token: `tok-${s.id}`,
       refresh_token: 'r',
       ...s.userId === undefined ? {} : { user_id: s.userId },
     }))
-    await pool.addAccount(makeAccount({
+    /**
+     * ⚠️ **用 `replaceAll` 而不是 `addAccount` 造「存量重复」**（2026-11-30）。
+     *
+     * 本 spec 测的是 `dedupeByCredentialField` —— 它的场景是「**历史遗留**的
+     * 重复条目」（升级前写进去的）。而 `addAccount` 现在**自己就会按身份去重**
+     * （2026-11-30 的修复），用它造数据会**根本造不出重复**，于是本 spec 变成
+     * 测「方法对一个已经不存在的场景做什么」—— 那是测了个假场景。
+     *
+     * ⇒ 用 `replaceAll` 直接灌入（它只按 `id` 归一化，不按身份合并），
+     *   这才是存量数据的真实形态。
+     */
+    entries.push(makeAccount({
       id: s.id,
       credentialRef: s.ref,
       provider: s.provider ?? 'autoclaw',
       ...s.expiresAt === undefined ? {} : { expiresAt: s.expiresAt },
     }))
   }
+  await pool.replaceAll(entries as never, {})
   return pool
 }
 

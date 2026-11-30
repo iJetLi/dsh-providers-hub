@@ -180,7 +180,16 @@ const IDENTITY_FIELDS = ['user_id', 'uid', 'userid', 'account_id', 'access_key_i
  *
  * ⚠️ **`opencode` 必须单独处理**（见下），它没有上表里任何一个字段。
  */
-function identityKey(provider: string, rawCredential: unknown): string | undefined {
+/**
+ * ★★ **导出供账号池做「同账号去重」**（2026-11-30，Gitee/`AStudio 两条同账号`）。
+ *
+ * ⚠️ 原本是本模块私有的二级判重键，现在 `AccountPool.addAccount` 也用它 ——
+ * 因为 `id` 是插件随机生成的，**每次登录都不同** ⇒ 同一上游账号登录两次会得到
+ * 两条 `id` 不同的记录，而 `writeAccounts` 的「按 id 去重」**完全拦不住**。
+ *
+ * ⚠️ **绝不基于它做安全判定**，它只是判重键（沿用原注释口径）。
+ */
+export function identityKey(provider: string, rawCredential: unknown): string | undefined {
   if (typeof rawCredential !== 'string' || rawCredential.length === 0) return undefined
   try {
     const parsed = JSON.parse(rawCredential) as Record<string, unknown>

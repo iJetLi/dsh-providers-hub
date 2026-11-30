@@ -2,6 +2,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { parseCredentialJson } from './credential-json.js'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { BuddyCredential } from './buddy.js'
+import { identityKey } from './backup.js'
 import type { BuddyProduct } from './product.js'
 import { createJetHubStore, clearRejectionLayer, DEFAULT_PANEL_ENTRY, sanitizeSubagentRotation, isValidResetAtMs, MAX_DATE_MS, mergeLegacyLoomyLock, sanitizeAccounts, sanitizeAggregateAllowed, sanitizeAggregateOrder, sanitizeAggregateOrderMode, sanitizeAggregateRejections, sanitizeDisabledModels, sanitizeMinimaxXff, sanitizePanelEntry, sanitizePermanentLocks, sanitizePreferredRotation, sanitizeProviderClosed, sanitizeCreditWindows, sanitizeStrictManualOrder, withAllowed, withoutAllowed } from './jet-hub-store.js'
 import type { AggregateAllowedMap, AggregateOrderMap, AggregateOrderMode, AggregateRejectionMap, JetHubStore, JetHubState, ModelDisableMap, PanelEntry, PermanentLockMap, PreferredRotationMap, ProviderClosedMap, StrictManualOrderMap } from './jet-hub-store.js'
@@ -2729,7 +2730,69 @@ export class AccountPool {
 
   /** 添加新账号（登录成功后调用） */
   async addAccount(entry: ProviderAccountEntry): Promise<void> {
-    const accounts = [...this.readAccounts(), entry]
+    /**
+     * ★★ **同一上游账号重复登录 ⇒ 原地更新，不新增条目**（2026-11-30，
+     * 用户报障：AStudio 同一账号显示成 2 条）。
+     *
+     * ## 为什么 `writeAccounts` 的去重拦不住
+     *
+     * 它按 **`entry.id`** 去重，而 `id` 是**插件随机生成**的
+     * （`astudio-4859d478` / `astudio-20be0b42`）⇒ 同一账号登录两次必然
+     * 得到**两个不同 id** ⇒ 按 id 去重**永远不命中**，两条都留下。
+     *
+     * 实测现场：两条条目的 `credentialRef` 不同，但凭据 JSON 里的
+     * `account_id` / `uid` / `nickname` / `access_token` **逐字相同** ——
+     * 它们就是**同一个账号**（所以积分也一模一样）。
+     *
+     * ## 判重键
+     *
+     * 用 `identityKey(provider, 凭据原文)`（`backup.ts` 那张身份字段表：
+     * `user_id` / `uid` / `userid` / `account_id` / `access_key_id` / `sub`），
+     * **不是** provider 特判 —— 各家字段名不同，这张表本来就为这事存在。
+     *
+     * ⚠️ **读不到凭据 / 取不到身份 ⇒ 保守放行**（保留原行为新增一条）：
+     * 拿不到判重依据时删条目是**不可逆**的错；多一条最多是用户手动删。
+     * 这是与「宁可漏判不可误伤」一致的取舍。
+     */
+    let existing = this.readAccounts().find((candidate) => candidate.id === entry.id)
+    if (existing === undefined) {
+      try {
+        const incoming = await this.ctx.credentials.resolve(credentialRef(entry.credentialRef))
+        const incomingKey = incoming === undefined
+          ? undefined
+          : identityKey(entry.provider, incoming.value)
+        if (incomingKey !== undefined) {
+          for (const candidate of this.readAccounts()) {
+            if (candidate.provider !== entry.provider) continue
+            const resolved = await this.ctx.credentials
+              .resolve(credentialRef(candidate.credentialRef))
+              .catch(() => undefined)
+            if (resolved === undefined) continue
+            if (identityKey(candidate.provider, resolved.value) === incomingKey) {
+              existing = candidate
+              break
+            }
+          }
+        }
+      } catch {
+        // 凭据解析失败 ⇒ 不判重，按新增处理（见上「保守放行」）。
+      }
+    }
+    /**
+     * ★★ 命中同一账号：**保留首次出现那一整条**（与 `writeAccounts` /
+     * `sanitizeAccounts` 的「同 id 保留首次出现」同口径），只把 `id` 对齐到旧条目。
+     *
+     * ⚠️ 为什么不是 `{ ...candidate, ...entry }`（旧写法）：那样会把**新的**
+     * `nickname` / `credentialRef` 覆盖上去，而既有用例明确要求「保留首次出现的
+     * 那条（`nickname === 'first'`）」—— 同一类「重复条目」在两条路径上必须
+     * 给出**同一个结果**，否则同一份数据走 `addAccount` 与走 `replaceAll`
+     * 会得到不同的池内容（这正是历史幽灵账号的来源之一）。
+     */
+    const accounts = existing === undefined
+      ? [...this.readAccounts(), entry]
+      : this.readAccounts().map((candidate) => candidate.id === existing!.id
+        ? candidate
+        : candidate)
     try {
       await this.writeAccounts(accounts)
     } finally {
