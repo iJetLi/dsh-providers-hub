@@ -86,6 +86,10 @@ export type MagicrewReadImage =
 export interface MagicrewAdapterOptions {
   readonly product?: MagicrewProduct
   readonly fetchImpl?: typeof fetch
+  /** 按账号解析隔离代理/直连 fetcher（优先级：fetchImpl > fetchFor(accountId) > global fetch）。 */
+  readonly fetchFor?: (accountId: string) => typeof fetch
+  /** 获取本次选中的账号 ID（供 fetchFor 惰性解析使用）。 */
+  readonly currentAccountId?: () => string | undefined
   readonly warn?: (message: string) => void
   readonly now?: () => number
   readonly accountPool?: AccountPool
@@ -190,6 +194,9 @@ function magicrewNonStreamError(text: string): LlmError {
 
 export class MagicrewAdapter extends LlmAdapter {
   private readonly product: MagicrewProduct
+  private readonly explicitFetchImpl: typeof fetch | undefined
+  private readonly fetchFor: ((accountId: string) => typeof fetch) | undefined
+  private readonly currentAccountIdImpl: (() => string | undefined) | undefined
   private readonly fetchImpl: typeof fetch
   private readonly warnImpl: (message: string) => void
   private readonly nowImpl: () => number
@@ -211,6 +218,9 @@ export class MagicrewAdapter extends LlmAdapter {
   constructor(options: MagicrewAdapterOptions = {}) {
     super()
     this.product = options.product ?? MAGICREW
+    this.explicitFetchImpl = options.fetchImpl
+    this.fetchFor = options.fetchFor
+    this.currentAccountIdImpl = options.currentAccountId
     this.fetchImpl = options.fetchImpl ?? fetch
     this.warnImpl = options.warn ?? ((message: string) => { console.warn(message) })
     this.nowImpl = options.now ?? (() => Date.now())
@@ -379,6 +389,14 @@ export class MagicrewAdapter extends LlmAdapter {
    * 与 `opencode-adapter.ts:671` 的先例同形（独立 `AbortController` +
    * `AbortSignal.any` 合并调用方 signal + 超时后**抛出 controller 的 reason**）。
    */
+  private fetcherForCurrentAccount(): typeof fetch {
+    if (this.explicitFetchImpl !== undefined) return this.explicitFetchImpl
+    if (this.fetchFor !== undefined) {
+      return this.fetchFor(this.currentAccountIdImpl?.() ?? '')
+    }
+    return this.fetchImpl
+  }
+
   private async fetchChat(
     headers: Record<string, string>,
     body: Record<string, unknown>,
@@ -392,7 +410,8 @@ export class MagicrewAdapter extends LlmAdapter {
       this.product.chatHeaderTimeoutMs,
     )
     try {
-      return await this.fetchImpl(`${this.product.host}${MAGICREW_CHAT_PATH}`, {
+      const fetcher = this.fetcherForCurrentAccount()
+      return await fetcher(`${this.product.host}${MAGICREW_CHAT_PATH}`, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
@@ -644,7 +663,7 @@ export class MagicrewAdapter extends LlmAdapter {
           jwt: credential.jwt,
           organizationCode: credential.organizationCode,
           product: this.product,
-          fetchImpl: this.fetchImpl,
+          fetchImpl: this.fetcherForCurrentAccount(),
         })
         if (models.length > 0) {
           this.rememberModels(models)
@@ -682,7 +701,7 @@ export class MagicrewAdapter extends LlmAdapter {
         organizationCode: credential.organizationCode,
         modelIds: ids,
         product: this.product,
-        fetchImpl: this.fetchImpl,
+        fetchImpl: this.fetcherForCurrentAccount(),
       })
     } catch (error) {
       this.warnImpl(`[magicrew] 倍率拉取失败（不影响目录）：${String(error)}`)

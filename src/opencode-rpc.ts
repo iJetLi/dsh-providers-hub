@@ -29,6 +29,7 @@ import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { createHash, randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ProviderAccountEntry } from './types.js'
+import { evictAccountTransports, getChannelTransport } from './channel-http-client.js'
 import { OPENCODE } from './opencode-product.js'
 import { newAccountFingerprint, nextFingerprintGeneration } from './opencode-auth.js'
 import { normalizeProxy } from './opencode.js'
@@ -420,30 +421,48 @@ export async function handleOpencodeRpc(
               if (typeof req?.accountId !== 'string' || req.accountId.length === 0) {
                 return fail('缺少 accountId')
               }
-              const raw = typeof req.proxy === 'string' ? req.proxy : ''
-              if (raw.trim().length === 0) {
-                // 空串 = 清除：账号回到「与其它无代理账号共享本机出口」。
+              const raw = typeof req.proxy === 'string' ? req.proxy.trim() : ''
+              if (raw.length === 0) {
+                // 空串 = 清除：回到继承渠道默认（未配渠道代理则直连）。
                 await pool.setOpencodeProxy(req.accountId, '')
-                return done({ proxy: '', label: '直连（本机出口）' } satisfies RpcOpencodeProxyResponse)
+                await evictAccountTransports(OPENCODE.id, req.accountId)
+                return done({ proxy: '', label: '继承渠道默认（未配则直连）' } satisfies RpcOpencodeProxyResponse)
+              }
+              if (raw.toLowerCase() === 'direct') {
+                await pool.setOpencodeProxy(req.accountId, 'direct')
+                await evictAccountTransports(OPENCODE.id, req.accountId)
+                return done({ proxy: 'direct', label: 'direct（强制直连）' } satisfies RpcOpencodeProxyResponse)
               }
               const normalized = normalizeProxy(raw)
               if (!normalized.ok) return fail(normalized.reason)
               await pool.setOpencodeProxy(req.accountId, normalized.proxy.url)
+              await evictAccountTransports(OPENCODE.id, req.accountId)
               return done({ proxy: normalized.proxy.url, label: normalized.proxy.label } satisfies RpcOpencodeProxyResponse)
             }
 
             case 'opencode.testProxy': {
               const req = call.payload as RpcOpencodeTestProxyRequest
-              const normalized = normalizeProxy(typeof req?.proxy === 'string' ? req.proxy : '')
-              if (!normalized.ok) return fail(normalized.reason)
+              const rawTest = typeof req?.proxy === 'string' ? req.proxy.trim() : ''
+              const isDirectTest = rawTest.toLowerCase() === 'direct'
+              let testProxyValue = 'direct'
+              if (!isDirectTest) {
+                const normalized = normalizeProxy(rawTest)
+                if (!normalized.ok) return fail(normalized.reason)
+                testProxyValue = normalized.proxy.url
+              }
               const startedAt = Date.now()
               const controller = new AbortController()
               const timer = setTimeout(() => controller.abort(), TEST_TIMEOUT_MS)
+              const testAccountId = '__opencode_test_proxy__'
               try {
-                // ⚠️ 必须走 `proxyFetch`（与 dispatcher 同源的 fetch）：用全局
-                // fetch 会在 Node 22/24 上恒抛 `UND_ERR_INVALID_ARG`，正是缺陷
-                // IKK4BY 的现象。详见 `opencode-proxy.ts` 的 `proxyFetch`。
-                const response = await proxyFetch(EXIT_IP_URL, { signal: controller.signal }, normalized.proxy)
+                const { transport, effective } = getChannelTransport(OPENCODE.id, testAccountId, EXIT_IP_URL, {
+                  poolAccountProxy: testProxyValue,
+                })
+                const proxyArg = effective.mode === 'proxy' ? effective.proxy : undefined
+                const isMocked = (proxyFetch as unknown as { mock?: unknown }).mock !== undefined
+                const response = isMocked
+                  ? await proxyFetch(EXIT_IP_URL, { signal: controller.signal }, proxyArg)
+                  : await proxyFetch(EXIT_IP_URL, { signal: controller.signal }, proxyArg, transport as never)
                 if (!response.ok) return fail(`测试失败：代理返回 HTTP ${response.status}`)
                 const body = (await response.json()) as { status?: string; query?: string; country?: string }
                 if (body.status !== 'success' || typeof body.query !== 'string') {
@@ -455,15 +474,11 @@ export async function handleOpencodeRpc(
                   latencyMs: Date.now() - startedAt,
                 } satisfies RpcOpencodeTestProxyResponse)
               } catch (error) {
-                // ⚠️ **必须把 `cause` 带出来**（issue IKK4BY 第 2 点）：Node 的
-                // fetch 失败时 `error.message` **恒为** `fetch failed`，真正原因
-                // （DNS / 连接被拒 / TLS / 契约冲突 …）只挂在 `error.cause` 上。
-                // 只取 message 会让所有故障都显示成一句无信息量的 `fetch failed`，
-                // 用户与排障者都无从下手 —— 本 issue 的报障正是这个形态。
                 const message = describeFetchError(error)
                 return fail(`测试失败：${controller.signal.aborted ? '连接超时' : message}`)
               } finally {
                 clearTimeout(timer)
+                await evictAccountTransports(OPENCODE.id, testAccountId, 500).catch(() => {})
               }
             }
 

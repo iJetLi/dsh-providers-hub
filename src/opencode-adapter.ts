@@ -45,13 +45,14 @@ import {
 import { listIdentitySlots, type IdentitySlot } from './opencode-auth.js'
 import { deriveRequestId, deriveSessionId, opencodeHeaders, opencodeUserAgent } from './opencode.js'
 import { buildOpencodeRequest } from './opencode-messages.js'
+import { getChannelTransport, isGlobalFetchStubbed, resolveChannelRoute } from './channel-http-client.js'
+import { proxyFetch } from './opencode-proxy.js'
 import { bunTlsFetch, BunTlsUnavailableError } from './opencode-bun-tls.js'
 import { normalizeOpencodeResponse } from './opencode-stream.js'
 import {
   getOpencodeCapabilitiesSync, opencodeEffortName, supportsOpencodeImage,
   type OpencodeModelCapability,
 } from './opencode-capability.js'
-import { proxyFetch } from './opencode-proxy.js'
 import type { NormalizedProxy } from './opencode.js'
 import { createModelCatalog, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { consumeOpenAiSse, collectImages, httpErrorCode, serializeMessages } from './openai-compat.js'
@@ -689,7 +690,7 @@ export class OpencodeAdapter extends LlmAdapter {
     }
     let response: Response
     try {
-      response = await this.fetchWithBunFingerprint(url, bounded, slot.proxy)
+      response = await this.fetchWithBunFingerprint(url, bounded, slot.id, slot.rawProxy ?? slot.proxy?.url)
     } catch (error) {
       if (headerController.signal.aborted) throw headerController.signal.reason
       throw error
@@ -762,13 +763,23 @@ export class OpencodeAdapter extends LlmAdapter {
   private async fetchWithBunFingerprint(
     url: string,
     init: RequestInit,
-    proxy: NormalizedProxy | undefined,
+    accountId: string,
+    accountProxyValue: string | undefined,
   ): Promise<Response> {
+    const resolved = resolveChannelRoute(OPENCODE.id, accountId, url, {
+      ...(accountProxyValue === undefined ? {} : { poolAccountProxy: accountProxyValue }),
+    })
+    const effectiveProxy: NormalizedProxy | undefined = resolved.mode === 'proxy' ? resolved.proxy : undefined
     try {
-      return await bunTlsFetch(url, init, proxy)
+      return await bunTlsFetch(url, init, effectiveProxy)
     } catch (error) {
       if (!(error instanceof BunTlsUnavailableError)) throw error
-      return await proxyFetch(url, init, proxy)
+      const { transport, effective } = getChannelTransport(OPENCODE.id, accountId, url, {
+        ...(accountProxyValue === undefined ? {} : { poolAccountProxy: accountProxyValue }),
+      })
+      const proxyArg = effective.mode === 'proxy' ? effective.proxy : undefined
+      const useStubbedGlobalFetch = effective.mode === 'direct' && isGlobalFetchStubbed()
+      return await proxyFetch(url, init, proxyArg, useStubbedGlobalFetch ? undefined : (transport as never))
     }
   }
 }

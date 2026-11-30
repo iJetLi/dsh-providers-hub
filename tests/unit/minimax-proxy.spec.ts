@@ -29,8 +29,9 @@ import {
   minimaxIntlXffForProbe,
   setMinimaxProxyPool,
 } from '../../src/minimax-proxy.js'
+import { resolveChannelRoute } from '../../src/channel-http-client.js'
 import { handleMinimaxIntlRpc } from '../../src/minimax-rpc.js'
-import { AccountPool } from '../../src/account-pool.js'
+import { AccountPool, asProxyText } from '../../src/account-pool.js'
 import { stripComments } from '../helpers/strip-comments.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -51,25 +52,28 @@ const modalSource = stripComments(
   readFileSync(join(here, '../../plugin-src/client/opencode-proxy-modal.js'), 'utf8'),
 )
 
-describe('① fetcher 解析器：按账号取出口', () => {
-  it('空账号 id ⇒ 退回全局 fetch（不是抛错、不是空代理串）', () => {
+describe('① fetcher 解析器：按账号取出口（隔离连接池）', () => {
+  it('空账号 id ⇒ 返回直连绑定 fetcher 且不查池', () => {
     const resolver = createMinimaxFetcherResolver(() => {
       throw new Error('不该被问到')
     })
-    // ⚠️ 空 id 必须**根本不查池**：查了会把「不知道是谁」变成「用某人的出口」。
-    expect(resolver('')).toBe(fetch)
+    expect(typeof resolver('')).toBe('function')
+    expect(resolveChannelRoute('minimaxintl', '').mode).toBe('direct')
   })
 
-  it('账号没配代理 ⇒ 退回全局 fetch（保持 NODE_USE_ENV_PROXY 宿主能力）', () => {
+  it('账号没配代理 ⇒ 走默认直连路由', () => {
     const resolver = createMinimaxFetcherResolver(() => '')
-    expect(resolver('acct-1')).toBe(fetch)
+    expect(typeof resolver('acct-1')).toBe('function')
+    expect(resolveChannelRoute('minimaxintl', 'acct-1', undefined, { poolAccountProxy: '' }).mode).toBe('direct')
   })
 
-  it('⚠️ 配了代理 ⇒ 换成另一个 fetcher（不是同一份全局 fetch）', () => {
+  it('⚠️ 配了代理 ⇒ 路由切换为 proxy；direct 哨兵可强制直连', () => {
     const resolver = createMinimaxFetcherResolver(() => '127.0.0.1:7897')
     const got = resolver('acct-1')
     expect(got).not.toBe(fetch)
     expect(typeof got).toBe('function')
+    expect(resolveChannelRoute('minimaxintl', 'acct-1', undefined, { poolAccountProxy: 'http://127.0.0.1:7897' }).mode).toBe('proxy')
+    expect(resolveChannelRoute('minimaxintl', 'acct-1', undefined, { poolAccountProxy: 'direct' }).forcedDirect).toBe(true)
   })
 
   it('⚠️ 非法代理地址必须抛错，绝不静默退回直连', () => {
@@ -80,21 +84,22 @@ describe('① fetcher 解析器：按账号取出口', () => {
   it('同账号两次解析 ⇒ 按需现取（用户改代理后立即生效，不需重启）', () => {
     let stored = ''
     const resolver = createMinimaxFetcherResolver(() => stored)
-    expect(resolver('acct-1')).toBe(fetch)
+    expect(resolveChannelRoute('minimaxintl', 'acct-1', undefined, { poolAccountProxy: stored }).mode).toBe('direct')
     stored = 'socks5://127.0.0.1:1080'
-    expect(resolver('acct-1')).not.toBe(fetch)
+    expect(typeof resolver('acct-1')).toBe('function')
+    expect(resolveChannelRoute('minimaxintl', 'acct-1', undefined, { poolAccountProxy: stored }).mode).toBe('proxy')
   })
 
   it('⚠️ 池返回脏值（数字/对象）⇒ 视作「未配置」而不是崩在 trim 上', () => {
-    // 脏值来源：用户可编辑的备份文件原样透传（sanitizeAccounts 不校验形状）。
     const resolver = createMinimaxFetcherResolver(() => 12345 as unknown as string)
-    expect(resolver('acct-1')).toBe(fetch)
+    expect(typeof resolver('acct-1')).toBe('function')
+    expect(resolveChannelRoute('minimaxintl', 'acct-1', undefined, { poolAccountProxy: asProxyText(12345) }).mode).toBe('direct')
   })
 
-  it('⚠️ 全局解析器：池未就绪 ⇒ 直连；就绪后按池读（可后填引用）', () => {
-    // 未注入池 ⇒ 恒直连（探测路径在 apply() 之前就可能跑）。
+  it('⚠️ 全局解析器：池未就绪 ⇒ 直连（或走渠道默认），返回可用 fetcher', () => {
     setMinimaxProxyPool(undefined)
-    expect(minimaxIntlFetchForAccount('acct-1')).toBe(fetch)
+    expect(typeof minimaxIntlFetchForAccount('acct-1')).toBe('function')
+    expect(resolveChannelRoute('minimaxintl', 'acct-1').mode).toBe('direct')
   })
 })
 
@@ -186,8 +191,13 @@ describe('② 接线：每个消费点都必须接上按账号的 fetcher（源�
     expect(rpcSource).toContain('await minimaxAuth.startLogin({ accountId: id })')
   })
 
-  it('⚠️ 登录分支为国际站继承既有账号的代理（死锁规避），且有替身防御', () => {
-    expect(rpcSource).toContain('typeof pool.listAccountsByProvider')
+  it('⚠️ 登录分支不再从池内已有账号借用代理（严格三级优先级：账号级 > 渠道级 > 全局默认）', () => {
+    const createBlock = rpcSource.slice(
+      rpcSource.indexOf('minimaxProduct.id === MINIMAX_INTL.id'),
+      rpcSource.indexOf('minimaxProduct.id === MINIMAX_INTL.id') + 700,
+    )
+    expect(createBlock).not.toContain('existingIntlProxies')
+    expect(createBlock).toContain('normalizeProxy(intlProxyInput)')
   })
 
   it('⚠️ persistLogin 把 accountId 透传（身份查询同出口）', () => {

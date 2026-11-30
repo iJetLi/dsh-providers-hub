@@ -128,7 +128,7 @@ import type { TraeCredential } from './trae.js'
 import type { ClineCredential } from './cline.js'
 import type { LoomyCredential } from './loomy.js'
 // ⚠️ 2026-10-16：loomy 选号吃共享读数时需要 `CreditBalance` 形状（两池）。
-import type { CreditBalance } from './credits.js'
+import { fetchCreditBalance, type CreditBalance } from './credits.js'
 // ⚠️ AutoClaw 两站（2026-10-21，用户要求「补锁定开关」）：`fetchAutoclawCreditBalance`
 //    是 `fetchAutoclawBalanceDetailed` 的薄封装。两个变体**都接**（见上方长注释）。
 //    ⚠️ 它的第二参是 `options?: AutoclawCreditsOptions`（`{ product, fetcher? }`），
@@ -150,11 +150,7 @@ import { resolveJetHubHome } from './jet-hub-store.js'
 //    （两个路径的包各有一份模块实例，但 `globalThis` 共享）、以及 dispose 后
 //    永不清理（`setMinimaxProxyPool(undefined)` 清不掉它）。
 //    ⇒ 收敛到 `minimax-proxy.ts` 的同一个 `minimaxPoolRef`，与 gemini 逐格同构。
-import {
-  minimaxIntlFetchForAccount,
-  minimaxIntlXffForProbe,
-  setMinimaxProxyPool,
-} from './minimax-proxy.js'
+import { minimaxIntlFetchForAccount, minimaxIntlXffForProbe, setMinimaxProxyPool } from './minimax-proxy.js'
 import { MINIMAX, MINIMAX_INTL } from './minimax-product.js'
 // ⚠️ `PROVIDER_REGISTRY` 供 namespace 清单派生（`registerProviderSettings` 的实参）；
 //    `descriptorOf` 供**能力注册表**逐项取元数据（见下面的注册段）。
@@ -322,6 +318,14 @@ import type { OpencodeCredential } from './opencode.js'
 import { MODELS_DEV_TTL_MS, primeModelsDev, refreshModelsDev } from './models-dev-cache.js'
 import { invalidateOpencodeCapabilities } from './opencode-capability.js'
 import { closeAllProxyDispatchers } from './opencode-proxy.js'
+import { initNetworkConfig } from './network-config.js'
+import { activateNetworkPanelSettings } from './network-settings-rpc.js'
+import {
+  clearChannelAccountProxyLookups,
+  closeAllChannelTransports,
+  getChannelFetcher,
+  registerChannelAccountProxyLookup,
+} from './channel-http-client.js'
 import { execFile } from 'node:child_process'
 
 /**
@@ -816,11 +820,13 @@ export const probeById: Record<string, NonNullable<ProviderRuntime['probe']>> = 
     }),
   },
   workbuddy: {
-    createProbeAdapter: (ref, credential) => new BuddyAdapter({
+    createProbeAdapter: (ref, credential, entry) => new BuddyAdapter({
       credentialRef: credentialRef(ref),
       resolveCredential: async () => credential as BuddyCredential,
       refresh: async () => {},
       product: WORKBUDDY,
+      fetchFor: (id) => getChannelFetcher(WORKBUDDY.id, id),
+      accountIdOverride: entry?.id ?? '',
     }),
   },
   // LobsterAI → 自己的端点与头族。
@@ -860,13 +866,12 @@ export const probeById: Record<string, NonNullable<ProviderRuntime['probe']>> = 
     }),
   },
   qodercn: {
-    // 同上：两站共用同一个适配器类，只换 product。
+    // 同上：两站共用同一个适配器类，只换 product；中国版保持直连不接代理。
     createProbeAdapter: (ref, credential, entry, options) => new QoderAdapter({
       credentialRef: credentialRef(ref),
       resolveCredential: async () => credential as QoderCredential,
       refresh: async () => {},
       product: QODER_CN,
-      fetchFor: qoderFetchForAccount,
       currentAccountId: () => entry?.id ?? '',
       trafficGuardEnabled: () => options?.qoderTrafficGuardEnabled ?? qoderTrafficGuardEnabled(),
     }),
@@ -954,9 +959,10 @@ export const probeById: Record<string, NonNullable<ProviderRuntime['probe']>> = 
   // 国际站（`agnescodeintl`）—— 与国内站逐行同构，只差 `product`。
   // ⚠️ 同样必须单独一条（理由逐字同上）。
   agnescodeintl: {
-    createProbeAdapter: (ref, credential) => new AgnescodeAdapter({
+    createProbeAdapter: (_ref, credential, entry) => new AgnescodeAdapter({
       product: AGNESCODE_INTL,
       slots: async () => [probeSlotOf(AGNESCODE_INTL, credential)],
+      fetchFor: () => getChannelFetcher(AGNESCODE_INTL.id, entry?.id ?? ''),
     }),
   },
   today: {
@@ -966,9 +972,10 @@ export const probeById: Record<string, NonNullable<ProviderRuntime['probe']>> = 
     }),
   },
   todayintl: {
-    createProbeAdapter: (_ref, credential) => new TodayAdapter({
+    createProbeAdapter: (_ref, credential, entry) => new TodayAdapter({
       product: TODAY_INTL,
       slots: async () => [todayProbeSlotOf(TODAY_INTL, credential)],
+      fetchFor: () => getChannelFetcher(TODAY_INTL.id, entry?.id ?? ''),
     }),
   },
   // 百智云（`baizhi`）—— 静态 `sk-` Key 直连，无平台登录态、无每日额度。
@@ -1283,8 +1290,21 @@ export function apply(ctx: Context): void {
       .map((d) => d.settingsNamespace)
       .filter((ns): ns is string => ns !== undefined),
   )
+  // ⚠️ 启动期一次性加载并校验网络/代理配置（仅格式校验 + fail-fast，不探网络连通性）
+  initNetworkConfig({ home: resolveJetHubHome(ctx), logger: ctx.logger })
+
   const service = new CodeArtsAuth(ctx)
   const pool = new AccountPool(ctx)
+  try {
+    // 启动认证、模型 bootstrap 与其它网络活动前，先恢复上次保存的渠道/全局路由。
+    activateNetworkPanelSettings(pool.getNetworkPanelSnapshot().settings)
+  } catch {
+    ctx.logger?.warn?.('[network-config] 暂未能读取面板代理设置，仅使用文件和环境配置')
+  }
+  registerChannelAccountProxyLookup('gemini', (id) => pool.geminiProxyFor(id))
+  registerChannelAccountProxyLookup('opencode', (id) => pool.opencodeProxyFor(id))
+  registerChannelAccountProxyLookup('qoder', (id) => pool.qoderProxyFor(id))
+  registerChannelAccountProxyLookup('minimaxintl', (id) => pool.minimaxIntlProxyFor(id))
 
   /**
    * **AutoClaw 存量账号去重自愈**（2026-10-19 用户三次报障后定稿）。
@@ -1847,10 +1867,18 @@ export function apply(ctx: Context): void {
     readCreditWindow: safeCreditWindowReader(pool),
     resolveCredential: resolveBuddyCredentialByRef,
   })
+  const fetcherForWorkbuddyCredential = async (credential: BuddyCredential): Promise<typeof fetch> => {
+    const identity = typeof credential.access_token === 'string' ? credential.access_token : ''
+    if (identity.length === 0) return getChannelFetcher(WORKBUDDY.id, '')
+    const hit = await pool.findAccountIdByCredential(WORKBUDDY.id, identity).catch(() => '')
+    return getChannelFetcher(WORKBUDDY.id, hit)
+  }
   const workbuddyBalanceSelector = new BuddyBalanceSelector({
     product: WORKBUDDY,
     readCreditWindow: safeCreditWindowReader(pool),
     resolveCredential: resolveBuddyCredentialByRef,
+    fetchBalance: async (credential, product) =>
+      fetchCreditBalance(credential, product, await fetcherForWorkbuddyCredential(credential)),
   })
 
   /**
@@ -2901,7 +2929,10 @@ export function apply(ctx: Context): void {
   // 服务名由 BuddyAuth 依 product.id 派生，故两个产品分别注册为
   // ctx.buddyAuth / ctx.workbuddyAuth，互不覆盖。
   // 同样不注册斜杠命令：入口在 Jet Hub 的 WorkBuddy 面板。
-  const workbuddy = new BuddyAuth(ctx, { product: WORKBUDDY })
+  const workbuddy = new BuddyAuth(ctx, {
+    product: WORKBUDDY,
+    fetchFor: (id) => getChannelFetcher(WORKBUDDY.id, id),
+  })
   workbuddy.lastCatalogOutcome = { scopedOk: false, configOk: false }
   const workbuddyAdapter = registerBuddyLlm(ctx, {
     credentialRef: credentialRef(WORKBUDDY.defaultCredentialRef),
@@ -2943,6 +2974,7 @@ export function apply(ctx: Context): void {
     readImageRequest: makeReadImageRequest(ctx),
     accountPool: pool,
     product: WORKBUDDY,
+    fetchFor: (id) => getChannelFetcher(WORKBUDDY.id, id),
   })
 
   // ===== LobsterAI (有道龙虾) 服务 =====
@@ -3115,9 +3147,7 @@ export function apply(ctx: Context): void {
     const identity = typeof credential.access_token === 'string' ? credential.access_token : ''
     if (identity.length === 0) return qoderFetchForAccount('')
     const hit = await pool.findAccountIdByCredential(QODER.id, identity).catch(() => '')
-    if (hit.length > 0) return qoderFetchForAccount(hit)
-    const hitCn = await pool.findAccountIdByCredential(QODER_CN.id, identity).catch(() => '')
-    return qoderFetchForAccount(hitCn)
+    return qoderFetchForAccount(hit)
   }
   /**
    * Qoder 两站的**按「额度何时作废」分档选号器**（为「锁定永久积分」提供依据）。
@@ -3161,13 +3191,9 @@ export function apply(ctx: Context): void {
     readCreditWindow: safeCreditWindowReader(pool),
     resolveCredential: resolveQoderCredentialByRef,
     fetchBalance: async (credential, product) =>
-      fetchQoderCreditBalance(credential, product, await fetcherForQoderCredential(credential)),
-    // ⚠️ 中国版同样要接（同因）；它通常查得到，但**401 / 响应缺 qoderUsage** 时
-    //    同样只有详细变体能说清是哪一种。
+      fetchQoderCreditBalance(credential, product),
     fetchBalanceDetailed: async (credential, product) =>
-      fetchQoderBalanceDetailed(credential, product, {
-        fetcher: await fetcherForQoderCredential(credential),
-      }),
+      fetchQoderBalanceDetailed(credential, product),
   })
   /**
    * 「本次实际使用的账号 id」跟踪表（provider id → 账号 id）。
@@ -3292,7 +3318,7 @@ export function apply(ctx: Context): void {
   // 服务名由 `${product.id}Auth` 派生，注册为 `ctx.qodercnAuth`（product id
   // `qodercn` 全小写、不带连字符 —— 按变量名驼峰惯例拼会得到大小写不符的名字）。
   // 不注册斜杠命令：入口在 Jet Hub 的「Qoder (中国版)」面板。
-  const qoderCn = new QoderAuth(ctx, { product: QODER_CN, fetchFor: qoderFetchForAccount })
+  const qoderCn = new QoderAuth(ctx, { product: QODER_CN })
   const qoderCnAdapter = registerQoderLlm(ctx, {
     credentialRef: credentialRef(QODER_CN.defaultCredentialRef),
     // 只取中国版自己账号池的账号，回退到 QODERCN_ACCESS_TOKEN。
@@ -3359,8 +3385,6 @@ export function apply(ctx: Context): void {
     // 不同（例如本账号被限流、池已切到别的账号），标错就会让标记落在无辜账号上。
     currentAccountId: () => activeQoderAccountId.get(QODER_CN.id),
     trafficGuardEnabled: () => pool.qoderTrafficGuardEnabled(QODER_CN.id),
-    // 同国际版：推理通道也要走该账号的出口代理（两站共用同一个适配器类）。
-    fetchFor: qoderFetchForAccount,
   })
 
   // ===== TRAE（字节 TRAE IDE）服务 =====
@@ -4746,7 +4770,10 @@ export function apply(ctx: Context): void {
    * ⚠️ 两站是同一个 Go 服务的两个**数据面**（账号体系物理隔离）⇒ 必须是两个实例：
    *    共用一个实例会让 `states` 按 ref 串号、`currentCredential()` 互相覆盖。
    */
-  const magicrewIntlAuth = new MagicrewAuth(ctx, { product: MAGICREW_INTL })
+  const magicrewIntlAuth = new MagicrewAuth(ctx, {
+    product: MAGICREW_INTL,
+    fetchFor: (id) => getChannelFetcher(MAGICREW_INTL.id, id),
+  })
   /**
    * 两站共用的**读图桥接**（`ctx.attachments.readImage` → 适配器的
    * `{data, mediaType}`）。
@@ -4965,25 +4992,28 @@ export function apply(ctx: Context): void {
     product: MAGICREW_INTL,
     readCreditWindow: safeCreditWindowReader(pool),
     resolveCredential: (refName) => magicrewIntlAuth.currentCredential(refName),
-    fetchBalance: async (credential, product) => await fetchMagicrewBalance({
+    fetchBalance: async (credential, product, selCtx) => await fetchMagicrewBalance({
       jwt: credential.jwt,
       organizationCode: credential.organizationCode,
       product,
+      fetchImpl: getChannelFetcher(MAGICREW_INTL.id, selCtx?.accountId ?? ''),
     }) ?? null,
-    /**
-     * ⚠️⚠️ **两站必须各接一份**（同国内站，2026-11-04 真机报障）：
-     * 国际站在同一台机器上回的是 **HTTP 405 + WAF 错误页**（国内站是 403 空 body），
-     * 只接 `fetchBalance` 时用户同样只看到「凭据失效或响应异常」而无从下手。
-     * ⚠️ 漏接不会有任何用例变红（锁定时只是文案退化）⇒ 与国内站成对存在。
-     */
-    fetchBalanceDetailed: async (credential, product) => await fetchMagicrewBalanceDetailed({
+    fetchBalanceDetailed: async (credential, product, selCtx) => await fetchMagicrewBalanceDetailed({
       jwt: credential.jwt,
       organizationCode: credential.organizationCode,
       product,
+      fetchImpl: getChannelFetcher(MAGICREW_INTL.id, selCtx?.accountId ?? ''),
     }),
   })
+  let activeMagicrewIntlAccountId = ''
   const magicrewIntlResolver = createCredentialResolver<MagicrewCredential>(
-    { pool: pool as never, subagentParentForSession: resolveSubagentParent },
+    {
+      pool: pool as never,
+      subagentParentForSession: resolveSubagentParent,
+      reportAccount: (id) => {
+        activeMagicrewIntlAccountId = id ?? ''
+      },
+    },
     {
       product: MAGICREW_INTL,
       readCredential: (refName) => magicrewIntlAuth.currentCredential(refName),
@@ -5011,9 +5041,19 @@ export function apply(ctx: Context): void {
   const magicrewIntlService = new MagicrewService({
     product: MAGICREW_INTL,
     auth: magicrewIntlAuth,
+    fetchFor: (id) => getChannelFetcher(MAGICREW_INTL.id, id),
+    currentAccountId: () => activeMagicrewIntlAccountId,
     resolveCredential: magicrewIntlResolver,
     readImage: magicrewReadImage,
     fetchRemoteModels: async () => {
+      const available = await pool.getAvailableAccount<MagicrewCredential>(MAGICREW_INTL.id, '')
+      if (available !== undefined && available !== null) {
+        return await magicrewIntlAuth.fetchCatalogModels(
+          available.credential.jwt,
+          available.credential.organizationCode,
+          available.entry.id,
+        )
+      }
       const credential = await magicrewIntlAuth.currentCredential()
       if (credential === undefined) return []
       return await magicrewIntlAuth.fetchCatalogModels(credential.jwt, credential.organizationCode)
@@ -5484,6 +5524,9 @@ export function apply(ctx: Context): void {
       // ⚠️ 前缀必须用 `product.id`：两站共用一个工厂，写死 `[agnescode]` 会让
       //    国际站的诊断行挂在国内站的名下（排障时按前缀过滤会漏掉一半）。
       warn: (message) => ctx.logger?.warn?.(`[${product.id}] ${message}`),
+      ...(product.id === AGNESCODE_INTL.id
+        ? { fetchFor: (id: string) => getChannelFetcher(AGNESCODE_INTL.id, id) }
+        : {}),
     })
     return { auth, adapter }
   }
@@ -5509,6 +5552,9 @@ export function apply(ctx: Context): void {
         await pool.updateModelRateLimit(accountId, modelId, resetAtMs)
       },
       warn: (message) => ctx.logger?.warn?.(`[${product.id}] ${message}`),
+      ...(product.id === TODAY_INTL.id
+        ? { fetchFor: (id: string) => getChannelFetcher(TODAY_INTL.id, id) }
+        : {}),
     })
     return { auth, adapter }
   }
@@ -6583,7 +6629,11 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
     // 没有超时 → `loadOpencodeCatalog` 的 try/catch 永远走不到 →
     // `listModels` 永不返回 → **模型列表与徽标同时空白**（用户报障）。
     // 有超时则超时后回退兜底表，UI 立刻可用（只是暂时看不到付费模型）。
-    fetchRemoteCatalog: (slot, signal) => fetch(`${OPENCODE.baseUrl}${OPENCODE.modelsPath}`, {
+    fetchRemoteCatalog: (slot, signal) => getChannelFetcher(OPENCODE.id, slot.id, {
+      ...(slot.rawProxy === undefined && slot.proxy === undefined
+        ? {}
+        : { poolAccountProxy: slot.rawProxy ?? slot.proxy?.url }),
+    })(`${OPENCODE.baseUrl}${OPENCODE.modelsPath}`, {
       headers: { authorization: `Bearer ${slot.apiKey}` },
       // 组合两个信号：调用方给的（取消）+ 自己的超时（防挂死）。
       signal: signal === undefined
@@ -6725,7 +6775,11 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
   // 代理 dispatcher 是常驻连接池：插件卸载必须回收，否则进程退出会挂住。
   // ⚠️ 用仓库既有的 `ctx.effect(() => () => …)` 回收模式；cordis 的 Events
   // 里**没有** `dispose` 事件（`ctx.on('dispose', …)` 直接类型报错）。
-  ctx.effect(() => () => { void closeAllProxyDispatchers() })
+  ctx.effect(() => () => {
+    clearChannelAccountProxyLookups()
+    void closeAllChannelTransports()
+    void closeAllProxyDispatchers()
+  })
 
   // 聚合 provider：一个规范模型名挂多渠道候选表，按临期积分自动选渠道、失败自动切换
   //（见 `aggregate-adapter.ts` 模块头）。注册放在全部 provider 适配器之后：

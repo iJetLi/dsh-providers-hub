@@ -1182,10 +1182,11 @@ export async function buddyExpiry(
    *（静默少一个候选，本仓库复发过三次的形态）。
    */
   cached?: () => Promise<CreditBalance | null | undefined>,
+  fetcher?: typeof fetch,
 ): Promise<number> {
   return sharedPackageExpiry(() => fetchBalanceWithCache(
     cached,
-    () => fetchCreditBalance(credential, product),
+    () => fetchCreditBalance(credential, product, fetcher),
   ))
 }
 
@@ -1531,11 +1532,12 @@ export async function agnescodeExpiry(
   product: AgnescodeProduct,
   /** 共享读数入口（见 {@link buddyExpiry} 的同名参数）。 */
   cached?: () => Promise<CreditBalance | null | undefined>,
+  fetcher?: typeof fetch,
 ): Promise<number> {
   return sharedPackageExpiry(() => fetchBalanceWithCache(
     cached,
     async () => {
-      const result = await fetchAgnescodeBalanceDetailed(product, credential)
+      const result = await fetchAgnescodeBalanceDetailed(product, credential, fetcher)
       // ⚠️ 与 modelscope 同口径：`balance: null`（查不到）⇒ UNUSABLE。
       return result.balance
     },
@@ -1547,11 +1549,12 @@ export async function todayExpiry(
   credential: TodayCredential,
   product: TodayProduct,
   cached?: () => Promise<CreditBalance | null | undefined>,
+  fetcher?: typeof fetch,
 ): Promise<number> {
   return sharedPackageExpiry(() => fetchBalanceWithCache(
     cached,
     async () => {
-      const result = await fetchTodayBalanceDetailed(product, credential)
+      const result = await fetchTodayBalanceDetailed(product, credential, fetcher)
       return result.balance
     },
   ))
@@ -1632,6 +1635,7 @@ export async function monkeycodeExpiry(
   product: MonkeycodeProduct = MONKEYCODE,
   /** 共享读数入口（见 {@link buddyExpiry} 的同名参数）。 */
   cached?: () => Promise<CreditBalance | null | undefined>,
+  accountId?: string,
 ): Promise<number> {
   if (typeof credential.session_cookie !== 'string' || credential.session_cookie.trim() === '') {
     // 没做过浏览器登录 ⇒ 读不到额度，但 `oma_` Key 照常能推理（见上方长注释）。
@@ -1640,7 +1644,11 @@ export async function monkeycodeExpiry(
   return sharedPackageExpiry(() => fetchBalanceWithCache(
     cached,
     async () => {
-      const result = await fetchMonkeycodeBalanceDetailed(credential, product)
+      const result = await fetchMonkeycodeBalanceDetailed(
+        credential,
+        product,
+        accountId === undefined ? undefined : { accountId },
+      )
       // ⚠️ `fetchBalanceDetailed` 的失败形态是 `balance: null + error`，
       //    `sharedPackageExpiry` 认「`null` ⇒ UNUSABLE」⇒ 只取 `balance`。
       return result.balance

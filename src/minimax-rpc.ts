@@ -46,10 +46,10 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { evictAccountTransports, getChannelFetcher } from './channel-http-client.js'
 import { MINIMAX_INTL, MINIMAX_MODELS_PATH } from './minimax-product.js'
 import { normalizeProxy } from './minimax-proxy.js'
 import { hasHostSuffix } from './minimax.js'
-import { proxyFetch } from './opencode-proxy.js'
 import { describeFetchError } from './opencode-rpc.js'
 
 export interface RpcMinimaxIntlProxyRequest {
@@ -185,15 +185,22 @@ export async function handleMinimaxIntlRpc(
         if (typeof req?.accountId !== 'string' || req.accountId.length === 0) {
           return fail('缺少 accountId')
         }
-        const raw = typeof req.proxy === 'string' ? req.proxy : ''
-        if (raw.trim().length === 0) {
-          // 空串 = 清除：账号回到直连。
+        const raw = typeof req.proxy === 'string' ? req.proxy.trim() : ''
+        if (raw.length === 0) {
+          // 空串 = 清除：回到继承渠道默认（未配渠道代理则直连）。
           await pool.setMinimaxIntlProxy(req.accountId, '')
-          return done({ proxy: '', label: '直连（本机出口）' } satisfies RpcMinimaxIntlProxyResponse)
+          await evictAccountTransports(MINIMAX_INTL.id, req.accountId)
+          return done({ proxy: '', label: '继承渠道默认（未配则直连）' } satisfies RpcMinimaxIntlProxyResponse)
+        }
+        if (raw.toLowerCase() === 'direct') {
+          await pool.setMinimaxIntlProxy(req.accountId, 'direct')
+          await evictAccountTransports(MINIMAX_INTL.id, req.accountId)
+          return done({ proxy: 'direct', label: 'direct（强制直连）' } satisfies RpcMinimaxIntlProxyResponse)
         }
         const normalized = normalizeProxy(raw)
         if (!normalized.ok) return fail(normalized.reason)
         await pool.setMinimaxIntlProxy(req.accountId, normalized.proxy.url)
+        await evictAccountTransports(MINIMAX_INTL.id, req.accountId)
         return done({
           proxy: normalized.proxy.url,
           label: normalized.proxy.label,
@@ -202,40 +209,37 @@ export async function handleMinimaxIntlRpc(
 
       case 'minimaxintl.testProxy': {
         const req = payload as RpcMinimaxIntlTestProxyRequest
-        const normalized = normalizeProxy(typeof req?.proxy === 'string' ? req.proxy : '')
-        if (!normalized.ok) return fail(normalized.reason)
+        const rawTest = typeof req?.proxy === 'string' ? req.proxy.trim() : ''
+        const isDirectTest = rawTest.toLowerCase() === 'direct'
+        let testProxyValue = 'direct'
+        if (!isDirectTest) {
+          const normalized = normalizeProxy(rawTest)
+          if (!normalized.ok) return fail(normalized.reason)
+          testProxyValue = normalized.proxy.url
+        }
         const startedAt = Date.now()
         const controller = new AbortController()
         const timer = setTimeout(() => controller.abort(), TEST_TIMEOUT_MS)
+        const testAccountId = '__minimaxintl_test_proxy__'
         try {
-          // ⚠️ 必须走 `proxyFetch`（与 dispatcher 同源的 fetch）：用全局 fetch
-          // 会在 Node 22/24 上恒抛 `UND_ERR_INVALID_ARG`（缺陷 IKK4BY）。
-          //
-          // ⚠️ `redirect: 'manual'`：跟随会让我们**看不到** 307 这一跳，而
-          // 「有没有被分流」恰恰只能在这一跳上判（跟到中国站之后 401 与
-          // 「凭据失效」逐字同形，事后无法区分）。
-          const response = await proxyFetch(PROBE_URL, {
+          const fetcher = getChannelFetcher(MINIMAX_INTL.id, testAccountId, { poolAccountProxy: testProxyValue })
+          const response = await fetcher(PROBE_URL, {
             method: 'GET',
             redirect: 'manual',
             signal: controller.signal,
-          }, normalized.proxy)
-          // ⚠️ **不判 `response.ok`**：401 / 403 / 307 同样证明链路通，
-          // 把它当失败会让「测试连接」在正确配置下报红。
+          })
           return done({
             status: response.status,
             latencyMs: Date.now() - startedAt,
-            // ⚠️ 判据收 `status`（初版只读 Location ⇒ 正常 200 带 Location 头
-            //    会被误判成分流，是假阳性）。
             geoRouted: pointsToChinaStation(response.status, response.headers.get('location')),
           } satisfies RpcMinimaxIntlTestProxyResponse)
         } catch (error) {
-          // ⚠️ **必须把 `cause` 带出来**（同 IKK4BY 第 2 点）：`error.message`
-          // 恒为 `fetch failed`，真因只在 `cause` 上。
           return fail(
             `测试失败：${controller.signal.aborted ? '连接超时' : describeFetchError(error)}`,
           )
         } finally {
           clearTimeout(timer)
+          await evictAccountTransports(MINIMAX_INTL.id, testAccountId, 500).catch(() => {})
         }
       }
 

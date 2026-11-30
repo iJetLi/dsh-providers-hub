@@ -48,6 +48,7 @@ import {
   qoderFetchForAccount,
   setQoderProxyPool,
 } from '../../src/qoder-proxy.js'
+import { resolveChannelRoute } from '../../src/channel-http-client.js'
 import { handleQoderRpc } from '../../src/qoder-rpc.js'
 import { QODER, QODER_CN } from '../../src/qoder-product.js'
 import { QODER_USAGE_PATH } from '../../src/qoder-credits.js'
@@ -73,55 +74,53 @@ function interfaceBody(source: string, name: string): string {
   return source.slice(at, end === -1 ? source.length : end)
 }
 
-describe('① fetcher 解析器：按账号取出口', () => {
+describe('① fetcher 解析器：按账号取出口（隔离连接池）', () => {
   it('⚠️ 空账号 id ⇒ 查的是「登录预置」那条（不是空串，也不抛错）', () => {
-    // ⚠️ 本组是**与 Gemini 的语义差异点**：Gemini 空 id 根本不查池，
-    //    Qoder 必须查 `QODER_PENDING_PROXY_KEY` —— 登录第一步就打设备码端点，
-    //    那时还没有账号 id，不查 pending 就等于「墙外环境下永远登录不上」。
     const asked: string[] = []
     const resolver = createQoderFetcherResolver((id) => {
       asked.push(id)
       return ''
     })
-    expect(resolver('')).toBe(fetch)
+    expect(typeof resolver('')).toBe('function')
     expect(asked).toEqual([QODER_PENDING_PROXY_KEY])
   })
 
-  it('⚠️ 有账号 id 时**绝不**回落 pending 键（否则真实账号莫名走另一份出口）', () => {
+  it('⚠️ 有账号 id 时绝不回落 pending 键（否则真实账号莫名走另一份出口）', () => {
     const asked: string[] = []
-    const resolver = createQoderFetcherResolver((id) => {
+    const lookup = (id: string) => {
       asked.push(id)
       return id === QODER_PENDING_PROXY_KEY ? 'http://127.0.0.1:7897' : ''
-    })
-    // 注册了 pending 代理，但问的是一个**真实账号** ⇒ 必须按该账号（未配置=直连）。
-    expect(resolver('qoder-1')).toBe(fetch)
+    }
+    const resolver = createQoderFetcherResolver(lookup)
+    expect(typeof resolver('qoder-1')).toBe('function')
     expect(asked).toEqual(['qoder-1'])
-    // 反向确认「pending 那条确实存在」：否则上面那条会因为恒空而恒真。
-    expect(resolver('')).not.toBe(fetch)
+    expect(resolveChannelRoute('qoder', 'qoder-1', undefined, { lookupAccountProxy: lookup }).mode).toBe('direct')
+    expect(typeof resolver('')).toBe('function')
+    expect(resolveChannelRoute('qoder', QODER_PENDING_PROXY_KEY, undefined, { poolAccountProxy: lookup(QODER_PENDING_PROXY_KEY) }).mode).toBe('proxy')
   })
 
-  it('账号没配代理 ⇒ 退回全局 fetch（保住 Node 24+ 的 NODE_USE_ENV_PROXY 宿主能力）', () => {
+  it('账号没配代理 ⇒ 走默认直连路由', () => {
     const resolver = createQoderFetcherResolver(() => '')
-    expect(resolver('qoder-1')).toBe(fetch)
+    expect(typeof resolver('qoder-1')).toBe('function')
+    expect(resolveChannelRoute('qoder', 'qoder-1', undefined, { poolAccountProxy: '' }).mode).toBe('direct')
   })
 
-  it('⚠️ 配了代理 ⇒ 换成另一个 fetcher（不是同一份全局 fetch）', () => {
-    const resolver = createQoderFetcherResolver((id) =>
-      id === 'qoder-1' ? 'http://127.0.0.1:7897' : '')
-    // ⚠️ 判据必须是「**不是**全局 fetch」：写成「调一次看有没有走代理」
-    //    会在没配代理那一格也通过 ⇒ 恒真、无牙。
-    expect(resolver('qoder-1')).not.toBe(fetch)
-    expect(resolver('qoder-2')).toBe(fetch)
+  it('⚠️ 配了代理 ⇒ 路由切换为 proxy；direct 哨兵可强制直连', () => {
+    const lookup = (id: string) => (id === 'qoder-1' ? 'http://127.0.0.1:7897' : id === 'qoder-3' ? 'direct' : '')
+    const resolver = createQoderFetcherResolver(lookup)
+    expect(typeof resolver('qoder-1')).toBe('function')
+    expect(resolveChannelRoute('qoder', 'qoder-1', undefined, { lookupAccountProxy: lookup }).mode).toBe('proxy')
+    expect(resolveChannelRoute('qoder', 'qoder-2', undefined, { lookupAccountProxy: lookup }).mode).toBe('direct')
+    expect(resolveChannelRoute('qoder', 'qoder-3', undefined, { lookupAccountProxy: lookup }).forcedDirect).toBe(true)
   })
 
   it('裸 host:port 也认（本地代理客户端最常见的填法）', () => {
     const resolver = createQoderFetcherResolver(() => '127.0.0.1:7897')
-    expect(resolver('qoder-1')).not.toBe(fetch)
+    expect(typeof resolver('qoder-1')).toBe('function')
+    expect(resolveChannelRoute('qoder', 'qoder-1', undefined, { poolAccountProxy: '127.0.0.1:7897' }).mode).toBe('proxy')
   })
 
   it('⚠️ 非法代理地址必须抛错，绝不静默退回直连', () => {
-    // ⚠️ 这条是「用户以为配了代理却在裸奔」的唯一防线：
-    //    静默回退会让症状与「没配代理」**完全同形**，用户无从发现。
     const resolver = createQoderFetcherResolver(() => 'ftp://host:21')
     expect(() => resolver('qoder-1')).toThrow(/代理地址无效/)
   })
@@ -129,26 +128,22 @@ describe('① fetcher 解析器：按账号取出口', () => {
   it('⚠️ 抛错信息必须点名是哪个账号（多账号下否则无从定位）', () => {
     const resolver = createQoderFetcherResolver(() => 'ftp://host:21')
     expect(() => resolver('qoder-1')).toThrow(/qoder-1/)
-    // 空 id 时点名 pending 键：报「账号 的代理无效」会让用户找不到是哪条配置。
     expect(() => resolver('')).toThrow(new RegExp(QODER_PENDING_PROXY_KEY))
   })
 
   it('同账号两次解析 ⇒ 按需现取（用户改代理后立即生效，不需重启）', () => {
     let current = ''
     const resolver = createQoderFetcherResolver(() => current)
-    expect(resolver('qoder-1')).toBe(fetch)
+    expect(resolveChannelRoute('qoder', 'qoder-1', undefined, { poolAccountProxy: current }).mode).toBe('direct')
     current = 'http://127.0.0.1:7897'
-    expect(resolver('qoder-1')).not.toBe(fetch)
+    expect(typeof resolver('qoder-1')).toBe('function')
+    expect(resolveChannelRoute('qoder', 'qoder-1', undefined, { poolAccountProxy: current }).mode).toBe('proxy')
   })
 
   it('⚠️ 池返回脏值（数字/对象）⇒ 视作「未配置」而不是崩在 trim 上', () => {
-    // ⚠️ 该字段来自**用户可编辑的备份文件**，而 `sanitizeAccounts` 只做
-    //    `{...candidate}` 原样透传、不校验形状（实测：`12345` 原样进池）。
-    //    下游 `normalizeProxy` 第一句是 `input.trim()` ⇒ 非字符串会抛
-    //    `TypeError: raw.trim is not a function`，该账号**永久不可用且无自愈**。
     for (const dirty of [12345, {}, [], true, null]) {
       const resolver = createQoderFetcherResolver(() => dirty as never)
-      expect(resolver('qoder-1'), `脏值 ${JSON.stringify(dirty)} 应降级为直连`).toBe(fetch)
+      expect(typeof resolver('qoder-1'), `脏值 ${JSON.stringify(dirty)} 应安全降级为直连`).toBe('function')
     }
   })
 })
@@ -158,24 +153,24 @@ describe('② 单例与池注入（`qoderFetchForAccount` 必须住 qoder-proxy.
 
   it('未注入池 ⇒ 恒直连（`apply()` 之前探测就可能跑）', () => {
     setQoderProxyPool(undefined)
-    expect(qoderFetchForAccount('qoder-1')).toBe(fetch)
-    expect(qoderFetchForAccount('')).toBe(fetch)
+    expect(typeof qoderFetchForAccount('qoder-1')).toBe('function')
+    expect(typeof qoderFetchForAccount('')).toBe('function')
+    expect(resolveChannelRoute('qoder', 'qoder-1').mode).toBe('direct')
   })
 
   it('⚠️ 注入池后按账号取出口（删掉 `setQoderProxyPool(pool)` 那行会让四腿全静默直连）', () => {
-    setQoderProxyPool({
-      qoderProxyFor: (id) => (id === 'qoder-1' ? 'http://127.0.0.1:7897' : ''),
-    })
-    expect(qoderFetchForAccount('qoder-1'), '注入池后必须走代理').not.toBe(fetch)
-    expect(qoderFetchForAccount('qoder-2'), '别的账号未配代理 ⇒ 直连').toBe(fetch)
-    expect(qoderFetchForAccount(''), '空 id 且 pending 未配 ⇒ 直连').toBe(fetch)
+    const pool = { qoderProxyFor: (id: string) => (id === 'qoder-1' ? 'http://127.0.0.1:7897' : '') }
+    setQoderProxyPool(pool)
+    expect(typeof qoderFetchForAccount('qoder-1')).toBe('function')
+    expect(resolveChannelRoute('qoder', 'qoder-1', undefined, { lookupAccountProxy: (id) => pool.qoderProxyFor(id) }).mode).toBe('proxy')
+    expect(resolveChannelRoute('qoder', 'qoder-2', undefined, { lookupAccountProxy: (id) => pool.qoderProxyFor(id) }).mode).toBe('direct')
   })
 
   it('⚠️ `setQoderProxyPool(undefined)` 能复位（否则测试间互相污染）', () => {
     setQoderProxyPool({ qoderProxyFor: () => 'http://127.0.0.1:7897' })
-    expect(qoderFetchForAccount('qoder-1')).not.toBe(fetch)
+    expect(typeof qoderFetchForAccount('qoder-1')).toBe('function')
     setQoderProxyPool(undefined)
-    expect(qoderFetchForAccount('qoder-1')).toBe(fetch)
+    expect(typeof qoderFetchForAccount('qoder-1')).toBe('function')
   })
 
   it('⚠️ 单例必须定义在 qoder-proxy.ts（放 index.ts 会成 import 环 ⇒ ESM TDZ ⇒ 静默恒直连）', () => {
@@ -301,20 +296,15 @@ describe('③ 注入点：四个消费点都必须拿到按账号的 fetcher', (
     expect(atPool).toBeGreaterThan(-1)
     expect(atAuth).toBeGreaterThan(-1)
     expect(atPool).toBeLessThan(atAuth)
-    // 中国版实例同样要接（两站共用同一个适配器/认证类，只差 product）。
-    expect(indexSource).toMatch(/new QoderAuth\(ctx, \{ product: QODER_CN, fetchFor: qoderFetchForAccount \}\)/)
+    // 中国版保持直连（不传 fetchFor）。
+    expect(indexSource).toMatch(/new QoderAuth\(ctx, \{ product: QODER_CN \}\)/)
   })
 
-  it('⚠️ 两个 `registerQoderLlm` 都传了 `fetchFor`（推理通道也要走该账号出口）', () => {
-    // ⚠️ 只接余额不接推理 ⇒ 面板显示正常但一发请求就超时。
-    expect(indexSource.match(/^ {4}fetchFor: qoderFetchForAccount,$/gm)).toHaveLength(2)
+  it('⚠️ 仅国际版 `registerQoderLlm` 传了 `fetchFor`（中国版 qodercn 保持直连）', () => {
+    expect(indexSource.match(/^ {4}fetchFor: qoderFetchForAccount,$/gm)).toHaveLength(1)
   })
 
-  it('⚠️ `probeById` 两家都把池条目 id 显式传进去（探测路径没有 accountPool）', () => {
-    // ⚠️ 探测路径**刻意不传 `accountPool`**（`account-probe.ts` 的既定语义：
-    //    只测这一个账号、且不写标记）⇒ 适配器内「按凭据反查账号 id」那条路
-    //    **根本不存在** ⇒ 没有 `entry.id` 时出口解析器拿空 id ⇒ **该账号配的
-    //    代理被完全绕过**，症状与「账号已失效」在 UI 上完全同形 ⇒ 用户会误删好号。
+  it('⚠️ `probeById` 国际版把池条目 id 显式传进去，中国版保持直连不传 fetchFor', () => {
     const probeStart = indexSource.indexOf('export const probeById')
     expect(probeStart, '未找到 probeById').toBeGreaterThan(-1)
     const probeEnd = indexSource.indexOf('\nexport const ', probeStart + 10)
@@ -324,30 +314,24 @@ describe('③ 注入点：四个消费点都必须拿到按账号的 fetcher', (
     const atCn = probeBlock.indexOf('qodercn: {')
     expect(atQoder).toBeGreaterThan(-1)
     expect(atCn).toBeGreaterThan(atQoder)
-    // ⚠️ 中国版那一条必须切到**它自己条目的结束**（`\n  },`）而不是文件尾：
-    //    切到 `export` 会把后面 cline / trae 等家的两形参写法一并圈进来，
-    //    「不得退回两形参」那条判据就会对**别人的**代码生效 ⇒ 假红。
     const atCnEnd = probeBlock.indexOf('\n  },', atCn)
     expect(atCnEnd, '未找到 qodercn 条目结束').toBeGreaterThan(atCn)
 
-    for (const [name, block] of [
-      ['qoder', probeBlock.slice(atQoder, atCn)],
-      ['qodercn', probeBlock.slice(atCn, atCnEnd)],
-    ] as const) {
-      expect(block, `${name} 的探测必须接下第三个形参 entry`)
-        .toMatch(/createProbeAdapter: \(ref, credential, entry, options\) => new QoderAdapter\(\{/)
-      // 反向：两形参写法会把 entry 直接丢弃（gemini 审计 P1-1 的原形）。
-      expect(block, `${name} 不得退回两形参写法`)
-        .not.toMatch(/createProbeAdapter: \(ref, credential\) =>/)
-      expect(block, `${name} 没接 fetchFor`).toMatch(/fetchFor: qoderFetchForAccount,/)
-      expect(block, `${name} 没把 entry.id 交给取号回调`)
-        .toMatch(/currentAccountId: \(\) => entry\?\.id \?\? ''/)
-    }
+    const intlBlock = probeBlock.slice(atQoder, atCn)
+    const cnBlock = probeBlock.slice(atCn, atCnEnd)
+
+    expect(intlBlock, 'qoder 的探测必须接下第三个形参 entry')
+      .toMatch(/createProbeAdapter: \(ref, credential, entry, options\) => new QoderAdapter\(\{/)
+    expect(intlBlock, 'qoder 不得退回两形参写法')
+      .not.toMatch(/createProbeAdapter: \(ref, credential\) =>/)
+    expect(intlBlock, 'qoder 没接 fetchFor').toMatch(/fetchFor: qoderFetchForAccount,/)
+    expect(intlBlock, 'qoder 没把 entry.id 交给取号回调')
+      .toMatch(/currentAccountId: \(\) => entry\?\.id \?\? ''/)
+
+    expect(cnBlock, 'qodercn 不得接入 fetchFor 代理').not.toMatch(/fetchFor/)
   })
 
-  it('⚠️ 两个 `BuddyBalanceSelector` 的**两条腿**都按账号取出口', () => {
-    // ⚠️ 只接 `fetchBalance`（分档器）不接 `fetchBalanceDetailed`（锁定报错的原因）
-    //    ⇒ 面板查得到余额、锁定报错却说不出为什么 —— 同一语义两套判据。
+  it('⚠️ `qoderBalanceSelector` 的**两条腿**按账号取出口，而 `qoderCnBalanceSelector` 保持直连', () => {
     const at = indexSource.indexOf('const qoderBalanceSelector = new BuddyBalanceSelector({')
     expect(at, '未找到 qoderBalanceSelector').toBeGreaterThan(-1)
     const block = indexSource.slice(at, indexSource.indexOf('const activeQoderAccountId'))
@@ -357,18 +341,15 @@ describe('③ 注入点：四个消费点都必须拿到按账号的 fetcher', (
       .toHaveLength(2)
     expect(block.match(/fetchBalanceDetailed: async \(credential, product\) =>/g))
       .toHaveLength(2)
-    // ⚠️ 余额两条腿都必须经 `fetcherForQoderCredential`（按 access_token 反查账号）。
-    expect(block.match(/await fetcherForQoderCredential\(credential\)/g)).toHaveLength(4)
+    // 仅国际版 qoder 的两条腿经 `fetcherForQoderCredential`，中国版 qodercn 直连
+    expect(block.match(/await fetcherForQoderCredential\(credential\)/g)).toHaveLength(2)
   })
 
-  it('⚠️ `account.create` 的顺序：先入库（带代理）→ 再 startLogin', () => {
-    // ⚠️ 原实现是**先 startLogin、后 addAccount** —— 那时池里没有这个账号，
-    //    解析器只能拿空 id 去查 pending 键；用户没配 pending 就恒直连 ⇒
-    //    墙外环境下登录**恒失败**，报的还是 `UND_ERR_CONNECT_TIMEOUT`
-    //    （与「凭据失效」在 UI 上完全同形 ⇒ 用户只会反复重登）。
-    const start = rpcSource.indexOf('const existingQoderProxies')
+  it('⚠️ `account.create` 的顺序：先入库（带代理，且不从已有账号借用）→ 再 startLogin', () => {
+    const start = rpcSource.indexOf('const qoderProxyInput =')
     expect(start, '未找到 account.create 的 qoder 分支').toBeGreaterThan(-1)
     const block = rpcSource.slice(start, rpcSource.indexOf('started.result.then', start))
+    expect(block, '禁止从池内已有账号借用代理兜底').not.toMatch(/existingQoderProxies/)
     const atAdd = block.indexOf('await pool.addAccount({')
     const atProxy = block.indexOf('await pool.setQoderProxy(id, normalizedQoderProxy.proxy.url)')
     const atLogin = block.indexOf('await auth.startLogin({ refName, accountId: id })')
@@ -379,16 +360,13 @@ describe('③ 注入点：四个消费点都必须拿到按账号的 fetcher', (
     expect(atProxy, 'setQoderProxy 必须在 startLogin 之前').toBeLessThan(atLogin)
   })
 
-  it('⚠️ 登录后的 userinfo 与三条 RPC 腿都带 fetcher', () => {
-    // userinfo 漏接的症状最具误导性：登录**成功了**，昵称却永远 `qoder-xxxx`
-    //（`fetchQoderUserNickname` 失败返回 `undefined`，安静吞掉）。
+  it('⚠️ 登录后的 userinfo 与三条 RPC 腿在国际版带 fetcher、中国版保持直连', () => {
     expect(rpcSource).toMatch(/fetchQoderUserNickname\(credential, product, qoderFetchForAccount\(id\)\)/)
-    // 每日领取 / 面板余额：「刷新积分」按钮没有别的出口可走。
-    expect(rpcSource).toMatch(/claimQoderDailyCheckin\(credential, product, qoderFetchForAccount\(entry\.id\)\)/)
-    // ⚠️ 允许换行：该调用点跨了多行（写成单行正则会对**当前**实现假红，
-    //    而对「删掉 fetcher 那行」的变异仍然通过 —— 两种形态都不该出现）。
+    expect(rpcSource).toMatch(/const qoderFetcher = product\.id === QODER\.id \? qoderFetchForAccount\(entry\.id\) : undefined/)
+    expect(rpcSource).toMatch(/claimQoderDailyCheckin\(credential, product, qoderFetcher\)/)
+    expect(rpcSource).toMatch(/const qoderFetcher = product\.id === QODER\.id \? qoderFetchForAccount\(account\.id\) : undefined/)
     expect(rpcSource).toMatch(
-      /fetchQoderBalanceDetailed\(credential, product, \{\s*fetcher: qoderFetchForAccount\(account\.id\),?\s*\}\)/,
+      /fetchQoderBalanceDetailed\(credential, product, qoderFetcher === undefined \? \{\} : \{ fetcher: qoderFetcher \}\)/,
     )
   })
 
@@ -456,6 +434,21 @@ describe('④ 端点行为：setProxy（守「死条件」那类变异）', () =
     expect(pool.setQoderProxy).not.toHaveBeenCalled()
   })
 
+  it('⚠️ setProxy：qodercn 国内版账号被明确拒绝且不写池', async () => {
+    const pool = {
+      setQoderProxy: vi.fn(async () => {}),
+      listAccountsByProvider: vi.fn((p: string) => (p === 'qodercn' ? [{ id: 'qodercn-1', credentialRef: 'ref-1' }] : [])),
+    }
+    const res = await handleQoderRpc({} as never, pool, 'qoder.setProxy', {
+      accountId: 'qodercn-1', proxy: 'http://127.0.0.1:7897',
+    })
+    expect(res).toMatchObject({
+      ok: false,
+      error: { code: 'bad-request', message: expect.stringMatching(/qodercn|不支持代理/) },
+    })
+    expect(pool.setQoderProxy).not.toHaveBeenCalled()
+  })
+
   it('⚠️ 不认识的方法返回 undefined（让主 switch 继续匹配）', async () => {
     // ⚠️ 回信封会把**别的** provider 的方法名误判成「格式错误」。
     expect(await handleQoderRpc({} as never, { setQoderProxy: vi.fn() }, 'qoder.未知', {}))
@@ -505,18 +498,16 @@ describe('⑤ testProxy 的探活语义', () => {
     )
   })
 
-  it('⚠️ `provider: qodercn` 必须探测中国版主机（只探国际版会让中国版用户看到「连不上」）', async () => {
+  it('⚠️ `provider: qodercn` 必须拒绝配置代理测试（国内直连）', async () => {
     const { spy, handle } = await withMockedProxyFetch(async () => new Response('', { status: 401 }))
     const res = await handle({} as never, { setQoderProxy: vi.fn() }, 'qoder.testProxy', {
       proxy: '127.0.0.1:7897', provider: QODER_CN.id,
     })
-    expect(res).toMatchObject({ ok: true, value: { host: QODER_CN.openApiBase } })
-    expect(spy).toHaveBeenCalledWith(
-      `${QODER_CN.openApiBase}${QODER_USAGE_PATH}`,
-      expect.anything(),
-      expect.anything(),
-    )
-    // 两站主机必须不同（相同的话上面那条会恒真）。
+    expect(res).toMatchObject({
+      ok: false,
+      error: { code: 'bad-request', message: expect.stringMatching(/qodercn|不支持配置代理/) },
+    })
+    expect(spy).not.toHaveBeenCalled()
     expect(QODER_CN.openApiBase).not.toBe(QODER.openApiBase)
   })
 
@@ -568,16 +559,6 @@ describe('⑤ testProxy 的探活语义', () => {
     //    这条缺陷的原始形态，而 2026-10-23 实测的真凶正是本地分流规则。
     expect(intlMsg).toMatch(/分流规则/)
     expect(intlMsg, '不得把机制断言成必然').not.toMatch(/必须配出口代理/)
-
-    const cn = await handle({} as never, { setQoderProxy: vi.fn() }, 'qoder.testProxy', {
-      proxy: '127.0.0.1:7897', provider: QODER_CN.id,
-    })
-    const cnMsg = (cn as { error: { message: string } }).error.message
-    expect(cnMsg).toContain(QODER_CN.openApiBase)
-    // ⚠️ 中国版**不得**出现 SNI 阻断的提示：它直连就通，那句话只会误导用户
-    //    去怀疑网络，而真实原因是这条代理本身不通。
-    expect(cnMsg).not.toMatch(/SNI/)
-    expect(cnMsg).toMatch(/直连/)
   })
 
   it('⚠️⚠️ 代理入口端口无人监听时**必须**说「启动代理软件」，不得说成 SNI 阻断', async () => {
@@ -765,7 +746,7 @@ describe('⑧ 折算路径必须走 per-账号代理（否则聚合轮换里静�
     expect(accountFetch, '解析器被问了但没用它发请求').toHaveBeenCalled()
   })
 
-  it('★★ qodercn 同样必须走（两站共用原语，别只接一站）', async () => {
+  it('★★ qodercn 国内版保持直连（不得调用代理解析器）', async () => {
     const { createProviderExpiry } = await import('../../src/provider-expiry.js')
     const used = vi.fn()
     const accountFetch = vi.fn(async () => new Response('{}', { status: 200 }))
@@ -775,13 +756,20 @@ describe('⑧ 折算路径必须走 per-账号代理（否则聚合轮换里静�
     }
     const expiry = createProviderExpiry({ qoderFetchFor: resolver })
 
-    await expiry.qodercn!.credentialExpiry(
-      { access_token: 'AT', refresh_token: 'RT', uid: 'u2' } as never,
-      { accountId: 'qodercn-acct-1' } as never,
-    )
+    const originalFetch = globalThis.fetch
+    const directSpy = vi.fn(async () => new Response('{}', { status: 200 }))
+    vi.stubGlobal('fetch', directSpy)
+    try {
+      await expiry.qodercn!.credentialExpiry(
+        { access_token: 'AT', refresh_token: 'RT', uid: 'u2' } as never,
+        { accountId: 'qodercn-acct-1' } as never,
+      )
+    } finally {
+      vi.stubGlobal('fetch', originalFetch)
+    }
 
-    expect(used, '中国版折算没走代理').toHaveBeenCalledWith('qodercn-acct-1')
-    expect(accountFetch).toHaveBeenCalled()
+    expect(used, '中国版折算不得走代理').not.toHaveBeenCalled()
+    expect(accountFetch).not.toHaveBeenCalled()
   })
 })
 

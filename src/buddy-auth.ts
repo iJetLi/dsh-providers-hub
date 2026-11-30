@@ -159,7 +159,12 @@ export class BuddyAuth extends Service {
 
   constructor(
     ctx: Context,
-    private readonly options: { fetcher?: typeof fetch; product?: BuddyProduct; serviceName?: string } = {},
+    private readonly options: {
+      fetcher?: typeof fetch
+      fetchFor?: (accountId: string) => typeof fetch
+      product?: BuddyProduct
+      serviceName?: string
+    } = {},
   ) {
     // 默认 CodeBuddy，保证既有行为完全不变。
     const product = options.product ?? CODEBUDDY
@@ -183,8 +188,9 @@ export class BuddyAuth extends Service {
   async login(flowOptions: { refName?: string; accountId?: string; pool?: AccountPool } & BuddyLoginFlowOptions = {}): Promise<BuddyLoginResult> {
     this.active = true
     const ref = flowOptions.refName ? credentialRef(flowOptions.refName) : credentialRef(this.credentialRefName)
+    const loginFetcher = this.options.fetcher ?? (this.options.fetchFor !== undefined ? this.fetcherForAccount(flowOptions.accountId ?? '') : undefined)
     const flow = await runBuddyLoginFlow({
-      ...this.options.fetcher !== undefined ? { fetcher: this.options.fetcher } : {},
+      ...loginFetcher !== undefined ? { fetcher: loginFetcher } : {},
       ...flowOptions,
       // 产品配置决定 auth/state 的 platform 与登录 URL 附加参数：调用方显式传入优先，
       // 否则用本实例的产品（WorkBuddy 实例不会退回 CodeBuddy）。
@@ -297,8 +303,8 @@ export class BuddyAuth extends Service {
    * 抽出来供 {@link refresh} 与 {@link refreshAccountCredential} 共用，
    * 避免两处各写一遍「换 token → 合并字段」而逐渐分叉。
    */
-  private async refreshCredential(credential: BuddyCredential): Promise<BuddyCredential> {
-    const token = await refreshToken(credential, this.fetchImpl, undefined, this.product)
+  private async refreshCredential(credential: BuddyCredential, accountId = ''): Promise<BuddyCredential> {
+    const token = await refreshToken(credential, this.fetcherForAccount(accountId), undefined, this.product)
     return {
       ...credential,
       access_token: token.accessToken,
@@ -338,7 +344,7 @@ export class BuddyAuth extends Service {
     if (!isRefreshable(credential)) {
       throw new RefreshTokenExpiredError('无 refresh_token，请重新登录')
     }
-    const refreshed = await this.refreshCredential(credential)
+    const refreshed = await this.refreshCredential(credential, accountId ?? '')
     await this.ctx.credentials.set(ref, JSON.stringify(refreshed))
     await syncAccountExpiry({
       pool,
@@ -422,7 +428,7 @@ export class BuddyAuth extends Service {
           credential,
           accessors: BUDDY_EXPIRY_ACCESSORS,
           current: entry,
-          refresh: (c) => this.refreshCredential(c),
+          refresh: (c) => this.refreshCredential(c, entry.id),
           save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
           makeTerminalError: (message) => new RefreshTokenExpiredError(message),
           warn: (message) => this.ctx.logger?.warn?.(message),
@@ -500,7 +506,7 @@ export class BuddyAuth extends Service {
       if (available) {
         return fetchModels(
           available.credential,
-          this.fetchImpl,
+          this.fetcherForAccount(available.entry.id),
           undefined,
           this.product,
           this.lastCatalogOutcome,
@@ -518,7 +524,7 @@ export class BuddyAuth extends Service {
       this.markCatalogIncomplete()
       return []
     }
-    return fetchModels(credential, this.fetchImpl, undefined, this.product, this.lastCatalogOutcome)
+    return fetchModels(credential, this.fetcherForAccount(''), undefined, this.product, this.lastCatalogOutcome)
   }
 
   /**
@@ -541,6 +547,13 @@ export class BuddyAuth extends Service {
   /** 注入的 fetch（测试用）；默认为全局 fetch。 */
   private get fetchImpl(): typeof fetch {
     return this.options.fetcher ?? fetch
+  }
+
+  /** 按账号解析 fetch：显式测试替身优先 > `fetchFor(accountId)` > 全局 `fetch`。 */
+  private fetcherForAccount(accountId = ''): typeof fetch {
+    if (this.options.fetcher !== undefined) return this.options.fetcher
+    if (this.options.fetchFor !== undefined) return this.options.fetchFor(accountId)
+    return fetch
   }
 
 }

@@ -1,0 +1,288 @@
+/** 已有管理员 Jet Hub RPC 上的代理面板；静态配置与账号配置仍采用原有网络底座。 */
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import type { AccountPool } from './account-pool.js'
+import { activateChannelNetworkConfig, createTemporaryChannelFetcher } from './channel-http-client.js'
+import {
+  BUILTIN_NO_PROXY,
+  DIRECT_PROXY_SENTINEL,
+  NetworkPanelInputError,
+  PROXY_SUPPORTED_CHANNELS,
+  getBaseNetworkConfig,
+  isProxySupportedChannel,
+  mergeNetworkPanelSettings,
+  normalizeEnvAccountKey,
+  normalizePanelNoProxyRule,
+  parsePanelProxy,
+  resolveEffectiveProxy,
+  sanitizeNetworkPanelSettings,
+  type LoadedNetworkConfig,
+  type NetworkPanelSettings,
+  type ProxySettingOrigin,
+  type SupportedProxyChannel,
+  type TriStateProxySetting,
+} from './network-config.js'
+import { probeTarget, runNetworkExitProbe, type NetworkProbeDeps } from './network-probe-rpc.js'
+import { descriptorOf } from './provider-registry.js'
+import { safeProxyDestinationLabel } from './proxy-mask.js'
+
+interface ProxyTier {
+  panelMode: 'inherit' | 'direct' | 'proxy'
+  mode: 'inherit' | 'direct' | 'proxy'
+  label: string
+  origin: ProxySettingOrigin
+}
+
+interface AffectedChannel { id: SupportedProxyChannel; name: string }
+
+interface NetworkState {
+  global: ProxyTier
+  channels: Array<AffectedChannel & { setting: ProxyTier; fallback: ProxyTier; inheritsGlobal: boolean }>
+  noProxy: string[]
+  builtinNoProxy: string[]
+  inheritedNoProxy: string[]
+  accountFallback?: ProxyTier
+}
+
+type SettingsPool = Pick<AccountPool, 'getNetworkPanelSnapshot' | 'updateNetworkPanelSettings'>
+
+const INHERIT_SETTING = { state: 'inherit' } as const
+const confirmationKey = randomBytes(32)
+const ok = <T>(value: T) => ({ ok: true as const, value })
+const fail = (message: string, code = 'bad-request') => ({ ok: false as const, error: { code, message } })
+
+class NetworkSettingsConflict extends Error {}
+
+function tier(
+  raw: string | undefined,
+  setting: TriStateProxySetting = INHERIT_SETTING,
+  origin: ProxySettingOrigin = 'builtin',
+): ProxyTier {
+  return {
+    panelMode: raw === undefined ? 'inherit' : raw === DIRECT_PROXY_SENTINEL ? 'direct' : 'proxy',
+    mode: setting.state,
+    label: setting.state === 'proxy' ? safeProxyDestinationLabel(setting.proxy.url) : '',
+    origin,
+  }
+}
+
+function networkState(
+  base: LoadedNetworkConfig,
+  panel: NetworkPanelSettings | undefined,
+  account?: { channel: SupportedProxyChannel; accountId: string },
+): NetworkState {
+  const merged = mergeNetworkPanelSettings(base, panel)
+  const global = tier(panel?.global, merged.defaults.proxy, merged.defaults.proxyOrigin)
+  const channels = PROXY_SUPPORTED_CHANNELS.map((id) => {
+    const channel = merged.channels.get(id)
+    const lower = base.channels.get(id)
+    const setting = tier(panel?.channels?.[id], channel?.proxy, channel?.proxyOrigin)
+    return {
+      id,
+      name: descriptorOf(id)?.label ?? id,
+      setting,
+      fallback: tier(undefined, lower?.proxy, lower?.proxyOrigin),
+      inheritsGlobal: setting.mode === 'inherit' && global.mode === 'proxy',
+    }
+  })
+  const inheritedNoProxy = [...new Set(base.defaults.noProxy.flatMap((value) => {
+    try {
+      const rule = normalizePanelNoProxyRule(value)
+      return rule === undefined ? [] : [rule]
+    } catch { return [] }
+  }))]
+  let accountFallback: ProxyTier | undefined
+  if (account !== undefined) {
+    const channel = base.channels.get(account.channel)
+    const environment = channel?.normalizedEnvAccounts.get(normalizeEnvAccountKey(account.accountId))
+    const yaml = channel?.accounts.get(account.accountId)
+    accountFallback = tier(undefined, environment ?? yaml, environment !== undefined ? 'environment'
+      : yaml !== undefined ? 'network.yaml' : 'builtin')
+  }
+  return {
+    global,
+    channels,
+    noProxy: [...(panel?.noProxy ?? [])],
+    builtinNoProxy: [...BUILTIN_NO_PROXY],
+    inheritedNoProxy,
+    ...(accountFallback === undefined ? {} : { accountFallback }),
+  }
+}
+
+function channelOf(raw: unknown): SupportedProxyChannel {
+  if (typeof raw !== 'string' || !isProxySupportedChannel(raw)) throw new NetworkPanelInputError('该渠道不支持面板代理设置')
+  return raw
+}
+
+function withChannelProxy(
+  current: NetworkPanelSettings | undefined,
+  channel: SupportedProxyChannel,
+  proxy: string | undefined,
+): NetworkPanelSettings | undefined {
+  const channels = { ...current?.channels }
+  if (proxy === undefined) delete channels[channel]
+  else channels[channel] = proxy
+  return sanitizeNetworkPanelSettings({ ...current, channels })
+}
+
+function globalDraft(input: Record<string, unknown>): { keepProxy: boolean; proxy?: string; noProxy: string[] } {
+  if (!Array.isArray(input.noProxy) || input.noProxy.length > 256) throw new NetworkPanelInputError('noProxy 必须是最多 256 项的规则列表')
+  const noProxy = new Set<string>()
+  for (const raw of input.noProxy) {
+    const rule = normalizePanelNoProxyRule(raw)
+    if (rule !== undefined) noProxy.add(rule)
+  }
+  const keepProxy = input.proxy === undefined
+  return { keepProxy, proxy: keepProxy ? undefined : parsePanelProxy(input.proxy), noProxy: [...noProxy] }
+}
+
+function planGlobalSave(
+  base: LoadedNetworkConfig,
+  current: NetworkPanelSettings | undefined,
+  revision: number,
+  draft: ReturnType<typeof globalDraft>,
+): { candidate: NetworkPanelSettings | undefined; affected: AffectedChannel[]; unaffectedCount: number; confirmation: string } {
+  const candidate = sanitizeNetworkPanelSettings({
+    ...current,
+    global: draft.keepProxy ? current?.global : draft.proxy,
+    noProxy: draft.noProxy,
+  })
+  const state = networkState(base, candidate)
+  const affected = state.channels.filter((row) => row.inheritsGlobal).map(({ id, name }) => ({ id, name }))
+  const unaffectedCount = state.channels.filter((row) => row.setting.mode !== 'inherit').length
+  const merged = mergeNetworkPanelSettings(base, candidate)
+  // HMAC 绑定实际候选（含认证信息）、低层配置和影响面，不把内容或可枚举口令的摘要交给前端。
+  const confirmation = createHmac('sha256', confirmationKey).update(JSON.stringify([
+    revision, current, draft.keepProxy, candidate, merged.defaults.proxy, merged.defaults.noProxy,
+    PROXY_SUPPORTED_CHANNELS.map((id) => merged.channels.get(id)?.proxy), affected, unaffectedCount,
+  ])).digest('hex')
+  return { candidate, affected, unaffectedCount, confirmation }
+}
+
+function sameConfirmation(submitted: string, expected: string): boolean {
+  return /^[0-9a-f]{64}$/.test(submitted) && timingSafeEqual(Buffer.from(submitted, 'hex'), Buffer.from(expected, 'hex'))
+}
+
+/** 先保留低层基线，再令新请求读取面板合并的版本。 */
+export function activateNetworkPanelSettings(
+  panel: NetworkPanelSettings | undefined,
+  options?: { clearAccountOverrides?: boolean },
+): void {
+  activateChannelNetworkConfig(mergeNetworkPanelSettings(getBaseNetworkConfig(), panel), options)
+}
+
+export async function handleNetworkSettingsRpc(
+  pool: SettingsPool,
+  method: string,
+  payload: unknown,
+  deps: NetworkProbeDeps = {},
+): Promise<unknown> {
+  if (!['network.settings.get', 'network.settings.previewGlobal', 'network.settings.setChannel',
+    'network.settings.setGlobal', 'network.settings.testChannel', 'network.settings.testGlobal'].includes(method)) return undefined
+  const input = typeof payload === 'object' && payload !== null && !Array.isArray(payload)
+    ? payload as Record<string, unknown> : {}
+  try {
+    const base = getBaseNetworkConfig()
+    if (method === 'network.settings.get') {
+      let account: { channel: SupportedProxyChannel; accountId: string } | undefined
+      if (input.accountId !== undefined) {
+        if (typeof input.accountId !== 'string' || input.accountId.trim() === '' || input.accountId.length > 256) {
+          return fail('账号标识不合法')
+        }
+        account = { channel: channelOf(input.channel), accountId: input.accountId.trim() }
+      }
+      return ok(networkState(base, pool.getNetworkPanelSnapshot().settings, account))
+    }
+    if (method === 'network.settings.previewGlobal') {
+      const draft = globalDraft(input)
+      const { settings, revision } = pool.getNetworkPanelSnapshot()
+      const { affected, unaffectedCount, confirmation } = planGlobalSave(base, settings, revision, draft)
+      return ok({ affected, unaffectedCount, confirmation })
+    }
+    if (method === 'network.settings.testChannel') {
+      if (Object.hasOwn(input, 'probeUrl') || Object.hasOwn(input, 'url')) return fail('探测目标固定，不接受自定义 URL')
+      const channel = channelOf(input.channel)
+      const current = pool.getNetworkPanelSnapshot().settings
+      const panel = input.proxy === undefined ? current : withChannelProxy(current, channel, parsePanelProxy(input.proxy))
+      const merged = mergeNetworkPanelSettings(base, panel)
+      const target = probeTarget(deps)
+      const effective = resolveEffectiveProxy(merged, channel, '', { targetUrl: target })
+      if (deps.fetcher !== undefined) return await runNetworkExitProbe(channel, '', target, effective, deps.fetcher)
+      try {
+        const probe = createTemporaryChannelFetcher(channel, merged, effective)
+        try { return await runNetworkExitProbe(channel, '', target, effective, probe.fetcher) }
+        finally { await probe.close() }
+      } catch {
+        return fail('无法建立临时探测连接，请检查代理地址和连通性', 'probe-network-error')
+      }
+    }
+    if (method === 'network.settings.testGlobal') {
+      if (Object.hasOwn(input, 'probeUrl') || Object.hasOwn(input, 'url')) return fail('探测目标固定，不接受自定义 URL')
+      const current = pool.getNetworkPanelSnapshot().settings
+      const draft = input.noProxy !== undefined
+        ? globalDraft(input)
+        : {
+            keepProxy: input.proxy === undefined,
+            proxy: input.proxy === undefined ? undefined : parsePanelProxy(input.proxy),
+            noProxy: current?.noProxy ?? [],
+          }
+      const panel = sanitizeNetworkPanelSettings({
+        ...current,
+        global: draft.keepProxy ? current?.global : draft.proxy,
+        noProxy: draft.noProxy,
+      })
+      const merged = mergeNetworkPanelSettings(base, panel)
+      const mergedForGlobal: LoadedNetworkConfig = { ...merged, channels: new Map() }
+      const target = probeTarget(deps)
+      const probeChannel = PROXY_SUPPORTED_CHANNELS[0]
+      const effective = resolveEffectiveProxy(mergedForGlobal, probeChannel, '', { targetUrl: target })
+      if (deps.fetcher !== undefined) return await runNetworkExitProbe('global', '', target, effective, deps.fetcher)
+      try {
+        const probe = createTemporaryChannelFetcher(probeChannel, mergedForGlobal, effective)
+        try { return await runNetworkExitProbe('global', '', target, effective, probe.fetcher) }
+        finally { await probe.close() }
+      } catch {
+        return fail('无法建立临时探测连接，请检查代理地址和连通性', 'probe-network-error')
+      }
+    }
+
+    let clearAccountProxies = false
+    let mutate: Parameters<SettingsPool['updateNetworkPanelSettings']>[0]
+    if (method === 'network.settings.setChannel') {
+      const channel = channelOf(input.channel)
+      const proxy = parsePanelProxy(input.proxy)
+      mutate = (current) => withChannelProxy(current, channel, proxy)
+    } else {
+      const draft = globalDraft(input)
+      const { action, confirmation } = input
+      if (action !== 'save' && action !== 'override_all' && action !== 'direct') return fail('不支持的全局代理保存操作')
+      if (typeof confirmation !== 'string') return fail('请先预览全局代理影响范围')
+      clearAccountProxies = action === 'override_all'
+      mutate = (current, revision) => {
+        const plan = planGlobalSave(getBaseNetworkConfig(), current, revision, draft)
+        if (!sameConfirmation(confirmation, plan.confirmation)) throw new NetworkSettingsConflict()
+        if (action === 'override_all') {
+          return sanitizeNetworkPanelSettings({ ...plan.candidate, channels: undefined })
+        }
+        if (action !== 'direct' || plan.affected.length === 0) return plan.candidate
+        const channels = { ...plan.candidate?.channels }
+        for (const { id } of plan.affected) channels[id] = DIRECT_PROXY_SENTINEL
+        return sanitizeNetworkPanelSettings({ ...plan.candidate, channels })
+      }
+    }
+    try {
+      await pool.updateNetworkPanelSettings(
+        mutate,
+        (next) => activateNetworkPanelSettings(next, clearAccountProxies ? { clearAccountOverrides: true } : undefined),
+        clearAccountProxies ? { clearAccountProxies: true } : undefined,
+      )
+    } catch (error) {
+      if (error instanceof NetworkSettingsConflict) return fail('代理设置已变化，请重新预览并确认。', 'conflict')
+      return fail('代理设置未能保存，请检查状态文件。', 'save-failed')
+    }
+    return ok(networkState(getBaseNetworkConfig(), pool.getNetworkPanelSnapshot().settings))
+  } catch (error) {
+    // 只回传这里显式定义的安全输入错误。文件、组件或上游原文可能包含认证信息。
+    if (error instanceof NetworkPanelInputError) return fail(error.message)
+    return fail('无法读取或解析代理设置，请检查状态文件。', 'settings-failed')
+  }
+}

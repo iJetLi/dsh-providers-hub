@@ -105,6 +105,7 @@ export function proxyFetch(
   input: string,
   init: RequestInit,
   proxy: NormalizedProxy | undefined,
+  isolatedPool?: Dispatcher,
 ): Promise<Response> {
   // ⚠️ 用 `instanceof Request` 判据而不是「找 method 字段」：后者对
   // `{ method: 'POST' }` 这种正常对象会误判。
@@ -113,6 +114,12 @@ export function proxyFetch(
       'proxyFetch 不接受 Request 对象作 init：{ ...init } 展开会丢失 method/body/headers，'
       + '导致请求静默降级为 GET。请传普通对象（或先解构出字段）。',
     )
+  }
+  if (isolatedPool !== undefined) {
+    return undiciFetch(input, {
+      ...init,
+      dispatcher: isolatedPool as never,
+    } as never) as unknown as Promise<Response>
   }
   if (proxy === undefined) return fetch(input, init)
   // ⚠️ 两处断言的分工：
@@ -171,19 +178,68 @@ function undiciBrokenMessage(): string {
     + '然后重启 DSH。'
 }
 
-/** 取（或建）该代理地址的 Dispatcher。 */
-export function buildProxyDispatcher(proxy: NormalizedProxy): Dispatcher {
-  const existing = cache.get(proxy.url)
-  if (existing !== undefined) return existing
-  let created: Dispatcher
+export interface IsolatedDispatcherOptions {
+  readonly isolated?: boolean
+  readonly connectTimeoutMs?: number
+  readonly tlsHandshakeTimeoutMs?: number
+  readonly keepAliveTimeoutMs?: number
+  readonly maxConnections?: number
+}
+
+/** 构造独立直连 Agent（不与任何其它渠道/账号共享连接池）。 */
+export function buildIsolatedDirectDispatcher(options: IsolatedDispatcherOptions = {}): Dispatcher {
   try {
-    created = proxy.kind === 'http' ? buildHttpDispatcher(proxy.url) : buildSocksDispatcher(proxy)
+    return new Agent({
+      ...(options.maxConnections === undefined ? {} : { connections: options.maxConnections }),
+      ...(options.keepAliveTimeoutMs === undefined ? {} : { keepAliveTimeout: options.keepAliveTimeoutMs }),
+      ...(options.connectTimeoutMs === undefined
+        ? {}
+        : {
+            connectTimeout: options.connectTimeoutMs,
+            connect: { timeout: options.connectTimeoutMs },
+          }),
+    } as never)
   } catch (error) {
-    // ★ 见 `undiciInstallBroken` 的长注释（issue #169）：把「装坏了」翻译成人话，
-    //   否则用户会以为是代理地址写错，反复改也修不好。
     if (undiciInstallBroken(error)) throw new Error(undiciBrokenMessage())
     throw error
   }
+}
+
+/** 构造独立代理 Dispatcher（每次调用返回全新连接池实例，绝不跨渠道/跨账号复用）。 */
+export function buildIsolatedProxyDispatcher(
+  proxy: NormalizedProxy,
+  options: IsolatedDispatcherOptions = {},
+): Dispatcher {
+  try {
+    return proxy.kind === 'http'
+      ? buildHttpDispatcher(proxy.url, options)
+      : buildSocksDispatcher(proxy, options)
+  } catch (error) {
+    if (undiciInstallBroken(error)) throw new Error(undiciBrokenMessage())
+    throw error
+  }
+}
+
+/**
+ * 取（或建）Dispatcher：
+ * - 传入 `isolatedOptions` 时：每次新建完全隔离的独立连接池（支持直连 `proxy === undefined` 或代理）；
+ * - 未传 `isolatedOptions` 时：沿用既有按 `proxy.url` 缓存的 LRU 行为（兼容既有 opencode 单测）。
+ */
+export function buildProxyDispatcher(
+  proxy: NormalizedProxy | undefined,
+  isolatedOptions?: IsolatedDispatcherOptions,
+): Dispatcher {
+  if (isolatedOptions !== undefined) {
+    return proxy === undefined
+      ? buildIsolatedDirectDispatcher(isolatedOptions)
+      : buildIsolatedProxyDispatcher(proxy, isolatedOptions)
+  }
+  if (proxy === undefined) {
+    throw new TypeError('buildProxyDispatcher: 非隔离模式下 proxy 不能为空')
+  }
+  const existing = cache.get(proxy.url)
+  if (existing !== undefined) return existing
+  const created = buildIsolatedProxyDispatcher(proxy)
   // 触碰即移到末尾，实现 LRU 的淘汰顺序
   cache.delete(proxy.url)
   cache.set(proxy.url, created)
@@ -220,12 +276,25 @@ export async function closeAllProxyDispatchers(): Promise<void> {
 }
 
 /** HTTP(S) 代理：ProxyAgent + 禁用代理侧 keep-alive 复用。 */
-function buildHttpDispatcher(url: string): Dispatcher {
+function buildHttpDispatcher(url: string, options: IsolatedDispatcherOptions = {}): Dispatcher {
   return new ProxyAgent({
     uri: url,
+    ...(options.tlsHandshakeTimeoutMs === undefined
+      ? {}
+      : {
+          requestTls: { timeout: options.tlsHandshakeTimeoutMs },
+          proxyTls: { timeout: options.tlsHandshakeTimeoutMs },
+        }),
+    ...(options.connectTimeoutMs === undefined ? {} : { connectTimeout: options.connectTimeoutMs }),
     // ⚠️ `pipelining: 0` 是必需的（见模块头）；`clientFactory` 由 undici 在
     // 每次建连时调用，用它把默认 Pool 换成禁用复用的 Pool。
-    clientFactory: (origin: string, opts: object) => new Pool(origin, { ...(opts as object), pipelining: 0 } as never),
+    clientFactory: (origin: string, opts: object) => new Pool(origin, {
+      ...(opts as object),
+      pipelining: 0,
+      ...(options.maxConnections === undefined ? {} : { connections: options.maxConnections }),
+      ...(options.keepAliveTimeoutMs === undefined ? {} : { keepAliveTimeout: options.keepAliveTimeoutMs }),
+      ...(options.connectTimeoutMs === undefined ? {} : { connectTimeout: options.connectTimeoutMs }),
+    } as never),
   } as never)
 }
 
@@ -246,12 +315,35 @@ export function buildSocks5Handshake(proxy: Pick<NormalizedProxy, 'url'>): Uint8
 }
 
 /** 走 SOCKS5 代理建立一条到 `host:port` 的 TCP 隧道。 */
-async function openSocks5Tunnel(proxy: NormalizedProxy, host: string, port: number): Promise<Socket> {
+async function openSocks5Tunnel(
+  proxy: NormalizedProxy,
+  host: string,
+  port: number,
+  connectTimeoutMs?: number,
+): Promise<Socket> {
   const parsed = new URL(proxy.url)
   const socket: Socket = await new Promise((resolve, reject) => {
     const s = netConnect({ host: parsed.hostname, port: Number(parsed.port) })
-    s.once('connect', () => resolve(s))
-    s.once('error', reject)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const clear = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+    }
+    if (connectTimeoutMs !== undefined && connectTimeoutMs > 0) {
+      timer = setTimeout(() => {
+        const timeoutErr = Object.assign(
+          new Error(`SOCKS5 代理连接超时 (${connectTimeoutMs}ms)`),
+          { code: 'UND_ERR_CONNECT_TIMEOUT' },
+        )
+        s.destroy(timeoutErr)
+        reject(timeoutErr)
+      }, connectTimeoutMs)
+      timer.unref?.()
+    }
+    s.once('connect', () => { clear(); resolve(s) })
+    s.once('error', (err) => { clear(); reject(err) })
   })
   // ⚠️ 这里**不能**写 `const fail = (e) => reject(e)`：`reject` 只是上面那个
   // `new Promise` 执行器的作用域参数，在外层函数里已不存在（写出来会变成
@@ -408,7 +500,7 @@ async function openSocks5Tunnel(proxy: NormalizedProxy, host: string, port: numb
  * ⇒ 判据必须同时覆盖「空串」与「非法值」，回退到按协议推出的默认端口。
  */
 export interface SocksConnectDeps {
-  tunnel?: (proxy: NormalizedProxy, host: string, port: number) => Promise<Socket>
+  tunnel?: (proxy: NormalizedProxy, host: string, port: number, connectTimeoutMs?: number) => Promise<Socket>
   wrapTls?: (options: {
     socket: Socket
     servername?: string
@@ -416,6 +508,8 @@ export interface SocksConnectDeps {
     // 证书 ⇒ ERR_TLS_CERT_ALTNAME_INVALID；必须显式用目标 host 校验。
     checkServerIdentity?: (hostname: string, cert: PeerCertificate) => Error | undefined
   }) => TLSSocket
+  connectTimeoutMs?: number
+  tlsHandshakeTimeoutMs?: number
 }
 
 interface SocksConnectOptions {
@@ -461,13 +555,20 @@ export function createSocksConnect(
       callback(new Error('SOCKS5 代理：目标 host 为空'), undefined)
       return
     }
-    tunnel(proxy, host, port)
+    tunnel(proxy, host, port, deps.connectTimeoutMs)
       .then((socket) => {
         if (!needsTls(opts)) {
           callback(null, socket)
           return
         }
         let settled = false
+        let tlsTimer: ReturnType<typeof setTimeout> | undefined
+        const clearTlsTimer = (): void => {
+          if (tlsTimer !== undefined) {
+            clearTimeout(tlsTimer)
+            tlsTimer = undefined
+          }
+        }
         /**
          * SNI 只对域名设置；但**证书校验的主机名必须始终是目标 host** ——
          * 不设 servername 时 Node 会退回 `options.socket._host`，而该 socket 连的
@@ -490,14 +591,30 @@ export function createSocksConnect(
           callback(error as Error, undefined)
           return
         }
+        if (deps.tlsHandshakeTimeoutMs !== undefined && deps.tlsHandshakeTimeoutMs > 0) {
+          tlsTimer = setTimeout(() => {
+            if (settled) return
+            settled = true
+            const timeoutErr = Object.assign(
+              new Error(`SOCKS5 TLS 握手超时 (${deps.tlsHandshakeTimeoutMs}ms)`),
+              { code: 'UND_ERR_CONNECT_TIMEOUT' },
+            )
+            secure.destroy()
+            socket.destroy()
+            callback(timeoutErr, undefined)
+          }, deps.tlsHandshakeTimeoutMs)
+          tlsTimer.unref?.()
+        }
         // 保底：settled 之后再来 error 不能让 EventEmitter 变成 uncaught。
         secure.on('error', () => { secure.destroy() })
         secure.once('secureConnect', () => {
+          clearTlsTimer()
           if (settled) return
           settled = true
           callback(null, secure)
         })
         secure.once('error', (error: Error) => {
+          clearTlsTimer()
           if (settled) return
           settled = true
           // TLS 握手失败：TLS socket 与底层隧道都销毁，否则泄漏。
@@ -510,9 +627,14 @@ export function createSocksConnect(
   }
 }
 
-function buildSocksDispatcher(proxy: NormalizedProxy): Dispatcher {
+function buildSocksDispatcher(proxy: NormalizedProxy, options: IsolatedDispatcherOptions = {}): Dispatcher {
   return new Agent({
-    connect: createSocksConnect(proxy) as never,
+    connect: createSocksConnect(proxy, {
+      ...(options.connectTimeoutMs === undefined ? {} : { connectTimeoutMs: options.connectTimeoutMs }),
+      ...(options.tlsHandshakeTimeoutMs === undefined ? {} : { tlsHandshakeTimeoutMs: options.tlsHandshakeTimeoutMs }),
+    }) as never,
+    ...(options.maxConnections === undefined ? {} : { connections: options.maxConnections }),
+    ...(options.keepAliveTimeoutMs === undefined ? {} : { keepAliveTimeout: options.keepAliveTimeoutMs }),
   } as never)
 }
 

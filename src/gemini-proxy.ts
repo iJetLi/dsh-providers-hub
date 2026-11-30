@@ -31,188 +31,78 @@
  */
 
 import { asProxyText } from './account-pool.js'
+import { getChannelFetcher } from './channel-http-client.js'
+import { DIRECT_PROXY_SENTINEL } from './network-config.js'
 import { networkBlockedHint } from './network-hint.js'
-import { normalizeProxy, type NormalizedProxy } from './opencode.js'
-import { proxyFetch } from './opencode-proxy.js'
+import { normalizeProxy } from './opencode.js'
 
 export { normalizeProxy }
 
 /**
- * 按**账号 id** 取该账号的代理串（读账号池字段；未配置时为空串 = 直连）。
- *
- * ⚠️ 返回**原始串**而不是 `NormalizedProxy`：归一可能失败（用户手填了非法地址），
- * 那必须**抛错**让用户看见，而不是静默退回直连。
+ * 按**账号 id** 取该账号的代理串（读账号池字段；未配置时为空串 = 继承渠道默认）。
  */
 export type GeminiProxyLookup = (accountId: string) => string
 
 /**
  * 按账号取 fetcher 的工厂（各调用点在**用到那一刻**解析，不预先缓存）。
- *
- * ⚠️ **为什么是「按账号现取」而不是构造时定一份**：适配器在一轮请求内会**换号**
- * （限流/401 时 `getAvailableAccount` 换人，见 `gemini-adapter.ts` 的轮换分支），
- * 出口必须跟着换；把 fetcher 在构造时固化会让换号后**仍走旧账号的出口**。
  */
 export type GeminiFetcherResolver = (accountId: string) => typeof fetch
 
 /**
  * 造「按账号取 fetcher」的解析器。
- *
- * ⚠️ **空账号 id（`''`）= 直连**：适配器在拿不到账号 id 时（无池 / 凭据不匹配）
- * 会用空串，此时**刻意直连**而不是查一个空 id 的账号 —— 查不到就是没配代理。
+ * 统一委托给 {@link getChannelFetcher}('gemini', accountId)，遵循：
+ *   账号级（支持 `'direct'` 强制直连） > 渠道级（`channels.gemini.proxy` / `C2A_PROXY_GEMINI`） > 全局默认。
  */
 export function createGeminiFetcherResolver(
   lookup: GeminiProxyLookup,
 ): GeminiFetcherResolver {
   return (accountId: string): typeof fetch => {
-    // ⚠️ 空账号 id ⇒ **根本不查池**：查了会把「不知道是谁」变成「用某人的出口」。
-    const raw = accountId === '' ? '' : asProxyText(lookup(accountId))
-    if (raw.trim().length === 0) {
-      // ⚠️ **退回全局 `fetch`**（而不是无脑用 undici fetch）：Node 24+ 的
-      // `NODE_USE_ENV_PROXY` 等**宿主能力由内置 fetch 提供**，换成外部 undici
-      // 会**静默丢掉**它们（`opencode-proxy.ts` 的 `proxyFetch` 内部也处理了这一格）。
-      return fetch
+    const accountProxy = accountId === '' ? '' : asProxyText(lookup(accountId)).trim()
+    if (accountProxy.length > 0 && accountProxy.toLowerCase() !== DIRECT_PROXY_SENTINEL) {
+      const normalized = normalizeProxy(accountProxy)
+      if (!normalized.ok) {
+        throw new Error(`gemini: 账号 ${accountId} 的代理地址无效 — ${normalized.reason}`)
+      }
     }
-    const normalized = normalizeProxy(raw)
-    if (!normalized.ok) {
-      throw new Error(`gemini: 账号 ${accountId} 的代理地址无效 — ${normalized.reason}`)
-    }
-    const proxy: NormalizedProxy = normalized.proxy
-    // ⚠️ 不直接返回 `proxyFetch` 本身：它的第三参是必填的 `proxy`，
-    // 而调用方按 `typeof fetch` 的两参签名调用。
-    const send = (input: string, init?: RequestInit): Promise<Response> =>
-      proxyFetch(input, init ?? {}, proxy)
-    return send as typeof fetch
+    return getChannelFetcher('gemini', accountId, {
+      poolAccountProxy: accountProxy,
+      lookupAccountProxy: lookup,
+    })
   }
 }
 
-/**
- * 全仓**唯一**的 Gemini 账号代理解析器（Gitee issue IKLTZ2）。
- *
- * ## ⚠️ 为什么放这里而不是 `src/index.ts`
- *
- * 消费点有**三个**，其中两个在 `index.ts` 之前就能拿到引用：
- *
- * 1. `probeById.gemini`（`src/index.ts`，**模块级常量**，在 `apply()` 之前求值）；
- * 2. `GeminiAuth` / `GeminiAdapter` 的主接线（`src/index.ts` 的 `apply()`）；
- * 3. `credits.balances` 端点（`src/jet-hub-rpc.ts`）。
- *
- * 若把实例放在 `index.ts` 并从 `jet-hub-rpc.ts` 导入，就形成
- * `index → jet-hub-rpc → index` 的**环**（`index.ts` 本来就 import 它），
- * 在 ESM 下会把 `geminiFetchForAccount` 变成 TDZ 引用 ⇒
- * `credits.balances` 拿到 `undefined` 并**静默恒直连**（最难查的一类失效）。
- * ⇒ 单一实例住在**被依赖方向的下游**（本文件），两侧都只 import 它。
- *
- * ## 为什么池子要「可后填」
- *
- * `apply()` 里才有真正的 `AccountPool`，而上面第 1 个消费点在 `apply()` 之前
- * 就可能跑（账号卡片「测试」）。故用**可变引用** + 兜底直连，形状与 `index.ts`
- * 既有的 `sharedExpiryProbeRef` / `sharedChoiceCacheRef` 同款。
- */
 let geminiPoolRef: GeminiProxyPoolLike | undefined
 
 /** 解析器只需池子的「按账号读代理」这一个方法（结构化类型，便于单测注入）。 */
 export interface GeminiProxyPoolLike {
   geminiProxyFor(accountId: string): string
-  /**
-   * ★ **该 provider 任一账号已配的代理**（可选 —— 旧注入方 / 单测替身不必实现）。
-   *
-   * ⚠️ **只给登录路径用**（见 {@link geminiLoginFetchForAccount}）：
-   * 新账号还没落池 ⇒ `geminiProxyFor` 恒空 ⇒ 必需翻墙的用户登录不上。
-   */
-  geminiProxyForAny?(): string
 }
 
-/** 由 `apply()` 在池子就绪后注入（未注入 / 传 `undefined` 时恒直连）。 */
+/** 由 `apply()` 在池子就绪后注入（未注入 / 传 `undefined` 时仍走渠道级 / 全局配置）。 */
 export function setGeminiProxyPool(pool: GeminiProxyPoolLike | undefined): void {
   geminiPoolRef = pool
 }
 
 /**
- * 进程内共用的 fetcher 解析器（三个消费点共用同一份，见上方「为什么放这里」）。
- *
- * ⚠️ 空账号 id / 池未就绪 ⇒ **直连**（不是抛错）：调用方（探测、换号后的重试）
- * 可能合法地拿不到账号 id，抛错会让「测试」按钮直接崩。
+ * 进程内共用的 Gemini fetcher 解析器（认证 / 续期 / 配额 / 项目 / 推理共用同一入口）。
  */
 export const geminiFetchForAccount: GeminiFetcherResolver = createGeminiFetcherResolver(
   (accountId) => (geminiPoolRef === undefined ? '' : geminiPoolRef.geminiProxyFor(accountId)),
 )
 
 /**
- * ★★★ **登录专用的代理感知 fetcher**（2026-11-26，issue #170）。
- *
- * ## 缺陷
- *
- * 用户报障「Gemini Code Assist 登录失败：`fetch failed`」，实际是**新账号登录时拿不到代理**：
- *
- * ```ts
- * geminiProxyFor(accountId)                       // 只按 id 查已落池的账号
- *   ⇒ 新账号的 id 刚生成、还没落池 ⇒ 恒返回 ''
- *   ⇒ createGeminiFetcherResolver 的 `raw === ''` 分支 ⇒ 返回裸 fetch
- *   ⇒ Google 在墙外 ⇒ TypeError: fetch failed
- * ```
- *
- * 而**推理**链一直有代理（`geminiFetchForAccount`），所以症状是
- * 「浏览器能打开授权页（浏览器读系统代理）、面板却一直不出现账号」。
- *
- * ## 修法
- *
- * 登录时：**先看该账号自己的代理；没有 ⇒ 借本 provider 任一已配代理的账号**。
- * 一个都没配 ⇒ 仍然直连（保持「没配代理就当不需要代理」的既有语义）。
- *
- * ⚠️ **绝不把这个回落用到推理 / 探测路径** —— 那里 `accountId` 是确定的，
- *   借别人的出口会让「这个号从哪出网」失真（也会让按 IP 判区的渠道误判）。
+ * 登录专用的 Gemini fetcher 解析器。
+ * 严格遵循三层优先级：账号级 → 渠道级（`channels.gemini.proxy` / `C2A_PROXY_GEMINI`）→ 全局默认，
+ * **不再借用池内其它已登录账号的代理**。
  */
-export const geminiLoginFetchForAccount: GeminiFetcherResolver = createGeminiFetcherResolver(
-  (accountId) => {
-    if (geminiPoolRef === undefined) return ''
-    const own = geminiPoolRef.geminiProxyFor(accountId)
-    if (asProxyText(own).trim().length > 0) return own
-    return geminiPoolRef.geminiProxyForAny?.() ?? ''
-  },
-)
+export const geminiLoginFetchForAccount: GeminiFetcherResolver = geminiFetchForAccount
 
-/**
- * 连到 Google 超时/连不上时的**用户可读**提示（修法 3）。
- *
- * ## ⚠️ 为什么「文案本身就是出路」
- *
- * 缺陷的报障形态是「浏览器授权成功、面板里账号一直不出现」，而
- * `refresh.ts` 把 `fetch failed` 归入**可重试的瞬时网络错误**（60s 重试一次、
- * 面板零提示）—— 用户与排障者都看不到任何指向「代理」的线索。
- *
- * ⚠️ **不要把这类错误归 `AUTH` / `QUOTA`**：那两类码会连 message 一起吞掉
- * （Issue IKLBSH 的复发形态），恰好把唯一指路文案吃掉。
- *
- * @param error 原始异常。
- * @param aborted 是否是**自己 arm 的超时**触发（与真正的连接失败区分）。
- *   ⚠️ **调用方必须真的读 signal.aborted**，不能恒传 `false`
- *   （IKLTZ2 审计 P2-2：原三处调用点全是字面量 `false`，于是
- *   `AbortSignal.timeout()` 触发的墙外连接超时 —— 恰恰是 IKLTZ2 的主症状 ——
- *   因为没有 `UND_ERR_*` 错误码而拿不到任何提示；这形同「写进去却没人读」）。
- * @returns 有代理嫌疑时返回提示语，否则返回 `undefined`（调用方用原措辞）。
- */
-/**
- * ★★★ **裸 `fetch failed` 的 Gemini 专属兜底文案**（2026-11-26，issue #170 审计 P1）。
- *
- * ## 为什么必须有它
- *
- * `geminiNetworkHint` 的判据吃的是 **`cause` 链上的错误码**（`network-hint.ts` 的 7 码表），
- * **不吃 `message`** —— 这个判据本身是对的（按码分类比按文案稳）。
- *
- * 但审计实测：**裸 `TypeError: fetch failed`（没有 `cause`、或 `cause` 的码不在表里）
- * ⇒ 返回 `undefined`** ⇒ 登录链退回原文案。而用户报障截图里显示的**正是裸的
- * 「登录失败：fetch failed」** ⇒ **修复会静默空跑**。
- *
- * ⇒ Gemini 是**唯一一个「端点全在墙外」的渠道**：对它来说 `fetch failed`
- *   几乎必然是网络不通（其余渠道失败时往往还有本地区域的连法）。
- *   故这里给一条**不依赖 cause 码**的兜底，只在 `geminiNetworkHint` 返回 `undefined`
- *   时使用（**不修改** `geminiNetworkHint` 本身 —— 它的判据是全仓共用的）。
- */
 export const GEMINI_LOGIN_NETWORK_FALLBACK =
-  '连不上 Google（网络层失败，未拿到具体错误码）。Gemini 全部端点都在墙外，插件进程不走系统代理。'
-  + '解决办法二选一：①给任意一个已登录的 Gemini 账号配一个能出海的出口代理'
-  + '（新建账号登录时会自动借用它），然后重试；'
-  + '②在启动 DSH 之前导出 HTTPS_PROXY（Node 24+ 需同时设 NODE_USE_ENV_PROXY=1）。'
+  '[channel=gemini] 连不上 Google（未配置可用的 Gemini 代理或代理不可达）。'
+  + 'Gemini 全部端点都在墙外，插件进程不走系统代理，也不读全局 HTTP_PROXY / HTTPS_PROXY。'
+  + '解决办法：①在 /data/network.yaml 中配置 channels.gemini.proxy（推荐，修改后重启容器生效），'
+  + '或在环境变量配置 C2A_PROXY_GEMINI（修改 Compose env 需 docker compose up -d 重建）；'
+  + '②若账号已在面板存在，可在账号卡片的「代理」按钮配置独立出口。'
   + '⚠️ 浏览器能打开授权页是因为浏览器读系统代理 —— 插件进程不读，这不是同一个通道。'
 
 /** `true` = 这是个**没有可用错误码**的网络层失败（用于挑兜底文案）。 */
@@ -247,10 +137,10 @@ export function geminiNetworkHint(error: unknown, aborted: boolean): string | un
      *   ② 一个 Gemini 账号都没有 / 不想借 ⇒ 启动 DSH 前导出 `HTTPS_PROXY`
      *      （宿主内置 fetch 在 Node 24+ 支持 `NODE_USE_ENV_PROXY`）。
      */
-    remedy: 'Gemini 全部端点都在墙外，插件进程不走系统代理。'
-      + '解决办法二选一：①给任意一个已登录的 Gemini 账号配一个能出海的出口代理'
-      + '（新建账号登录时会自动借用它），然后重试；'
-      + '②在启动 DSH 之前导出 HTTPS_PROXY（Node 24+ 需同时设 NODE_USE_ENV_PROXY=1）。'
+    remedy: 'Gemini 全部端点都在墙外，插件进程不走系统代理（也不读全局 HTTP_PROXY / HTTPS_PROXY）。'
+      + '请配置可用的 Gemini 代理：①在 /data/network.yaml 设置 channels.gemini.proxy（推荐，重启容器生效）'
+      + '或在环境变量设 C2A_PROXY_GEMINI（修改后需 docker compose up -d 重建）；'
+      + '②已登录账号也可在账号卡片点击「代理」单独配置（若需忽略渠道代理则填 direct）。'
       + '⚠️ 浏览器能打开授权页是因为浏览器读系统代理 —— 插件进程不读，这不是同一个通道。',
   })
 }

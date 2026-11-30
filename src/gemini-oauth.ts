@@ -25,6 +25,7 @@
 
 import { createServer, type Server } from 'node:http'
 import { randomBytes } from 'node:crypto'
+import { getChannelFetcher } from './channel-http-client.js'
 import type { GeminiCredential } from './gemini.js'
 
 export const GEMINI_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth'
@@ -280,7 +281,7 @@ export async function exchangeGeminiCode(
   redirectUri: string,
   options: { fetcher?: typeof fetch; signal?: AbortSignal } = {},
 ): Promise<GeminiTokenGrant> {
-  const fetcher = options.fetcher ?? fetch
+  const fetcher = options.fetcher ?? getChannelFetcher('gemini')
   const payload = await postGeminiForm(
     GEMINI_TOKEN_ENDPOINT,
     {
@@ -307,7 +308,7 @@ export async function refreshGeminiCredential(
   options: { fetcher?: typeof fetch; signal?: AbortSignal } = {},
 ): Promise<GeminiTokenGrant> {
   if (refreshToken === '') throw new Error('没有 refresh_token，需要重新授权')
-  const fetcher = options.fetcher ?? fetch
+  const fetcher = options.fetcher ?? getChannelFetcher('gemini')
   const payload = await postGeminiForm(
     GEMINI_TOKEN_ENDPOINT,
     {
@@ -339,7 +340,7 @@ export async function fetchGeminiUserInfo(
     onFailure?: (reason: string) => void
   } = {},
 ): Promise<GeminiUserInfo> {
-  const fetcher = options.fetcher ?? fetch
+  const fetcher = options.fetcher ?? getChannelFetcher('gemini')
   const init: RequestInit = { headers: { Authorization: `Bearer ${accessToken}` } }
   if (options.signal !== undefined) init.signal = options.signal
   try {
@@ -367,7 +368,7 @@ export async function revokeGeminiToken(
   options: { fetcher?: typeof fetch; signal?: AbortSignal } = {},
 ): Promise<void> {
   if (token === '') return
-  const fetcher = options.fetcher ?? fetch
+  const fetcher = options.fetcher ?? getChannelFetcher('gemini')
   try {
     await postGeminiForm(GEMINI_REVOKE_ENDPOINT, { token }, fetcher, options.signal)
   } catch {
@@ -521,7 +522,7 @@ export async function startGeminiOAuthFlow(
     )
   }
 
-  const fetcher = options.fetcher ?? fetch
+  const fetcher = options.fetcher ?? getChannelFetcher('gemini')
   const timeoutMs = options.timeoutMs ?? GEMINI_AUTH_FLOW_TIMEOUT_MS
 
   const result = Promise.race([

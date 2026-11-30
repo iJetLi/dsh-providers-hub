@@ -40,6 +40,7 @@ import {
   type MinimaxCredential,
   type MinimaxModelEntry,
 } from './minimax.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import {
   pollMinimaxDeviceToken,
   refreshMinimaxCredential,
@@ -363,7 +364,7 @@ export class MinimaxAuth extends Service {
   private fetcherFor(accountId: string): typeof fetch {
     if (this.options.fetchImpl !== undefined) return this.options.fetchImpl
     if (this.options.fetchFor !== undefined) return this.options.fetchFor(accountId)
-    return fetch
+    return this.product.id === 'minimaxintl' ? getChannelFetcher('minimaxintl', accountId) : fetch
   }
 
   /** 申请设备码（供 RPC 提前拿到 loginUrl）。 */

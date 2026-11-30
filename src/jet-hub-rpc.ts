@@ -35,6 +35,7 @@ import { codeArtsBenefitModelIds } from './models.js'
 import { openIncognitoWindow, type ManualCallbackSubmitResult } from './login.js'
 import { type ManualTraeCallbackSubmitResult } from './trae-oauth.js'
 import { AccountPool, asProxyText, isPolicyBlockedAccount } from './account-pool.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { AUTO_PROVIDER as AUTO_PROVIDER_ID } from './auto-adapter.js'
 import { resolveAutoBadgeRewrite, type AutoBadgeState } from './auto-badge.js'
 import { broadcastCatalogChanged } from './catalog-broadcast.js'
@@ -349,6 +350,8 @@ import { pickTestModel,
 } from './account-probe.js'
 import { exportBackup, importBackup } from './backup.js'
 import { handleOpencodeRpc } from './opencode-rpc.js'
+import { handleNetworkProbeRpc } from './network-probe-rpc.js'
+import { handleNetworkSettingsRpc } from './network-settings-rpc.js'
 import { handleSyncRpc } from './sync-rpc.js'
 import { GEMINI_LOGIN_NETWORK_FALLBACK, geminiFetchForAccount, geminiNetworkHint, isBareFetchFailure } from './gemini-proxy.js'
 import { qoderFetchForAccount } from './qoder-proxy.js'
@@ -921,7 +924,7 @@ export interface CreditsEndpointDeps<
    */
   resolve(ref: CredentialRef): Promise<{ value: string } | undefined>
   /** 查询签到状态；默认使用真实的 fetchCheckinStatus。 */
-  fetchStatus?: (credential: TCredential, product: TProduct) => Promise<CheckinStatus | null>
+  fetchStatus?: (credential: TCredential, product: TProduct, accountId?: string) => Promise<CheckinStatus | null>
   /**
    * `collectCreditsStatus` 的**并发度**；默认 3。
    *
@@ -997,7 +1000,7 @@ export interface CreditsEndpointDeps<
     outcome: ClaimOutcome,
   ) => Promise<string | undefined>
   /** 查询积分余额；默认使用真实的 fetchCreditBalance。 */
-  fetchBalance?: (credential: TCredential, product: TProduct) => Promise<CreditBalance | null>
+  fetchBalance?: (credential: TCredential, product: TProduct, accountId?: string) => Promise<CreditBalance | null>
   /**
    * 余额查询的**带原因**版本（优先于 {@link fetchBalance}）。
    *
@@ -1334,7 +1337,7 @@ export async function collectCreditsStatus<TCredential = BuddyCredential, TProdu
         }
         if (resolved !== undefined) {
           const credential = JSON.parse(resolved.value) as TCredential
-          status = await fetchStatus(credential, product)
+          status = await fetchStatus(credential, product, entry.id)
         }
       } catch (error) {
         // 单个账号的凭据缺失 / JSON 损坏 / 名称非法 / 网络失败都不影响其余账号。
@@ -1421,7 +1424,7 @@ export async function collectClaimResults<TCredential = BuddyCredential, TProduc
           outcome = await claim(credential, product, entry)
         } else {
           // 先查状态：活动未开启或今日已领则跳过领取请求，减少无效调用
-          const status = await fetchStatus(credential, product)
+          const status = await fetchStatus(credential, product, entry.id)
           if (status !== null && !status.active) {
             outcome = { kind: 'inactive', message: '签到活动未开启' }
           } else if (status !== null && status.todayCheckedIn) {
@@ -1667,7 +1670,7 @@ export async function collectCreditBalances<TCredential = BuddyCredential, TProd
             extra = detailed.extra
             if (balance === null && error === undefined) error = '余额查询失败'
           } else {
-            balance = await fetchBalance(credential, product)
+            balance = await fetchBalance(credential, product, entry.id)
             // 查询函数以 null 表示"查不到"（网络/业务码异常），与"余额为 0"不同
             if (balance === null) error = '余额查询失败'
           }
@@ -5238,6 +5241,12 @@ function registerJetHubEndpoints(
       const handled = await handleMinimaxIntlRpc(ctx, pool, method, payload)
       if (handled !== undefined) return handled
     }
+    if (method.startsWith('network.')) {
+      const settings = await handleNetworkSettingsRpc(pool, method, payload)
+      if (settings !== undefined) return settings
+      const probe = await handleNetworkProbeRpc(ctx, pool, method, payload)
+      if (probe !== undefined) return probe
+    }
     // ⚠️ **本 fork 独有**（modelscope，2026-10-17 审计 P0 修复）：魔搭与 opencode
     //    同属「不跳浏览器、手工粘贴 API Key」的 provider ⇒ 走各自的前缀改道分支。
     //    ⚠️ 本分支此前**不存在**，而 `handleModelscopeRpc` 已导出却零调用点 ⇒
@@ -5369,7 +5378,15 @@ function registerJetHubEndpoints(
       if (handled !== undefined) return handled
     }
     if (method.startsWith('todayintl.')) {
-      const handled = await handleTodayRpc(ctx, pool as never, method, payload, TODAY_INTL)
+      const handled = await handleTodayRpc(
+        ctx,
+        pool as never,
+        method,
+        payload,
+        TODAY_INTL,
+        undefined,
+        { fetchFor: (accountId) => getChannelFetcher(TODAY_INTL.id, accountId) },
+      )
       if (handled !== undefined) return handled
     }
     switch (method) {
@@ -6518,10 +6535,11 @@ function registerJetHubEndpoints(
         // 参数、X-Product-Code、User-Agent），全部由 product 承载。
         const product = productById(provider)
         if (product !== undefined) {
+          const loginFetcher = product.id === 'workbuddy' ? getChannelFetcher('workbuddy', id) : undefined
           let state: string
           let authUrl: string
           try {
-            const authState = await fetchAuthState(undefined, undefined, product)
+            const authState = await fetchAuthState(loginFetcher, undefined, product)
             state = authState.state
             // WorkBuddy 的登录 URL 需要追加 version 与 loginSessionId
             authUrl = decorateLoginUrl(authState.authUrl, product)
@@ -6541,7 +6559,12 @@ function registerJetHubEndpoints(
             createdAt: Date.now(),
           })
           // 后台异步执行完整登录流程，使用同一个 state
-          runBuddyLoginFlow({ openBrowser: () => {}, state, product }).then(async (flow) => {
+          runBuddyLoginFlow({
+            openBrowser: () => {},
+            state,
+            product,
+            ...(loginFetcher === undefined ? {} : { fetcher: loginFetcher }),
+          }).then(async (flow) => {
             await ctx.credentials.set(ref, flow.access)
             // 续期定时器归属该产品自己的服务实例
             ;(product.id === CODEBUDDY.id ? buddy : workbuddy).scheduleRefresh()
@@ -6842,18 +6865,10 @@ function registerJetHubEndpoints(
            *    继承只在**恰好一个账号带代理**时生效（多个时无法判断该继承哪个，
            *    宁可直连也不要猜错出口把凭据发到错误的代理上）。
            */
-          const existingQoderProxies = new Set(
-            (await pool.listAccountsByProvider(provider))
-              .map((e) => asProxyText(e.qoderProxy))
-              .filter((p) => p.trim() !== ''),
-          )
-          const requestedQoderProxy = typeof req.qoderProxy === 'string' ? req.qoderProxy.trim() : ''
-          const inheritedQoderProxy = existingQoderProxies.size === 1
-            ? [...existingQoderProxies][0]!
+          // 仅国际版 Qoder（qoder）支持代理；严禁从池内已有账号借用兜底，未配置时回到渠道级/全局默认（默认直连）。
+          const qoderProxyInput = product.id === QODER.id && typeof req.qoderProxy === 'string'
+            ? req.qoderProxy.trim()
             : ''
-          const qoderProxyInput = requestedQoderProxy !== ''
-            ? requestedQoderProxy
-            : inheritedQoderProxy
           // 先登记启用的占位条目（无凭据），使前端 login.poll 能立即看到该账号；
           // 登录成功后再回填昵称/有效期等真实字段。
           await pool.addAccount({
@@ -6865,37 +6880,24 @@ function registerJetHubEndpoints(
             refreshable: false,
             createdAt: Date.now(),
           })
-          /**
-           * ⚠️⚠️ **写池前必须过 `normalizeProxy`**（2026-10-25 合并审计 P2 修法）。
-           *
-           * 改前这里只 `trim()` 就把载荷写进池。而 `types.ts` 的
-           * `RpcCreateAccountRequest.qoderProxy` 注释**明文承诺**「来自客户端自报的
-           * RPC 载荷（无 schema 校验）⇒ 读取侧必须过 `normalizeProxy` 归一」——
-           * 注释与实现相反（与 PR !145 审计修过的 minimaxintl 那条**逐格同因**）。
-           *
-           * 后果（**不可自愈**）：`ftp://host:21` 这类串落盘后，该账号**每一条链路**
-           * 取 fetcher 时都抛「代理地址无效 — 不支持的协议 ftp」⇒ 该账号永久不可用，
-           * 且面板上看不出原因。当前客户端不传该字段，但它是**已文档化的入参**。
-           *
-           * ⚠️ 与 minimaxintl 分支同一处置：**拒绝整轮登录**并给出可操作原因
-           * （而不是静默降级直连 —— 用户明确想走代理时，静默直连会让他以为配好了）。
-           */
-          if (qoderProxyInput !== '') {
-            const normalizedQoderProxy = normalizeProxy(qoderProxyInput)
-            if (!normalizedQoderProxy.ok) {
-              // 删掉刚建的占位条目：不留「有账号但配置非法」的幽灵卡片。
-              void pool.removeAccount(id).catch(() => {})
-              return {
-                ok: false,
-                error: {
-                  code: 'bad-request',
-                  message: `出口代理地址无效：${normalizedQoderProxy.reason}`,
-                },
+          if (product.id === QODER.id && qoderProxyInput !== '') {
+            if (qoderProxyInput.toLowerCase() === 'direct') {
+              await pool.setQoderProxy(id, 'direct')
+            } else {
+              const normalizedQoderProxy = normalizeProxy(qoderProxyInput)
+              if (!normalizedQoderProxy.ok) {
+                // 删掉刚建的占位条目：不留「有账号但配置非法」的幽灵卡片。
+                void pool.removeAccount(id).catch(() => {})
+                return {
+                  ok: false,
+                  error: {
+                    code: 'bad-request',
+                    message: `出口代理地址无效：${normalizedQoderProxy.reason}`,
+                  },
+                }
               }
+              await pool.setQoderProxy(id, normalizedQoderProxy.proxy.url)
             }
-            // ⚠️ 走 `setQoderProxy` 而不是直接往 `addAccount` 塞字段：那里有
-            // 「空串删键 + 最新快照合并」的既有口径，直接塞会绕过它们。
-            await pool.setQoderProxy(id, normalizedQoderProxy.proxy.url)
           }
           // ⚠️ **现在才 startLogin**（顺序见上）：池里已有带代理的占位条目，
           // 解析器按 `accountId` 就能取到出口。
@@ -7181,60 +7183,30 @@ function registerJetHubEndpoints(
            * `minimax-intl.spec.ts` 的登录组替身只有 `listAccounts`）——
            * 读不到池时**宁可跳过继承**，也不能让登录直接崩。
            */
-          if (minimaxProduct.id === MINIMAX_INTL.id
-            && typeof pool.listAccountsByProvider === 'function') {
-            const existingIntlProxies = new Set(
-              (await pool.listAccountsByProvider(MINIMAX_INTL.id))
-                .map((e) => asProxyText(e.minimaxIntlProxy))
-                .filter((p) => p.trim() !== ''),
-            )
-            // ⚠️ `typeof` 与 `trim()` 是**防御**：载荷无 schema 校验
-            // （同 `accioRegion` 的注释）。不传时 `req.minimaxIntlProxy`
-            // 是 `undefined` ⇒ 走继承那一级。
-            const requestedIntlProxy = typeof req.minimaxIntlProxy === 'string'
+          // 严格三级优先级：账号级（仅本次创建显式指定时写入）→ 渠道级（channels.minimaxintl.proxy / C2A_PROXY_MINIMAXINTL）→ 全局默认，
+          // 不再从池内已有 MiniMax 国际站账号借用代理。
+          if (minimaxProduct.id === MINIMAX_INTL.id) {
+            const intlProxyInput = typeof req.minimaxIntlProxy === 'string'
               ? req.minimaxIntlProxy.trim()
               : ''
-            const inheritedIntlProxy = existingIntlProxies.size === 1
-              ? [...existingIntlProxies][0]!
-              : ''
-            const intlProxyInput = requestedIntlProxy !== '' ? requestedIntlProxy : inheritedIntlProxy
-            /**
-             * ⚠️⚠️ **必须过 `normalizeProxy` 才能写池**（PR !145 审计 P1 修法）。
-             *
-             * `types.ts` 的 `RpcCreateAccountRequest.minimaxIntlProxy` 注释明文承诺
-             * 「来自客户端自报的 RPC 载荷（无 schema 校验）⇒ 读取侧必须过
-             * `normalizeProxy` 归一，非法值一律拒绝（与 `accioRegion` 同一条纪律）」，
-             * 而原实现只 `trim()` 就写池 —— **注释与实现相反**。
-             *
-             * 后果（**不可自愈**）：非法串（如 `ftp://host:21`）落盘后，该账号的
-             * **每一条链路**（登录 / 续期 / 目录 / 身份 / 推理 / 积分 / 探测）都会在
-             * `createMinimaxFetcherResolver` 的 `normalizeProxy` 处**抛错**
-             * （见 `minimax-proxy.ts` 的模块头：那里刻意选择抛错而非静默直连）。
-             * 用户只能手动改代理或删号重登；而登录期那条抛错还会被 `catch` 成
-             * 「无法启动 MiniMax 登录（设备码申请失败）」——**文案指错了方向**。
-             *
-             * ⚠️ 与 `minimaxintl.setProxy` 端点（`minimax-rpc.ts`）**必须同口径**：
-             * 那里早就归一化了。同一字段两个写入入口两套判据，正是本仓库
-             * 「同义判据两份实现必然漂移」红线。
-             *
-             * ⚠️ 继承来的值来自池、而池里的值已由 `setProxy` 归一化 ⇒ 它**必然合法**，
-             * 故归一化失败只可能是载荷那条腿（用户/脚本手填），
-             * 此时**拒绝整个登录**并给出可操作原因，而不是把脏值写进池。
-             */
             if (intlProxyInput !== '') {
-              const normalized = normalizeProxy(intlProxyInput)
-              if (!normalized.ok) {
-                // ⚠️ 删掉刚建的占位条目：不留「有账号但配置非法」的幽灵卡片。
-                void pool.removeAccount(id).catch(() => {})
-                return {
-                  ok: false,
-                  error: {
-                    code: 'bad-request',
-                    message: `出口代理地址无效：${normalized.reason}`,
-                  },
+              if (intlProxyInput.toLowerCase() === 'direct') {
+                await pool.setMinimaxIntlProxy(id, 'direct')
+              } else {
+                const normalized = normalizeProxy(intlProxyInput)
+                if (!normalized.ok) {
+                  // ⚠️ 删掉刚建的占位条目：不留「有账号但配置非法」的幽灵卡片。
+                  void pool.removeAccount(id).catch(() => {})
+                  return {
+                    ok: false,
+                    error: {
+                      code: 'bad-request',
+                      message: `出口代理地址无效：${normalized.reason}`,
+                    },
+                  }
                 }
+                await pool.setMinimaxIntlProxy(id, normalized.proxy.url)
               }
-              await pool.setMinimaxIntlProxy(id, normalized.proxy.url)
             }
           }
 
@@ -7562,18 +7534,15 @@ function registerJetHubEndpoints(
           //
           // ⚠️ `typeof` 与 `trim()` 是**防御**：载荷无 schema 校验
           // （同 `accioRegion` 的注释）。
-          const existingGeminiProxies = new Set(
-            (await pool.listAccountsByProvider(GEMINI.id))
-              .map((e) => asProxyText(e.geminiProxy))
-              .filter((p) => p.trim() !== ''),
-          )
+          // 严格三级优先级：账号级（仅本次创建显式指定时写入）→ 渠道级（channels.gemini.proxy / C2A_PROXY_GEMINI）→ 全局默认，
+          // 不再从池内已有 Gemini 账号借用或继承代理。
           const requestedGeminiProxy = typeof req.geminiProxy === 'string' ? req.geminiProxy.trim() : ''
-          const inheritedGeminiProxy = existingGeminiProxies.size === 1
-            ? [...existingGeminiProxies][0]!
-            : ''
-          const geminiProxyInput = requestedGeminiProxy !== ''
-            ? requestedGeminiProxy
-            : inheritedGeminiProxy
+          if (requestedGeminiProxy !== '' && requestedGeminiProxy.toLowerCase() !== 'direct') {
+            const checked = normalizeProxy(requestedGeminiProxy)
+            if (!checked.ok) {
+              throw new Error(`Gemini 代理地址无效（${checked.reason}）`)
+            }
+          }
           await pool.addAccount({
             id,
             provider: GEMINI.id,
@@ -7583,30 +7552,13 @@ function registerJetHubEndpoints(
             refreshable: false,
             createdAt: Date.now(),
           })
-          if (geminiProxyInput !== '') {
-            await pool.setGeminiProxy(id, geminiProxyInput)
-          } else {
-            /**
-             * ★★★ **≥2 个不同代理时也要借一个，并写回**（2026-11-26，issue #170 审计 P4）。
-             *
-             * ## 上面的继承只覆盖「恰好 1 个」
-             *
-             * `inheritedGeminiProxy` 的条件是 `existingGeminiProxies.size === 1`
-             * —— 用户只有**一个**代理时，新号自动继承，这条早就通。
-             *
-             * ⇒ 但**两个以上**不同的代理时 `geminiProxyInput` 是空串 ⇒ 不落池 ⇒
-             *   `geminiProxyForAccount(id)` 恒空。此时我加的登录回落
-             *   （`geminiLoginFetchForAccount`）虽然能借到一个代理**把 token 换回来**，
-             *   但**新账号自己的 `geminiProxy` 仍是空** ⇒ 登录成功后第一条消息走
-             *   `geminiFetchForAccount` 又裸 `fetch` ⇒ **症状从「登录失败」原样搬成
-             *   「发消息失败」**，而后者对用户更难归因。
-             *
-             * ⇒ 归属：**借来的出口必须落到新账号上**。用户之后可在账号卡片上改。
-             *   （0 个代理时 `geminiProxyForAny()` 返回空 ⇒ 这里不写，与改动前一致；
-             *     那种情形唯一的出路是登录失败文案里那句「先给任一账号配代理」。）
-             */
-            const borrowed = pool.geminiProxyForAny()
-            if (borrowed !== '') await pool.setGeminiProxy(id, borrowed)
+          if (requestedGeminiProxy !== '') {
+            await pool.setGeminiProxy(
+              id,
+              requestedGeminiProxy.toLowerCase() === 'direct'
+                ? 'direct'
+                : (normalizeProxy(requestedGeminiProxy) as { ok: true; proxy: { url: string } }).proxy.url,
+            )
           }
 
           let geminiStarted: StartedGeminiLoginFlow
@@ -9867,7 +9819,8 @@ function registerJetHubEndpoints(
         //    `undefined`，是历史形态）。
         const value = await collectCreditsStatus(accounts, undefined, {
           resolve: (ref) => ctx.credentials.resolve(ref),
-          fetchStatus: (credential) => statusImpl.fetchStatus!(credential, callContext),
+          fetchStatus: (credential, _product, accountId) =>
+            statusImpl.fetchStatus!(credential, accountId === undefined ? callContext : { ...callContext, accountId }),
           warn: (msg) => ctx.logger?.warn?.(msg),
         })
         return { ok: true, value: { accounts: value } satisfies RpcCreditsStatusResponse }
@@ -9983,7 +9936,8 @@ function registerJetHubEndpoints(
             // 否则一键领取对 qoder 恒失败、对中国版恒成功，看上去像「厂商
             // 不让我们领」。代理按账号取，与中国版直连互不干扰。
             claim: async (credential, _product, entry) => {
-              const outcome = await claimQoderDailyCheckin(credential, product, qoderFetchForAccount(entry.id))
+              const qoderFetcher = product.id === QODER.id ? qoderFetchForAccount(entry.id) : undefined
+              const outcome = await claimQoderDailyCheckin(credential, product, qoderFetcher)
               // 记下每笔的到期，供「资源包」逐笔到期推算；失败不影响领取结果。
               if (outcome.kind === 'claimed' && outcome.grants !== undefined) {
                 await recordQoderGrants(ctx.credentials, entry.credentialRef, outcome.grants)
@@ -10110,21 +10064,27 @@ function registerJetHubEndpoints(
                   _product: unknown,
                   entry: unknown,
                   outcome: unknown,
-                ) =>
-                  impl.afterClaimNote!(
+                ) => {
+                  const accountId = (entry as ProviderAccountEntry | undefined)?.id
+                  const noteCall = accountId === undefined ? callContext : { ...callContext, accountId }
+                  return impl.afterClaimNote!(
                     credential,
                     entry as never,
-                    undefined as never,
+                    noteCall,
                     outcome as never,
-                  ),
+                  )
+                },
               },
           // ⚠️ 预检优先用 `claimStatus`，缺席时回落到 `fetchStatus`
           //（buddy / minimax 的预检与面板读数是同一个端点，只声明一次）。
           ...(impl.claimStatus ?? impl.fetchStatus) === undefined
             ? {}
             : {
-                fetchStatus: (credential: unknown) =>
-                  (impl.claimStatus ?? impl.fetchStatus)!(credential, callContext),
+                fetchStatus: (credential: unknown, _product: unknown, accountId?: string) =>
+                  (impl.claimStatus ?? impl.fetchStatus)!(
+                    credential,
+                    accountId === undefined ? callContext : { ...callContext, accountId },
+                  ),
               },
           // 成长中心任务：与签到**共用这一趟逐账号循环**（见 CreditsEndpointDeps
           // .afterClaim），故凭据只解析一遍。
@@ -10493,14 +10453,13 @@ function registerJetHubEndpoints(
             // 直连只要 160ms ⇒ 只能按账号配，不能用全局环境变量（那会让
             // 中国版也一起去挤代理）。配了代理却没接这一格的症状是
             // 「面板里 10.8 秒才报错、报的还是没有代理的超时」——割裂且极难对应。
-            const detailed = await fetchQoderBalanceDetailed(credential, product, {
-              fetcher: qoderFetchForAccount(account.id),
-            })
+            const qoderFetcher = product.id === QODER.id ? qoderFetchForAccount(account.id) : undefined
+            const detailed = await fetchQoderBalanceDetailed(credential, product, qoderFetcher === undefined ? {} : { fetcher: qoderFetcher })
             // 资源包逐笔到期：先网页会话明细，再本地领取记录（见 `qoder-web-usage.ts`）。
             const webStore = await loadQoderWebStore(ctx.credentials, account.credentialRef)
             let addOnDetail: QoderAddOnDetail | undefined
             if (detailed.balance !== null && webStore.cookie !== undefined) {
-              const web = await fetchQoderWebPackages(webStore.cookie, product, qoderFetchForAccount(account.id))
+              const web = await fetchQoderWebPackages(webStore.cookie, product, qoderFetcher)
               // `nowMs` 显式传：`splitAddOnQuota` 要用它滤掉「状态 ACTIVE 但已过期」的行。
               if (web.ok) addOnDetail = { kind: 'web', packages: web.packages, nowMs: Date.now() }
               else ctx.logger.warn(`[jet-hub] ${product.id} 账号 ${account.id} ${web.reason}`)
@@ -10754,7 +10713,13 @@ function registerJetHubEndpoints(
               },
           ...impl.fetchBalance === undefined
             ? {}
-            : { fetchBalance: (credential) => impl.fetchBalance!(credential, callContext) },
+            : {
+                fetchBalance: (credential, _product, accountId) =>
+                  impl.fetchBalance!(
+                    credential,
+                    accountId === undefined ? callContext : { ...callContext, accountId },
+                  ),
+              },
           // ⚠️ 回写共享读数（规格 §5.7）：`provider` 由本端点提供 —— 
           //    `collectCreditBalances` 自己不知道 provider（它的入参是账号数组）。
           ...balanceCacheOf() === undefined

@@ -154,11 +154,14 @@ export async function handleTodayRpc(
   method: string,
   payload: unknown,
   product: TodayProduct,
-  fetcher: typeof fetch = globalThis.fetch,
+  fetcher?: typeof fetch,
+  options: { readonly fetchFor?: (accountId: string) => typeof fetch } = {},
 ): Promise<unknown> {
   const prefix = `${product.id}.`
   if (!method.startsWith(prefix)) return undefined
   const sub = method.slice(prefix.length)
+  const resolveFetcher = (accountId = ''): typeof fetch =>
+    fetcher ?? options.fetchFor?.(accountId) ?? globalThis.fetch
   const fail = (message: string) => ({ ok: false as const, error: { code: 'bad-request', message } })
   const done = <T>(value: T) => ({ ok: true as const, value })
 
@@ -170,7 +173,7 @@ export async function handleTodayRpc(
         if (cookie.length === 0) {
           return fail('请粘贴 Today 浏览器 Cookie（或整段 Cookie 头 / Copy as cURL）')
         }
-        const credential = await authenticateTodayCookie(cookie, product, fetcher)
+        const credential = await authenticateTodayCookie(cookie, product, resolveFetcher(''))
         const saved = await upsertTodayAccount(ctx, pool, product, credential, req.nickname)
         return done(saved)
       }
@@ -183,7 +186,7 @@ export async function handleTodayRpc(
         if (cookie.length === 0) return fail('请粘贴新的 Today Cookie')
         const existing = pool.listAccountsByProvider(product.id).find((a) => a.id === accountId)
         if (existing === undefined) return fail(`未找到账号 ${accountId}`)
-        const credential = await authenticateTodayCookie(cookie, product, fetcher)
+        const credential = await authenticateTodayCookie(cookie, product, resolveFetcher(accountId))
         const keepNickname = existing.nickname && existing.nickname.length > 0
           ? existing.nickname
           : (credential.nickname ?? accountId)
@@ -199,7 +202,7 @@ export async function handleTodayRpc(
         const req = (payload ?? {}) as RpcTodaySendOtpRequest
         const email = typeof req.email === 'string' ? req.email.trim() : ''
         if (email.length === 0) return fail('请输入邮箱地址')
-        await sendTodayEmailOtp(email, product, fetcher)
+        await sendTodayEmailOtp(email, product, resolveFetcher(''))
         return done({ sent: true })
       }
 
@@ -208,8 +211,9 @@ export async function handleTodayRpc(
         const email = typeof req.email === 'string' ? req.email.trim() : ''
         const otp = typeof req.otp === 'string' ? req.otp.trim() : ''
         if (email.length === 0 || otp.length === 0) return fail('请输入邮箱和验证码')
-        const cookieHeader = await verifyTodayEmailOtp(email, otp, product, fetcher)
-        const credential = await authenticateTodayCookie(cookieHeader, product, fetcher)
+        const otpFetcher = resolveFetcher('')
+        const cookieHeader = await verifyTodayEmailOtp(email, otp, product, otpFetcher)
+        const credential = await authenticateTodayCookie(cookieHeader, product, otpFetcher)
         const enriched: TodayCredential = {
           ...credential,
           ...(credential.email === undefined ? { email } : {}),

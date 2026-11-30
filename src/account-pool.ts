@@ -13,6 +13,7 @@ import { createPermanentLockStore } from './permanent-lock-store.js'
 import type { PermanentLockRead, PermanentLockStore } from './permanent-lock-store.js'
 import { normalizeOpencodeGeneration } from './opencode-auth.js'
 import { maskProxyPassword } from './proxy-mask.js'
+import type { NetworkPanelSettings } from './network-config.js'
 import { qoderWebRefName } from './qoder-web-usage.js'
 import { qoderTrafficGuardEnabled, type QoderTrafficProvider } from './qoder-traffic-guard.js'
 // ⚠️ `model-queue.ts` **零 import**（纯函数模块，见其模块头）⇒ 不引入环。
@@ -637,6 +638,8 @@ export class AccountPool {
    * `store.save()` 本身是异步的，两个写者的 `save` 可以乱序完成。
    */
   private storeChain: Promise<void> = Promise.resolve()
+  private networkPanelCache: NetworkPanelSettings | undefined
+  private networkPanelRevision = 0
   /** 锁定表的独立后端（权威落盘点）。 */
   private readonly lockStore: PermanentLockStore
   /**
@@ -674,6 +677,7 @@ export class AccountPool {
     const state = this.store.load()
     this.loaded = true
     if (state !== undefined) {
+      this.networkPanelCache = state.networkPanel
       // ⚠️ 这里的 `state.accounts` **已经过去重**：两种后端（SettingsStore /
       // FileStore）的 `load()` 都经 `sanitizeAccounts`，而它按 id 去重。
       // 故历史遗留的重复条目会在**下次载入时自愈**（只留第一条）。
@@ -794,14 +798,38 @@ export class AccountPool {
    * `.catch()` 派生量更新 {@link storeChain}，让**链本身不被一次失败打断**
    * ——否则后续所有写都会跟着拒绝，账号池进入永不落盘状态。
    */
-  private queueStoreSave(qoderUpdate?: { provider: QoderTrafficProvider; enabled: boolean }): Promise<void> {
-    if (this.store.kind === 'memory' && qoderUpdate === undefined) return Promise.resolve()
+  private queueStoreSave(
+    qoderUpdate?: { provider: QoderTrafficProvider; enabled: boolean },
+    networkUpdate?: {
+      mutate(current: NetworkPanelSettings | undefined, revision: number): NetworkPanelSettings | undefined
+      publish(next: NetworkPanelSettings | undefined): void
+      clearAccountProxies?: boolean
+    },
+  ): Promise<void> {
+    if (this.store.kind === 'memory' && qoderUpdate === undefined && networkUpdate === undefined) return Promise.resolve()
     const next = this.storeChain.then(async () => {
       const qoderTrafficGuard = qoderUpdate === undefined
         ? this.qoderTrafficGuard
         : { ...this.qoderTrafficGuard, [qoderUpdate.provider]: qoderUpdate.enabled }
+      if (networkUpdate !== undefined && this.store.kind !== 'file') {
+        throw new Error('当前 Jet Hub 后端无法保存 state.json 中的代理设置')
+      }
+      const networkPanel = networkUpdate === undefined
+        ? this.networkPanelCache
+        : networkUpdate.mutate(this.networkPanelCache, this.networkPanelRevision)
+      const accounts = networkUpdate?.clearAccountProxies === true
+        ? this.cache.map((entry) => {
+            const copy = { ...entry }
+            delete copy.opencodeProxy
+            delete copy.geminiProxy
+            delete copy.qoderProxy
+            delete copy.minimaxIntlProxy
+            return copy
+          })
+        : this.cache
       if (this.store.kind !== 'memory') await this.store.save({
-        accounts: this.cache,
+        ...(networkPanel === undefined ? {} : { networkPanel }),
+        accounts,
         disabledModels: this.modelCache,
         // 与上面两份同源快照（见本方法注释：分两次快照会让同一份文档里的字段互相矛盾）。
         aggregateRejections: this.aggregateRejectionCache,
@@ -854,9 +882,34 @@ export class AccountPool {
         providerClosed: this.providerClosedCache,
       })
       this.qoderTrafficGuard = qoderTrafficGuard
+      if (networkUpdate !== undefined) {
+        if (networkUpdate.clearAccountProxies === true) this.cache = accounts
+        this.networkPanelCache = networkPanel
+        this.networkPanelRevision += 1
+        networkUpdate.publish(networkPanel)
+      }
     })
     this.storeChain = next.catch(() => {})
     return next
+  }
+
+  getNetworkPanelSnapshot(): { settings: NetworkPanelSettings | undefined; revision: number } {
+    this.ensureLoaded()
+    return { settings: this.networkPanelCache, revision: this.networkPanelRevision }
+  }
+
+  /** 预览校验在同一条写队列中完成；只有整份状态保存成功才替换运行路由。 */
+  updateNetworkPanelSettings(
+    mutate: (current: NetworkPanelSettings | undefined, revision: number) => NetworkPanelSettings | undefined,
+    publish: (next: NetworkPanelSettings | undefined) => void,
+    options?: { clearAccountProxies?: boolean },
+  ): Promise<void> {
+    this.ensureLoaded()
+    return this.queueStoreSave(undefined, {
+      mutate,
+      publish,
+      ...(options?.clearAccountProxies === true ? { clearAccountProxies: true } : {}),
+    })
   }
 
   /**
@@ -4189,30 +4242,6 @@ export class AccountPool {
   geminiProxyFor(accountId: string): string {
     const entry = this.readAccounts().find(a => a.id === accountId)
     return asProxyText(entry?.geminiProxy)
-  }
-
-  /**
-   * ★★★ **该 provider 任一账号已配的 Gemini 代理**（2026-11-26，issue #170）。
-   *
-   * ## 为什么需要它
-   *
-   * Gemini（Cloud Code Assist）全链路在墙外 ⇒ 没有代理时 `fetch failed`。
-   * 而 `geminiProxyFor(accountId)` **只按 id 查已落池的账号** ——
-   * **登录新账号时那个 id 刚生成、还没落池** ⇒ 恒返回空 ⇒ 恒裸 `fetch`
-   * ⇒ **必需翻墙的用户永远登录不上**（鸡生蛋）。
-   *
-   * ⇒ 这条只给**登录路径**用：新账号还没有「自己的出口」，借用同类账号的出口
-   *   比直接裸连合理得多。**推理 / 探测路径绝不走它** —— 那里 `accountId` 是
-   *   确定的，借别人的出口会让「这个号到底从哪出网」失真。
-   *
-   * @returns 第一个配了 `geminiProxy` 的账号的代理文本；一个都没有 ⇒ `''`
-   */
-  geminiProxyForAny(): string {
-    for (const account of this.readAccounts()) {
-      const raw = asProxyText(account.geminiProxy)
-      if (raw.trim().length > 0) return raw
-    }
-    return ''
   }
 
   /**

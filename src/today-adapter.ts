@@ -125,6 +125,8 @@ export interface TodayAdapterOptions {
   markLimited?: (accountId: string, modelId: string, resetAtMs: number) => Promise<void>
   warn?: (message: string) => void
   fetchImpl?: typeof fetch
+  /** 按账号解析隔离代理/直连 fetcher（优先级：fetchImpl > fetchFor(accountId) > global fetch）。 */
+  readonly fetchFor?: (accountId: string) => typeof fetch
 }
 
 interface CatalogCacheEntry {
@@ -436,6 +438,10 @@ export class TodayAdapter extends LlmAdapter {
     await this.warming
   }
 
+  private fetcherForAccount(accountId = ''): typeof fetch {
+    return this.options.fetchImpl ?? this.options.fetchFor?.(accountId) ?? globalThis.fetch
+  }
+
   private async catalog(): Promise<readonly CatalogEntry[]> {
     const slots = await this.options.slots()
     if (slots.length === 0) return []
@@ -444,7 +450,6 @@ export class TodayAdapter extends LlmAdapter {
     const seen = new Set<string>()
     const nextCache: CatalogCacheEntry[] = []
     let anyFailed = false
-    const fetcher = this.options.fetchImpl ?? globalThis.fetch
 
     for (const slot of slots) {
       const credentialKey = todayCredentialFingerprint(slot.credential.cookie_raw)
@@ -462,7 +467,9 @@ export class TodayAdapter extends LlmAdapter {
       }
 
       try {
-        const status = await fetchTodayPricingStatus(slot.credential, this.product, { fetcher })
+        const status = await fetchTodayPricingStatus(slot.credential, this.product, {
+          fetcher: this.fetcherForAccount(slot.accountId),
+        })
         const models = parseTodayModelsFromPricingStatus(status)
         const entries = models.map(toCatalogEntry)
         nextCache.push({ at: Date.now(), accountId: slot.accountId, credentialKey, entries, failed: false })
@@ -590,7 +597,7 @@ export class TodayAdapter extends LlmAdapter {
     prepared: PreparedTodayConversation,
     signal?: AbortSignal,
   ): AsyncIterable<StreamChunk> {
-    const fetcher = this.options.fetchImpl ?? globalThis.fetch
+    const fetcher = this.fetcherForAccount(slot.accountId)
     const reqOpts = { fetcher, ...(signal ? { signal } : {}) }
 
     await ensureTodayModelOption(slot.credential, this.product, modelEntry.optionId, reqOpts)

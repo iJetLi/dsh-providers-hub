@@ -63,6 +63,7 @@
  * 失败就 `undefined`（不渲染那一行），**绝不影响配额行**。
  */
 
+import { getChannelFetcher } from './channel-http-client.js'
 import { roundCredits, type CreditBalance, type CreditPackage } from './credits.js'
 import {
   GEMINI,
@@ -330,7 +331,7 @@ export async function fetchGeminiCreditBalance(
     if (cached !== undefined && now - cached.at < GEMINI_QUOTA_CACHE_TTL_MS) return cached.result
   }
 
-  const result = await requestQuota(credential, options.fetcher ?? fetch)
+  const result = await requestQuota(credential, options.fetcher ?? getChannelFetcher('gemini'))
   cache.set(token, { at: now, result })
   return result
 }

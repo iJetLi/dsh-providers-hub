@@ -59,6 +59,7 @@ import {
   solveChallenge,
   solveChallengeYielding,
 } from './cap-pow.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import type { CheckinStatus, ClaimOutcome, CreditBalance, CreditPackage } from './credits.js'
 import {
   MONKEYCODE,
@@ -93,6 +94,8 @@ export interface MonkeycodeCreditsDeps {
   readonly fetchImpl?: typeof fetch
   /** 非致命问题（如订阅档位读取失败）的提示出口。 */
   readonly warn?: (message: string) => void
+  /** 账号 id（仅国际版 monkeycodeintl 按账号选择代理用；国内版 monkeycode 恒直连）。 */
+  readonly accountId?: string
 }
 
 /** 平台请求的统一结果（成功带解析后的 JSON，失败带**可读原因**）。 */
@@ -183,7 +186,7 @@ async function platformRequest(
   product: MonkeycodeProduct,
   deps: MonkeycodeCreditsDeps,
 ): Promise<PlatformResult> {
-  const fetcher = deps.fetchImpl ?? fetch
+  const fetcher = deps.fetchImpl ?? (product.id === 'monkeycodeintl' ? getChannelFetcher(product.id, deps.accountId ?? '') : fetch)
   const headers = platformHeaders(cookie, product)
   if (init.body !== undefined) headers['content-type'] = 'application/json'
   let response: Response

@@ -39,3 +39,8 @@ export function maskProxyPassword(url: string): string {
    */
   return url.replace(/(\w+:\/\/[^:@/]+):[^@/]*@/g, '$1:***@')
 }
+
+/** 面板与出口探测只显示规范化 URL 的目的地，认证信息整体移除。 */
+export function safeProxyDestinationLabel(normalizedUrl: string): string {
+  return normalizedUrl.replace(/^([a-z0-9+.-]+:\/\/)[^@/]*@/i, '$1')
+}

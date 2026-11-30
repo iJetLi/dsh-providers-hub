@@ -315,42 +315,64 @@ describe('monkeycodeDirectFetch：代理（审计返工 P1-5）', () => {
     }
   }
 
-  it('★★ 设置了 HTTP_PROXY ⇒ 请求走代理', async () => {
+  it('★★ 严格忽略进程级 HTTP_PROXY/HTTPS_PROXY；国内 monkeycode 始终直连，monkeycodeintl 走 C2A_PROXY_MONKEYCODEINTL', async () => {
     const server = await listen((_req, res) => { res.writeHead(200); res.end('ok') })
     const proxy = await startProxy()
-    const previous = { HTTP_PROXY: process.env.HTTP_PROXY, NO_PROXY: process.env.NO_PROXY }
+    const { loadNetworkConfig, setActiveNetworkConfig } = await import('../../src/network-config.js')
+    const { closeAllChannelTransports } = await import('../../src/channel-http-client.js')
+    const previous = { HTTP_PROXY: process.env.HTTP_PROXY, HTTPS_PROXY: process.env.HTTPS_PROXY }
     process.env.HTTP_PROXY = proxy.url
-    delete process.env.NO_PROXY
+    process.env.HTTPS_PROXY = proxy.url
     try {
-      const response = await monkeycodeDirectFetch(server.url)
-      expect(await response.text()).toBe('ok')
+      // 1. 仅设置全局 HTTP_PROXY 时必须直连（proxy 命中为 0）
+      setActiveNetworkConfig(loadNetworkConfig({ env: {} }))
+      const directRes = await monkeycodeDirectFetch(server.url)
+      expect(await directRes.text()).toBe('ok')
+      expect(proxy.hits).toEqual([])
+
+      // 2. 国内 monkeycode 即使配置 C2A_PROXY_DEFAULT / C2A_PROXY_MONKEYCODE 也必须忽略并直连
+      setActiveNetworkConfig(loadNetworkConfig({
+        env: { C2A_PROXY_DEFAULT: proxy.url, C2A_PROXY_MONKEYCODE: proxy.url },
+      }))
+      const cnRes = await monkeycodeDirectFetch(server.url, undefined, { channel: 'monkeycode' })
+      expect(await cnRes.text()).toBe('ok')
+      expect(proxy.hits).toEqual([])
+
+      // 3. 海外 monkeycodeintl 通过 C2A_PROXY_MONKEYCODEINTL 配置渠道代理后经由代理出网
+      setActiveNetworkConfig(loadNetworkConfig({ env: { C2A_PROXY_MONKEYCODEINTL: proxy.url } }))
+      const proxiedRes = await monkeycodeDirectFetch(
+        'http://monkeycode-upstream.invalid/api/test',
+        undefined,
+        { channel: 'monkeycodeintl' },
+      )
+      expect(proxiedRes.status).toBe(502)
       expect(proxy.hits.length).toBe(1)
     } finally {
       if (previous.HTTP_PROXY === undefined) delete process.env.HTTP_PROXY
       else process.env.HTTP_PROXY = previous.HTTP_PROXY
-      if (previous.NO_PROXY === undefined) delete process.env.NO_PROXY
-      else process.env.NO_PROXY = previous.NO_PROXY
+      if (previous.HTTPS_PROXY === undefined) delete process.env.HTTPS_PROXY
+      else process.env.HTTPS_PROXY = previous.HTTPS_PROXY
+      setActiveNetworkConfig(undefined)
+      await closeAllChannelTransports(50)
       await proxy.close()
     }
   })
 
-  it('★ 反向对照：NO_PROXY 命中 ⇒ 直连（代理零命中）', async () => {
+  it('★ 反向对照：C2A_NO_PROXY 命中或访问本机回环 ⇒ monkeycodeintl 直连（代理零命中）', async () => {
     const server = await listen((_req, res) => { res.writeHead(200); res.end('ok') })
     const proxy = await startProxy()
-    // ⚠️ 必须 save/restore：开发机本来导出 `HTTP_PROXY` 时，无条件 `delete`
-    //    会永久抹掉它、污染同 worker 的后续用例（2026-11-05 审计 P3）。
-    const previous = { HTTP_PROXY: process.env.HTTP_PROXY, NO_PROXY: process.env.NO_PROXY }
-    process.env.HTTP_PROXY = proxy.url
-    process.env.NO_PROXY = '127.0.0.1'
+    const { loadNetworkConfig, setActiveNetworkConfig } = await import('../../src/network-config.js')
+    const { closeAllChannelTransports } = await import('../../src/channel-http-client.js')
+    setActiveNetworkConfig(loadNetworkConfig({
+      env: { C2A_PROXY_MONKEYCODEINTL: proxy.url, C2A_NO_PROXY: '127.0.0.1' },
+    }))
     try {
-      const response = await monkeycodeDirectFetch(server.url)
+      const response = await monkeycodeDirectFetch(server.url, undefined, { channel: 'monkeycodeintl' })
       expect(await response.text()).toBe('ok')
       expect(proxy.hits).toEqual([])
     } finally {
-      if (previous.HTTP_PROXY === undefined) delete process.env.HTTP_PROXY
-      else process.env.HTTP_PROXY = previous.HTTP_PROXY
-      if (previous.NO_PROXY === undefined) delete process.env.NO_PROXY
-      else process.env.NO_PROXY = previous.NO_PROXY
+      setActiveNetworkConfig(undefined)
+      await closeAllChannelTransports(50)
       await proxy.close()
     }
   })
