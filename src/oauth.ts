@@ -70,13 +70,41 @@ export async function generateDpopKeyPair(): Promise<DpopKeyPair> {
   }
 }
 
+/**
+ * DPoP `iat` 相对本机时钟的**回退量（秒）**。
+ *
+ * ## 为什么必须回退（真实缺陷，GitHub #202）
+ *
+ * 报障者报：登录页报「登录失败」，插件收到
+ * `STS5.1804 invalid DPoP proof: 'DPoP proof issued in the future'`。
+ *
+ * 根因：`iat` 原先直接取 `Math.floor(Date.now()/1000)`。**只要用户本机时钟比
+ * 华为 STS 服务器快一点点**，这个 `iat` 就落在服务器的「未来」⇒ STS 判 proof 非法
+ * ⇒ **整个登录流程失败**，且文案只有「请返回客户端查看」，用户无从下手。
+ *
+ * 实测（2026-11-30 本机）：本机比权威 `Date` 头**快约 75 秒**（Baidu 权威时钟）；
+ * 用户机同样存在偏快 ⇒ 这不是个例。
+ *
+ * ## 为什么回退 60 秒是安全且够用的
+ *
+ * - RFC 9449（DPoP）只要求 `iat`「**足够接近**当前时间」，**不要求精确**；
+ *   `iat` 是「证明新鲜度」的，不是防重放的时间戳（重放由 `jti` + 服务器侧窗口管）。
+ * - 回退量必须**大于常见时钟偏差**、又**小于服务器接受的窗口**。业界常见窗口是
+ *   ±60s ~ ±300s；回退 **60s** 在「抵消偏快」与「不触发『太旧』拒绝」之间取中。
+ * - ⚠️ 回退**只往过去调**：若本机时钟偏**慢**，回退会让 `iat` 更旧，仍落在窗口内
+ *   （偏慢几十秒本就在容忍范围内），不会引入新问题；真正的时间戳正确性由
+ *   `jti`（每请求随机）保证的唯一性兜住。
+ */
+const DPOP_IAT_SKEW_BACKOFF_SECONDS = 60
 /** 用持久化的 DPoP 私钥签发 dpop+jwt JWS（htm=HTTP 方法，htu=完整 URL）。 */
 export async function signDpopJws(keyPair: DpopKeyPair, htm: string, htu: string): Promise<string> {
   const key = await importJWK(keyPair.privateKeyJwk, 'ES256', { extractable: false })
   const payload = {
     htm,
     htu,
-    iat: Math.floor(Date.now() / 1000),
+    // ⚠️ **必须回退**（见 DPOP_IAT_SKEW_BACKOFF_SECONDS 的说明）：本机时钟偏快会让
+    // `iat` 落在服务器「未来」，STS 直接以 `STS5.1804 DPoP proof issued in the future` 拒绝。
+    iat: Math.floor(Date.now() / 1000) - DPOP_IAT_SKEW_BACKOFF_SECONDS,
     jti: randomBytes(32).toString('hex'),
   }
   return new SignJWT(payload)

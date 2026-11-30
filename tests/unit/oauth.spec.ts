@@ -36,6 +36,27 @@ describe('generateDpopKeyPair / signDpopJws', () => {
     expect(typeof payload.iat).toBe('number')
     expect(payload.jti).toMatch(/^[0-9a-f]{64}$/)
   })
+  /**
+   * ★★★ **DPoP `iat` 必须回退，否则本机时钟偏快会让 STS 报
+   * `STS5.1804 DPoP proof issued in the future`，整个登录失败**（GitHub #202）。
+   *
+   * 实测（2026-11-30 本机）：本机比权威 `Date` 头**快约 75 秒** ⇒ 原实现
+   * `iat = floor(Date.now()/1000)` 落在服务器「未来」。
+   */
+  it('★★★ iat 必须比本机当前时间**早**（回退 > 0），否则偏快时钟会致 STS5.1804 登录失败', async () => {
+    const pair = await generateDpopKeyPair()
+    const before = Math.floor(Date.now() / 1000)
+    const jws = await signDpopJws(pair, 'POST', STS_TOKEN_ENDPOINT)
+    const after = Math.floor(Date.now() / 1000)
+    const payload = JSON.parse(Buffer.from(jws.split('.')[1]!, 'base64url').toString())
+    expect(typeof payload.iat).toBe('number')
+    // iat 必须**严格小于**本机「调用前」的秒级时间 ⇒ 证明有回退
+    expect(payload.iat, '★ iat 必须回退到过去（抵消偏快时钟）').toBeLessThan(before)
+    // 但也不能退太多（常见窗口 60~300s）⇒ 保持在 60~75s 内是安全下界
+    expect(before - payload.iat, '★ 回退量应 ≥60s 且不至于被判「太旧」').toBeGreaterThanOrEqual(60)
+    expect(before - payload.iat, '★ 回退量不超过 5 分钟（服务器常见容忍窗口）').toBeLessThanOrEqual(5 * 60)
+    expect(payload.iat).toBeLessThanOrEqual(after)
+  })
 
   it('exports the client constants expected by the portal', () => {
     expect(CLIENT_ID).toBe('codearts-agent')
