@@ -84,8 +84,8 @@ describe('代理 modal', () => {
     expect(modal).toMatch(/测试连接/)
     expect(modal).toMatch(/清除代理/)
   })
-  it('⚠️ 含认证信息时用 password 类型（不裸显代理口令）', () => {
-    expect(modal).toMatch(/type: url\.includes\('@'\) \? 'password' : 'text'/)
+  it('代理 URL 直接使用明文 text 输入展示', () => {
+    expect(modal).toMatch(/'aria-label': '代理地址'[\s\S]*type: 'text'/)
   })
   it('⚠️ 校验在宿主侧（前端不自己实现 URL 规则）', () => {
     // 合法性判断在 src/opencode.ts 的 normalizeProxy；
@@ -243,14 +243,13 @@ describe('弹窗必须是 React 组件（hooks 规则，真实事故 2026-10-02�
     const pairs = [...selector!.matchAll(
       /provider === '([a-z]+)'\)\s*return\s+(\w+);/g,
     )].map((m) => [m[1]!, m[2]!] as const)
-    expect(pairs.length, 'proxyModalComponent 的分支数不是 4 —— 判据会退化成同义反复')
-      .toBe(4)
+    expect(pairs.length, 'proxyModalComponent 的分支数不是 3 —— 判据会退化成同义反复')
+      .toBe(3)
     // ⚠️ 映射必须**逐格正确**：错一格就是「该家按钮打开别家弹窗、保存到别家端点」。
     expect(pairs, 'provider → 弹窗 的映射错了（串端点）').toEqual([
       ['gemini', 'GeminiProxyModal'],
       ['minimaxintl', 'MinimaxIntlProxyModal'],
       ['qoder', 'QoderProxyModal'],
-      ['qodercn', 'QoderProxyModal'],
     ])
     // 缺省必须是**封闭白名单**：只认 opencode，其余一律 `null`。
     //

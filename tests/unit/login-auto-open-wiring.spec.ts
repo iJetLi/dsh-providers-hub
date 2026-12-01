@@ -149,7 +149,7 @@ describe('客户端：设置分区 + createAccount 分流', () => {
   })
 
   it('★★ 设置分区：标题「登录授权」+ 用户定稿的 D 方案长句 label', () => {
-    const body = sliceBetween(clientSource, '①b 登录授权', '// ② 定时签到')
+    const body = sliceBetween(clientSource, '①c 登录授权', '// ② 定时签到')
     expect(body).toContain("'登录授权'")
     expect(body).toContain('新建账号时自动打开浏览器授权页；关闭则把授权链接复制到剪贴板')
     // 用户 2026-11-23 明确要求不出现豆包/百智云那一行提示

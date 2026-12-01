@@ -43,6 +43,7 @@ import { LOOMY } from './loomy-product.js'
 import { RACCOON } from './raccoon-product.js'
 import { claimRaccoonLoginReward, fetchRaccoonOnboardingStatus } from './raccoon-credits.js'
 import { claimMagicrewOnboardingTasks, fetchMagicrewOnboardingStatus } from './magicrew-checkin.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { MAGICREW, MAGICREW_INTL, type MagicrewProduct } from './magicrew-product.js'
 import type { ClaimOutcome } from './credits.js'
 import type { LoomyCredential } from './loomy.js'
@@ -265,14 +266,25 @@ function magicrewOnboardingOf(product: MagicrewProduct): ProviderOnboarding {
     // 「0 项任务」，把一个凭据问题伪装成「你这个号没有新人奖励」。
     throw new Error(`${product.displayName}账号未登录（缺少 JWT），请重新登录`)
   }
+  const onboardingFetch = product.id === MAGICREW_INTL.id
+    ? () => getChannelFetcher(MAGICREW_INTL.id, '')
+    : undefined
   return {
     status: async (credential) => {
       const params = paramsOf(credential) ?? missing()
-      return await fetchMagicrewOnboardingStatus({ ...params, product })
+      return await fetchMagicrewOnboardingStatus({
+        ...params,
+        product,
+        ...(onboardingFetch === undefined ? {} : { fetchImpl: onboardingFetch() }),
+      })
     },
     claim: async (credential) => {
       const params = paramsOf(credential) ?? missing()
-      return await claimMagicrewOnboardingTasks({ ...params, product })
+      return await claimMagicrewOnboardingTasks({
+        ...params,
+        product,
+        ...(onboardingFetch === undefined ? {} : { fetchImpl: onboardingFetch() }),
+      })
     },
   }
 }

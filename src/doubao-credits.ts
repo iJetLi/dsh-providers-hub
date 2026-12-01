@@ -63,6 +63,7 @@
  * @module src/doubao-credits.ts
  */
 
+import { getChannelFetcher } from './channel-http-client.js'
 import type { ClaimOutcome, CreditBalance, CreditPackage } from './credits.js'
 import {
   DOUBAO_BASE_URL,
@@ -365,7 +366,7 @@ export async function fetchDoubaoBalanceDetailed(
   if (cookie.length === 0) {
     return { balance: null, error: '没有可用的豆包登录会话（请先在账号卡上导入 Cookie）' }
   }
-  const fetchImpl = options.fetchImpl ?? fetch
+  const fetchImpl = options.fetchImpl ?? getChannelFetcher('doubao')
   // 公共 query 与签到同一份（device_id / web_id / tea_uuid 逐账号派生，别在这里另抄一套）。
   const query = doubaoCheckinQuery(credential)
   const timeoutMs = options.timeoutMs ?? DOUBAO_HTTP_TIMEOUT_MS

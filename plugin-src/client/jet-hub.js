@@ -37,7 +37,19 @@ import {
   GeminiProxyModal,
   MinimaxIntlProxyModal,
   QoderProxyModal,
+  ChannelProxyModal,
 } from './opencode-proxy-modal.js';
+import {
+  NETWORK_OPEN_SETTINGS,
+  NETWORK_SETTINGS_CHANGED,
+  accountProxyBadge,
+  channelProxyBadge,
+  channelProxyFor,
+  channelProxyIndicator,
+  channelProxySummary,
+  redactProxyText,
+} from './network-panel-ui.js';
+import { NetworkProxySettingsSection } from './network-settings-section.js';
 import { QoderWebSessionModal } from './qoder-web-session-modal.js';
 // ⚠️ **本 fork 独有**（魔搭，2026-10-17 审计 P0 修复）：与 opencode 同属
 //    「不跳浏览器、手工粘贴 API Key」的 provider，故复用同一条自绘弹窗通路。
@@ -1883,9 +1895,8 @@ function isAnonymousAccountId(accountId) {
 function proxyModalComponent(provider) {
   if (provider === 'gemini') return GeminiProxyModal;
   if (provider === 'minimaxintl') return MinimaxIntlProxyModal;
-  // ⚠️ 两站同一组件：组件内 `const isCn = provider === 'qodercn'` 分站。
+  // 仅海外版 Qoder 支持账号出口代理，中国版 qodercn 保持直连。
   if (provider === 'qoder') return QoderProxyModal;
-  if (provider === 'qodercn') return QoderProxyModal;
   // ⚠⚠ **末支必须是白名单**（六审收口）：原写 `return OpencodeProxyModal` 是开放式的
   // —— 任何新 provider 只要忘了在这里登记，就会默默弹出「OpenCode 代理」弹窗。
   // 白名单内的忽略行为是 `null`（渲染侧已判空）。
@@ -1902,7 +1913,7 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
   onOpenWebSession,
   // ⚠️ **本 fork 独有**（MonkeyCode 两站 / 百智云）：两个「改 Key」+ 一个「登录」。
   // 同为 props 存在性开关（而非 provider 硬判断），见各自按钮处注释。
-  onEditMonkeycodeKey, onEditBaizhiKey, onReadSession, onEditTodayCookie }) {
+  onEditMonkeycodeKey, onEditBaizhiKey, onReadSession, onEditTodayCookie, networkState }) {
   /**
    * 「这个号还能不能用」的判据全部收在 `account-status.js`（纯函数，有单测）：
    * 那里区分了**逐模型限流**（会自己好）与**账号级封禁**（只能重新登录），
@@ -1955,6 +1966,7 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
   // 那种情况说明"这个号确实没有可用资源包了"，浮层里没什么可说的。
   const accountTitle = packageTooltip
     ?? (showPackageList && creditsLoading ? '资源包加载中…' : undefined);
+  const accountProxyMark = accountProxyBadge(account, provider, networkState);
 
   const actionsNode = React.createElement('div', { className: 'dim-jh-accountActions' },
       // 新手任务：全仓库**所有** `credits.onboardingTasks: true` 的渠道共用这一个按钮
@@ -2065,19 +2077,14 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
             // 必须用 `!== undefined`（「未设置 = undefined、已清除 = 空串」两种
             // 状态在 UI 上必须区分，见 `src/types.ts` 各字段的注释）。
             title: account.opencodeProxy
-              ? '出口代理：' + account.opencodeProxy + '（点击修改）'
+              ? '出口代理：' + (account.opencodeProxy === 'direct' ? '强制直连（忽略渠道代理）' : redactProxyText(account.opencodeProxy)) + '（点击修改）'
               : account.minimaxIntlProxy !== undefined
-                ? '出口代理：' + (account.minimaxIntlProxy || '直连') + '（点击修改）'
+                ? '出口代理：' + (account.minimaxIntlProxy === 'direct' ? '强制直连（忽略渠道代理）' : redactProxyText(account.minimaxIntlProxy) || '留空（点击查看继承来源）')
                 : account.geminiProxy !== undefined
-                  ? '出口代理：' + (account.geminiProxy || '直连') + '（点击修改）'
+                  ? '出口代理：' + (account.geminiProxy === 'direct' ? '强制直连（忽略渠道代理）' : redactProxyText(account.geminiProxy) || '留空（点击查看继承来源）')
                   : account.qoderProxy !== undefined
-                    ? '出口代理：' + (account.qoderProxy || '直连') + '（点击修改）'
-                    : '设置该账号的出口代理；'
-                      // ⚠️ 走到这一格时四个字段**全部** `undefined`（上面每一级
-                      // 都已按 `!== undefined` 分流过）⇒ 这里只需给一句对四家都
-                      // 成立的实话，不必再按 provider 分枝（那样写出来的分支恒不执行，
-                      // 正是 AGENTS.md 点名的「源码文本断言对恒真/恒假分支无感」陷阱）。
-                      + '不设置则直连本机（等于与其它未设代理的账号共享本机出口 IP）',
+                    ? '出口代理：' + (account.qoderProxy === 'direct' ? '强制直连（忽略渠道代理）' : redactProxyText(account.qoderProxy) || '留空（点击查看继承来源）')
+                    : '设置该账号的出口代理（留空会按配置继承；都未配置则共享本机出口 IP）',
             onClick: () => onOpenProxy(
               account.id,
               account.opencodeProxy
@@ -2262,6 +2269,13 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
         title: accountTitle,
       },
         account.nickname || account.id),
+      accountProxyMark
+        ? React.createElement('span', {
+            className: 'dim-jh-accountTag dim-jh-accountProxyTag',
+            'data-proxy-tier': accountProxyMark.tier,
+            title: accountProxyMark.title,
+          }, accountProxyMark.label)
+        : null,
 /**
        * 状态徽章 = **唯一的启停入口**（用户 2026-10-26：「将停用按钮功能
        * 合并到右上角的已启用，点击后账号已启用/停用切换」）。
@@ -5004,6 +5018,8 @@ function ProviderPanel({
   providerStatuses,
   providerBusy,
   onToggleProvider,
+  networkState,
+  onNetworkSaved,
 }) {
   // 标题行右侧那个「供应商开关」的三件套判据（checked / disabled / reason）。
   // ⚠️ 必须是 `providerSwitchState()` 的产物，不能在这里重写一遍判据 ——
@@ -5179,6 +5195,8 @@ function ProviderPanel({
    * 共用一个 state 会让开代理弹窗把登录链接顶掉（表现为链接凭空消失）。
    */
   const [proxyModal, setProxyModal] = React.useState(null);
+  const [showChannelProxy, setShowChannelProxy] = React.useState(false);
+  const channelProxy = channelProxyFor(networkState, provider);
   // Qoder「网页会话」弹窗：独立 state，不与代理弹窗互相顶掉。
   const [webSessionModal, setWebSessionModal] = React.useState(null);
   // ⚠️ **本 fork 独有**（modelscope，2026-10-17）：「编辑访问令牌」弹窗状态
@@ -8278,6 +8296,16 @@ function ProviderPanel({
             }),
             React.createElement('span', null, '负载均衡'))
           : null,
+        // 两个控件作为一个 flex 项，在窄窗口折行时也不会被拆到两行。
+        React.createElement('span', { className: 'dim-jh-channelModelActions' },
+          channelProxy ? React.createElement('button', {
+            type: 'button',
+            className: 'dim-jh-btn dim-jh-iconTextBtn dim-jh-channelProxyBtn',
+            'aria-label': `渠道代理：${channelProxySummary(channelProxy, networkState?.global)}`,
+            title: `渠道代理：${channelProxySummary(channelProxy, networkState?.global)}`,
+            'data-proxy-mode': channelProxyIndicator(channelProxy, networkState?.global),
+            onClick: () => setShowChannelProxy(true),
+          }, React.createElement('span', { className: 'dim-jh-proxyModeDot', 'aria-hidden': 'true' }), '渠道代理') : null,
         // ⚠️ **「模型列表」排在「+ 新建账号」左边，且已改成图标 + 文字**
         //    （用户 2026-10-26：「模型按钮移动到新建账号左边改为图标+模型」）。
         //    图标是「列表」语义（三横线 + 圆点），文字仍保留「模型」二字 ——
@@ -8311,6 +8339,7 @@ function ProviderPanel({
         React.createElement('path', { d: 'M4.5 12h.01' }),
         React.createElement('path', { d: 'M4.5 18h.01' })),
         '模型'),
+        ),
         // ⚠️ 渠道弹窗**只服务 ZCode**：非 zcode 直接发起登录，与「搬进弹窗」
         //   之前逐字等价。上游 15ccae5 把渠道选择搬进弹窗时丢了这层门控，
         //   于是全部 14 个 provider 点「+ 新建账号」都弹出一个「添加 ZCode 账号」。
@@ -8833,6 +8862,7 @@ function ProviderPanel({
                 // 漏传会在渲染时抛 `ReferenceError: provider is not defined`
                 // 并让整个 Jet Hub 设置页崩成白屏（真实事故，2026-09-29）。
                 provider,
+                networkState,
                 busy: probeBusy !== null,
                 credits: credits[account.id],
                 creditsLoading: creditsLoading && credits[account.id] === undefined,
@@ -8880,16 +8910,15 @@ function ProviderPanel({
                       onOpenProxy: (id, current) => setProxyModal({ provider, accountId: id, current }),
                     }
                   : {}),
-                // ⚠️ **Qoder 也要「代理」按钮**（真实报障 2026-10-21）：它是唯一
-                // 有墙外端点却**没有**代理入口的渠道 —— 国际版
-                // `openapi.qoder.sh` 被 SNI 阻断（TCP 能连、TLS 握手被丢），
-                // 表现为「转十秒然后 fetch failed」，而中国版直连 160ms 就通。
-                // ⚠️ 两站**都要传**：中国版虽然通常直连就通，但同样需要
-                // 「配了代理却查不到自己的出口」时的可见性；弹窗内部按
-                // `provider` 分站给文案与探测目标。
-                ...(provider === 'qoder' || provider === 'qodercn'
+                // ⚠️ **Qoder（仅国际版）支持「代理」与「网页会话」；中国版 qodercn 保持直连，仅渲染「网页会话」**
+                ...(provider === 'qoder'
                   ? {
                       onOpenProxy: (id, current) => setProxyModal({ provider, accountId: id, current }),
+                      onOpenWebSession: (id, hasSession) => setWebSessionModal({ provider, accountId: id, hasSession }),
+                    }
+                  : {}),
+                ...(provider === 'qodercn'
+                  ? {
                       onOpenWebSession: (id, hasSession) => setWebSessionModal({ provider, accountId: id, hasSession }),
                     }
                   : {}),
@@ -9035,8 +9064,14 @@ function ProviderPanel({
           onClose: () => setShowWindowModal(false),
         })
       : null,
-    // 出口代理弹窗（仅 opencode）：覆盖层，与上面两个弹窗各自独立 state，
-    // 同时打开也只是叠加，不会互相顶掉。
+    showChannelProxy && channelProxy ? React.createElement(ChannelProxyModal, {
+      channel: channelProxy,
+      global: networkState?.global,
+      rpcCall,
+      onSaved: onNetworkSaved,
+      onClose: () => setShowChannelProxy(false),
+    }) : null,
+    // 账号出口代理弹窗：与渠道代理、登录弹窗各自独立。
     //
     // ⚠️⚠️ **必须用 `React.createElement(组件, props)`，不能直接调用函数**
     // （真实事故 2026-10-02）：这两个弹窗内部有 `useState`，若在
@@ -9056,7 +9091,12 @@ function ProviderPanel({
           // ⚠️ 只有 Qoder 弹窗读这一项（它两站文案与探测目标不同）。
           // 其余组件解构时忽略多余的 props，故统一透传不影响它们。
           provider: proxyModal.provider,
-          onClose: () => setProxyModal(null),
+          rpcCall,
+          network: networkState,
+          onClose: (changed) => {
+            setProxyModal(null);
+            if (changed) void reloadAccountsQuietly();
+          },
         })
       : null,
     webSessionModal ? React.createElement(QoderWebSessionModal, {
@@ -10234,8 +10274,9 @@ function ProviderSwitchPanel({ providers, statuses, statusFailed, busyIds, onTog
       React.createElement('button', {
         className: 'dim-jh-btn',
         'data-kind': 'primary',
+        disabled: busyIds.size > 0 || reordering,
         onClick: onClose,
-      }, '完成'))),
+      }, busyIds.size > 0 || reordering ? '保存中…' : '完成'))),
   view === 'models'
     // 模型列表屏有它自己的说明（在 ModelCenterPanel 里），这一条讲的是「关掉供应商」
     // 的语义 —— 放在模型屏会误导（用户会以为关模型等于关供应商）。
@@ -12316,6 +12357,35 @@ export function JetHubPage({ rpcCall }) {
   const [selected, setSelected] = React.useState(PROVIDERS[0].id);
   // 每次切换 provider 时递增版号，强制重新挂载 ProviderPanel 触发 loadAccounts
   const [version, setVersion] = React.useState(0);
+  const [networkState, setNetworkState] = React.useState(null);
+  React.useEffect(() => {
+    let active = true;
+    let latest = 0;
+    const reload = async () => {
+      const request = ++latest;
+      try {
+        const state = await rpcCall('network.settings.get', {});
+        if (active && request === latest && Array.isArray(state?.channels)) setNetworkState(state);
+      } catch {
+        // 旧宿主没有网络设置接口，不影响账号及模型管理；也不把读取失败当作直连。
+      }
+    };
+    void reload();
+    const eventTarget = typeof window !== 'undefined' ? window : null;
+    eventTarget?.addEventListener(NETWORK_SETTINGS_CHANGED, reload);
+    eventTarget?.addEventListener('focus', reload);
+    return () => {
+      active = false;
+      eventTarget?.removeEventListener(NETWORK_SETTINGS_CHANGED, reload);
+      eventTarget?.removeEventListener('focus', reload);
+    };
+  }, [rpcCall, selected]);
+  const onNetworkSaved = (state, opts) => {
+    if (Array.isArray(state?.channels)) setNetworkState(state);
+    if (opts?.refreshAccounts) setVersion((v) => v + 1);
+    // 不跨视图传配置；其他已挂载的视图各自重取最新的管理员状态。
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event(NETWORK_SETTINGS_CHANGED));
+  };
   // 一键签到：busy 防重复点击，notice 显示上一次结果摘要。
   const [checkinBusy, setCheckinBusy] = React.useState(false);
   const [checkinNotice, setCheckinNotice] = React.useState(null);
@@ -12340,6 +12410,16 @@ export function JetHubPage({ rpcCall }) {
    *    不能裸写 `setShowSettings(false)` —— 那会把用户改的时刻静默丢弃。
    */
   const [showSettings, setShowSettings] = React.useState(false);
+  const providerSwitchesReturnToSettingsRef = React.useRef(false);
+  const pendingSettingsSectionRef = React.useRef(null);
+  React.useEffect(() => {
+    if (!showSettings || !pendingSettingsSectionRef.current) return;
+    const section = pendingSettingsSectionRef.current;
+    pendingSettingsSectionRef.current = null;
+    if (section === 'network' && typeof document !== 'undefined') {
+      document.getElementById('dim-jh-network-settings')?.scrollIntoView?.({ block: 'start' });
+    }
+  }, [showSettings]);
   /**
    * 「新建账号时自动打开浏览器授权页」开关（2026-11-23）。
    *
@@ -13224,6 +13304,49 @@ export function JetHubPage({ rpcCall }) {
     void loadAutoCheckin();
   };
 
+  React.useEffect(() => {
+    const openSection = (section) => {
+      pendingSettingsSectionRef.current = section || null;
+      setAutoCheckinError('');
+      checkinSaveFailedRef.current = false;
+      setShowSettings(true);
+      setShowProviderSwitches(false);
+      setShowGateway(false);
+      setShowTokenLedger(false);
+      void loadAutoCheckin();
+      if (section === 'network' && typeof document !== 'undefined') {
+        document.getElementById('dim-jh-network-settings')?.scrollIntoView?.({ block: 'start' });
+      }
+    };
+    const eventTarget = typeof window !== 'undefined' && typeof window.addEventListener === 'function' ? window : null;
+    const onOpenSettings = (event) => {
+      openSection(event?.detail?.section || 'network');
+    };
+    eventTarget?.addEventListener(NETWORK_OPEN_SETTINGS, onOpenSettings);
+    if (typeof window !== 'undefined' && typeof window.location?.search === 'string') {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('openSettings') === 'network') {
+        openSection('network');
+      }
+    }
+    return () => {
+      eventTarget?.removeEventListener(NETWORK_OPEN_SETTINGS, onOpenSettings);
+    };
+  }, [NETWORK_OPEN_SETTINGS]);
+
+  const closeProviderSwitches = () => {
+    setShowProviderSwitches(false);
+    if (providerSwitchesReturnToSettingsRef.current) {
+      providerSwitchesReturnToSettingsRef.current = false;
+      setAutoCheckinError('');
+      checkinSaveFailedRef.current = false;
+      setShowGateway(false);
+      setShowTokenLedger(false);
+      setShowSettings(true);
+      void loadAutoCheckin();
+    }
+  };
+
   /** 开关自动签到。宿主在「打开」时会立刻尝试一轮（有时段没跑则补）。 */
   const toggleAutoCheckin = async (enabled) => {
     setAutoCheckinBusy(true);
@@ -13460,6 +13583,7 @@ export function JetHubPage({ rpcCall }) {
   const renderProviderRow = (p) => {
     const closed = providerStatuses?.[p.id]?.closed === true;
     const pinned = isPinnedProvider(p.id);
+    const proxyBadge = channelProxyBadge(networkState, p.id);
     // 已关闭的供应商整行置灰（2026-11-06 用户要求「已关闭的供应商置灰」）。
     // ⚠️ 置灰的是**行容器**的类，但 CSS 只作用在 `.dim-jh-provider`（按钮）
     //    上，**不动开关** —— 开关在关闭态本来就是灰色的，再叠一层不透明度
@@ -13477,6 +13601,11 @@ export function JetHubPage({ rpcCall }) {
         role: 'tab',
         className: pinned ? 'dim-jh-provider dim-jh-provider--pinned' : 'dim-jh-provider',
         'aria-selected': p.id === selected,
+        'aria-label': proxyBadge
+          ? `${p.label}（${proxyBadge.tier === 'global' ? '继承全局代理' : proxyBadge.tier === 'channel' ? '渠道代理' : '直连'}）`
+          : undefined,
+        'data-proxy-inherited': proxyBadge?.tier === 'global' ? 'true' : undefined,
+        'data-proxy-tier': proxyBadge ? proxyBadge.tier : undefined,
         // 标题带上关闭状态：行本身已经没有开关，用户得知道去哪儿打开它。
         // ⚠️ 按钮名是「供应商」（页头），文案要与它一致，否则用户找不到。
         title: closed
@@ -13494,7 +13623,13 @@ export function JetHubPage({ rpcCall }) {
         React.createElement('strong', null, p.label),
         pinned
           ? React.createElement('small', { className: 'dim-jh-providerSub' }, '按额度跨渠道选号')
-          : null)));
+          : null),
+      proxyBadge ? React.createElement('span', {
+        className: 'dim-jh-globalProxyMark',
+        'data-proxy-tier': proxyBadge.tier,
+        title: proxyBadge.title,
+        'aria-hidden': 'true',
+      }, proxyBadge.label) : null));
   };
 
   /**
@@ -13638,7 +13773,7 @@ export function JetHubPage({ rpcCall }) {
       React.createElement('span', null, '用量')),
       React.createElement('button', {
         className: 'dim-jh-btn dim-jh-railAction',
-        title: '设置：定时签到、备份与恢复、渠道原生搜索、供应商开关。',
+        title: '设置：网络与代理、定时签到、备份与恢复、渠道原生搜索、供应商开关。',
         'aria-haspopup': 'dialog',
         'aria-expanded': showSettings ? 'true' : 'false',
         onClick: openSettings,
@@ -13710,14 +13845,21 @@ export function JetHubPage({ rpcCall }) {
                 'aria-expanded': showProviderSwitches ? 'true' : 'false',
                 onClick: () => {
                   closeSettings(() => {
+                    providerSwitchesReturnToSettingsRef.current = true;
                     setShowGateway(false);
                     setShowTokenLedger(false);
                     setShowProviderSwitches(true);
                   });
                 },
               }, '打开供应商开关'))),
+          // ①b 网络与代理（原顶栏 /settings 页迁移至设置弹窗内）
+          React.createElement(NetworkProxySettingsSection, {
+            rpcCall,
+            initialSettings: networkState,
+            onSaved: onNetworkSaved,
+          }),
           /**
-           * ①b 登录授权（2026-11-23 用户功能）。
+           * ①c 登录授权（2026-11-23 用户功能）。
            *
            * 开（默认）= 点「+ 新建账号」后自动打开授权页（= 本功能上线前的行为）；
            * 关 = 不自动开窗，授权链接复制到剪贴板并显示在账号面板里。
@@ -14263,6 +14405,8 @@ export function JetHubPage({ rpcCall }) {
                 key: p.id + '-' + version,
                 provider: p.id,
                 rpcCall,
+                networkState,
+                onNetworkSaved,
                 // 标题行右侧的「供应商开关」：状态从页面级 `providerStatuses` 取，
                 // 点击走页面级 `toggleProvider`（带 confirm + 重拉状态 + 重挂载面板）。
                 providerStatuses,
@@ -14280,7 +14424,7 @@ export function JetHubPage({ rpcCall }) {
           busyIds: providerBusy,
           onToggle: toggleProvider,
           onReload: loadProviderStatuses,
-          onClose: () => setShowProviderSwitches(false),
+          onClose: closeProviderSwitches,
           order: providerOrder,
           onCommitOrder: commitProviderOrder,
           reordering: providerReordering,

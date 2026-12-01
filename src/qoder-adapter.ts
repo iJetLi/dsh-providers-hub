@@ -28,6 +28,7 @@ import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { AccountPool } from './account-pool.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { isInsideAggregateDispatch } from './aggregate-dispatch-context.js'
 import { createModelCatalog, isCatalogFreshFor, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { RemoteCatalogGate } from './remote-catalog-gate.js'
@@ -1204,7 +1205,7 @@ export class QoderAdapter extends LlmAdapter {
       const searchFetcher = this.hasInjectedFetchImpl
         ? this.fetchImpl
         : this.fetchFor === undefined
-          ? this.fetchImpl
+          ? getChannelFetcher(this.product.id, this.options.currentAccountId?.() ?? '')
           : this.fetchFor(this.options.currentAccountId?.() ?? '')
 
       // ⚠️⚠️ **必须自己 arm 一份预算**（PR95 审计修正的真实缺口）：本模块此前
@@ -2065,7 +2066,7 @@ export class QoderAdapter extends LlmAdapter {
      */
     const fetcherForCurrentAccount = (): typeof fetch => {
       if (this.hasInjectedFetchImpl) return this.fetchImpl
-      if (this.fetchFor === undefined) return this.fetchImpl
+      if (this.fetchFor === undefined) return getChannelFetcher(this.product.id, activeAccountId ?? '')
       return this.fetchFor(activeAccountId ?? '')
     }
     // 4. 剥掉加密端点的响应信封，交给统一的 OpenAI SSE 消费器。

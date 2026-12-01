@@ -25,17 +25,19 @@
  */
 export function maskProxyPassword(url: string): string {
   /**
-   * ⚠️ **不能锚定 `^`**（2026-10-31 加固）：本函数现在也被**错误文案**调用
-   *（`qoder-adapter.ts` 的 `transportErrorDetail`，issue IKR5ZD —— 传输失败的
-   * message 里可能裹着一条完整代理地址）。锚定版本对「地址夹在句子中间」的情形
-   * **静默漏脱敏**，而那正是最危险的方向（口令泄漏比少显示信息严重得多）。
-   *
-   * ⚠️⚠️ **字符类必须保持宽口径**（`[^:@/]` / `[^@/]`），**不要**为了「看起来
-   * 更像 URL」去排除空白。2026-10-31 审计实测的**安全回退**：写成
-   * `[^:@/\s]+` / `[^@/\s]*` 时，`http://a b:s3cr3t@h:1` 这种**带空白的脏值**
-   * 会原样输出明文，而旧版（锚定 + 宽口径）本来能脱敏。脏值恰恰最需要脱敏：
-   * `account-pool.ts` 的 `proxyLogText` 明写它接收「备份文件原样透传的脏值」，
-   * 而日志正是用户贴进 issue 的东西。⇒ **宁可多遮，不可漏遮**。
+   * ⚠️ **不能锚定 `^`**（2026-10-31 加固）且覆盖三种常见凭据形态：
+   * 1. 带 scheme 的 `scheme://user:pass@host`（pass 内部允许含 `@`，用 `(?!\w+:\/\/)` 防跨段吞字）；
+   * 2. 带 scheme 的纯 token userinfo（如 `http://secretToken@host:1`）；
+   * 3. 缺 scheme 的 `user:pass@host:port`（`normalizeProxy` 允许缺 scheme 时自动补 `http://`，
+   *    报错日志或脏输入里若不含 `scheme://` 也必须遮住冒号后的口令，且不误伤「没有冒号」的邮箱形态）。
    */
-  return url.replace(/(\w+:\/\/[^:@/]+):[^@/]*@/g, '$1:***@')
+  return url
+    .replace(/(\w+:\/\/[^:@/]+):(?:(?!\w+:\/\/)[^/])*@/g, '$1:***@')
+    .replace(/(\w+:\/\/)[^:@/\s]+@/g, '$1***@')
+    .replace(/(^|[\s（(\['"])([^:@/\s（(\['"]+):(?:(?!\w+:\/\/)[^/\s])+@/g, '$1$2:***@')
+}
+
+/** 面板与出口探测只显示规范化 URL 的目的地，认证信息整体移除。 */
+export function safeProxyDestinationLabel(normalizedUrl: string): string {
+  return normalizedUrl.replace(/^([a-z0-9+.-]+:\/\/)[^/]*@/i, '$1')
 }

@@ -40,120 +40,79 @@
  */
 
 import { asProxyText } from './account-pool.js'
-import { normalizeProxy, type NormalizedProxy } from './opencode.js'
-import { proxyFetch } from './opencode-proxy.js'
+import { getChannelFetcher } from './channel-http-client.js'
+import { DIRECT_PROXY_SENTINEL } from './network-config.js'
+import { normalizeProxy } from './opencode.js'
 
-/**
- * 「还没有账号 id」时用的代理键（登录流程专用）。
- *
- * ## ⚠️ 为什么需要它（与 Gemini 同款死锁，但 Qoder 更严重）
- *
- * 登录流程的顺序是：**① 拿授权码 → ② 换 token（此刻才读代理）→ ③ 写入账号**。
- * 若第 ② 步只能读「已有账号的代理」，那么：
- *
- * - 墙外环境下（国际版默认如此）第 ② 步恒直连 ⇒ **登录恒失败**；
- * - 而用户**没法给一个还不存在的账号配代理**（面板的「代理」按钮按
- *   `accountId` 打开）⇒ **死锁**：唯一出路是导出环境变量。
- *
- * ⇒ 本键让「新建账号」表单能把代理**先存进池**，登录时按它取出口。
- *
- * ⚠️ 用**可读的字符串**而不是随机 id：它会被写进 `state.json`，
- *   排障时一眼能认出「这是登录预置的那条」。
- */
+/** 「还没有账号 id」时用的代理键（登录流程专用）。 */
 export const QODER_PENDING_PROXY_KEY = '__qoder_pending__'
 
-/** 按**账号 id** 取该账号的代理串（读账号池字段；未配置时为空串 = 直连）。 */
+/** 按**账号 id** 取该账号的代理串（读账号池字段；未配置时为空串 = 继承渠道默认）。 */
 export type QoderProxyLookup = (accountId: string) => string
 
-/**
- * 按账号取 fetcher 的工厂（各调用点在**用到那一刻**解析，不预先缓存）。
- *
- * ⚠️ **为什么是「按账号现取」而不是构造时定一份**：适配器在一轮请求内会**换号**
- * （额度/限流/上游故障时 `switchAccountOnQuota` 换人），出口必须跟着换；
- * 把 fetcher 在构造时固化会让换号后**仍走旧账号的出口**（症状是「换了号还是
- * 超时」，且无任何报错 —— 属最难查的一类静默失效）。
- */
-export type QoderFetcherResolver = (accountId: string) => typeof fetch
+/** 按账号取 fetcher 的工厂（各调用点在**用到那一刻**解析，不预先缓存）。 */
+export type QoderFetcherResolver = (accountId: string, channel?: 'qoder' | 'qodercn') => typeof fetch
 
 /**
  * 造「按账号取 fetcher」的解析器。
- *
- * ⚠️ **空账号 id（`''`）= 直连**，但**会先试** {@link QODER_PENDING_PROXY_KEY}：
- * 登录流程拿不到账号 id 时，用户可能已经在新账号表单里预置了代理。
- * 这条兜底**只对空 id 生效** —— 有 id 时绝不回落到 pending（那会让某个真实
- * 账号莫名走另一份出口配置）。
+ * 统一走 {@link getChannelFetcher}，严格遵循三层优先级：
+ * 账号级（含 pending 预置与 `'direct'`） > 渠道级（`channels.qoder/qodercn.proxy`） > 全局默认。
  */
 export function createQoderFetcherResolver(
   lookup: QoderProxyLookup,
+  channel: 'qoder' | 'qodercn' = 'qoder',
 ): QoderFetcherResolver {
   return (accountId: string): typeof fetch => {
-    // ⚠️ 空账号 id ⇒ 先试「登录预置」那条，再退直连。
-    //    查一个空 id 的账号是无意义的（池里不存在这种键），但查 pending
-    //    是登录流程唯一能拿到代理的途径。
     const key = accountId === '' ? QODER_PENDING_PROXY_KEY : accountId
-    const raw = asProxyText(lookup(key))
-    if (raw.trim().length === 0) {
-      // ⚠️ **退回全局 `fetch`**（而不是无脑用 undici fetch）：Node 24+ 的
-      // `NODE_USE_ENV_PROXY` 等**宿主能力由内置 fetch 提供**，换成外部 undici
-      // 会**静默丢掉**它们（`opencode-proxy.ts` 的 `proxyFetch` 内部也处理了这一格）。
-      return fetch
+    const raw = asProxyText(lookup(key)).trim()
+    if (raw.length > 0 && raw.toLowerCase() !== DIRECT_PROXY_SENTINEL) {
+      const normalized = normalizeProxy(raw)
+      if (!normalized.ok) {
+        throw new Error(`${channel}: 账号 ${accountId === '' ? key : accountId} 的代理地址无效 — ${normalized.reason}`)
+      }
     }
-    const normalized = normalizeProxy(raw)
-    if (!normalized.ok) {
-      throw new Error(`qoder: 账号 ${accountId === '' ? key : accountId} 的代理地址无效 — ${normalized.reason}`)
-    }
-    const proxy: NormalizedProxy = normalized.proxy
-    // ⚠️ 不直接返回 `proxyFetch` 本身：它的第三参是必填的 `proxy`，
-    // 而调用方按 `typeof fetch` 的两参签名调用。
-    const send = (input: string, init?: RequestInit): Promise<Response> =>
-      proxyFetch(input, init ?? {}, proxy)
-    return send as typeof fetch
+    const effectiveLookup = accountId === '' ? () => raw : lookup
+    return getChannelFetcher(channel, key, {
+      poolAccountProxy: raw,
+      lookupAccountProxy: effectiveLookup,
+    })
   }
 }
 
-/**
- * 全仓**唯一**的 Qoder 账号代理解析器。
- *
- * ## ⚠️ 为什么放这里而不是 `src/index.ts`
- *
- * 消费点有**四处**，其中两处在 `index.ts` 之前就可能跑：
- *
- * 1. `probeById.qoder` / `probeById.qodercn`（`src/index.ts`，**模块级常量**，
- *    在 `apply()` 之前求值）；
- * 2. `QoderAuth` 的续期与登录（`src/qoder-auth.ts`）；
- * 3. `QoderAdapter` 的推理通道（`src/index.ts` 的 `apply()`）；
- * 4. `credits.balances` 端点（`src/jet-hub-rpc.ts`）与「刷新积分」按钮。
- *
- * 若把实例放在 `index.ts` 并从 `jet-hub-rpc.ts` 导入，就形成
- * `index → jet-hub-rpc → index` 的**环**（`index.ts` 本来就 import 它），
- * 在 ESM 下会把 `qoderFetchForAccount` 变成 TDZ 引用 ⇒ 拿 `undefined`
- * 并**静默恒直连**（最难查的一类失效，与 Gemini 那份的记录同款）。
- * ⇒ 单一实例住在**被依赖方向的下游**（本文件），两侧都只 import 它。
- *
- * ## 为什么池子要「可后填」
- *
- * `apply()` 里才有真正的 `AccountPool`，而上面第 1 个消费点在 `apply()` 之前
- * 就可能跑（账号卡片「重测」/「测试」）。故用**可变引用** + 兜底直连，
- * 形状与 `index.ts` 既有的 `sharedExpiryProbeRef` / `sharedChoiceCacheRef` 同款。
- */
 let qoderPoolRef: QoderProxyPoolLike | undefined
 
-/** 解析器只需池子的「按账号读代理」这一个方法（结构化类型，便于单测注入）。 */
+/** 解析器只需池子的「按账号读代理」与可选「按 provider 列表」（区分 qoder / qodercn）。 */
 export interface QoderProxyPoolLike {
   qoderProxyFor(accountId: string): string
+  listAccountsByProvider?(provider: string): ReadonlyArray<{ id: string }>
 }
 
-/** 由 `apply()` 在池子就绪后注入（未注入 / 传 `undefined` 时恒直连）。 */
+/** 由 `apply()` 在池子就绪后注入（未注入 / 传 `undefined` 时仍走渠道级 / 全局配置）。 */
 export function setQoderProxyPool(pool: QoderProxyPoolLike | undefined): void {
   qoderPoolRef = pool
 }
 
+function channelForQoderAccount(accountId: string): 'qoder' | 'qodercn' {
+  if (accountId !== '' && qoderPoolRef?.listAccountsByProvider?.('qodercn')?.some((entry) => entry.id === accountId) === true) {
+    return 'qodercn'
+  }
+  return 'qoder'
+}
+
 /**
- * 进程内共用的 fetcher 解析器（四个消费点共用同一份，见上方「为什么放这里」）。
- *
- * ⚠️ 空账号 id / 池未就绪 ⇒ **直连**（不是抛错）：调用方（探测、换号后的重试、
- * 登录）可能合法地拿不到账号 id，抛错会让「测试」按钮直接崩。
+ * Qoder 共用 fetcher 解析器：国际版 `qoder` 按三层代理路由；中国版 `qodercn` 走固定直连的隔离连接池（不读 `NODE_USE_ENV_PROXY`）。
  */
-export const qoderFetchForAccount: QoderFetcherResolver = createQoderFetcherResolver(
-  (accountId) => (qoderPoolRef === undefined ? '' : qoderPoolRef.qoderProxyFor(accountId)),
-)
+export const qoderFetchForAccount: QoderFetcherResolver = (
+  accountId: string,
+  explicitChannel?: 'qoder' | 'qodercn',
+): typeof fetch => {
+  const channel = explicitChannel ?? channelForQoderAccount(accountId)
+  if (channel === 'qodercn') {
+    return getChannelFetcher('qodercn', accountId)
+  }
+  const resolver = createQoderFetcherResolver(
+    (id) => (qoderPoolRef === undefined ? '' : qoderPoolRef.qoderProxyFor(id)),
+    'qoder',
+  )
+  return resolver(accountId)
+}

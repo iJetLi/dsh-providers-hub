@@ -121,6 +121,7 @@ import type { MinimaxCredential } from './minimax.js'
 import type { AccioCredential } from './accio.js'
 import type { OfficeAceCredential } from './officeace-auth.js'
 import { CODEBUDDY, WORKBUDDY, type BuddyProduct } from './product.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { LOBSTERAI } from './lobsterai-product.js'
 import { TRAE } from './trae-product.js'
 import type { BuddyCredential } from './buddy.js'
@@ -229,6 +230,7 @@ function buddyFamilyExpiry(product: BuddyProduct): ProviderExpiry {
       context?.cachedBalance === undefined
         ? undefined
         : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+      getChannelFetcher(product.id, context?.accountId ?? ''),
     ),
   }
 }
@@ -334,6 +336,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        getChannelFetcher(AGNESCODE.id, context?.accountId ?? ''),
       ),
     },
     agnescodeintl: {
@@ -343,6 +346,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        getChannelFetcher(AGNESCODE_INTL.id, context?.accountId ?? ''),
       ),
     },
     today: {
@@ -352,6 +356,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        getChannelFetcher(TODAY.id, context?.accountId ?? ''),
       ),
     },
     todayintl: {
@@ -361,6 +366,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        getChannelFetcher(TODAY_INTL.id, context?.accountId ?? ''),
       ),
     },
     doubao: {
@@ -436,6 +442,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        context?.accountId,
       ),
     },
     baizhi: {
@@ -490,6 +497,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
            * ⇒ 两站都显式传，判据同形。
            */
           product: MAGICREW,
+          fetchImpl: getChannelFetcher(MAGICREW.id, context?.accountId ?? ''),
           ...context?.cachedBalance === undefined
             ? {}
             : {
@@ -513,6 +521,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
           jwt: credential?.jwt ?? '',
           organizationCode: credential?.organizationCode ?? '',
           product: MAGICREW_INTL,
+          fetchImpl: getChannelFetcher(MAGICREW_INTL.id, context?.accountId ?? ''),
           ...context?.cachedBalance === undefined
             ? {}
             : {
@@ -585,9 +594,9 @@ function qoderFamilyExpiry(product: QoderProduct, deps: ProviderExpiryDeps): Pro
       // ⚠️ **按 `accountId` 现取**（与 `minimaxIntl` 同款）：账号可能随时改代理。
       //    `context.accountId` 缺失时传空串 —— 与解析器的契约一致
       //    （空 id 会去查「登录预置」那条，查不到则直连）。
-      deps.qoderFetchFor === undefined
-        ? undefined
-        : deps.qoderFetchFor(context?.accountId ?? ''),
+      product.id === QODER.id && deps.qoderFetchFor !== undefined
+        ? deps.qoderFetchFor(context?.accountId ?? '')
+        : undefined,
     ),
   }
 }
@@ -626,11 +635,12 @@ function minimaxFamilyExpiry(product: MinimaxProduct, deps: ProviderExpiryDeps):
        * 一致性由 `expiry-runtime-parity.spec.ts` 的真跑 `apply()` 锁住。
        */
       product.id === 'minimaxintl'
-        && deps.minimaxIntlFetchFor !== undefined
-        && context?.accountId !== undefined
-        && context.accountId !== ''
-        ? deps.minimaxIntlFetchFor(context.accountId)
-        : undefined,
+        ? (deps.minimaxIntlFetchFor !== undefined
+            && context?.accountId !== undefined
+            && context.accountId !== ''
+            ? deps.minimaxIntlFetchFor(context.accountId)
+            : undefined)
+        : getChannelFetcher(product.id, context?.accountId ?? ''),
     ),
   }
 }

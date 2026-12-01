@@ -33,12 +33,14 @@
  * 文件持久化惯例）。
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import type { ProviderAccountEntry } from './types.js'
+import { sanitizeNetworkPanelSettings, type NetworkPanelSettings } from './network-config.js'
 import type { QoderTrafficProvider } from './qoder-traffic-guard.js'
 import { hasLegacyNamespaceRegistration, readService, settingsOf } from './settings-compat.js'
 
@@ -489,6 +491,8 @@ export const DEFAULT_PANEL_ENTRY: PanelEntry = 'sidebar'
 
 /** 持久化文档结构（两种后端共用）。 */
 export interface JetHubState {
+  /** 凭据只供宿主读写，不进入通用导出或 RPC 响应。 */
+  networkPanel?: NetworkPanelSettings
   accounts: ProviderAccountEntry[]
   disabledModels: ModelDisableMap
   /**
@@ -1669,7 +1673,7 @@ export function sanitizeAccounts(raw: unknown): ProviderAccountEntry[] {
  */
 const PROXY_FIELDS = ['opencodeProxy', 'geminiProxy', 'minimaxIntlProxy', 'qoderProxy'] as const
 
-/** 三家解析器共同支持的 scheme。 */
+/** 三家解析器共同支持的 scheme，以及三态强制直连哨兵值 `'direct'`。 */
 const PROXY_SCHEME_RE = /^(?:https?|socks5):\/\/\S+$/i
 
 /**
@@ -1684,7 +1688,11 @@ function sanitizeProxyFields(candidate: Partial<ProviderAccountEntry>): Record<s
     const raw = (candidate as Record<string, unknown>)[field]
     if (raw === undefined) continue
     const text = typeof raw === 'string' ? raw.trim() : ''
-    out[field] = PROXY_SCHEME_RE.test(text) ? text : undefined
+    if (text.toLowerCase() === 'direct') {
+      out[field] = 'direct'
+    } else {
+      out[field] = PROXY_SCHEME_RE.test(text) ? text : undefined
+    }
   }
   return out
 }
@@ -2230,6 +2238,14 @@ function accountFromCredentialRef(ref: string): ProviderAccountEntry | undefined
 }
 
 /** 文件后端：`$DSH_HOME/jet-hub/state.json`（原子写）。 */
+function readJetHubStateDocument(path: string): unknown {
+  const text = readFileSync(path, 'utf-8')
+  try { return JSON.parse(text) as unknown } catch {
+    // JSON.parse 的错误可能带原文片段，状态包含代理凭据，不能回显。
+    throw new Error('状态文件内容不是有效的 JSON')
+  }
+}
+
 class FileStore implements JetHubStore {
   readonly kind = 'file' as const
 
@@ -2244,7 +2260,7 @@ class FileStore implements JetHubStore {
   load(): JetHubState | undefined {
     try {
       if (!existsSync(this.path)) return this.bootstrapFromCredentialRefs()
-      const parsed = JSON.parse(readFileSync(this.path, 'utf-8')) as unknown
+      const parsed = readJetHubStateDocument(this.path)
       // ⚠️⚠️ **文档形状坏掉也必须抛，不能返回 `undefined`**（2026-11-05 三审 P0-1）：
       // `undefined` 与「全新安装」同形，而 `AccountPool.ensureLoaded()` 会把
       // 空缓存当成已载入 ⇒ 下一次写入整体覆盖磁盘文档。
@@ -2252,6 +2268,7 @@ class FileStore implements JetHubStore {
         throw new Error(`${this.path} 不是 JSON 对象（文档已损坏）`)
       }
       const value = parsed as {
+        networkPanel?: unknown
         accounts?: unknown
         disabledModels?: unknown
         aggregateRejections?: unknown
@@ -2275,7 +2292,17 @@ class FileStore implements JetHubStore {
         minimaxXff?: unknown
         providerClosed?: unknown
       }
+      const droppedFields = new Set<string>()
+      const networkPanel = sanitizeNetworkPanelSettings(value.networkPanel, {
+        onDrop: (field) => droppedFields.add(field),
+      })
+      if (droppedFields.size > 0) {
+        this.logger?.warn?.(
+          `[network-config] state.json 中的面板代理配置包含无效条目，已自动忽略字段：${[...droppedFields].join(', ')}`,
+        )
+      }
       return {
+        ...(networkPanel === undefined ? {} : { networkPanel }),
         accounts: sanitizeAccounts(value.accounts),
         disabledModels: sanitizeDisabledModels(value.disabledModels),
         // 老文档没这个键 → 空表（没有任何拒绝），与升级前行为一致。
@@ -2360,9 +2387,14 @@ class FileStore implements JetHubStore {
 
   private write(state: JetHubState): void {
     mkdirSync(join(this.home, 'jet-hub'), { recursive: true })
-    const tmp = `${this.path}.tmp`
-    writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf-8')
-    renameSync(tmp, this.path)
+    const tmp = `${this.path}.${randomUUID()}.tmp`
+    try {
+      writeFileSync(tmp, JSON.stringify(state, null, 2), { encoding: 'utf-8', mode: 0o600, flag: 'wx' })
+      renameSync(tmp, this.path)
+    } catch (error) {
+      try { unlinkSync(tmp) } catch { /* 文件可能尚未创建。 */ }
+      throw error
+    }
   }
 
   /**

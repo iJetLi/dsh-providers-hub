@@ -67,6 +67,7 @@
  * `description: "每日 10:00（UTC+8）刷新，领取后 30 天有效"`）。
  */
 
+import { getChannelFetcher } from './channel-http-client.js'
 import { roundCredits, type CheckinStatus, type ClaimOutcome, type CreditBalance, type CreditPackage } from './credits.js'
 import { QODER_BILLING_UTC_OFFSET_MS } from './model-queue.js'
 import { networkBlockedHint } from './network-hint.js'
@@ -615,7 +616,7 @@ function toPackage(
 export async function fetchQoderCreditBalance(
   credential: QoderCredential,
   product: QoderProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<CreditBalance | null> {
   const detailed = await fetchQoderBalanceDetailed(credential, product, { fetcher })
   return detailed.balance
@@ -673,7 +674,7 @@ export async function fetchQoderBalanceDetailed(
   product: QoderProduct,
   options: QoderBalanceOptions = {},
 ): Promise<ProviderBalanceDetail> {
-  const fetcher = options.fetcher ?? fetch
+  const fetcher = options.fetcher ?? getChannelFetcher(product.id)
   const timeoutMs = options.timeoutMs ?? QODER_CREDITS_TIMEOUT_MS
   const url = `${product.openApiBase}${QODER_USAGE_PATH}`
   /**
@@ -732,8 +733,22 @@ export async function fetchQoderBalanceDetailed(
        *    保留「换网络 / HTTPS_PROXY」作为**全局**出路仍正确（它们确实都能用），
        *    但不得再声称「没有按账号代理入口」。
        */
-      remedy: '插件进程不走系统代理；请在能直接访问该地址的网络下使用，'
-        + '或为插件进程配置出口代理后在启动 DSH 前导出 HTTPS_PROXY。',
+      /**
+       * ⚠️ **PR #205 起「导出 HTTPS_PROXY」这条出路已失效**（必须改文案）。
+       *
+       * PR #205 的 `src/network-config.ts` / `channel-http-client.ts` **刻意不读**
+       * 进程级 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` /
+       * `NODE_USE_ENV_PROXY`（README §8.3 已逐字写明「严禁也不读取」），
+       * 目的是不让本可直连的国内渠道误走代理、也不让跨渠道共用连接池。
+       *
+       * ⇒ 文案若还叫用户「启动前导出 HTTPS_PROXY」，用户照做**什么也不会发生**
+       *   —— 这是本仓明令禁止的「把可操作的原因换成一句无从下手的猜测」的镜像：
+       *   给了条**无效**的操作指引。
+       * ⇒ 改为指向**现在真的有效**的入口：账号卡片「代理」/ 设置「网络与代理」。
+       */
+      remedy: '插件进程不走系统代理、也不读取 HTTPS_PROXY 等环境变量；'
+        + '请在能直接访问该地址的网络下使用，或在 Jet Hub 里配置出口代理'
+        + '（Qoder 账号卡片 →「代理」，或 设置 →「网络与代理」）。',
     })
     if (hint !== undefined) return { balance: null, error: hint }
     // 不是「出不去」⇒ 老实说清楚是什么（含 message，别吞）。
@@ -1029,7 +1044,7 @@ async function loadCampaigns(
 export async function fetchQoderCheckinStatus(
   credential: QoderCredential,
   product: QoderProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
   nowMs: number = Date.now(),
 ): Promise<CheckinStatus | null> {
   const loaded = await loadCampaigns(credential, product, fetcher)
@@ -1135,7 +1150,7 @@ export async function claimQoderCampaign(
   credential: QoderCredential,
   product: QoderProduct,
   campaignId: string,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<ClaimOutcome> {
   const url = `${product.openApiBase}${QODER_CAMPAIGNS_PATH}/${encodeURIComponent(campaignId)}/claim`
   let response: Response
@@ -1217,7 +1232,7 @@ function describeNonJson(status: number, text: string): string {
 export async function claimQoderDailyCheckin(
   credential: QoderCredential,
   product: QoderProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
   nowMs: number = Date.now(),
 ): Promise<ClaimOutcome> {
   const loaded = await loadCampaigns(credential, product, fetcher)

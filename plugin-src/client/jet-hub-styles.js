@@ -144,6 +144,10 @@ const STYLES = `
 /* provider 文案：align dsh-im .dim-channelCopy */
 .dim-jh-providerLabel { min-width: 0; display: grid; }
 .dim-jh-providerLabel strong { overflow: hidden; color: inherit; font-size: 14px; line-height: 20px; font-weight: 680; text-overflow: ellipsis; white-space: nowrap; }
+.dim-jh-provider[data-proxy-inherited='true'], .dim-jh-provider[data-proxy-tier] { grid-template-columns: 30px minmax(0, 1fr) auto; }
+.dim-jh-globalProxyMark { padding: 0 4px; border-radius: 4px; font-size: 10px; line-height: 16px; white-space: nowrap; color: var(--dsw-alias-brand-primary, #1677ff); background: color-mix(in srgb, currentColor 10%, transparent); }
+.dim-jh-globalProxyMark[data-proxy-tier='channel'] { color: #0f766e; }
+.dim-jh-globalProxyMark[data-proxy-tier='direct'] { color: var(--dsw-alias-label-tertiary, #8f959e); }
 
 /* ── 供应商级一键开关（左侧 rail 的分组 + 行尾开关）── */
 /* 分组：与 rail 同为 grid，组之间留出间隔。分组只是展示分组，不改变声明顺序。 */
@@ -230,6 +234,11 @@ const STYLES = `
 .dim-jh-accountTag[data-tone="off"] { color: var(--dsw-alias-label-tertiary, #8f959e); background: rgb(143 149 158 / 12%); }
 /* 「限额中」标记：与 metaRow 的 warn 同色系，让「沉到底部的原因」一眼可辨。 */
 .dim-jh-accountTag[data-tone="warn"] { color: #b45309; background: rgb(227 116 0 / 12%); }
+/* 账号卡代理模式与层级徽章（注释内严禁出现反引号） */
+.dim-jh-accountProxyTag[data-proxy-tier='direct'] { color: var(--dsw-alias-label-secondary, #646a73); background: rgb(143 149 158 / 12%); }
+.dim-jh-accountProxyTag[data-proxy-tier='global'] { color: var(--dsw-alias-brand-primary, #1677ff); background: color-mix(in srgb, currentColor 10%, transparent); }
+.dim-jh-accountProxyTag[data-proxy-tier='channel'] { color: #0f766e; background: rgb(15 118 110 / 12%); }
+.dim-jh-accountProxyTag[data-proxy-tier='account'] { color: #7c3aed; background: rgb(124 58 237 / 12%); }
 /* 状态徽章兼作启停开关（用户 2026-10-26：把底部「停用」按钮的功能合并进来）。
    ⚠️ 只加「可点」的观感，不动 data-tone 的配色 —— 绿 / 灰两态与合并前逐字一致。 */
 /* 用户反馈「不明显」（2026-10-26）：只给 cursor 不够 —— 胶囊本身太像一个
@@ -444,15 +453,10 @@ const STYLES = `
    ⚠️ 2026-11-05 之前它是页头下方的**下拉卡片**（.dim-jh-checkinPanel，
    配 .dim-jh-checkinWrap 做定位锚点）；页头整个删掉、四个按钮搬进侧边栏
    底部之后，那五条规则全部失去 DOM 对应，已删除。 */
-.dim-jh-settingsSection { display: flex; flex-direction: column; gap: 8px; }
-.dim-jh-settingsSectionTitle { font-size: 13px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); }
-/* 分区之间的分隔线：设置弹窗现在有 5 个分区（供应商 / 定时签到 / 备份恢复 /
-   渠道原生搜索 / 思考强度），只靠 gap 已经分不清边界（用户 2026-11-11 报障
-   「设置界面怎么出现下拉条了」时，视觉上也正是一整片挤在一起）。
-   ⚠️ 用 border-top 而不是加 margin：margin 会让「内容超限」更早发生，
-   而这里要的恰恰是把同样的内容**排得更紧、更清晰**。
-   首个分区不画线（:first-child），否则顶部多一条悬空横线。 */
-.dim-jh-settingsSection + .dim-jh-settingsSection { padding-top: 10px; border-top: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-settingsSection { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); border-radius: 12px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); }
+.dim-jh-settingsSectionTitle { font-size: 14px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); padding-bottom: 6px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+/* 分区之间的分隔：每个分区使用独立圆角边框卡片，卡片间留 12px 间距（注释内严禁出现反引号）。 */
+.dim-jh-settingsSection + .dim-jh-settingsSection { margin-top: 12px; }
 /* 开关 + 文字的一行（可点区只包开关与文字，不包整行 —— 同 .dim-jh-checkinToggle
    的既有口径：包整行会让行尾空白也变成命中区）。 */
 /* ⚠️ 允许换行：文案较长，窄弹窗下必须能折到第二行，否则会把弹窗撑出横向滚动条
@@ -499,6 +503,10 @@ const STYLES = `
    ⚠️ 本文件整体是 JS 模板字符串，注释里绝不能出现反引号（本行因此红过多次）。 */
 .dim-jh-iconTextBtn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .dim-jh-iconTextBtn svg { display: block; flex: none; }
+/* 渠道代理与模型相邻；与其余页头按钮统一边框、圆角、间距和悬停效果。 */
+.dim-jh-channelModelActions { display: inline-flex; flex: none; align-items: center; gap: 8px; }
+.dim-jh-proxyModeDot { box-sizing: border-box; width: 6px; height: 6px; flex: none; border: 1px solid currentColor; border-radius: 50%; }
+.dim-jh-channelProxyBtn[data-proxy-mode='proxy'] .dim-jh-proxyModeDot { color: var(--dsw-alias-brand-primary, #1677ff); background: currentColor; }
 /* 加载态：图标自转（「刷新积分」换图标后没有文字可换，只能靠动效表达进行中）。
    ⚠️ 必须尊重 prefers-reduced-motion —— 前庭功能敏感的用户会被旋转动画伤到，
    这是无障碍硬要求，不是可选项。降级后仍有 .dim-jh-btn:disabled 的 .5 透明度可辨识。
@@ -785,7 +793,7 @@ const STYLES = `
 .dim-jh-settingsModal {
   width: min(840px, 100%);
   max-height: min(940px, calc(100vh - 48px));
-  border: 1px solid var(--dsw-alias-border-l2);
+  border: 1px solid var(--dsw-alias-border-l2, #dfe1e5);
   box-shadow:
     inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-label-primary, #fff) 8%, transparent),
     0 16px 48px rgba(0, 0, 0, 0.38);
@@ -798,6 +806,8 @@ const STYLES = `
    本次就因此构建失败过一次）—— 说明 CSS 属性时一律不加反引号。 */
 .dim-jh-modalBody { flex: 1 1 auto; min-height: 0; margin-top: 10px; overflow-y: auto; overflow-x: hidden; }
 .dim-jh-modalBody .dim-jh-empty { padding: 24px; }
+.dim-jh-settingsModal .dim-jh-modalHead { padding-bottom: 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-settingsModal .dim-jh-modalBody { padding-right: 4px; }
 
 /* 每行一个模型：左侧名称 + id，右侧开关 */
 /* ⚠️ grid-template-columns: minmax(0, 1fr) 是**必须的**，不能省。
@@ -1578,7 +1588,8 @@ col.dim-jh-ledgerColAccount { width: 12.68%; }
    token **不报错**，静默取 fallback #fff，于是深色模式下变成「浅色文字 + 白底」，
    文字完全看不见（用户报障）。这里对齐官方 Input 原语用的 bg-layer-1，
    并去掉 fallback 以免再次掩盖 token 拼错。 */
-.dim-jh-input { box-sizing: border-box; width: 100%; padding: 6px 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; background: var(--dsw-alias-bg-layer-1); font-size: 13px; color: var(--dsw-alias-label-primary); }
+.dim-jh-input { box-sizing: border-box; width: 100%; padding: 6px 10px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 6px; background: var(--dsw-alias-bg-layer-1); font-size: 13px; color: var(--dsw-alias-label-primary); transition: border-color .15s ease, box-shadow .15s ease; }
+.dim-jh-input:hover:not(:disabled) { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 45%, var(--dsw-alias-border-l2, #d0d3d9)); }
 .dim-jh-input:focus { outline: none; border-color: var(--dsw-alias-brand-primary, #1677ff); box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 20%, transparent); }
 /* placeholder 用官方 Input 的 dimmed 色：默认色在深色模式下对比度不足。 */
 .dim-jh-input::placeholder { color: var(--dsw-alias-label-dimmed); }
@@ -1877,6 +1888,37 @@ col.dim-jh-ledgerColAccount { width: 12.68%; }
 .dim-jh-windowSpacer { flex: 1; }
 
 .dim-jh-modalActions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+/* 渠道与账号代理弹窗（注释内严禁出现反引号） */
+.dim-jh-proxyModal { width: min(580px, 100%); }
+.dim-jh-proxyHead { align-items: center; padding-bottom: 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-proxyCloseBtn { flex: none; width: 28px; height: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; font-size: 16px; line-height: 1; }
+.dim-jh-proxyBody { display: flex; flex-direction: column; gap: 12px; }
+.dim-jh-proxyStatusCard { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l1, #eef0f3); background: var(--dsw-alias-bg-layer-2, #f7f8fa); }
+.dim-jh-proxyStatusLine { font-size: 13px; line-height: 19px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); word-break: break-all; }
+.dim-jh-proxyFallback { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4e5969); word-break: break-all; }
+.dim-jh-proxyHint { margin: 0; font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-jh-proxyFormBlock { display: flex; flex-direction: column; gap: 10px; }
+.dim-jh-proxyModeGroup { display: inline-flex; align-self: flex-start; flex-wrap: wrap; gap: 4px; padding: 3px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l1, #eef0f3); background: var(--dsw-alias-bg-layer-2, #f7f8fa); }
+.dim-jh-proxyModeTab { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 7px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4e5969); cursor: pointer; user-select: none; transition: background .15s ease, color .15s ease, box-shadow .15s ease; }
+.dim-jh-proxyModeTab > input { margin: 0; accent-color: var(--dsw-alias-brand-primary, #1677ff); }
+.dim-jh-proxyModeTab[data-active='true'] { background: var(--dsw-alias-bg-layer-3, #fff); color: var(--dsw-alias-brand-primary, #1677ff); font-weight: 600; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08); }
+.dim-jh-presetRow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dim-jh-presetLabel { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-jh-presetBtn { padding: 3px 10px; font-size: 12px; border-radius: 6px; font-variant-numeric: tabular-nums; }
+.dim-jh-presetBtn[data-active='true'] { border-color: var(--dsw-alias-brand-primary, #1677ff); color: var(--dsw-alias-brand-primary, #1677ff); background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 8%, var(--dsw-alias-bg-layer-3, #fff)); font-weight: 600; }
+.dim-jh-proxyField { display: flex; flex-direction: column; gap: 6px; }
+.dim-jh-proxyFieldHead { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
+.dim-jh-proxyFieldLabel { font-size: 12px; line-height: 18px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); }
+.dim-jh-proxyFieldHint { font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-jh-proxyInput { padding: 9px 12px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 8px; background: var(--dsw-alias-bg-layer-3, #fff); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.04); transition: border-color .15s ease, box-shadow .15s ease; }
+.dim-jh-proxyInput:hover:not(:disabled) { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 50%, var(--dsw-alias-border-l2, #d0d3d9)); }
+.dim-jh-proxyInput:focus { outline: none; border-color: var(--dsw-alias-brand-primary, #1677ff); box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.02), 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 18%, transparent); }
+.dim-jh-proxyResult { margin: 0; padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 18px; background: rgb(34 197 94 / 10%); color: #15803d; }
+.dim-jh-proxyResult[data-tone='warn'] { background: rgb(227 116 0 / 10%); color: #b45309; }
+.dim-jh-proxyError { margin: 0; padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 18px; background: rgb(217 48 37 / 8%); color: var(--dsw-alias-label-danger, #b3261e); }
+.dim-jh-proxyFooter { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-top: 12px; border-top: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-proxyFooterTools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dim-jh-proxyFooterMain { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
 /* ── 备份 / 恢复弹窗的方向切换条（2026-10-27 合并两个入口后新增）──
    ⚠️ 这是「换一页」不是「选项」：两个按钮互斥、点即生效，故用按钮 + data-active
    而不是 radio（radio 的语义是随表单一起提交，这里没有提交动作）。
@@ -3384,6 +3426,32 @@ col.dim-jh-ledgerColAccount { width: 12.68%; }
 .dim-jh-resumeRow { display: flex; align-items: center; gap: 8px; font-size: 12px; line-height: 18px;
   color: var(--dsw-alias-label-secondary, #4e5969); }
 .dim-jh-resumeRowText { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 设置弹窗里的「网络与代理」全局配置分段（由 codearts2api 顶栏迁移而来；注释内严禁出现反引号） */
+.dim-jh-networkExplain { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1, #eef0f3); border-radius: 8px; background: var(--dsw-alias-bg-layer-3, #fff); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-networkExplain p { margin: 0; }
+.dim-jh-networkExplain ul { margin: 2px 0; padding-left: 18px; }
+.dim-jh-networkSubTitle { margin-top: 4px; font-size: 13px; line-height: 18px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); }
+.dim-jh-networkForm { display: flex; flex-direction: column; gap: 8px; }
+.dim-jh-networkForm .dim-jh-input { padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 8px; background: var(--dsw-alias-bg-layer-3, #fff); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.04); }
+.dim-jh-networkForm .dim-jh-input:hover:not(:disabled) { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 50%, var(--dsw-alias-border-l2, #d0d3d9)); }
+.dim-jh-networkForm .dim-jh-input:focus { outline: none; border-color: var(--dsw-alias-brand-primary, #1677ff); box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.02), 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 18%, transparent); }
+.dim-jh-networkLabel { font-size: 12px; line-height: 18px; font-weight: 600; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-networkInputRow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dim-jh-networkInputRow > .dim-jh-input { flex: 1 1 220px; width: auto; min-width: 0; }
+.dim-jh-networkTextarea { resize: vertical; line-height: 1.5; }
+.dim-jh-networkError { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-danger, #b3261e); }
+.dim-jh-networkSaved { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-success-primary, #15803d); }
+.dim-jh-networkStatus { display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1, #eef0f3); border-radius: 8px; background: var(--dsw-alias-bg-layer-3, #fff); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-networkStatus p { margin: 0; }
+.dim-jh-networkStatus code { padding: 1px 4px; border-radius: 4px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); font-size: 11px; }
+.dim-jh-networkStatus summary { cursor: pointer; color: var(--dsw-alias-brand-primary, #1677ff); }
+.dim-jh-networkList { margin: 4px 0 0; padding-left: 18px; }
+.dim-jh-networkImpactOverlay { z-index: 3100; }
+.dim-jh-networkImpactDialog { width: min(520px, 100%); gap: 8px; }
+.dim-jh-networkImpactText { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-networkImpactList { max-height: 180px; overflow-y: auto; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-primary, #1f2329); }
+.dim-jh-networkWarning { margin: 0; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #b45309) 10%, transparent); font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-warn-primary, #b45309); }
 `
 
 

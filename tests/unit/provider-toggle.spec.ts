@@ -599,7 +599,9 @@ describe('供应商开关的接线（源码级回归）', () => {
     expect(source).toContain('setShowProviderSwitches(true)')
     // ⚠️ 不跨行断言：源文件是 CRLF，含 `\n` 的字面量匹配不上。
     expect(source).toContain('? React.createElement(ProviderSwitchPanel')
-    expect(source).toContain('onClose: () => setShowProviderSwitches(false)')
+    expect(source).toContain('onClose: closeProviderSwitches')
+    expect(source).toContain('setShowProviderSwitches(false)')
+    expect(source).toContain('if (providerSwitchesReturnToSettingsRef.current)')
   })
 
   it('四个全屏弹窗互斥：打开自己之前必须先关掉其它', () => {

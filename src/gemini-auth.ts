@@ -43,6 +43,7 @@ import {
   startGeminiOAuthFlow,
   type StartedGeminiLoginFlow,
 } from './gemini-oauth.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { geminiNetworkHint } from './gemini-proxy.js'
 
 /**
@@ -150,36 +151,20 @@ export class GeminiAuth extends Service {
   }
 
   private get fetchImpl(): typeof fetch {
-    return this.options.fetchImpl ?? fetch
+    return this.options.fetchImpl ?? getChannelFetcher('gemini')
   }
 
-  /**
-   * 取某账号的 fetcher（Gitee issue IKLTZ2）。
-   *
-   * ⚠️ **空账号 id = 直连**：`refresh()` 的单凭据兜底路径拿不到账号 id，
-   * 此时不查池（查了也是空）⇒ 退回全局 fetch。
-   *
-   * ⚠️ `fetchImpl`（单测替身）**优先**于 `fetchFor`：否则单测注入的替身会被
-   * 生产接线里的账号解析器顶掉，用例就测不到真正被调用的那条腿了。
-   */
   private fetcherFor(accountId: string): typeof fetch {
     if (this.options.fetchImpl !== undefined) return this.options.fetchImpl
     if (this.options.fetchFor !== undefined) return this.options.fetchFor(accountId)
-    return fetch
+    return getChannelFetcher('gemini', accountId)
   }
 
-  /**
-   * ★ 登录专用的 fetcher（issue #170）。
-   *
-   * ⚠️ **顺序**：`loginFetchFor` → `fetchFor` → `fetch`。
-   * 前者的关键能力是「新账号没配代理时借用同类账号的出口」——
-   * 少了它，必需翻墙的用户在 `startLogin` 阶段必然 `fetch failed`（浏览器却显示授权成功）。
-   */
   private loginFetcherFor(accountId: string): typeof fetch {
     if (this.options.fetchImpl !== undefined) return this.options.fetchImpl
     if (this.options.loginFetchFor !== undefined) return this.options.loginFetchFor(accountId)
     if (this.options.fetchFor !== undefined) return this.options.fetchFor(accountId)
-    return fetch
+    return getChannelFetcher('gemini', accountId)
   }
 
   private queueFor(refName: string): SerialQueue {

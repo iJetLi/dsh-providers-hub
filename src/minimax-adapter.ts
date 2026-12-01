@@ -50,11 +50,8 @@ import { planSessionTitleThinking } from './session-title.js'
 import {
   registerAdapterIdempotent,
 } from './llm-register-compat.js'
-import {
-  buildMinimaxMessagesPayload,
-  consumeMinimaxSse,
-  type MinimaxInlineImage,
-} from './minimax-messages.js'
+import { buildMinimaxMessagesPayload, consumeMinimaxSse, type MinimaxInlineImage } from './minimax-messages.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import {
   isMinimaxExpiringWithin,
   minimaxFallbackEntries,
@@ -536,7 +533,7 @@ export class MinimaxAdapter extends LlmAdapter {
   private fetcherFor(accountId: string): typeof fetch {
     if (this.options.fetchImpl !== undefined) return this.options.fetchImpl
     if (this.options.fetchFor !== undefined) return this.options.fetchFor(accountId)
-    return fetch
+    return getChannelFetcher(this.product.id, accountId)
   }
 
   /**

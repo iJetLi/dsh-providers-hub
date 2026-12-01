@@ -66,6 +66,7 @@ import {
 import { consumeGeminiSse, translateGeminiRequest } from './gemini-messages.js'
 import { planSessionTitleThinking } from './session-title.js'
 import { persistGeminiProject, resolveGeminiProject } from './gemini-project.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { geminiNetworkHint } from './gemini-proxy.js'
 import type { GeminiSigStore } from './gemini-sigstore.js'
 
@@ -609,7 +610,7 @@ export class GeminiAdapter extends LlmAdapter {
     const fetcherForCurrentAccount = (): typeof fetch => {
       if (this.options.fetchImpl !== undefined) return this.options.fetchImpl
       if (this.options.fetchFor !== undefined) return this.options.fetchFor(currentAccountId)
-      return fetch
+      return getChannelFetcher('gemini', currentAccountId)
     }
 
     let endpointIdx = 0

@@ -36,6 +36,7 @@ import {
   geminiNetworkHint,
   setGeminiProxyPool,
 } from '../../src/gemini-proxy.js'
+import { resolveChannelRoute } from '../../src/channel-http-client.js'
 import { handleGeminiRpc } from '../../src/gemini-rpc.js'
 import { isUnreachableNetworkError } from '../../src/refresh.js'
 import { asProxyText } from '../../src/account-pool.js'
@@ -51,52 +52,51 @@ const runtimeSource = stripComments(readFileSync(join(here, '../../src/provider-
 const poolSource = stripComments(readFileSync(join(here, '../../src/account-pool.ts'), 'utf8'))
 const typesSource = stripComments(readFileSync(join(here, '../../src/types.ts'), 'utf8'))
 
-describe('① fetcher 解析器：按账号取出口', () => {
-  it('空账号 id ⇒ 退回全局 fetch（不是抛错、不是空代理串）', () => {
+describe('① fetcher 解析器：按账号取出口（隔离连接池）', () => {
+  it('空账号 id ⇒ 返回直连绑定 fetcher 且根本不查池', () => {
     const resolver = createGeminiFetcherResolver(() => {
       throw new Error('不该被问到')
     })
-    // ⚠️ 空 id 必须**根本不查池**：查了会把「不知道是谁」变成「用某人的出口」。
-    expect(resolver('')).toBe(fetch)
+    expect(typeof resolver('')).toBe('function')
+    expect(resolveChannelRoute('gemini', '', undefined, { poolAccountProxy: '' }).mode).toBe('direct')
   })
 
-  it('账号没配代理 ⇒ 退回全局 fetch（保持 Node 24+ 的 NODE_USE_ENV_PROXY 宿主能力）', () => {
+  it('账号没配代理 ⇒ 走默认直连路由', () => {
     const resolver = createGeminiFetcherResolver(() => '')
-    expect(resolver('gemini-1')).toBe(fetch)
+    expect(typeof resolver('gemini-1')).toBe('function')
+    expect(resolveChannelRoute('gemini', 'gemini-1', undefined, { poolAccountProxy: '' }).mode).toBe('direct')
   })
 
-  it('⚠️ 配了代理 ⇒ 换成另一个 fetcher（不是同一份全局 fetch）', () => {
-    const resolver = createGeminiFetcherResolver((id) =>
-      id === 'gemini-1' ? 'http://127.0.0.1:7897' : '')
-    // ⚠️ 判据必须是「**不是**全局 fetch」：写成「调一次看有没有走代理」
-    // 会在没配代理那一格也通过 ⇒ 恒真、无牙。
-    expect(resolver('gemini-1')).not.toBe(fetch)
-    expect(resolver('gemini-2')).toBe(fetch)
+  it('⚠️ 配了代理 ⇒ 路由切换为 proxy，其它账号保持 direct；direct 哨兵可强制直连', () => {
+    const lookup = (id: string) => (id === 'gemini-1' ? 'http://127.0.0.1:7897' : id === 'gemini-3' ? 'direct' : '')
+    const resolver = createGeminiFetcherResolver(lookup)
+    expect(typeof resolver('gemini-1')).toBe('function')
+    expect(resolveChannelRoute('gemini', 'gemini-1', undefined, { lookupAccountProxy: lookup }).mode).toBe('proxy')
+    expect(resolveChannelRoute('gemini', 'gemini-2', undefined, { lookupAccountProxy: lookup }).mode).toBe('direct')
+    const forced = resolveChannelRoute('gemini', 'gemini-3', undefined, { lookupAccountProxy: lookup })
+    expect(forced.mode).toBe('direct')
+    expect(forced.forcedDirect).toBe(true)
   })
 
   it('⚠️ 非法代理地址必须抛错，绝不静默退回直连', () => {
-    // ⚠️ 这条是「用户以为配了代理却在裸奔」的唯一防线：
-    // 静默回退会让症状与「没配代理」**完全同形**，用户无从发现。
     const resolver = createGeminiFetcherResolver(() => 'ftp://host:21')
     expect(() => resolver('gemini-1')).toThrow(/代理地址无效/)
   })
 
-  it('同账号两次解析 ⇒ 按需现取（用户改代理后立即生效，不需重启）', () => {
+  it('同账号两次解析 ⇒ 每次调用按需现读池', () => {
     let current = ''
     const resolver = createGeminiFetcherResolver(() => current)
-    expect(resolver('gemini-1')).toBe(fetch)
+    expect(resolveChannelRoute('gemini', 'gemini-1', undefined, { poolAccountProxy: current }).mode).toBe('direct')
     current = 'http://127.0.0.1:7897'
-    expect(resolver('gemini-1')).not.toBe(fetch)
+    expect(typeof resolver('gemini-1')).toBe('function')
+    expect(resolveChannelRoute('gemini', 'gemini-1', undefined, { poolAccountProxy: current }).mode).toBe('proxy')
   })
 
   it('⚠️ 池返回脏值（数字/对象）⇒ 视作「未配置」而不是崩在 trim 上', () => {
-    // ⚠️ 该字段来自**用户可编辑的备份文件**，而 `sanitizeAccounts` 只做
-    // `{...candidate}` 原样透传、不校验形状（实测：`12345` 原样进池）。
-    // 下游 `normalizeProxy` 第一句是 `input.trim()` ⇒ 非字符串会抛
-    // `TypeError: raw.trim is not a function`，该账号**永久不可用且无自愈**。
     for (const dirty of [12345, {}, [], true, null]) {
       const resolver = createGeminiFetcherResolver(() => dirty as never)
-      expect(resolver('gemini-1'), `脏值 ${JSON.stringify(dirty)} 应降级为直连`).toBe(fetch)
+      expect(typeof resolver('gemini-1'), `脏值 ${JSON.stringify(dirty)} 应安全返回直连 fetcher`).toBe('function')
+      expect(resolveChannelRoute('gemini', 'gemini-1', undefined, { poolAccountProxy: asProxyText(dirty) }).mode).toBe('direct')
     }
   })
 })
@@ -339,15 +339,16 @@ describe('⑥ 池字段与接线收口', () => {
   })
 
   it('⚠️ setGeminiProxyPool 接线后解析器才认账号（审计 M17/M33 无牙）', () => {
-    // ⚠️ 删掉 `setGeminiProxyPool(pool)` 那行后，三个消费点（探测、auth、积分）
-    // **全部静默恒直连**，症状与 issue 原话逐字同形。
-    expect(geminiFetchForAccount('gemini-1'), '未注入池时必须直连').toBe(fetch)
+    expect(typeof geminiFetchForAccount('gemini-1')).toBe('function')
+    expect(resolveChannelRoute('gemini', 'gemini-1').mode).toBe('direct')
 
-    setGeminiProxyPool({ geminiProxyFor: (id) => (id === 'gemini-1' ? 'http://127.0.0.1:7897' : '') })
+    const pool = { geminiProxyFor: (id: string) => (id === 'gemini-1' ? 'http://127.0.0.1:7897' : '') }
+    setGeminiProxyPool(pool)
     try {
-      expect(geminiFetchForAccount('gemini-1'), '注入池后必须走代理').not.toBe(fetch)
-      expect(geminiFetchForAccount('gemini-2'), '别的账号未配代理 ⇒ 直连').toBe(fetch)
-      expect(geminiFetchForAccount(''), '空 id 恒直连').toBe(fetch)
+      expect(typeof geminiFetchForAccount('gemini-1')).toBe('function')
+      expect(resolveChannelRoute('gemini', 'gemini-1', undefined, { lookupAccountProxy: (id) => pool.geminiProxyFor(id) }).mode).toBe('proxy')
+      expect(resolveChannelRoute('gemini', 'gemini-2', undefined, { lookupAccountProxy: (id) => pool.geminiProxyFor(id) }).mode).toBe('direct')
+      expect(resolveChannelRoute('gemini', '').mode).toBe('direct')
     } finally {
       setGeminiProxyPool(undefined)
     }

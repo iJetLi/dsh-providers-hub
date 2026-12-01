@@ -50,6 +50,7 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AccountPool } from './account-pool.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { createModelCatalog, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { AGNESCODE, agnescodeDisplayName, agnescodeFallbackModels, agnescodeIsFree, agnescodeSubscriptionNote, type AgnescodeModelEntry, type AgnescodeProduct } from './agnescode-product.js'
 import {
@@ -100,6 +101,8 @@ export interface AgnescodeAdapterOptions {
    *（Qoder 那次已经踩过：测试静默变成随机真值）。生产不传 ⇒ 全局 `fetch`。
    */
   fetchImpl?: typeof fetch
+  /** 按账号解析隔离代理/直连 fetcher（优先级：fetchImpl > fetchFor(accountId) > global fetch）。 */
+  readonly fetchFor?: (accountId: string) => typeof fetch
 }
 
 /** 远端目录的缓存条目（按 `bff_base` 分桶）。 */
@@ -309,6 +312,10 @@ export class AgnescodeAdapter extends LlmAdapter {
    *
    * @returns 各账号目录的**并集**（按 id 去重、保持首次出现顺序）；无账号 ⇒ `[]`
    */
+  private fetcherForAccount(accountId = ''): typeof fetch {
+    return this.options.fetchImpl ?? this.options.fetchFor?.(accountId) ?? getChannelFetcher(this.product.id, accountId)
+  }
+
   private async catalog(): Promise<readonly CatalogEntry[]> {
     const slots = await this.options.slots()
     if (slots.length === 0) return []
@@ -338,7 +345,7 @@ export class AgnescodeAdapter extends LlmAdapter {
       const remote = await fetchAgnescodeCatalog(
         slot.credential,
         this.product,
-        this.options.fetchImpl ?? globalThis.fetch,
+        this.fetcherForAccount(accountId),
       )
       if (remote !== null && remote.length > 0) {
         const entries: CatalogEntry[] = remote.map(toCatalogEntry)
@@ -470,6 +477,7 @@ export class AgnescodeAdapter extends LlmAdapter {
       { ...agnescodeHeaders(slot.credential), Accept: 'text/event-stream' },
       JSON.stringify(payload),
       options.signal,
+      slot.accountId,
     )
     if (!response.ok) {
       // ⚠️ 先读体：额度/语义在响应体里，而 body 只能读一次。
@@ -550,8 +558,9 @@ export class AgnescodeAdapter extends LlmAdapter {
     headers: Record<string, string>,
     body: string,
     signal: AbortSignal | undefined,
+    accountId: string = '',
   ): Promise<Response> {
-    const fetcher = this.options.fetchImpl ?? globalThis.fetch
+    const fetcher = this.fetcherForAccount(accountId)
     const headerController = new AbortController()
     const headerTimer = setTimeout(
       () => headerController.abort(

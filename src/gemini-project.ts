@@ -30,6 +30,7 @@
  * 返回空串继续发推理，与原版不一致。
  */
 
+import { getChannelFetcher } from './channel-http-client.js'
 import {
   GEMINI_CREDITS_TIMEOUT_MS,
   GEMINI_DEFAULT_PROJECT,
@@ -129,7 +130,7 @@ export async function resolveGeminiProject(
   }
 
   // 三级：现探
-  const fetcher = options.fetcher ?? fetch
+  const fetcher = options.fetcher ?? getChannelFetcher('gemini')
   const timeoutMs = options.timeoutMs ?? GEMINI_CREDITS_TIMEOUT_MS
   const endpoints = options.endpoints ?? [GEMINI_ENDPOINT_SANDBOX, GEMINI_ENDPOINT_DAILY]
   // 自带超时与调用方信号取交集（调用方的更短超时必须能提前打断）。

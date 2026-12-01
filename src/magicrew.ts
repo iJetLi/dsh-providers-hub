@@ -65,6 +65,10 @@ export interface MagicrewServiceOptions {
    */
   readonly auth?: MagicrewAuth
   readonly fetchImpl?: typeof fetch
+  /** 按账号解析隔离代理/直连 fetcher（优先级：fetchImpl > fetchFor(accountId) > global fetch）。 */
+  readonly fetchFor?: (accountId: string) => typeof fetch
+  /** 获取本次选中的账号 ID（供 fetchFor 惰性解析使用）。 */
+  readonly currentAccountId?: () => string | undefined
   readonly warn?: (message: string) => void
   /**
    * 读图入口（`ctx.attachments.readImage` 的桥接）—— **必须能透到适配器**。
@@ -105,6 +109,9 @@ export interface MagicrewServiceOptions {
 export class MagicrewService {
   readonly product: MagicrewProduct
   readonly adapter: MagicrewAdapter
+  private readonly explicitFetchImpl: typeof fetch | undefined
+  private readonly fetchFor: ((accountId: string) => typeof fetch) | undefined
+  private readonly currentAccountIdImpl: (() => string | undefined) | undefined
   private readonly fetchImpl: typeof fetch
   private readonly warnImpl: (message: string) => void
   /** 注入的时钟；未注入时为 `undefined`（交给 `magicrewExpiry` 的 `Date.now()` 缺省）。 */
@@ -114,6 +121,9 @@ export class MagicrewService {
 
   constructor(options: MagicrewServiceOptions = {}) {
     this.product = options.product ?? MAGICREW
+    this.explicitFetchImpl = options.fetchImpl
+    this.fetchFor = options.fetchFor
+    this.currentAccountIdImpl = options.currentAccountId
     this.fetchImpl = options.fetchImpl ?? fetch
     this.warnImpl = options.warn ?? ((message: string) => { console.warn(message) })
     this.nowImpl = options.now
@@ -127,7 +137,9 @@ export class MagicrewService {
     //    值塞进去覆盖掉适配器的缺省语义。
     this.adapter = new MagicrewAdapter({
       product: this.product,
-      fetchImpl: this.fetchImpl,
+      ...this.explicitFetchImpl === undefined ? {} : { fetchImpl: this.explicitFetchImpl },
+      ...this.fetchFor === undefined ? {} : { fetchFor: this.fetchFor },
+      ...this.currentAccountIdImpl === undefined ? {} : { currentAccountId: this.currentAccountIdImpl },
       warn: this.warnImpl,
       ...options.readImage === undefined ? {} : { readImage: options.readImage },
       ...options.resolveCredential === undefined
@@ -137,6 +149,14 @@ export class MagicrewService {
       ...options.accountPool === undefined ? {} : { accountPool: options.accountPool },
       ...options.now === undefined ? {} : { now: options.now },
     })
+  }
+
+  private fetcherForAccount(accountId?: string): typeof fetch {
+    if (this.explicitFetchImpl !== undefined) return this.explicitFetchImpl
+    if (this.fetchFor !== undefined) {
+      return this.fetchFor(accountId ?? this.currentAccountIdImpl?.() ?? '')
+    }
+    return this.fetchImpl
   }
 
   /**
@@ -205,7 +225,7 @@ export class MagicrewService {
     const key = await refreshMagicrewKey({
       refreshToken: credential.refreshToken,
       product: this.product,
-      fetchImpl: this.fetchImpl,
+      fetchImpl: this.fetcherForAccount(),
     })
     return {
       ...credential,
@@ -234,7 +254,7 @@ export class MagicrewService {
       jwt: credential.jwt,
       organizationCode: credential.organizationCode,
       product: this.product,
-      fetchImpl: this.fetchImpl,
+      fetchImpl: this.fetcherForAccount(),
     })
   }
 
@@ -274,7 +294,7 @@ export class MagicrewService {
       jwt: parsed.jwt,
       organizationCode: parsed.organizationCode,
       product: this.product,
-      fetchImpl: this.fetchImpl,
+      fetchImpl: this.fetcherForAccount(accountId),
       ...cachedThunk === undefined ? {} : { cachedBalance: cachedThunk },
       ...this.nowImpl === undefined ? {} : { now: this.nowImpl() },
     })

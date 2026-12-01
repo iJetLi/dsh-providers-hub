@@ -65,6 +65,7 @@ import { rewriteTencentContentFingerprints } from './openai-gateway/tencent-fing
 // ⚠️ `detail` 那条腿**只留一份实现**（`openai-compat.ts`）：本仓库 6 份同义的
 // `errorDetail` 各写一条判据必然漂移（IKLBSH A1）。
 import { detailFieldText, TOOL_RESULT_IMAGE_TEXT } from './openai-compat.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { readCacheTokenCount } from './cache-token-count.js'
 // ⚠️ 原生搜索的错误码与错误类型从**契约文件**取（`native-search-contract.ts`）：
 //    取数虽已下沉到本适配器，但「同一种失败在任何渠道报同一个码」这条不能破 ——
@@ -265,6 +266,10 @@ export interface BuddyAdapterOptions {
     target: ImageRequestTarget,
   ) => Promise<{ data: Uint8Array; mediaType: string } | undefined>
   fetchImpl?: typeof fetch
+  /** 按账号解析隔离代理/直连 fetcher（优先级：fetchImpl > fetchFor(accountId) > global fetch）。 */
+  fetchFor?: (accountId: string) => typeof fetch
+  /** 无 accountPool 场景（如账号重测探针）显式指定的账号 ID。 */
+  accountIdOverride?: string
   /** 多账号池（用于限流时切换账号） */
   accountPool?: AccountPool
   /**
@@ -2082,8 +2087,30 @@ export class BuddyAdapter extends LlmAdapter {
    * @param credential - `resolveCredentialFor` 的返回值（本方法自己收窄）。
    * @param signal - 取消信号（调用方传多 query 的 batch signal）。
    */
+  /** 按账号取 fetch：显式单测 `fetchImpl` 优先 > `fetchFor(accountId)` > 渠道隔离直连 `channelFetch`。 */
+  private fetcherForAccount(accountId?: string): typeof fetch {
+    if (this.options.fetchImpl !== undefined) return this.options.fetchImpl
+    const effectiveAccountId = accountId ?? this.options.accountIdOverride ?? ''
+    if (this.options.fetchFor !== undefined) {
+      return this.options.fetchFor(effectiveAccountId)
+    }
+    return getChannelFetcher(this.product.id, effectiveAccountId)
+  }
+
+  /** @deprecated 请优先通过 `fetcherForAccount` 使用；保留字段兼容单测内部访问。 */
   async searchOnce(query: string, credential: unknown, signal: AbortSignal): Promise<NativeSource[]> {
-    return await performBuddySearch(query, credential, signal, this.product)
+    let searchAccountId = this.options.accountIdOverride ?? ''
+    if (searchAccountId === '' && this.options.fetchFor !== undefined && this.options.accountPool !== undefined) {
+      const token = typeof (credential as BuddyCredential | undefined)?.access_token === 'string'
+        ? (credential as BuddyCredential).access_token
+        : ''
+      if (token.length > 0) {
+        searchAccountId = await this.options.accountPool
+          .findAccountIdByCredential(this.product.id, token)
+          .catch(() => '')
+      }
+    }
+    return await performBuddySearch(query, credential, signal, this.product, this.fetcherForAccount(searchAccountId))
   }
 
   /**
@@ -3027,7 +3054,7 @@ export class BuddyAdapter extends LlmAdapter {
     const body = JSON.stringify(bodyObj)
 
     // 4. 发送请求（401/403 时刷新当前账号一次，仍失败则换号重试）
-    let response = await this.send(credential, body, options)
+    let response = await this.send(credential, body, options, currentAccountId)
     if (!response.ok && (response.status === 401 || response.status === 403)) {
       // ⚠️ 腾讯侧的安全策略拦截（`code:11140`）**也回 HTTP 403**。实测确认它是
       // **账号级**拦截（同一请求体在池里 7 个账号上「2 通 4 拦 1 限流」），因此
@@ -3142,7 +3169,7 @@ export class BuddyAdapter extends LlmAdapter {
       }
       if (refreshedCredential !== undefined && refreshedCredential.access_token.length > 0) {
         credential = refreshedCredential
-        response = await this.send(credential, body, options)
+        response = await this.send(credential, body, options, currentAccountId)
         if (response.ok) {
           yield* this.consumeSse(response, options, currentAccountId)
           return
@@ -3179,7 +3206,7 @@ export class BuddyAdapter extends LlmAdapter {
           rotated = true
           credential = next.credential
           currentAccountId = next.entry.id
-          response = await this.send(credential, body, options)
+          response = await this.send(credential, body, options, currentAccountId)
           if (response.ok) {
             yield* this.consumeSse(response, options, currentAccountId)
             return
@@ -3397,7 +3424,7 @@ export class BuddyAdapter extends LlmAdapter {
             triedPolicy.add(next.entry.id)
             credential = next.credential
             currentAccountId = next.entry.id
-            response = await this.send(credential, body, options)
+            response = await this.send(credential, body, options, currentAccountId)
             if (response.ok) {
               yield* this.consumeSse(response, options, currentAccountId)
               return
@@ -3571,7 +3598,7 @@ export class BuddyAdapter extends LlmAdapter {
             + `—— 不换号、不写限流标记：饱和是模型级，池里其它账号会撞同一堵墙`,
           )
           await sleepMs(waitMs)
-          response = await this.send(credential, body, options)
+          response = await this.send(credential, body, options, currentAccountId)
           if (response.ok) {
             yield* this.consumeSse(response, options, currentAccountId)
             return
@@ -3728,7 +3755,7 @@ export class BuddyAdapter extends LlmAdapter {
           tried.add(next.entry.id)
           credential = next.credential
           currentAccountId = next.entry.id
-          response = await this.send(credential, body, options)
+          response = await this.send(credential, body, options, currentAccountId)
           if (response.ok) {
             yield* this.consumeSse(response, options, currentAccountId)
             return
@@ -3840,6 +3867,7 @@ export class BuddyAdapter extends LlmAdapter {
     credential: BuddyCredential,
     body: string,
     options: GenerateOptions,
+    accountId?: string,
   ): Promise<Response> {
     const headers = new Headers(attributionHeaders())
     headers.set('Authorization', `Bearer ${credential.access_token}`)
@@ -4018,7 +4046,8 @@ export class BuddyAdapter extends LlmAdapter {
     // 但 Headers 键大小写不敏感，set 能正常覆盖）。
     headers.set('User-Agent', resolveUserAgent(this.product, options.model))
     try {
-      return await this.fetchImpl(`${this.product.endpoint}/v2/chat/completions`, {
+      const activeFetcher = this.fetcherForAccount(accountId)
+      return await activeFetcher(`${this.product.endpoint}/v2/chat/completions`, {
         method: 'POST',
         headers,
         body,
@@ -4835,6 +4864,7 @@ export async function performBuddySearch(
   credential: unknown,
   signal: AbortSignal,
   product: BuddyProduct,
+  fetcher?: typeof fetch,
 ): Promise<NativeSource[]> {
   const accessToken = typeof (credential as BuddyCredential | undefined)?.access_token === 'string'
     ? (credential as BuddyCredential).access_token
@@ -4853,7 +4883,7 @@ export async function performBuddySearch(
   // ⚠️ 响应体先过 `asRecord`：上游返回 JSON `null` 时直接读 `.results` 会抛
   //    `TypeError: Cannot read properties of null`（对抗性审查 F2），
   //    而我们想要的是「响应无法解析」这条业务错误。
-  const json = await postBuddySearchJson(endpoint, body, accessToken, product, signal)
+  const json = await postBuddySearchJson(endpoint, body, accessToken, product, signal, fetcher)
   const results = (asRecord(json) as BuddySearchResponse | undefined)?.results
   if (!Array.isArray(results)) {
     throw new WebNativeError(
@@ -4908,13 +4938,14 @@ async function postBuddySearchJson(
   accessToken: string,
   product: BuddyProduct,
   signal: AbortSignal,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<unknown> {
   const timeout = AbortSignal.timeout(NATIVE_SEARCH_TIMEOUT_MS)
   const composed = AbortSignal.any([signal, timeout])
 
   let response: Response
   try {
-    response = await fetch(endpoint, {
+    response = await fetcher(endpoint, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${accessToken}`,

@@ -476,6 +476,8 @@ export interface MagicrewRefreshState {
   refreshToken?: string
   apiKey?: string
   apiKeyExpiresAt?: number
+  /** 当前状态绑定的账号 ID（用于按账号选择隔离出口代理）。 */
+  accountId?: string
   /**
    * **上次写回失败时，凭据库里那条已被消费的旧 token**（`undefined` = 库与内存一致）。
    *
@@ -521,6 +523,7 @@ export interface MagicrewRefreshState {
  */
 export function createMagicrewRefreshOnce(deps: {
   fetchImpl?: typeof fetch
+  fetchFor?: (accountId: string) => typeof fetch
   product?: MagicrewProduct
 }): (state: MagicrewRefreshState) => Promise<MagicrewGatewayKey | undefined> {
   const queue = new SerialQueue()
@@ -531,10 +534,11 @@ export function createMagicrewRefreshOnce(deps: {
     if (pending !== undefined) return await pending
     const task = queue.run(async () => {
       // ⚠️ token 必须读在**闭包内**（排队期间可能已被前一个任务轮换掉）。
+      const activeFetch = deps.fetchImpl ?? deps.fetchFor?.(state.accountId ?? '')
       const key = await refreshMagicrewKey({
         refreshToken: state.refreshToken!,
         ...deps.product === undefined ? {} : { product: deps.product },
-        ...deps.fetchImpl === undefined ? {} : { fetchImpl: deps.fetchImpl },
+        ...activeFetch === undefined ? {} : { fetchImpl: activeFetch },
       })
       // ⚠️ **就地写回**（成功才写）：失败时保留旧 token，让下一次还有机会。
       state.apiKey = key.apiKey
@@ -557,6 +561,8 @@ export function createMagicrewRefreshOnce(deps: {
 export interface MagicrewAuthOptions {
   readonly product?: MagicrewProduct
   readonly fetchImpl?: typeof fetch
+  /** 按账号解析隔离代理/直连 fetcher（优先级：fetchImpl > fetchFor(accountId) > global fetch）。 */
+  readonly fetchFor?: (accountId: string) => typeof fetch
   /** 告警出口；缺省走 `ctx.logger?.warn`（单测注入以便断言「不许静默」）。 */
   readonly warn?: (message: string) => void
   /**
@@ -654,6 +660,8 @@ declare module '@deepseek-ai/cordis' {
  */
 export class MagicrewAuth extends Service {
   readonly product: MagicrewProduct
+  private readonly explicitFetchImpl: typeof fetch | undefined
+  private readonly fetchFor: ((accountId: string) => typeof fetch) | undefined
   private readonly fetchImpl: typeof fetch
   private readonly warnImpl: ((message: string) => void) | undefined
   private readonly store: MagicrewAuthOptions['store']
@@ -695,6 +703,8 @@ export class MagicrewAuth extends Service {
     // ⚠️ 服务名 = `${product.id}Auth`（cordis 文档硬要求：id 同时是服务名）。
     super(ctx, `${product.id}Auth`)
     this.product = product
+    this.explicitFetchImpl = options.fetchImpl
+    this.fetchFor = options.fetchFor
     this.fetchImpl = options.fetchImpl ?? fetch
     this.warnImpl = options.warn
     this.store = options.store
@@ -726,7 +736,8 @@ export class MagicrewAuth extends Service {
         })
       })
     this.refreshOnce = createMagicrewRefreshOnce({
-      fetchImpl: this.fetchImpl,
+      ...(this.explicitFetchImpl === undefined ? {} : { fetchImpl: this.explicitFetchImpl }),
+      ...(this.fetchFor === undefined ? {} : { fetchFor: this.fetchFor }),
       product: this.product,
     })
     /**
@@ -739,7 +750,7 @@ export class MagicrewAuth extends Service {
       jwt: profileParams.jwt,
       organizationCode: profileParams.organizationCode,
       product: { ...profileParams.product, requestTimeoutMs: MAGICREW_PROFILE_TIMEOUT_MS },
-      fetchImpl: this.fetchImpl,
+      fetchImpl: this.fetcherForAccount(''),
     }))
   }
 
@@ -846,6 +857,7 @@ export class MagicrewAuth extends Service {
     const credential = await this.currentCredential(refName)
     if (credential === undefined) return
     const state = this.stateOf(refName, credential)
+    state.accountId = accountId
     const key = await this.refreshOnce(state)
     if (key === undefined) return
     // ⚠️ **回来时再判一次**：`refreshOnce` 是一次网络往返，期间用户可能已登出。
@@ -954,7 +966,7 @@ export class MagicrewAuth extends Service {
         jwt: found.jwt,
         organizationCode: found.organizationCode,
         product: this.product,
-        fetchImpl: this.fetchImpl,
+        fetchImpl: this.fetcherForAccount(''),
       })
       credential = {
         ...base,
@@ -1046,7 +1058,7 @@ export class MagicrewAuth extends Service {
           jwt: found.jwt,
           organizationCode: found.organizationCode,
           product: this.product,
-          fetchImpl: this.fetchImpl,
+          fetchImpl: this.fetcherForAccount(''),
         })
         credential = {
           ...base,
@@ -1145,10 +1157,14 @@ export class MagicrewAuth extends Service {
    * ⚠️ 动态 `import()` 是刻意的：`magicrew-catalog.ts` 只在**真的拉目录**时才需要，
    * 而本文件在插件启动路径上。
    */
-  async fetchCatalogModels(jwt: string, organizationCode: string) {
+  private fetcherForAccount(accountId = ''): typeof fetch {
+    return this.explicitFetchImpl ?? this.fetchFor?.(accountId) ?? this.fetchImpl
+  }
+
+  async fetchCatalogModels(jwt: string, organizationCode: string, accountId = '') {
     const { fetchMagicrewCatalogModels } = await import('./magicrew-catalog.js')
     return await fetchMagicrewCatalogModels({
-      jwt, organizationCode, product: this.product, fetchImpl: this.fetchImpl,
+      jwt, organizationCode, product: this.product, fetchImpl: this.fetcherForAccount(accountId),
     })
   }
 

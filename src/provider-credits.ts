@@ -50,6 +50,7 @@
  */
 
 import { CODEBUDDY, WORKBUDDY } from './product.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import type { BuddyCredential } from './buddy.js'
 import { CLINE } from './cline-product.js'
 import { GEMINI } from './gemini.js'
@@ -429,12 +430,15 @@ export function createProviderCredits(
      * ⚠️ 这三条文案是用户报障修来的，**逐字保留**。
      */
     codearts: {
-      fetchBalanceDetailed: async (credential) => {
+      fetchBalanceDetailed: async (credential, call) => {
         // 用带原因的版本：`fetchCodeArtsAccountInfo` 只回 null，会把
         // 「AK 限流」「签名失败」「凭据过期」压成同一句笼统文案，
         // 用户与排查者都拿不到线索（本端点就因此把一次 401 显示成了
         // 无信息量的「账户信息查询失败」）。
-        const result = await fetchCodeArtsAccountInfoDetailed(credential as CodeArtsCredential)
+        const result = await fetchCodeArtsAccountInfoDetailed(
+          credential as CodeArtsCredential,
+          getChannelFetcher('codearts', call?.accountId ?? ''),
+        )
         if (!result.ok) return fail(`账户信息查询失败：${result.message}`)
         const info = result.info
         if (!info.isCreditPackage) {
@@ -455,7 +459,11 @@ export function createProviderCredits(
        * 故 `precheckStatus: false` 跳过外部那次 CodeBuddy 式的状态查询 ——
        * 用 `fetchCheckinStatus` 打华为端点既发错请求又必然失败。
        */
-      claim: (credential) => claimCodeArtsDailyCheckin(credential as CodeArtsCredential),
+      claim: (credential, entry) =>
+        claimCodeArtsDailyCheckin(
+          credential as CodeArtsCredential,
+          getChannelFetcher('codearts', entry.id),
+        ),
       precheckStatus: false,
     },
 
@@ -820,8 +828,10 @@ export function createProviderCredits(
      *    被 `buildCheckinPageScript` 真请求），只是它**不能短路签到**。
      */
     doubao: {
-      fetchBalanceDetailed: async (credential) =>
-        await fetchDoubaoBalanceDetailed(credential as DoubaoCredential),
+      fetchBalanceDetailed: async (credential, call) =>
+        await fetchDoubaoBalanceDetailed(credential as DoubaoCredential, {
+          fetchImpl: getChannelFetcher('doubao', call?.accountId ?? ''),
+        }),
       claim: async (credential) =>
         await claimDoubaoDailyCheckin(credential as DoubaoCredential),
       // ⚠️ `precheckStatus: false` 的**真实理由**（2026-11-13 更正）：状态端点
@@ -909,9 +919,11 @@ export function createProviderCredits(
        * ⇒ 本家正式加入 `fetchBalanceDetailed` 那一批（codearts / gemini / cline…），
        * 原因由实现自己给。
        */
-      fetchBalanceDetailed: async (credential) => {
+      fetchBalanceDetailed: async (credential, call) => {
         const { balance, error } = await fetchMinimaxCreditBalanceDetailed(
-          credential as MinimaxCredential, undefined, MINIMAX,
+          credential as MinimaxCredential,
+          getChannelFetcher(MINIMAX.id, call?.accountId ?? ''),
+          MINIMAX,
         )
         return { balance, ...error === undefined ? {} : { error } }
       },
@@ -925,7 +937,11 @@ export function createProviderCredits(
       //
       // ⚠️ 预检只需要「能不能判」，不需要原因 ⇒ 用无原因的简单变体即可。
       fetchStatus: (credential) =>
-        fetchMinimaxSigninStatus(credential as MinimaxCredential, undefined, MINIMAX),
+        fetchMinimaxSigninStatus(
+          credential as MinimaxCredential,
+          getChannelFetcher(MINIMAX.id),
+          MINIMAX,
+        ),
       /**
        * ⚠️ **必须开启状态预检**（`precheckStatus` 缺省 true，不要传 false）。
        *
@@ -935,8 +951,12 @@ export function createProviderCredits(
        * `todayCheckedIn` 先挡住，避免把「今天已领」报成「+积分」。
        * 反之传 false 会让已签到账号走到 claim 请求（多发一次 POST）。
        */
-      claim: (credential) =>
-        claimMinimaxDailyCheckin(credential as MinimaxCredential, undefined, MINIMAX),
+      claim: (credential, entry) =>
+        claimMinimaxDailyCheckin(
+          credential as MinimaxCredential,
+          getChannelFetcher(MINIMAX.id, entry.id),
+          MINIMAX,
+        ),
     },
 
     /**
@@ -1064,14 +1084,26 @@ export function createProviderCredits(
     },
 
     buddy: {
-      fetchBalance: (credential) =>
-        fetchCreditBalance(credential as BuddyCredential, CODEBUDDY),
+      fetchBalance: (credential, call) =>
+        fetchCreditBalance(
+          credential as BuddyCredential,
+          CODEBUDDY,
+          getChannelFetcher(CODEBUDDY.id, call?.accountId ?? ''),
+        ),
       fetchStatus: (credential) =>
-        fetchCheckinStatus(credential as BuddyCredential, CODEBUDDY),
+        fetchCheckinStatus(
+          credential as BuddyCredential,
+          CODEBUDDY,
+          getChannelFetcher(CODEBUDDY.id),
+        ),
       // 预检与面板读数是同一个端点 ⇒ 只声明 `fetchStatus`（端点回落到它），
       // 不再写一份 `claimStatus`（两处声明同一实现必然漂移）。
-      claim: (credential) =>
-        claimDailyCheckin(credential as BuddyCredential, CODEBUDDY),
+      claim: (credential, entry) =>
+        claimDailyCheckin(
+          credential as BuddyCredential,
+          CODEBUDDY,
+          getChannelFetcher(CODEBUDDY.id, entry.id),
+        ),
       /**
        * ⚠️ **成长中心（22 项任务）的唯一入口** —— 只有 CodeBuddy 中国版提供。
        *
@@ -1116,20 +1148,32 @@ export function createProviderCredits(
      * 悬空不动的话，「领取失败却建了会话」这条副作用链没有任何守卫钉住。
      */
     workbuddy: {
-      fetchBalance: (credential) =>
-        fetchCreditBalance(credential as BuddyCredential, WORKBUDDY),
+      fetchBalance: (credential, call) =>
+        fetchCreditBalance(
+          credential as BuddyCredential,
+          WORKBUDDY,
+          getChannelFetcher(WORKBUDDY.id, call?.accountId ?? ''),
+        ),
       // 状态端点两个产品通用，与余额一样只有 baseURL 之差。
-      fetchStatus: (credential) =>
-        fetchCheckinStatus(credential as BuddyCredential, WORKBUDDY),
-      claim: (credential) =>
-        claimDailyCheckin(credential as BuddyCredential, WORKBUDDY),
-      // ⚠️ **必须**把 `outcome` 传下去并据此短路（PR #87 对抗审计 P1-1/P1-2）：
-      //    - `claimed` / `already-claimed` ⇒ 本次确实「今天已有痕迹」，才发活跃；
-      //    - `inactive`（41000 活动未开）/ `failed` ⇒ **不发**。
-      //      `inactive` 不计 `coversToday`（`auto-checkin.ts`），会自动重试；
-      //      若无条件发，中招日两个时段各发一次 ⇒ 用户账号里 **2 个 `Hi` 会话/天**。
-      afterClaimNote: (credential, _entry, _call, outcome) =>
-        keepWorkBuddyIntlActivity(credential as BuddyCredential, WORKBUDDY, outcome),
+      fetchStatus: (credential, call) =>
+        fetchCheckinStatus(
+          credential as BuddyCredential,
+          WORKBUDDY,
+          getChannelFetcher(WORKBUDDY.id, call?.accountId ?? ''),
+        ),
+      claim: (credential, entry) =>
+        claimDailyCheckin(
+          credential as BuddyCredential,
+          WORKBUDDY,
+          getChannelFetcher(WORKBUDDY.id, entry.id),
+        ),
+      afterClaimNote: (credential, entry, _call, outcome) =>
+        keepWorkBuddyIntlActivity(
+          credential as BuddyCredential,
+          WORKBUDDY,
+          outcome,
+          getChannelFetcher(WORKBUDDY.id, entry?.id ?? ''),
+        ),
     },
 
     /**
@@ -1175,7 +1219,7 @@ export function createProviderCredits(
      * 而国际站条目显式传 ⇒ 两条腿不对称，后人照抄国内条目到新站就会静默打错 host。
      */
     magicrew: {
-      fetchBalanceDetailed: async (credential) => {
+      fetchBalanceDetailed: async (credential, call) => {
         const parsed = credential as { jwt?: unknown, organizationCode?: unknown } | null | undefined
         if (typeof parsed?.jwt !== 'string' || parsed.jwt.length === 0) {
           return fail('账号未登录（缺少 JWT），请重新登录')
@@ -1184,9 +1228,10 @@ export function createProviderCredits(
           jwt: parsed.jwt,
           organizationCode: typeof parsed.organizationCode === 'string' ? parsed.organizationCode : '',
           product: MAGICREW,
+          fetchImpl: getChannelFetcher(MAGICREW.id, call?.accountId ?? ''),
         })
       },
-      claim: async (credential) => {
+      claim: async (credential, entry) => {
         const parsed = credential as { jwt?: unknown, organizationCode?: unknown } | null | undefined
         if (typeof parsed?.jwt !== 'string' || parsed.jwt.length === 0) {
           return { kind: 'failed', code: -1, message: '账号未登录（缺少 JWT），请重新登录' }
@@ -1195,6 +1240,7 @@ export function createProviderCredits(
           jwt: parsed.jwt,
           organizationCode: typeof parsed.organizationCode === 'string' ? parsed.organizationCode : '',
           product: MAGICREW,
+          fetchImpl: getChannelFetcher(MAGICREW.id, entry.id),
         })
       },
       /**
@@ -1219,10 +1265,9 @@ export function createProviderCredits(
      */
     magicrewintl: {
       /**
-       * ⚠️ 与国内站**逐字同构**，只差 `product`（2026-11-04 真机更正：原先是
-       * `fetchBalance`，会让国际站的 405 / WAF 拦截塌成「余额查询失败」）。
+       * ⚠️ 与国内站**逐字同构**，只差 `product` 与国际站按账号隔离出口代理。
        */
-      fetchBalanceDetailed: async (credential) => {
+      fetchBalanceDetailed: async (credential, call) => {
         const parsed = credential as { jwt?: unknown, organizationCode?: unknown } | null | undefined
         if (typeof parsed?.jwt !== 'string' || parsed.jwt.length === 0) {
           return fail('账号未登录（缺少 JWT），请重新登录')
@@ -1231,9 +1276,10 @@ export function createProviderCredits(
           jwt: parsed.jwt,
           organizationCode: typeof parsed.organizationCode === 'string' ? parsed.organizationCode : '',
           product: MAGICREW_INTL,
+          fetchImpl: getChannelFetcher(MAGICREW_INTL.id, call?.accountId ?? ''),
         })
       },
-      claim: async (credential) => {
+      claim: async (credential, entry) => {
         const parsed = credential as { jwt?: unknown, organizationCode?: unknown } | null | undefined
         if (typeof parsed?.jwt !== 'string' || parsed.jwt.length === 0) {
           return { kind: 'failed', code: -1, message: '账号未登录（缺少 JWT），请重新登录' }
@@ -1242,6 +1288,7 @@ export function createProviderCredits(
           jwt: parsed.jwt,
           organizationCode: typeof parsed.organizationCode === 'string' ? parsed.organizationCode : '',
           product: MAGICREW_INTL,
+          fetchImpl: getChannelFetcher(MAGICREW_INTL.id, entry.id),
         })
       },
       precheckStatus: false,
@@ -1288,13 +1335,13 @@ export function createProviderCredits(
         fetchMonkeycodeBalanceDetailed(
           credential as MonkeycodeCredential,
           MONKEYCODE,
-          { warn: call.warn },
+          { warn: call.warn, ...(call?.accountId === undefined ? {} : { accountId: call.accountId }) },
         ),
-      claim: (credential, _entry, call) =>
+      claim: (credential, entry, call) =>
         claimMonkeycodeDailyCheckin(
           credential as MonkeycodeCredential,
           MONKEYCODE,
-          { warn: call.warn },
+          { warn: call.warn, accountId: entry.id },
         ),
       precheckStatus: false,
     },
@@ -1312,13 +1359,13 @@ export function createProviderCredits(
         fetchMonkeycodeBalanceDetailed(
           credential as MonkeycodeCredential,
           MONKEYCODE_INTL,
-          { warn: call.warn },
+          { warn: call.warn, ...(call?.accountId === undefined ? {} : { accountId: call.accountId }) },
         ),
-      claim: (credential, _entry, call) =>
+      claim: (credential, entry, call) =>
         claimMonkeycodeDailyCheckin(
           credential as MonkeycodeCredential,
           MONKEYCODE_INTL,
-          { warn: call.warn },
+          { warn: call.warn, accountId: entry.id },
         ),
       precheckStatus: false,
     },
@@ -1373,20 +1420,36 @@ export function createProviderCredits(
      * ⚠️ 没有 `claim`：本家**没有**签到接口（未取证到，不凭空接一个）。
      */
     agnescode: {
-      fetchBalanceDetailed: async (credential) =>
-        fetchAgnescodeBalanceDetailed(AGNESCODE, credential),
+      fetchBalanceDetailed: async (credential, call) =>
+        fetchAgnescodeBalanceDetailed(
+          AGNESCODE,
+          credential,
+          getChannelFetcher(AGNESCODE.id, call?.accountId ?? ''),
+        ),
     },
     agnescodeintl: {
-      fetchBalanceDetailed: async (credential) =>
-        fetchAgnescodeBalanceDetailed(AGNESCODE_INTL, credential),
+      fetchBalanceDetailed: async (credential, call) =>
+        fetchAgnescodeBalanceDetailed(
+          AGNESCODE_INTL,
+          credential,
+          getChannelFetcher(AGNESCODE_INTL.id, call?.accountId ?? ''),
+        ),
     },
     today: {
-      fetchBalanceDetailed: async (credential) =>
-        fetchTodayBalanceDetailed(TODAY, credential),
+      fetchBalanceDetailed: async (credential, call) =>
+        fetchTodayBalanceDetailed(
+          TODAY,
+          credential,
+          getChannelFetcher(TODAY.id, call?.accountId ?? ''),
+        ),
     },
     todayintl: {
-      fetchBalanceDetailed: async (credential) =>
-        fetchTodayBalanceDetailed(TODAY_INTL, credential),
+      fetchBalanceDetailed: async (credential, call) =>
+        fetchTodayBalanceDetailed(
+          TODAY_INTL,
+          credential,
+          getChannelFetcher(TODAY_INTL.id, call?.accountId ?? ''),
+        ),
     },
   }
 }
