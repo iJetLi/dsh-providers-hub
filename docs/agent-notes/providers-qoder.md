@@ -1483,3 +1483,49 @@ Qoder 的 `description` 自带窗口（`10 PM-8 AM UTC+8`），`promotionTooltip
 「与 buddy 刻意不同」）；解析层**不跨场景合并字段**（同 id 只留赢家场景的整条，
 故若 chat/app 文案不同，我们只显示 chat 的）。
 
+
+## ⚠️⚠️ system prompt 里出现**别的 Harness 身份** ⇒ 被判「非官方客户端」丢进无尽等待队列（issue #191，2026-12-01 定性）
+
+**真机结论由报障者给出**（issue #191 作者 `@Endericedragon`，见
+[magpie-community/plugins#1220](https://github.com/magpie-community/plugins/issues/1220)）：
+
+> 系统提示词中不能出现非 Qoder 的其他 Harness，否则请求会被路由到一条**无尽的等待队列**。
+
+### 症状（很容易被误判成网络/超时问题）
+
+- HTTP **200** 已返回、请求**已发出**，但**永远收不到第一帧**，界面停在「深度求索中……x分x秒」；
+- 同一账号、同一模型，**换个 system prompt**（不出现别的 Harness 身份）就正常；
+- 与并发/换号无关；重试无效。
+
+### 判定要点
+
+看到「请求发出去了但没有任何响应、且不是超时错误」时，**先怀疑 system prompt 的身份串**，
+而不是先怀疑端点/凭据/TLS。判据：
+
+```
+system prompt 里是否出现非 Qoder 的 Harness 名称（本插件/DSH 的标识也算）？
+  ├─ 是 → 极可能被路由进等待队列 ⇒ 用下面的 workaround 验证
+  └─ 否 → 才继续走传输层排查
+```
+
+### workaround（用户侧，`cordis.patch.yml`）
+
+```yaml
+- id: system-prompt
+  config:
+    includeHarnessIdentity: false
+```
+
+### 与本仓 `18f254dd` 的关系（别把两者混为一谈）
+
+`18f254dd` 给 `sendEncrypted` 的 **fetch（等响应头）阶段**补了超时，把「无限等待」变成
+2 分钟内的明确 `qoder: 等待响应头超时（120s 内未收到任何响应头）[TIMEOUT]`。
+
+⚠️ **那只是把症状变得可见，不是根因修复**：根因在上游的**路由判据**（读 system prompt 里的身份串），
+本仓无法改变它。所以：
+
+- 本仓补超时的价值 = **不再无限挂住**，并让用户能看懂"是被丢进队列了"；
+- 真正的解 = **别让 system prompt 带上非 Qoder 的 Harness 身份**（用户侧 workaround），
+  或将来由宿主/插件提供「按 provider 剥离 harness 身份」的能力。
+
+**不要**把这节的结论当成「qoder 端点不稳定」写进别处 —— 端点一直是好的，被丢队列的是**请求内容**。
