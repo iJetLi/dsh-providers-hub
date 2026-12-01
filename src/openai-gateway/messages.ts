@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { ReasoningEffortId, ToolCallId, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, Message, ToolSchema } from '@deepseek-ai/dsh-llm'
 import {
   DEFAULT_IMAGE_LIMITS,
@@ -52,32 +52,12 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
-/**
- * 造一个网关自用的**工具结果包裹块**。
- *
- * ⚠️⚠️ `'tool-result'` 是 ≤0.1.6 的历史块形状，**0.2.0 的 `ContentBlockMap`
- * 已把它删除**（工具结果改为一等 `role:'tool'` 消息）。但网关**刻意继续产出
- * 这个包裹形状**，因为它正是本插件内部的规范形状：`message-shape.ts` 的
- * `normalizeHarnessMessages` 会把一等 `tool` 消息**降级**成它，五个适配器
- * （`llm-adapter` / `openai-compat` / `buddy` / `lobsterai` / `trae`）都按
- * `type === 'tool-result'` 识别工具结果。网关按同一形状产出，归一化因此是
- * **零成本透传**；而包裹块的 `content` 正是工具结果内嵌图片的挂载点
- * （`collectImages` / `userContentParts`）。
- *
- * ⇒ 升级前后**行为完全一致**，变的只是类型可见性（该块不再在全局块表里）。
- * 故把断言集中在**这一处**并写明理由，而不是把全局 `ContentBlockMap` 改回去
- * —— 那会让所有生产者（含 `stream()` 的 chunk）都能产出它，并顺手掩盖
- * `gemini-messages.ts` / `minimax-messages.ts` 里真实的类型收窄。
- *
- * @param toolCallId - 该结果回答的工具调用 id。
- * @param content - 结果的内层块（可含图片）。
- * @returns 可按 `ContentBlock` 使用的包裹块。
- */
-export function gatewayToolResultBlock(
+/** 由宿主构造其版本支持的工具结果消息，并保留文本和图片块。 */
+export function createGatewayToolResultMessage(
   toolCallId: string,
   content: readonly ContentBlock[],
-): ContentBlock {
-  return { type: 'tool-result', toolCallId, content } as unknown as ContentBlock
+): Message {
+  return createToolResultMessage({ callId: ToolCallId(toolCallId), content, isError: false })
 }
 
 export interface OpenAiChatMessage {
@@ -354,8 +334,7 @@ export function createGatewayMessage(
 ): Message {
   // ⚠️ 这里必须断言：`Message` 是 system/user/assistant/tool/developer 的**联合**，
   // 而本函数按收窄后的 `role` 构造 —— 联合的每个成员都要求 `role` 是单一字面量，
-  // 故 TS 无法从「三选一的 role」推出某一个成员。网关只产出这三种角色
-  // （tool 走包裹块、developer 由归一化层丢弃），故收窄是**如实**的。
+  // 故 TS 无法从「三选一的 role」推出某一个成员。工具结果由宿主单独构造。
   return { id: randomUUID() as Message['id'], role, content, source } as Message
 }
 
@@ -552,12 +531,8 @@ async function convertMessage(
     // 早先这里走 `textFromContent`，而它对 `image_url` 一律抛错 ⇒
     // 「读图类工具」（Codex 的 `view_image`、DSH 的 `read_image`）的结果
     // 让整轮对话 400（用户看到「tool 消息的内容不能包含图片」）。
-    // 图片走与 user 消息**同一份**入站实现（附件服务落盘），故这里复用
-    // `partsFromContent`；各适配器本就递归消费 `tool-result` 的内嵌图片
-    // （见 `trae-adapter.ts` 的 `collectImages` / `userContentParts`）。
-    return createGatewayMessage('user', [
-      gatewayToolResultBlock(value.tool_call_id, await partsFromContent(value.content, bridge, limits)),
-    ], { kind: 'tool', callId: value.tool_call_id as never })
+    // 图片走与 user 消息同一份入站实现（附件服务落盘）。
+    return createGatewayToolResultMessage(value.tool_call_id, await partsFromContent(value.content, bridge, limits))
   }
   throw new OpenAiGatewayError(`unsupported message role: ${String(role)}`)
 }

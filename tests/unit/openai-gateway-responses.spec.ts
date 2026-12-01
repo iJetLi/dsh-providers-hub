@@ -83,9 +83,10 @@ describe('Responses API 请求转换', () => {
     expect(options.messages[1].content).toContainEqual(expect.objectContaining({
       type: 'tool-call', id: 'call-1', name: 'read', arguments: '{"path":"a"}',
     }))
-    expect(options.messages[2].content).toContainEqual(expect.objectContaining({
-      type: 'tool-result', toolCallId: 'call-1',
-    }))
+    expect(options.messages[2]).toMatchObject({
+      role: 'tool', toolCallId: 'call-1', source: { kind: 'tool', callId: 'call-1' },
+      content: [{ type: 'text', text: 'file content' }],
+    })
   })
 
   // ⚠️⚠️ **真实缺陷回归**（2026-10-04，用户报障）：「codex 里用 trae 出现
@@ -94,9 +95,9 @@ describe('Responses API 请求转换', () => {
   // 而网关原先对工具结果只走 `textFromContent` —— 它对图片**一律抛错** ⇒
   // 一让模型看图整轮就 400，且坏报文落进历史被每次重放，换 provider 才能恢复。
   //
-  // ⚠️ 判据不能只是「不报错」：**图片必须真的落进 tool-result 的内层 content**。
+  // 图片必须保留在工具结果消息中。
   // 静默压成文本/丢掉同样是缺陷（用户以为模型看到了图）。
-  it('★ 工具结果的 output 带图时：图片落进 tool-result 内层（不是报错，也不是静默丢弃）', async () => {
+  it('工具结果的 output 带图时保留图片块', async () => {
     const saved: string[] = []
     const imageBridge = {
       saveImage: async ({ data, mediaType }: { data: Uint8Array; mediaType: string }) => {
@@ -114,9 +115,7 @@ describe('Responses API 请求转换', () => {
       ],
     }, abort(), undefined, undefined, { bridge: imageBridge })
 
-    const results = options.messages
-      .flatMap(message => message.content ?? [])
-      .filter(block => block.type === 'tool-result')
+    const results = options.messages.filter(message => message.role === 'tool')
     expect(results).toHaveLength(1)
     expect(results[0].content.map(block => block.type)).toEqual(['image'])
     expect(results[0].content[0]).toMatchObject({ type: 'image' })
@@ -136,9 +135,7 @@ describe('Responses API 请求转换', () => {
       ],
     }, abort(), undefined, undefined, { bridge })
 
-    const results = options.messages
-      .flatMap(message => message.content ?? [])
-      .filter(block => block.type === 'tool-result')
+    const results = options.messages.filter(message => message.role === 'tool')
     expect(results[0].content.map(block => block.type)).toEqual(['text', 'image'])
     expect(results[0].content[0]).toMatchObject({ type: 'text', text: '截图如下' })
   })
@@ -419,7 +416,7 @@ describe('Responses API 请求转换', () => {
       // 坏调用被剔除。
       expect(blocks.filter(block => block.type === 'tool-call')).toHaveLength(0)
       // ⚠️ 配对的工具结果**必须一并**剔除：留下孤儿结果上游照样拒（两侧都管同因）。
-      expect(blocks.filter(block => block.type === 'tool-result')).toHaveLength(0)
+      expect(options.messages.filter(message => message.role === 'tool')).toHaveLength(0)
     })
 
     it('同批的其它调用及其结果不受影响（按条剔除，不是整批）', async () => {
@@ -439,7 +436,7 @@ describe('Responses API 请求转换', () => {
         { type: 'tool-call', id: 'rs_ok', name: 'Bash', arguments: '{"command":"ls"}' },
       ])
       // 好调用的结果**不能**被连带剔掉。
-      expect(blocks.filter(block => block.type === 'tool-result').map((block: any) => block.toolCallId))
+      expect(options.messages.filter(message => message.role === 'tool').map(message => message.toolCallId))
         .toEqual(['rs_ok'])
     })
 
@@ -1171,10 +1168,10 @@ describe('Responses API 输出（流式）', () => {
 
       const blocks = options.messages.flatMap(message => message.content ?? [])
       const calls = blocks.filter(block => block.type === 'tool-call')
-      const results = blocks.filter(block => block.type === 'tool-result')
+      const results = options.messages.filter(message => message.role === 'tool')
       // 好调用保留，且它的回执**必须一起保留**（否则 tool-call 无回执 = 孤儿）。
       expect(calls).toEqual([{ type: 'tool-call', id: 'dup', name: 'Bash', arguments: '{"cmd":"ls"}' }])
-      expect(results.map((block: any) => block.toolCallId)).toEqual(['dup'])
+      expect(results.map(message => message.toolCallId)).toEqual(['dup'])
     })
 
     // ⚠️⚠️ **B1：两条组装路径的 `output_index` 分配时刻必须同一份**（对抗审计以

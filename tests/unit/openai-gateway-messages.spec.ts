@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { serializeMessages } from '../../src/openai-compat.js'
 import { parseModelRoute, toGenerateOptions, OpenAiGatewayError, normalizeReasoningEffort, normalizeMaxTokens, type ReasoningEffortNotice } from '../../src/openai-gateway/messages.js'
 
 /** 1×1 透明 PNG 的 data URL（图片入站用例共用，与 responses spec 同一份）。 */
@@ -199,7 +200,13 @@ describe('OpenAI gateway request conversion', () => {  it('parses a namespaced m
     expect(options.tools).toEqual([{ name: 'read', description: 'read file', parameters: { type: 'object' } }])
     expect(options.messages).toHaveLength(4)
     expect(options.messages[2].content).toContainEqual(expect.objectContaining({ type: 'tool-call', name: 'read' }))
-    expect(options.messages[3].content).toContainEqual(expect.objectContaining({ type: 'tool-result', toolCallId: 'call-1' }))
+    expect(options.messages[3]).toMatchObject({
+      role: 'tool', toolCallId: 'call-1', source: { kind: 'tool', callId: 'call-1' },
+      content: [{ type: 'text', text: 'file content' }],
+    })
+    expect(serializeMessages(options.messages)).toContainEqual({
+      role: 'tool', tool_call_id: 'call-1', content: 'file content',
+    })
   })
 
   it('maps generic reasoning levels to the provider declared on/off levels', () => {
@@ -279,7 +286,7 @@ describe('OpenAI gateway request conversion', () => {  it('parses a namespaced m
   // ⚠️ 与 Responses 路径同因同修（缺陷在共享的 `textFromContent` 判据上）：
   // `role:'tool'` 的 content 也支持图片，两条协议必须一致 ——
   // 只修一条会让「同一份历史在两个端点上一条能跑、一条 400」。
-  it('★ role=tool 的内容带图时：图片落进 tool-result 内层（Chat 路径同样修好）', async () => {
+  it('role=tool 的图片保留在工具结果消息中', async () => {
     const saved: string[] = []
     const imageBridge = {
       saveImage: async ({ data, mediaType }: { data: Uint8Array; mediaType: string }) => {
@@ -297,9 +304,7 @@ describe('OpenAI gateway request conversion', () => {  it('parses a namespaced m
       ],
     }, new AbortController().signal, undefined, undefined, { bridge: imageBridge })
 
-    const results = options.messages
-      .flatMap(message => message.content ?? [])
-      .filter(block => block.type === 'tool-result')
+    const results = options.messages.filter(message => message.role === 'tool')
     expect(results).toHaveLength(1)
     expect(results[0].content.map(block => block.type)).toEqual(['image'])
     expect(saved).toEqual(['image/png'])
@@ -351,8 +356,8 @@ describe('OpenAI gateway request conversion', () => {  it('parses a namespaced m
       expect(JSON.stringify(options.messages)).not.toContain('call_bad')
       const blocks = options.messages.flatMap(message => message.content ?? [])
       expect(blocks.filter(block => block.type === 'tool-call')).toHaveLength(0)
-      // ⚠️ 配对的工具结果必须**一并**剔除：孤儿 `tool-result` 上游照样拒。
-      expect(blocks.filter(block => block.type === 'tool-result')).toHaveLength(0)
+      // 配对的工具结果必须一并剔除，上游会拒绝孤立结果。
+      expect(options.messages.filter(message => message.role === 'tool')).toHaveLength(0)
       // 正常历史不受影响（用户那句话还在）。
       expect(options.messages[0].role).toBe('user')
     })
@@ -376,11 +381,9 @@ describe('OpenAI gateway request conversion', () => {  it('parses a namespaced m
         .filter(block => block.type === 'tool-call')
       // 好的那条必须原样保留（含名字与参数）。
       expect(calls).toEqual([{ type: 'tool-call', id: 'call_ok', name: 'Bash', arguments: '{"command":"ls"}' }])
-      const results = options.messages
-        .flatMap(message => message.content ?? [])
-        .filter(block => block.type === 'tool-result')
+      const results = options.messages.filter(message => message.role === 'tool')
       // 只有好调用的结果留下 —— 坏调用那条结果已剔除，好调用的结果**不能**被连带剔掉。
-      expect(results.map((block: any) => block.toolCallId)).toEqual(['call_ok'])
+      expect(results.map(message => message.toolCallId)).toEqual(['call_ok'])
     })
 
     // ⚠️ 判据必须用共享的 `hasUsableToolName`（**trim 后**非空），不能自己写
@@ -465,7 +468,7 @@ describe('OpenAI gateway request conversion', () => {  it('parses a namespaced m
       expect(blocks.filter(block => block.type === 'tool-call')).toEqual([
         { type: 'tool-call', id: 'call_ok', name: 'Bash', arguments: '{"command":"ls"}' },
       ])
-      expect(blocks.filter(block => block.type === 'tool-result').map((block: any) => block.toolCallId))
+      expect(options.messages.filter(message => message.role === 'tool').map(message => message.toolCallId))
         .toEqual(['call_ok'])
     })
 
@@ -491,7 +494,7 @@ describe('OpenAI gateway request conversion', () => {  it('parses a namespaced m
       expect(blocks.filter(block => block.type === 'tool-call')).toEqual([
         { type: 'tool-call', id: 'dup', name: 'Bash', arguments: '{"cmd":"ls"}' },
       ])
-      expect(blocks.filter(block => block.type === 'tool-result').map((block: any) => block.toolCallId))
+      expect(options.messages.filter(message => message.role === 'tool').map(message => message.toolCallId))
         .toEqual(['dup'])
     })
 
