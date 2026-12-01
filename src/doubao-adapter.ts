@@ -247,7 +247,12 @@ function resolveRemoteModel(model: string, catalog: readonly DoubaoRemoteModel[]
   const found = catalog.find((m) => m.key === model)
   if (found !== undefined) return found
   // 目录外的 id 保守按「对话模式」处理（不发工作任务请求，避免误烧会员额度）。
-  return { key: model, name: model, modeId: '1', tags: [] }
+  //
+  // ⚠️⚠️ **必须带 `synthesized: true`**（GitHub #206）：它让 `resolvedModel` 知道
+  // 「这条是合成的、我们并不知道它的真实窗口」⇒ 不给窗口兜底。
+  // 删掉这个标记 = 给未知 id 编造 `contextWindow: 128000`，`model-catalog-parity`
+  // 会**确定性地红**（不是 flaky，实测连续 3 次复现）。
+  return { key: model, name: model, modeId: '1', tags: [], synthesized: true }
 }
 
 /** 构造对话请求体。 */
@@ -725,7 +730,35 @@ export class DoubaoAdapter extends LlmAdapter {
        * 远端 `model_extra_params.total_window_size` 优先；读不到才用兜底。
        * 两者都是**正整数**（DSH 硬要求），保证模型切换不被预检拦下。
        */
-      context: { contextWindow: model.contextWindow ?? DOUBAO_CONTEXT_WINDOW_FALLBACK },
+      /**
+       * ⚠️⚠️ **兜底只给「目录里有、但远端没给窗口」的模型，绝不给「目录外」的 id**
+       * （GitHub #206；master 上确定性红，bisect 定位到 87e2ea3e）。
+       *
+       * ## 为什么必须区分（这是本仓的对拍不变式，不是洁癖）
+       *
+       * `model-catalog-parity.spec.ts` 的判据：**除 codearts / magicrew / magicrewintl
+       * 三家外，给未知 id 编窗口就是编造**。那三家的例外理由写在它第 7 节 ——
+       * 它们的窗口**全部来自本地静态表**（上游端点实测不下发），且「缺窗口」在 DSH 侧
+       * 的后果是 `ContextMeter` **整条不渲染** ⇒ 编造是为了不丢可见功能。
+       *
+       * **doubao 的前提不同**：远端 `model_extra_params.total_window_size` **是下发的**
+       * ⇒ 目录内 id 拿的是**真实值**，兜底只是「读到了却没取到」的可能路径；
+       * 而对**目录外 id** 我们**根本不知道** ⇒ 给 128000 是纯编造，
+       * 会让占用条按**错的百分比**渲染（比不渲染更坏：用户以为还剩很多）。
+       *
+       * ⇒ 目录外 id 与其余 31 家一致：**不给窗口**（`context` 整块省略）。
+       *
+       * ## 代价（如实记录）
+       *
+       * 远端目录**拉取失败**时所有 id 都走合成分支 ⇒ 用户手填的 id 没有窗口 ⇒
+       * 压缩预检可能再次失败（#200 那个症状）。但那是**目录不可用**的降级态；
+       * 宁可在降级态显式失败，也不要在正常态一直用假数字。
+       */
+      ...(model.contextWindow !== undefined
+        ? { context: { contextWindow: model.contextWindow } }
+        : model.synthesized === true
+          ? {}
+          : { context: { contextWindow: DOUBAO_CONTEXT_WINDOW_FALLBACK } }),
       ...(reasoning === undefined ? {} : { reasoning }) }
   }
 

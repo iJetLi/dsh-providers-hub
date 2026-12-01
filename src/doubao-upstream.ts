@@ -312,6 +312,12 @@ export interface DoubaoRemoteModel {
   readonly modeId: string
   /** 倍率 / 活动标签（实测「0.65x」「限时优惠 0.01x」「小额免费」）。 */
   readonly tags: readonly string[]
+  /**
+   * ⚠️ `true` = 这是**合成**条目（`resolveRemoteModel` 为「目录外 id」造的那一条），
+   * 而不是上游真下发的模型。**由 `resolvedModel` 用来决定要不要给窗口兜底**
+   * （GitHub #206）。上游解析器**永不**设置它。
+   */
+  readonly synthesized?: boolean
   /** 只在模型菜单明确公开档位时存在；不声明默认值，避免隐式开启推理。 */
   readonly reasoning?: { readonly efforts: readonly { readonly id: string; readonly name: string }[] }
   /**

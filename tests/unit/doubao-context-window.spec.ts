@@ -63,6 +63,33 @@ describe('★★★ 豆包 resolvedModel 必须带 contextWindow（issue #200）
   })
 })
 
+describe('★★★ 目录外 id **不得**编造 contextWindow（issue #206）', () => {
+  /**
+   * master（`f300fa18`）上 `model-catalog-parity` **确定性红**：
+   * `doubao 给未知 id 编造了 contextWindow: expected { contextWindow: 128000 } to be undefined`。
+   * 根因是 `resolvedModel` 无条件套兜底，而 `resolveRemoteModel` 给目录外 id 合成的条目
+   * 本来就没有窗口。修法：合成条目带 `synthesized: true`，兜底只对**非合成**条目生效。
+   *
+   * 为什么不干脆给 doubao 加对拍例外：那三家的例外理由是「窗口全部来自本地静态表 +
+   * 缺窗口会让 ContextMeter 整条消失」；**doubao 远端是下发窗口的**（#200），
+   * 目录外 id 我们根本不知道它多大 ⇒ 编造会让占用条按错的百分比渲染。
+   */
+  it('★★★ 合成条目（目录外 id）⇒ context 整块省略，绝不编 128000', () => {
+    const resolved = (makeAdapter() as never as {
+      resolvedModel: (p: string, m: unknown) => { context?: { contextWindow?: number } }
+    }).resolvedModel('doubao', { ...remote({ key: 'totally-unknown-model' }), synthesized: true })
+    expect(resolved.context, '★ 目录外 id 不得带 context（编造窗口 = parity 必红）').toBeUndefined()
+  })
+
+  it('★★ 对照：目录内但远端没给窗口 ⇒ 仍然兜底（#200 的修法不得被本次改回）', () => {
+    const resolved = (makeAdapter() as never as {
+      resolvedModel: (p: string, m: unknown) => { context?: { contextWindow?: number } }
+    }).resolvedModel('doubao', remote())
+    expect(resolved.context?.contextWindow, '★ 目录内缺窗口必须仍兜底，否则 #200 复发')
+      .toBe(DOUBAO_CONTEXT_WINDOW_FALLBACK)
+  })
+})
+
 describe('★★ doubaoTotalWindowSize（解析上游 model_extra_params）', () => {
   it('★★★ 正常读取 total_window_size', () => {
     expect(doubaoTotalWindowSize({ total_window_size: 262_144 })).toBe(262_144)
