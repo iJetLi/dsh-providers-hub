@@ -1,9 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
-import {
-  LoomyAdapter, classifyLoomyFailure, loomyCooldownResetAtMs, parseLoomyRemoteModels,
-  reasoningFromEfforts, recordsLoomyRateLimit, rotatesLoomyAccount, shouldRotateLoomyAccount,
-} from '../../src/loomy-adapter.js'
+import { mergeLoomyRemoteCatalogs, LoomyAdapter, classifyLoomyFailure, loomyCooldownResetAtMs, parseLoomyRemoteModels, reasoningFromEfforts, recordsLoomyRateLimit, rotatesLoomyAccount, shouldRotateLoomyAccount } from '../../src/loomy-adapter.js'
 import { classifyRaccoonFailure } from '../../src/raccoon-adapter.js'
 import { LOOMY, loomyContextWindow } from '../../src/loomy-product.js'
 import { allAccountsRateLimitedForModel } from '../../src/account-pool.js'
@@ -1970,5 +1967,42 @@ describe('★★ 探测针对本轮凭据，而非池默认号（审计 E-2）',
 
     await drain(adapter)
     expect(seen, '传下去的必须是本轮凭据，而不是池默认号').toEqual(['tok-mine'])
+  })
+})
+
+/**
+ * ★★★ 多账号目录取并集（GitHub #207）。
+ *
+ * 缺陷：目录只拉「手动顺序第一个账号」的 ⇒ 第二账号独有的模型永久选不到
+ * （真机：两账号 10 vs 2 条，差集 2 个；且**两个账号互调对方独有的模型全部 200 OK**
+ * ⇒ 并集即可，**不需要**按目录过滤选号，否则会把可用的组合凭空砍掉）。
+ */
+describe('★★★ mergeLoomyRemoteCatalogs：多账号目录并集（issue #207）', () => {
+  const mk = (id: string, extra: Record<string, unknown> = {}) => ({
+    id, name: id.toUpperCase(), contextWindow: 200_000, supportsImage: false, supportsThinking: false, ...extra,
+  }) as never
+
+  it('★★★ A∪B：第二账号独有的模型必须出现（选不到的根因就是这里）', () => {
+    const a = [mk('spark.x2.6'), mk('glm-5.3-flash')]
+    const b = [mk('spark.x2.6-low'), mk('spark.x2.6-4b')]
+    const merged = mergeLoomyRemoteCatalogs([a, b])
+    expect(merged.map((m: { id: string }) => m.id)).toEqual([
+      'spark.x2.6', 'glm-5.3-flash', 'spark.x2.6-low', 'spark.x2.6-4b',
+    ])
+  })
+
+  it('★★★ 重复 id 只留一份，且**先到先得**（不拼接、不覆盖 —— 拼接会造出上游没下发的组合）', () => {
+    const merged = mergeLoomyRemoteCatalogs([
+      [mk('dup', { name: '第一份' })],
+      [mk('dup', { name: '第二份' })],
+    ])
+    expect(merged.length).toBe(1)
+    expect((merged[0] as { name: string }).name).toBe('第一份')
+  })
+
+  it('★★ 空目录 / 全失败（=[]）不得炸，且顺序稳定', () => {
+    expect(mergeLoomyRemoteCatalogs([]).length).toBe(0)
+    expect(mergeLoomyRemoteCatalogs([[], []]).length).toBe(0)
+    expect(mergeLoomyRemoteCatalogs([[], [mk('x')], []]).map((m: { id: string }) => m.id)).toEqual(['x'])
   })
 })

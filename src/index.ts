@@ -15,7 +15,7 @@ import { registerLobsteraiLlm } from './lobsterai-adapter.js'
 import { registerQoderLlm } from './qoder-adapter.js'
 import { registerTraeLlm } from './trae-adapter.js'
 import { registerClineLlm } from './cline-adapter.js'
-import { registerLoomyLlm, parseLoomyRemoteModels } from './loomy-adapter.js'
+import { registerLoomyLlm, mergeLoomyRemoteCatalogs, parseLoomyRemoteModels } from './loomy-adapter.js'
 import { registerRaccoonLlm } from './raccoon-adapter.js'
 import { CODEARTS_CREDENTIAL_REF, CodeArtsAuth } from './service.js'
 import { isRemoteCatalogComplete } from './models.js'
@@ -3714,24 +3714,59 @@ export function apply(ctx: Context): void {
     // ⚠️ 必须用 **token 头**（业务端点），不是 Bearer —— 带错会得到
     // `100002 缺少 token`，表现为「模型列表永远停在兜底表」。
     // 失败时返回空数组，由适配器回退兜底表。
+    /**
+     * ★★★ **多账号目录取并集**（GitHub #207）。
+     *
+     * 原实现只拉 `pool.getAvailableAccount(LOOMY.id, '')`（**手动顺序里第一个**账号）的目录
+     * ⇒ 第二个账号独有的模型在模型选择器里**永久选不到**（实测两账号 10 vs 2 条，差集 2 个）。
+     *
+     * ⚠️ **并集就够了，不需要给选号加「按目录过滤」**：报障者的真机实验证明
+     * **目录 ≠ 可用性** —— 两个账号互调对方独有的模型**全部 200 OK**
+     * （A 调 B 的 `spark.x2.6-low`/`-4b`，B 调 A 的 `spark.x2.6`/`GLM-5.3-Flash`）。
+     * 若按目录过滤，反而会把「明明能调」的组合凭空砍掉。
+     *
+     * 逐账号拉取、单账号失败**不拖垮整体**（`catch` 成空目录，继续下一个）；
+     * 全部失败时返回空数组，由适配器回退兜底表（与原行为一致）。
+     */
     fetchRemoteModels: async () => {
-      const available = await pool.getAvailableAccount(LOOMY.id, '')
-      const resolved = available !== null && available !== undefined
-        ? { value: JSON.stringify(available.credential) }
-        : await ctx.credentials.resolve(credentialRef(LOOMY.defaultCredentialRef))
-      if (resolved === undefined) return []
-      let credential: LoomyCredential
-      try {
-        credential = JSON.parse(resolved.value) as LoomyCredential
-      } catch {
-        return []
+      const entries = pool
+        .listAccountsByProvider(LOOMY.id)
+        // 只取启用中的账号：停用号不该把模型塞进选择器（但凭据仍参与续期，别在这里动 enabled）
+        .filter((entry) => entry.enabled !== false)
+      const credentials: LoomyCredential[] = []
+      for (const entry of entries) {
+        const resolved = await ctx.credentials.resolve(credentialRef(entry.credentialRef)).catch(() => undefined)
+        if (resolved === undefined) continue
+        try {
+          credentials.push(JSON.parse(resolved.value) as LoomyCredential)
+        } catch {
+          // 单条凭据坏掉只跳过它，不影响其它账号
+        }
       }
-      const response = await fetch(`${LOOMY.apiBase}/models`, {
-        headers: { Accept: 'application/json', token: credential.access_token },
-        signal: AbortSignal.timeout(30_000),
-      })
-      if (!response.ok) return []
-      return parseLoomyRemoteModels(await response.json())
+      // 一个账号都没解析出来时退回原路径（`defaultCredentialRef`），保持老行为可用
+      if (credentials.length === 0) {
+        const resolved = await ctx.credentials.resolve(credentialRef(LOOMY.defaultCredentialRef))
+        if (resolved === undefined) return []
+        try {
+          credentials.push(JSON.parse(resolved.value) as LoomyCredential)
+        } catch {
+          return []
+        }
+      }
+      const catalogs = await Promise.all(credentials.map(async (credential) => {
+        try {
+          const response = await fetch(`${LOOMY.apiBase}/models`, {
+            headers: { Accept: 'application/json', token: credential.access_token },
+            signal: AbortSignal.timeout(30_000),
+          })
+          if (!response.ok) return []
+          return parseLoomyRemoteModels(await response.json())
+        } catch {
+          // 单账号网络失败不影响其它账号的目录
+          return []
+        }
+      }))
+      return mergeLoomyRemoteCatalogs(catalogs)
     },
     // 图片字节桥接：按模型能力判定（远端 capabilities.input_modalities 含 image）。
     readImage: makeReadImage(ctx),

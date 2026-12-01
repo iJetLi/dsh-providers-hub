@@ -213,6 +213,48 @@ function readInputModalities(entry: Record<string, unknown>): string[] {
  * 模型的输入模态含 `image`（能看图），那不是生图模型。
  * ⚠️ 展示名经 `loomyDisplayName` 规范化（远端原值是三种括号风格混用）。
  */
+/**
+ * ★★★ **多账号目录取并集**（GitHub #207）。
+ *
+ * ## 缺陷
+ *
+ * 目录原先只拉「手动顺序里第一个可用账号」的远端目录（`fetchRemoteModels` 里
+ * `pool.getAvailableAccount(LOOMY.id, '')`）⇒ 第二个账号独有的模型在模型选择器里
+ * **永久选不到**。实测两账号目录 10 vs 2 条、差集 2 个模型。
+ *
+ * 这与 `agnescode`（`catalog()` 里 `merged` 并集）和 `qoder`（远端按账号下发必须并集）
+ * 是同一类坑，loomy 是漏网的那家。
+ *
+ * ## ⚠️ 为什么并集是对的（有真机实测，不是推断）
+ *
+ * 报障者做的决定性实验（2026-12-01，真实凭据、逐个串行、SSE 流）：
+ * **目录 ≠ 可用性** —— 账号 A 能调 B 独有的 `spark.x2.6-low` / `spark.x2.6-4b`（均 200 OK），
+ * 账号 B 也能调 A 独有的 `spark.x2.6` / `GLM-5.3-Flash`（均 200 OK）。
+ *
+ * ⇒ 因此**不需要**给选号加「只挑含该模型的账号」的过滤（那会把可用组合凭空砍掉）；
+ * 只要把目录并起来让模型**可选**即可 —— 任何账号都能服务它们。
+ *
+ * ## 合并规则
+ *
+ * 按 `id`（上游 `model_item_key` 规范化后的 id，请求里用它路由）去重，**先到先得**：
+ * 同一 id 在两个账号的目录里可能带不同 `name`/`tags`（活动标签按账号下发），
+ * 保守取**先出现**的那份，不拼接、不覆盖 —— 拼接会造出上游没下发的组合。
+ */
+export function mergeLoomyRemoteCatalogs(
+  catalogs: readonly (readonly LoomyRemoteModel[])[],
+): LoomyRemoteModel[] {
+  const merged: LoomyRemoteModel[] = []
+  const seen = new Set<string>()
+  for (const catalog of catalogs) {
+    for (const entry of catalog) {
+      if (seen.has(entry.id)) continue
+      seen.add(entry.id)
+      merged.push(entry)
+    }
+  }
+  return merged
+}
+
 export function parseLoomyRemoteModels(payload: unknown): LoomyRemoteModel[] {
   const list = Array.isArray(payload)
     ? payload
