@@ -77,9 +77,9 @@ describe('★★★ (D5-1) sumAvailableCredits：可用积分不得含已降档�
      * 设阈值后被降档的部分在锁定态**真的不能用**（`none`）⇒ 不能算进来。
      */
     const accounts = [row('a', 5, 800)]
-    const off = sumAvailableCredits(accounts, { locked: true, windowDays: 15, imminentDays: 5 })
+    const off = sumAvailableCredits(accounts, { locked: true, windowDays: 15, imminentDays: 5, now: NOW })
     const on = sumAvailableCredits(accounts, {
-      locked: true, windowDays: 15, imminentDays: 5, imminentFloor: 20,
+      locked: true, windowDays: 15, imminentDays: 5, imminentFloor: 20, now: NOW,
     })
     console.log('  [可用积分] 阈值关=' + String(off) + '  阈值20=' + String(on))
     expect(off, '★ 阈值关闭 ⇒ 5 分可用').toBe(5)
@@ -89,7 +89,7 @@ describe('★★★ (D5-1) sumAvailableCredits：可用积分不得含已降档�
   it('★★ 反向对照：充足的不受影响', () => {
     const accounts = [row('a', 500, 800)]
     const on = sumAvailableCredits(accounts, {
-      locked: true, windowDays: 15, imminentDays: 5, imminentFloor: 20,
+      locked: true, windowDays: 15, imminentDays: 5, imminentFloor: 20, now: NOW,
     })
     expect(on, '★★ 500 > 20 ⇒ 全额可用').toBe(500)
   })

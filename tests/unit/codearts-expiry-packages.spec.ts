@@ -14,11 +14,13 @@
  * ⚠️ **本文件专门盯这两条腿**，因为既有 spec 只测了「三字段全空 ⇒ NEVER」，
  * 对「有 `end_date` 时应给出真实时间戳」零覆盖。
  */
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { codeArtsExpiry } from '../../src/aggregate-expiry.js'
 import { NEVER, UNUSABLE } from '../../src/aggregate-core.js'
 import { createProviderExpiry } from '../../src/provider-expiry.js'
 import type { CreditBalance } from '../../src/credits.js'
+
+const FIXED_NOW = Date.UTC(2026, 10, 20, 0, 0, 0)
 
 const cred = {
   access_key_id: 'ak', secret_access_key: 'sk', security_token: 'st', expires_at: '',
@@ -54,7 +56,15 @@ function stubFetch(payload: unknown) {
   return calls
 }
 
-afterEach(() => { vi.unstubAllGlobals() })
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(FIXED_NOW)
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
 
 describe('★★★ codeArtsExpiry：从 packages[] 折算（issue #187 缺陷 1）', () => {
   it('★★★ 有 `end_date` ⇒ 必须返回**真实时间戳**（修前恒 `NEVER` ⇒ 恒排最后）', async () => {

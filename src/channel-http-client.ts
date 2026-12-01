@@ -377,6 +377,14 @@ function isTestRuntime(): boolean {
     || process.env.NODE_ENV === 'test'
 }
 
+/**
+ * 判断全局 `fetch` 是否仅在测试环境中被单测替身（如 `vi.stubGlobal('fetch', ...)`）替换。
+ *
+ * ## 谁有资格走这条全局 `fetch` 旁路
+ * - **仅限单测运行时**（`VITEST === 'true' | '1'` 或 `NODE_ENV === 'test'`）下被显式替换或 mock 的 `globalThis.fetch`；
+ * - **生产环境恒返回 `false`**：即便宿主其他插件、框架补丁或 `undici.install()` 在运行期包装/替换了全局 `fetch`，
+ *   也不允许绕过本模块的隔离直连传输层，从而守住国内渠道免疫环境代理及按 `(channel, accountId)` 隔离连接池的不变量。
+ */
 export function isGlobalFetchStubbed(): boolean {
   if (!isTestRuntime()) return false
   const current = globalThis.fetch
