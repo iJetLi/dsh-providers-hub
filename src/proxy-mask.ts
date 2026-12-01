@@ -29,7 +29,7 @@ export function maskProxyPassword(url: string): string {
    * 1. 带 scheme 的 `scheme://user:pass@host`（pass 内部允许含 `@`，用 `(?!\w+:\/\/)` 防跨段吞字）；
    * 2. 带 scheme 的纯 token userinfo（如 `http://secretToken@host:1`）；
    * 3. 缺 scheme 的 `user:pass@host:port`（`normalizeProxy` 允许缺 scheme 时自动补 `http://`，
-   *    报错日志或脏输入里若不含 `scheme://` 也必须遮住冒号后的口令，且不误伤无冒号的邮箱 `a@b.com`）。
+   *    报错日志或脏输入里若不含 `scheme://` 也必须遮住冒号后的口令，且不误伤「没有冒号」的邮箱形态）。
    */
   return url
     .replace(/(\w+:\/\/[^:@/]+):(?:(?!\w+:\/\/)[^/])*@/g, '$1:***@')
