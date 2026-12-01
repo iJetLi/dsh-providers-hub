@@ -807,7 +807,7 @@ export function sumAvailableCredits(accounts, opts) {
     // 配额单位没有「积分」概念（是并行百分比）⇒ 整条不适用
     const unit = packages.find((pkg) => pkg && pkg.unit)?.unit;
     if (unit === QUOTA_UNIT) return null;
-    const split = splitCreditsByExpiry(packages, opts.windowDays, undefined, opts.imminentDays);
+    const split = splitCreditsByExpiry(packages, opts.windowDays, opts?.now, opts.imminentDays);
     if (split == null) continue;
     /**
      * ⚠️ 与 `buddyBalanceTier` 的 `> floor` **同判**：低于阈值的档不再计入。
