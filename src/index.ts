@@ -318,7 +318,13 @@ import type { OpencodeCredential } from './opencode.js'
 import { MODELS_DEV_TTL_MS, primeModelsDev, refreshModelsDev } from './models-dev-cache.js'
 import { invalidateOpencodeCapabilities } from './opencode-capability.js'
 import { closeAllProxyDispatchers } from './opencode-proxy.js'
-import { PROXY_SUPPORTED_CHANNELS, getActiveNetworkConfig, initNetworkConfig, resolveEffectiveProxy } from './network-config.js'
+import {
+  PROXY_SUPPORTED_CHANNELS,
+  getActiveNetworkConfig,
+  initNetworkConfig,
+  resolveEffectiveProxy,
+  sanitizeNetworkPanelSettings,
+} from './network-config.js'
 import { activateNetworkPanelSettings } from './network-settings-rpc.js'
 import {
   clearChannelAccountProxyLookups,
@@ -1293,26 +1299,27 @@ export function apply(ctx: Context): void {
   // ⚠️ 启动期一次性加载并校验网络/代理配置（仅格式校验 + fail-fast，不探网络连通性）
   initNetworkConfig({ home: resolveJetHubHome(ctx), logger: ctx.logger })
 
+  const service = new CodeArtsAuth(ctx)
+  const pool = new AccountPool(ctx)
+  try {
+    // 启动认证、模型 bootstrap 与其它网络活动前，先清洗再恢复上次保存的渠道/全局路由（单条坏值不影响其余有效配置）。
+    const rawPanel = pool.getNetworkPanelSnapshot().settings
+    const cleanPanel = sanitizeNetworkPanelSettings(rawPanel)
+    activateNetworkPanelSettings(cleanPanel)
+  } catch {
+    ctx.logger?.warn?.('[network-config] 暂未能读取面板代理设置，仅使用文件和环境配置')
+  }
+
   /**
    * ★★★ **升级迁移告警：进程级 `HTTP(S)_PROXY` 不再是出口代理来源**（PR #205）。
-   *
-   * ## 为什么必须有（正向审计 M2）
-   *
-   * 改造前 `src/monkeycode-http.ts` 的 `envProxyFor()` **读 `HTTPS_PROXY` / `NO_PROXY`**，
-   * 这是旧版给 **`monkeycodeintl`** 配代理的**唯一**手段（改造后该文件 0 处 `process.env`）。
-   * 而新旧行为差异**不会**在任何一方报错：用户升级后国际版直接连不上，日志零字。
-   *
-   * 本仓的红线就是「**静默失效最坏**」⇒ 启动时说一句。
-   *
-   * ⚠️ 措辞必须写明「不再读取」而不是「请设置它」—— 后者会把人导向一条**已失效**的路
-   *    （同 `src/qoder-credits.ts` 那条 remedy 的教训）。
+   * Placed after activateNetworkPanelSettings so users configured via Panel are NOT falsely warned.
    */
   {
     const envProxy = (process.env.HTTPS_PROXY ?? process.env.https_proxy
       ?? process.env.HTTP_PROXY ?? process.env.http_proxy ?? '').trim()
     if (envProxy.length > 0) {
       const net = getActiveNetworkConfig()
-      // 只在「确实没有任何渠道/全局代理配置」时才吵：已经迁好的用户不该看到它。
+      // 只在「确实没有任何渠道/全局代理配置（含面板）」时才吵：已经迁好的用户不该看到它。
       const anyConfigured = PROXY_SUPPORTED_CHANNELS.some((channel) => {
         return resolveEffectiveProxy(net, channel, '', { targetUrl: 'https://example.invalid/' }).mode === 'proxy'
       })
@@ -1326,15 +1333,6 @@ export function apply(ctx: Context): void {
         )
       }
     }
-  }
-
-  const service = new CodeArtsAuth(ctx)
-  const pool = new AccountPool(ctx)
-  try {
-    // 启动认证、模型 bootstrap 与其它网络活动前，先恢复上次保存的渠道/全局路由。
-    activateNetworkPanelSettings(pool.getNetworkPanelSnapshot().settings)
-  } catch {
-    ctx.logger?.warn?.('[network-config] 暂未能读取面板代理设置，仅使用文件和环境配置')
   }
   registerChannelAccountProxyLookup('gemini', (id) => pool.geminiProxyFor(id))
   registerChannelAccountProxyLookup('opencode', (id) => pool.opencodeProxyFor(id))

@@ -41,7 +41,8 @@ function EffectiveStatus({ settings }) {
 function GlobalImpactDialog({ impact, busy, error, onAction, onCancel }) {
   const affected = Array.isArray(impact?.affected) ? impact.affected : []
   const hasAffected = affected.length > 0
-  const unaffectedCount = Number(impact?.unaffectedCount ?? 0)
+  const unaffected = Array.isArray(impact?.unaffected) ? impact.unaffected : []
+  const unaffectedCount = Number(impact?.unaffectedCount ?? unaffected.length)
   const primaryRef = React.useRef(null)
 
   React.useEffect(() => {
@@ -81,10 +82,15 @@ function GlobalImpactDialog({ impact, busy, error, onAction, onCancel }) {
           '这些海外渠道将经代理出网，代理不可用时登录/推理会失败或变慢'))
     : React.createElement('p', { className: 'dim-jh-networkImpactText' }, '当前没有未单独配置的渠道。'),
   React.createElement('p', { className: 'dim-jh-networkImpactText' },
-    '另有 ' + String(unaffectedCount) + ' 个渠道已单独设置（代理或强制直连）。'),
+    '另有 ' + String(unaffectedCount) + ' 个渠道已单独设置（不会随「仅应用到未配置项」变动）：'),
+  unaffected.length > 0
+    ? React.createElement('ul', { className: 'dim-jh-networkList dim-jh-networkImpactList', 'aria-label': '未受影响渠道' },
+        unaffected.map((channel) => React.createElement('li', { key: channel.id },
+          `${channel.name}（${describeProxyOrigin(channel.origin)}）`)))
+    : null,
   unaffectedCount > 0
     ? React.createElement('p', { className: 'dim-jh-settingsNote' },
-        '选择「仅应用到未配置项」将保留它们的独立配置；选择「保存并覆盖全部配置」会清空全部渠道与账号的单独代理，统一跟随本次全局设置。')
+        '选择「仅应用到未配置项」将保留以上独立配置；选择「保存并覆盖全部配置」会清零并覆盖所有渠道与账号级的单独配置（含 network.yaml 与 C2A_* 基线），统一跟随本次全局设置。')
     : null,
   error
     ? React.createElement('p', { className: 'dim-jh-networkError', role: 'alert' }, error)

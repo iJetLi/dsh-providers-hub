@@ -212,6 +212,7 @@ const globalSettingsFixture = {
 
 const impactFixture = {
   affected: [{ id: 'gemini', name: 'Gemini' }],
+  unaffected: [{ id: 'opencode', name: 'OpenCode', origin: 'network.yaml' }],
   unaffectedCount: 1,
   confirmation: 'signed-token',
 }
@@ -267,6 +268,7 @@ describe('Jet Hub 设置弹窗内的网络与代理', () => {
     let dialogTree = mount(dialogEl.type as (props: Element['props']) => unknown, dialogEl.props).render()
     expect(text(dialogTree)).toContain('确认全局代理影响面')
     expect(text(dialogTree)).toContain('这些海外渠道将经代理出网，代理不可用时登录/推理会失败或变慢')
+    expect(text(dialogTree)).toContain('OpenCode（network.yaml）')
 
     button(dialogTree, '取消').props.onClick()
     tree = form.render()

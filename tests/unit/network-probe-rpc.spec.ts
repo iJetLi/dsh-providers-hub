@@ -1,5 +1,5 @@
 import { createServer, type Server } from 'node:http'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { clearChannelAccountProxyLookups, closeAllChannelTransports } from '../../src/channel-http-client.js'
 import { loadNetworkConfig, setActiveNetworkConfig } from '../../src/network-config.js'
 import { HARDCODED_PROBE_EXIT_URL, handleNetworkProbeRpc } from '../../src/network-probe-rpc.js'
@@ -179,5 +179,37 @@ describe('network-probe-rpc：network.probeExit 硬编码目标与分流自测',
       {},
     )
     expect(unknownMethod).toBeUndefined()
+  })
+
+  it('国内渠道 probeExit 走隔离直连连接池而非全局 fetch，不受 NODE_USE_ENV_PROXY 污染', async () => {
+    const directEcho = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ip: '100.64.0.9' }))
+    })
+    setActiveNetworkConfig(loadNetworkConfig({ env: {} }))
+    vi.stubEnv('NODE_USE_ENV_PROXY', '1')
+    vi.stubEnv('HTTP_PROXY', 'http://127.0.0.1:9')
+    vi.stubEnv('HTTPS_PROXY', 'http://127.0.0.1:9')
+    try {
+      const res = await handleNetworkProbeRpc(
+        {} as never,
+        {},
+        'network.probeExit',
+        { channel: 'codearts' },
+        { unitTestProbeUrl: `${directEcho.url}/ip` },
+      )
+      expect(res).toMatchObject({
+        ok: true,
+        value: {
+          channel: 'codearts',
+          effectiveMode: 'direct',
+          source: 'domestic_direct',
+          proxyLabel: 'direct',
+          exitIp: '100.64.0.9',
+        },
+      })
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 })

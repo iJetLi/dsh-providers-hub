@@ -533,7 +533,7 @@ export class MinimaxAdapter extends LlmAdapter {
   private fetcherFor(accountId: string): typeof fetch {
     if (this.options.fetchImpl !== undefined) return this.options.fetchImpl
     if (this.options.fetchFor !== undefined) return this.options.fetchFor(accountId)
-    return this.product.id === 'minimaxintl' ? getChannelFetcher('minimaxintl', accountId) : fetch
+    return getChannelFetcher(this.product.id, accountId)
   }
 
   /**

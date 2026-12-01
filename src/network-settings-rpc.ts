@@ -5,6 +5,7 @@ import { activateChannelNetworkConfig, createTemporaryChannelFetcher } from './c
 import {
   BUILTIN_NO_PROXY,
   DIRECT_PROXY_SENTINEL,
+  INHERIT_PROXY_SENTINEL,
   NetworkPanelInputError,
   PROXY_SUPPORTED_CHANNELS,
   getBaseNetworkConfig,
@@ -33,6 +34,7 @@ interface ProxyTier {
 }
 
 interface AffectedChannel { id: SupportedProxyChannel; name: string }
+interface UnaffectedChannel { id: SupportedProxyChannel; name: string; origin: ProxySettingOrigin }
 
 interface NetworkState {
   global: ProxyTier
@@ -58,7 +60,9 @@ function tier(
   origin: ProxySettingOrigin = 'builtin',
 ): ProxyTier {
   return {
-    panelMode: raw === undefined ? 'inherit' : raw === DIRECT_PROXY_SENTINEL ? 'direct' : 'proxy',
+    panelMode: raw === undefined || raw === INHERIT_PROXY_SENTINEL
+      ? INHERIT_PROXY_SENTINEL
+      : raw === DIRECT_PROXY_SENTINEL ? DIRECT_PROXY_SENTINEL : 'proxy',
     mode: setting.state,
     label: setting.state === 'proxy' ? safeProxyDestinationLabel(setting.proxy.url) : '',
     origin,
@@ -93,7 +97,10 @@ function networkState(
   let accountFallback: ProxyTier | undefined
   if (account !== undefined) {
     const channel = base.channels.get(account.channel)
-    const environment = channel?.normalizedEnvAccounts.get(normalizeEnvAccountKey(account.accountId))
+    const exactEnv = channel?.envAccounts?.get(account.accountId)
+    const normKey = normalizeEnvAccountKey(account.accountId)
+    const normEnv = normKey.length > 0 ? channel?.normalizedEnvAccounts.get(normKey) : undefined
+    const environment = exactEnv ?? normEnv
     const yaml = channel?.accounts.get(account.accountId)
     accountFallback = tier(undefined, environment ?? yaml, environment !== undefined ? 'environment'
       : yaml !== undefined ? 'network.yaml' : 'builtin')
@@ -140,7 +147,13 @@ function planGlobalSave(
   current: NetworkPanelSettings | undefined,
   revision: number,
   draft: ReturnType<typeof globalDraft>,
-): { candidate: NetworkPanelSettings | undefined; affected: AffectedChannel[]; unaffectedCount: number; confirmation: string } {
+): {
+  candidate: NetworkPanelSettings | undefined
+  affected: AffectedChannel[]
+  unaffected: UnaffectedChannel[]
+  unaffectedCount: number
+  confirmation: string
+} {
   const candidate = sanitizeNetworkPanelSettings({
     ...current,
     global: draft.keepProxy ? current?.global : draft.proxy,
@@ -148,14 +161,17 @@ function planGlobalSave(
   })
   const state = networkState(base, candidate)
   const affected = state.channels.filter((row) => row.inheritsGlobal).map(({ id, name }) => ({ id, name }))
-  const unaffectedCount = state.channels.filter((row) => row.setting.mode !== 'inherit').length
+  const unaffected = state.channels
+    .filter((row) => row.setting.mode !== 'inherit')
+    .map(({ id, name, setting }) => ({ id, name, origin: setting.origin }))
+  const unaffectedCount = unaffected.length
   const merged = mergeNetworkPanelSettings(base, candidate)
-  // HMAC 绑定实际候选（含认证信息）、低层配置和影响面，不把内容或可枚举口令的摘要交给前端。
+  // HMAC 绑定实际候选（含认证信息）、低层配置、受影响与未受影响列表，不把认证原文或摘要交给前端。
   const confirmation = createHmac('sha256', confirmationKey).update(JSON.stringify([
     revision, current, draft.keepProxy, candidate, merged.defaults.proxy, merged.defaults.noProxy,
-    PROXY_SUPPORTED_CHANNELS.map((id) => merged.channels.get(id)?.proxy), affected, unaffectedCount,
+    PROXY_SUPPORTED_CHANNELS.map((id) => merged.channels.get(id)?.proxy), affected, unaffected, unaffectedCount,
   ])).digest('hex')
-  return { candidate, affected, unaffectedCount, confirmation }
+  return { candidate, affected, unaffected, unaffectedCount, confirmation }
 }
 
 function sameConfirmation(submitted: string, expected: string): boolean {
@@ -195,8 +211,8 @@ export async function handleNetworkSettingsRpc(
     if (method === 'network.settings.previewGlobal') {
       const draft = globalDraft(input)
       const { settings, revision } = pool.getNetworkPanelSnapshot()
-      const { affected, unaffectedCount, confirmation } = planGlobalSave(base, settings, revision, draft)
-      return ok({ affected, unaffectedCount, confirmation })
+      const { affected, unaffected, unaffectedCount, confirmation } = planGlobalSave(base, settings, revision, draft)
+      return ok({ affected, unaffected, unaffectedCount, confirmation })
     }
     if (method === 'network.settings.testChannel') {
       if (Object.hasOwn(input, 'probeUrl') || Object.hasOwn(input, 'url')) return fail('探测目标固定，不接受自定义 URL')
@@ -258,10 +274,26 @@ export async function handleNetworkSettingsRpc(
       if (typeof confirmation !== 'string') return fail('请先预览全局代理影响范围')
       clearAccountProxies = action === 'override_all'
       mutate = (current, revision) => {
-        const plan = planGlobalSave(getBaseNetworkConfig(), current, revision, draft)
+        const baseCfg = getBaseNetworkConfig()
+        const plan = planGlobalSave(baseCfg, current, revision, draft)
         if (!sameConfirmation(confirmation, plan.confirmation)) throw new NetworkSettingsConflict()
         if (action === 'override_all') {
-          return sanitizeNetworkPanelSettings({ ...plan.candidate, channels: undefined })
+          // 对底层 network.yaml / C2A_* 已设过渠道级或账号级代理的渠道写入显式 inherit，真正覆盖全部渠道与账号
+          const channels: Partial<Record<SupportedProxyChannel, string>> = {}
+          for (const id of PROXY_SUPPORTED_CHANNELS) {
+            const baseCh = baseCfg.channels.get(id)
+            const hasLowerOverride = baseCh !== undefined && (
+              baseCh.proxy.state !== 'inherit'
+              || baseCh.accounts.size > 0
+              || baseCh.normalizedEnvAccounts.size > 0
+              || (baseCh.envAccounts?.size ?? 0) > 0
+            )
+            if (hasLowerOverride) channels[id] = INHERIT_PROXY_SENTINEL
+          }
+          return sanitizeNetworkPanelSettings({
+            ...plan.candidate,
+            channels: Object.keys(channels).length > 0 ? channels : undefined,
+          })
         }
         if (action !== 'direct' || plan.affected.length === 0) return plan.candidate
         const channels = { ...plan.candidate?.channels }

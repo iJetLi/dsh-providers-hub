@@ -364,7 +364,7 @@ export class MinimaxAuth extends Service {
   private fetcherFor(accountId: string): typeof fetch {
     if (this.options.fetchImpl !== undefined) return this.options.fetchImpl
     if (this.options.fetchFor !== undefined) return this.options.fetchFor(accountId)
-    return this.product.id === 'minimaxintl' ? getChannelFetcher('minimaxintl', accountId) : fetch
+    return getChannelFetcher(this.product.id, accountId)
   }
 
   /** 申请设备码（供 RPC 提前拿到 loginUrl）。 */

@@ -100,7 +100,7 @@ function channelForQoderAccount(accountId: string): 'qoder' | 'qodercn' {
 }
 
 /**
- * Qoder 共用 fetcher 解析器：仅国际版 `qoder` 走代理，中国版 `qodercn` 保持原生直连 `fetch`。
+ * Qoder 共用 fetcher 解析器：国际版 `qoder` 按三层代理路由；中国版 `qodercn` 走固定直连的隔离连接池（不读 `NODE_USE_ENV_PROXY`）。
  */
 export const qoderFetchForAccount: QoderFetcherResolver = (
   accountId: string,
@@ -108,7 +108,7 @@ export const qoderFetchForAccount: QoderFetcherResolver = (
 ): typeof fetch => {
   const channel = explicitChannel ?? channelForQoderAccount(accountId)
   if (channel === 'qodercn') {
-    return fetch
+    return getChannelFetcher('qodercn', accountId)
   }
   const resolver = createQoderFetcherResolver(
     (id) => (qoderPoolRef === undefined ? '' : qoderPoolRef.qoderProxyFor(id)),

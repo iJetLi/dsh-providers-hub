@@ -59,6 +59,7 @@ import {
 import { createModelCatalog, isCatalogFreshFor, type ModelCatalog } from './model-catalog.js'
 import { collectImages, consumeOpenAiSse, serializeMessages } from './openai-compat.js'
 import type { AccountPool } from './account-pool.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import {
   MAGICREW,
   MAGICREW_CHAT_PATH,
@@ -391,10 +392,11 @@ export class MagicrewAdapter extends LlmAdapter {
    */
   private fetcherForCurrentAccount(): typeof fetch {
     if (this.explicitFetchImpl !== undefined) return this.explicitFetchImpl
+    const accountId = this.currentAccountIdImpl?.() ?? ''
     if (this.fetchFor !== undefined) {
-      return this.fetchFor(this.currentAccountIdImpl?.() ?? '')
+      return this.fetchFor(accountId)
     }
-    return this.fetchImpl
+    return getChannelFetcher(this.product.id, accountId)
   }
 
   private async fetchChat(

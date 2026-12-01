@@ -46,6 +46,11 @@ const SUPPORTED_CHANNEL_SET: ReadonlySet<string> = new Set(PROXY_SUPPORTED_CHANN
 /** 强制直连哨兵值（阻断向渠道级/全局默认级继承）。 */
 export const DIRECT_PROXY_SENTINEL = 'direct'
 
+/** 面板显式覆盖为继承上级配置（用于覆盖 YAML / C2A_* 基线，使之跟随全局默认）。 */
+export const INHERIT_PROXY_SENTINEL = 'inherit'
+
+const FORBIDDEN_CONFIG_KEYS: ReadonlySet<string> = new Set(['__proto__', 'prototype', 'constructor'])
+
 /** 始终内置的本地回环直连保护名单（不可被移除，避免 OAuth 回调 / 本机网关误走代理）。 */
 export const BUILTIN_NO_PROXY: readonly string[] = ['127.0.0.1', 'localhost', '::1']
 
@@ -91,7 +96,9 @@ export interface ChannelNetworkConfig {
   readonly maxConnections?: number
   /** YAML 中精确账号键 → 三态代理配置。 */
   readonly accounts: ReadonlyMap<string, TriStateProxySetting>
-  /** 环境变量中按归一化 ID（大写转小写且非字母数字替换下划线）匹配的覆盖表。 */
+  /** 环境变量中按精确账号 ID（大小写敏感）匹配的覆盖表。 */
+  readonly envAccounts?: ReadonlyMap<string, TriStateProxySetting>
+  /** 环境变量中按归一化 ID（仅允许 `[A-Za-z0-9._-]`）匹配的覆盖表。 */
   readonly normalizedEnvAccounts: ReadonlyMap<string, TriStateProxySetting>
 }
 
@@ -163,9 +170,8 @@ export function parseTriStateProxy(raw: unknown, contextLabel: string): TriState
   }
   const normalized = normalizeProxy(trimmed)
   if (!normalized.ok) {
-    throw new Error(
-      `[network-config] ${contextLabel} 的代理地址无效（${maskProxyPassword(trimmed)}）：${normalized.reason}`,
-    )
+    // 报错不拼接用户输入（含脱敏形式），避免无 scheme 或多 @ 脏输入导致口令泄漏。
+    throw new Error(`[network-config] ${contextLabel} 的代理地址无效：${normalized.reason}`)
   }
   return { state: 'proxy', proxy: normalized.proxy }
 }
@@ -342,23 +348,33 @@ export function normalizePanelNoProxyRule(raw: unknown): string | undefined {
   throw new NetworkPanelInputError('noProxy 规则格式不正确：请使用主机名、主机名:端口、IP、CIDR 或 *')
 }
 
+export function parsePanelChannelSetting(raw: unknown): string | undefined {
+  if (typeof raw === 'string' && raw.trim().toLowerCase() === INHERIT_PROXY_SENTINEL) {
+    return INHERIT_PROXY_SENTINEL
+  }
+  return parsePanelProxy(raw)
+}
+
 export function sanitizeNetworkPanelSettings(raw: unknown): NetworkPanelSettings | undefined {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
   const input = raw as Record<string, unknown>
   const readProxy = (value: unknown): string | undefined => {
     try { return parsePanelProxy(value) } catch { return undefined }
   }
-  const global = readProxy(input.global)
+  const readChannelProxy = (value: unknown): string | undefined => {
+    try { return parsePanelChannelSetting(value) } catch { return undefined }
+  }
+  const global = Object.hasOwn(input, 'global') ? readProxy(input.global) : undefined
   const channels: Partial<Record<SupportedProxyChannel, string>> = {}
-  if (typeof input.channels === 'object' && input.channels !== null && !Array.isArray(input.channels)) {
+  if (Object.hasOwn(input, 'channels') && typeof input.channels === 'object' && input.channels !== null && !Array.isArray(input.channels)) {
     for (const [id, rawProxy] of Object.entries(input.channels)) {
-      if (!isProxySupportedChannel(id)) continue
-      const proxy = readProxy(rawProxy)
+      if (FORBIDDEN_CONFIG_KEYS.has(id) || !isProxySupportedChannel(id)) continue
+      const proxy = readChannelProxy(rawProxy)
       if (proxy !== undefined) channels[id] = proxy
     }
   }
   const rules = new Set<string>()
-  if (Array.isArray(input.noProxy)) {
+  if (Object.hasOwn(input, 'noProxy') && Array.isArray(input.noProxy)) {
     for (const value of input.noProxy.slice(0, 256)) {
       try {
         const rule = normalizePanelNoProxyRule(value)
@@ -376,16 +392,27 @@ export function sanitizeNetworkPanelSettings(raw: unknown): NetworkPanelSettings
   }
 }
 
-/** 文件/环境基线不变；面板仅在同级非空时遮住基线。 */
+/** 文件/环境基线不变；面板覆盖同级配置，显式 inherit 时清掉低层渠道与账号基线。 */
 export function mergeNetworkPanelSettings(base: LoadedNetworkConfig, panel?: NetworkPanelSettings): LoadedNetworkConfig {
   if (panel === undefined) return base
   const channels = new Map(base.channels)
   for (const channel of PROXY_SUPPORTED_CHANNELS) {
-    const raw = panel.channels?.[channel]
+    const raw = panel.channels !== undefined && Object.hasOwn(panel.channels, channel) ? panel.channels[channel] : undefined
     if (raw === undefined) continue
+    if (raw === INHERIT_PROXY_SENTINEL) {
+      channels.set(channel, {
+        accounts: new Map(),
+        envAccounts: new Map(),
+        normalizedEnvAccounts: new Map(),
+        proxy: { state: 'inherit' },
+        proxyOrigin: 'panel',
+      })
+      continue
+    }
     const previous = base.channels.get(channel)
     channels.set(channel, {
       accounts: new Map(),
+      envAccounts: new Map(),
       normalizedEnvAccounts: new Map(),
       ...previous,
       proxy: parseTriStateProxy(raw, '渠道面板'),
@@ -591,7 +618,7 @@ export function parseNetworkYaml(text: string): Record<string, unknown> {
     if (stripped === '---' || stripped === '...') continue
     tokens.push({ lineNumber, indent: leading.length, content: stripped })
   }
-  if (tokens.length === 0) return {}
+  if (tokens.length === 0) return Object.create(null) as Record<string, unknown>
 
   let pos = 0
 
@@ -630,7 +657,7 @@ export function parseNetworkYaml(text: string): Record<string, unknown> {
   }
 
   function parseMapping(baseIndent: number): Record<string, unknown> {
-    const obj: Record<string, unknown> = {}
+    const obj = Object.create(null) as Record<string, unknown>
     while (pos < tokens.length) {
       const tok = tokens[pos]!
       if (tok.indent < baseIndent) break
@@ -639,7 +666,10 @@ export function parseNetworkYaml(text: string): Record<string, unknown> {
       }
       if (tok.content.startsWith('- ') || tok.content === '-') break
       const { key, rest } = splitYamlKeyValue(tok.content, tok.lineNumber)
-      if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      if (FORBIDDEN_CONFIG_KEYS.has(key)) {
+        throw new Error(`[network-config] YAML 第 ${tok.lineNumber} 行不允许使用保留键名：${key}`)
+      }
+      if (Object.hasOwn(obj, key)) {
         throw new Error(`[network-config] YAML 第 ${tok.lineNumber} 行出现重复键：${key}`)
       }
       pos += 1
@@ -650,7 +680,7 @@ export function parseNetworkYaml(text: string): Record<string, unknown> {
         if (next !== undefined && next.indent > baseIndent) {
           obj[key] = parseBlock(next.indent)
         } else {
-          obj[key] = {}
+          obj[key] = Object.create(null)
         }
       }
     }
@@ -671,18 +701,28 @@ export function parseNetworkYaml(text: string): Record<string, unknown> {
 
 /**
  * 归一化账号 ID 用于环境变量匹配（`C2A_PROXY_GEMINI_ACCOUNT_<KEY>`）。
- * 环境变量名通常只能写字母、数字、下划线，故将 `-` / `.` 等非 `[A-Z0-9]` 归一为 `_`。
+ * 环境变量名只能包含字母、数字、下划线，故仅对 `[A-Za-z0-9._-]` 组成的账号 ID 做 `.`/`-` → `_` 映射；
+ * 若账号 ID 含空格、斜杠、冒号等其它标点，则返回空串（只允许 exact env / YAML / 面板精确匹配），
+ * 防止一条环境变量误命中 `A B` / `a/b` / `a:b` 等不同账号。
  */
 export function normalizeEnvAccountKey(accountId: string): string {
-  return accountId.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '')
+  const trimmed = accountId.trim()
+  if (trimmed.length === 0 || !/^[A-Za-z0-9._-]+$/.test(trimmed)) return ''
+  return trimmed.toUpperCase().replace(/[._-]+/g, '_').replace(/^_+|_+$/g, '')
 }
 
 function asPlainObject(value: unknown, label: string): Record<string, unknown> {
-  if (value === undefined || value === null) return {}
+  if (value === undefined || value === null) return Object.create(null) as Record<string, unknown>
   if (typeof value !== 'object' || Array.isArray(value)) {
     throw new Error(`[network-config] ${label} 必须是对象`)
   }
-  return value as Record<string, unknown>
+  const obj = value as Record<string, unknown>
+  for (const k of Object.getOwnPropertyNames(obj)) {
+    if (FORBIDDEN_CONFIG_KEYS.has(k)) {
+      throw new Error(`[network-config] ${label} 不允许包含保留键名：${k}`)
+    }
+  }
+  return obj
 }
 
 function parseNoProxyInput(raw: unknown, label: string): string[] {
@@ -753,7 +793,7 @@ export function loadNetworkConfig(options: LoadNetworkConfigOptions = {}): Loade
 
   const allowedRootKeys = new Set(['defaults', 'channels'])
   for (const key of Object.keys(rawDoc)) {
-    if (!allowedRootKeys.has(key)) {
+    if (FORBIDDEN_CONFIG_KEYS.has(key) || !allowedRootKeys.has(key)) {
       throw new Error(`[network-config] 未知的顶级配置字段 "${key}"（仅支持 defaults / channels）`)
     }
   }
@@ -768,7 +808,7 @@ export function loadNetworkConfig(options: LoadNetworkConfigOptions = {}): Loade
     'maxConnections',
   ])
   for (const key of Object.keys(rawDefaults)) {
-    if (!allowedDefaultKeys.has(key)) {
+    if (FORBIDDEN_CONFIG_KEYS.has(key) || !allowedDefaultKeys.has(key)) {
       throw new Error(`[network-config] defaults.${key} 不是有效字段`)
     }
   }
@@ -815,7 +855,9 @@ export function loadNetworkConfig(options: LoadNetworkConfigOptions = {}): Loade
       keepAliveTimeoutMs?: number
       maxConnections?: number
       accounts: Map<string, TriStateProxySetting>
+      envAccounts: Map<string, TriStateProxySetting>
       normalizedEnvAccounts: Map<string, TriStateProxySetting>
+      normalizedEnvSources: Map<string, string>
     }
   >()
   const ensureBuilder = (ch: SupportedProxyChannel) => {
@@ -824,7 +866,9 @@ export function loadNetworkConfig(options: LoadNetworkConfigOptions = {}): Loade
       b = {
         proxy: { state: 'inherit' },
         accounts: new Map(),
+        envAccounts: new Map(),
         normalizedEnvAccounts: new Map(),
+        normalizedEnvSources: new Map(),
       }
       channelBuilders.set(ch, b)
     }
@@ -832,6 +876,7 @@ export function loadNetworkConfig(options: LoadNetworkConfigOptions = {}): Loade
   }
 
   const rawChannels = asPlainObject(rawDoc.channels, 'channels')
+  const seenYamlChannels = new Set<string>()
   const allowedChannelKeys = new Set([
     'proxy',
     'connectTimeoutMs',
@@ -842,13 +887,17 @@ export function loadNetworkConfig(options: LoadNetworkConfigOptions = {}): Loade
   ])
   for (const [channelName, rawEntry] of Object.entries(rawChannels)) {
     const ch = channelName.trim().toLowerCase()
+    if (seenYamlChannels.has(ch)) {
+      throw new Error(`[network-config] channels 下出现大小写重复的渠道键：${channelName}`)
+    }
+    seenYamlChannels.add(ch)
     if (!isProxySupportedChannel(ch)) {
       warn(`[network-config] 渠道 "${channelName}" 本期不支持代理，配置已告警忽略`)
       continue
     }
     const chObj = asPlainObject(rawEntry, `channels.${channelName}`)
     for (const k of Object.keys(chObj)) {
-      if (!allowedChannelKeys.has(k)) {
+      if (FORBIDDEN_CONFIG_KEYS.has(k) || !allowedChannelKeys.has(k)) {
         throw new Error(`[network-config] channels.${channelName}.${k} 不是有效字段`)
       }
     }
@@ -864,7 +913,7 @@ export function loadNetworkConfig(options: LoadNetworkConfigOptions = {}): Loade
     for (const [accId, accVal] of Object.entries(rawAccounts)) {
       let proxyRaw: unknown = accVal
       if (typeof accVal === 'object' && accVal !== null && !Array.isArray(accVal)) {
-        const accObj = accVal as Record<string, unknown>
+        const accObj = asPlainObject(accVal, `channels.${channelName}.accounts.${accId}`)
         for (const k of Object.keys(accObj)) {
           if (k !== 'proxy') {
             throw new Error(`[network-config] channels.${channelName}.accounts.${accId}.${k} 不是有效字段（仅支持 proxy）`)
@@ -894,7 +943,18 @@ export function loadNetworkConfig(options: LoadNetworkConfigOptions = {}): Loade
       }
       const parsed = parseTriStateProxy(envVal, envKey)
       const builder = ensureBuilder(ch)
-      builder.normalizedEnvAccounts.set(normalizeEnvAccountKey(accSuffix), parsed)
+      builder.envAccounts.set(accSuffix, parsed)
+      const normKey = normalizeEnvAccountKey(accSuffix)
+      if (normKey.length > 0) {
+        const prevEnvKey = builder.normalizedEnvSources.get(normKey)
+        if (prevEnvKey !== undefined && prevEnvKey !== envKey) {
+          throw new Error(
+            `[network-config] 环境变量 ${prevEnvKey} 与 ${envKey} 归一化后均映射到同一账号键 "${normKey}"，请改用 network.yaml 的精确 accounts 键区分`,
+          )
+        }
+        builder.normalizedEnvSources.set(normKey, envKey)
+        builder.normalizedEnvAccounts.set(normKey, parsed)
+      }
       continue
     }
 
@@ -919,6 +979,7 @@ export function loadNetworkConfig(options: LoadNetworkConfigOptions = {}): Loade
       ...(b.keepAliveTimeoutMs === undefined ? {} : { keepAliveTimeoutMs: b.keepAliveTimeoutMs }),
       ...(b.maxConnections === undefined ? {} : { maxConnections: b.maxConnections }),
       accounts: b.accounts,
+      envAccounts: b.envAccounts,
       normalizedEnvAccounts: b.normalizedEnvAccounts,
     })
   }
@@ -982,9 +1043,11 @@ export function resolveEffectiveProxy(
     if (typeof options.poolAccountProxy === 'string' && options.poolAccountProxy.trim().length > 0) {
       accountSetting = parseTriStateProxy(options.poolAccountProxy, `${channel}.accounts.${accountId}(pool)`)
     } else if (chCfg !== undefined) {
-      const envMatch = chCfg.normalizedEnvAccounts.get(normalizeEnvAccountKey(accountId))
+      const normKey = normalizeEnvAccountKey(accountId)
+      const exactEnvMatch = chCfg.envAccounts?.get(accountId)
+      const normEnvMatch = normKey.length > 0 ? chCfg.normalizedEnvAccounts.get(normKey) : undefined
       const yamlMatch = chCfg.accounts.get(accountId)
-      accountSetting = envMatch ?? yamlMatch ?? { state: 'inherit' }
+      accountSetting = exactEnvMatch ?? normEnvMatch ?? yamlMatch ?? { state: 'inherit' }
     }
     if (accountSetting.state === 'direct') {
       return { mode: 'direct', source: 'account', forcedDirect: true }

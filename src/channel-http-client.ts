@@ -94,8 +94,8 @@ const poolLookups = new Map<string, AccountProxyLookup>()
 /** 活跃连接池表：compositeKey -> PoolTableEntry */
 const activePools = new Map<string, PoolTableEntry>()
 
-/** 已摘除、正在优雅关闭（30s 兜底销毁）的旧连接池引用集合。 */
-const drainingTimers = new Map<IsolatedPoolHandle, ReturnType<typeof setTimeout>>()
+/** 已摘除、正在优雅关闭旧连接池的句柄集合（可选附带兜底销毁定时器）。 */
+const drainingTimers = new Map<IsolatedPoolHandle, ReturnType<typeof setTimeout> | undefined>()
 
 /** 按渠道注册账号池的代理读取函数（在 `apply()` 中由插件接线调用）。 */
 export function registerChannelAccountProxyLookup(
@@ -132,7 +132,7 @@ function poolSpecKeyOf(
 
 function gracefulClosePool(
   transport: IsolatedPoolHandle,
-  graceMs: number = ACCOUNT_PROXY_CLOSE_GRACE_MS,
+  graceMs?: number,
 ): Promise<void> {
   if (drainingTimers.has(transport)) return Promise.resolve()
   const destroy = (): void => {
@@ -147,13 +147,15 @@ function gracefulClosePool(
     const finish = (force: boolean): void => {
       if (finished) return
       finished = true
-      clearTimeout(timer)
+      if (timer !== undefined) clearTimeout(timer)
       drainingTimers.delete(transport)
       if (force) destroy()
       resolve()
     }
-    const timer = setTimeout(() => finish(true), graceMs)
-    timer.unref?.()
+    // 运行期换池不设固定 30s 强杀定时器，等长连接/SSE 自然结束后随 close() 释放；
+    // 仅在显式传入超时预算（关闭宿主、一次性探测）时启用兜底 destroy()。
+    const timer = graceMs === undefined ? undefined : setTimeout(() => finish(true), graceMs)
+    timer?.unref?.()
     drainingTimers.set(transport, timer)
     void Promise.resolve().then(() => transport.close?.()).then(() => finish(false), () => finish(true))
   })
@@ -187,7 +189,7 @@ export function activateChannelNetworkConfig(
 export function evictAccountTransports(
   channel: string,
   accountId: string = '',
-  graceMs: number = ACCOUNT_PROXY_CLOSE_GRACE_MS,
+  graceMs?: number,
 ): Promise<void[]> {
   const targetAccountKey = accountKeyOf(accountId)
   const closing: Promise<void>[] = []
@@ -297,16 +299,11 @@ export function getChannelTransport(
     return { transport: existing.transport, effective }
   }
 
-  // 若该 (channel, accountKey) 同一路由槽此前配着别的 proxy/direct spec，立即优雅关闭旧池
+  // 只要同一 (channel, accountKey) 下有效路由/连接池规格发生变化（含 proxy ↔ direct），立即优雅回收旧池
   for (const [k, oldEntry] of activePools.entries()) {
-    if (oldEntry.channel === channel && oldEntry.accountKey === accountKey) {
-      const sameRouteKind =
-        (oldEntry.specKey.startsWith('direct|') && specKey.startsWith('direct|'))
-        || (oldEntry.specKey.startsWith('proxy:') && specKey.startsWith('proxy:'))
-      if (sameRouteKind) {
-        activePools.delete(k)
-        void gracefulClosePool(oldEntry.transport)
-      }
+    if (oldEntry.channel === channel && oldEntry.accountKey === accountKey && k !== compositeKey) {
+      activePools.delete(k)
+      void gracefulClosePool(oldEntry.transport)
     }
   }
 

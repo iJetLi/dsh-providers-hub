@@ -260,4 +260,46 @@ channels:
     }
     expect(proxyHits).toHaveLength(4)
   })
+
+  it('proxy ↔ direct 来回切换时回收所有旧连接池，且国内数据面免疫 NODE_USE_ENV_PROXY', async () => {
+    const closeLog: string[] = []
+    const makeFactory = (tag: string) => () => ({
+      close: () => { closeLog.push(tag) },
+      destroy: vi.fn(),
+    })
+    const target = 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist'
+    const proxyCfg = loadNetworkConfig({ env: { C2A_PROXY_GEMINI: 'http://127.0.0.1:7890' } })
+    const directCfg = loadNetworkConfig({ env: {} })
+
+    getChannelTransport('gemini', 'sw-1', target, { config: proxyCfg, poolFactory: makeFactory('p1') })
+    getChannelTransport('gemini', 'sw-1', target, { config: directCfg, poolFactory: makeFactory('d1') })
+    getChannelTransport('gemini', 'sw-1', target, { config: proxyCfg, poolFactory: makeFactory('p2') })
+    getChannelTransport('gemini', 'sw-1', target, { config: directCfg, poolFactory: makeFactory('d2') })
+
+    await Promise.resolve()
+    expect(closeLog).toEqual(['p1', 'd1', 'p2'])
+    expect(activeChannelPoolCount('gemini')).toBe(1)
+
+    // 国内渠道数据面使用 channelFetch（隔离 Direct Agent），即使注入 NODE_USE_ENV_PROXY=1 + 死代理端口也不受影响
+    const domesticServer = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+    })
+    vi.stubEnv('NODE_USE_ENV_PROXY', '1')
+    vi.stubEnv('HTTP_PROXY', 'http://127.0.0.1:9')
+    vi.stubEnv('HTTPS_PROXY', 'http://127.0.0.1:9')
+    try {
+      const res = await channelFetch(
+        'codearts',
+        '',
+        `${domesticServer.url}/ping`,
+        { method: 'GET' },
+        { config: directCfg, forceIsolatedPool: true },
+      )
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ ok: true })
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
 })

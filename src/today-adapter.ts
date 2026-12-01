@@ -18,6 +18,7 @@ import {
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import type { AccountPool } from './account-pool.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { isAbortLike } from './aggregate-adapter.js'
 import { buildDsmlSystemPrompt, type DsmlToolSpec } from './dsml.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
@@ -439,7 +440,7 @@ export class TodayAdapter extends LlmAdapter {
   }
 
   private fetcherForAccount(accountId = ''): typeof fetch {
-    return this.options.fetchImpl ?? this.options.fetchFor?.(accountId) ?? globalThis.fetch
+    return this.options.fetchImpl ?? this.options.fetchFor?.(accountId) ?? getChannelFetcher(this.product.id, accountId)
   }
 
   private async catalog(): Promise<readonly CatalogEntry[]> {

@@ -50,6 +50,7 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AccountPool } from './account-pool.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { createModelCatalog, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { AGNESCODE, agnescodeDisplayName, agnescodeFallbackModels, agnescodeIsFree, agnescodeSubscriptionNote, type AgnescodeModelEntry, type AgnescodeProduct } from './agnescode-product.js'
 import {
@@ -312,7 +313,7 @@ export class AgnescodeAdapter extends LlmAdapter {
    * @returns 各账号目录的**并集**（按 id 去重、保持首次出现顺序）；无账号 ⇒ `[]`
    */
   private fetcherForAccount(accountId = ''): typeof fetch {
-    return this.options.fetchImpl ?? this.options.fetchFor?.(accountId) ?? globalThis.fetch
+    return this.options.fetchImpl ?? this.options.fetchFor?.(accountId) ?? getChannelFetcher(this.product.id, accountId)
   }
 
   private async catalog(): Promise<readonly CatalogEntry[]> {

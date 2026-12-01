@@ -1192,19 +1192,20 @@ lobsterai（模型目录每行 `limitedFree` 四件套的**绝对时刻**窗口�
 本插件内置按「渠道 + 可选账号」隔离的出网 HTTP 连接池，**严禁也不读取**进程级 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` / `NODE_USE_ENV_PROXY`，避免让本可直连的国内渠道误走代理，也禁止跨渠道/跨账号共用连接池。
 
 - **生效范围（仅以下 9 个海外渠道支持代理）**：`gemini`、`opencode`、`minimaxintl`、`qoder`、`monkeycodeintl`、`workbuddy`、`agnescodeintl`、`todayintl`、`magicrewintl`。
-- **国内与未改造渠道边界（严格直连）**：`codearts`、`qodercn`、`monkeycode`、`minimax`、`doubao` 等国内渠道，以及 `buddy`、`agnescode`、`today`、`magicrew`、`cline`、`trae`、`loomy`、`raccoon` 等国内版/未改造渠道**本期不支持代理且不会继承全局默认代理（`defaults.proxy` / `C2A_PROXY_DEFAULT`）**；若在配置文件或环境变量中为它们填写代理，启动时会打印明确告警（`WARN`）并忽略，继续直连。
-- **三级继承优先级（无兄弟账号借用兜底）**：**账号级** > **渠道级** > **全局级**。
-  - 全局级默认为空（即默认直连）；渠道级与账号级默认留空并自动向上继承（全空时直连）。不再从同渠道其它已登录账号借用代理，首个海外账号只需先配好渠道或全局代理即可登录。
+- **国内与未改造渠道边界（严格直连）**：`codearts`、`qodercn`、`monkeycode`、`minimax`、`doubao` 等国内渠道，以及 `buddy`、`agnescode`、`today`、`magicrew`、`cline`、`trae`、`loomy`、`raccoon` 等国内版/未改造渠道**本期不支持代理且不会继承全局默认代理（`defaults.proxy` / `C2A_PROXY_DEFAULT`）**，数据面同样走隔离直连连接池（不读 `NODE_USE_ENV_PROXY`）；若在配置文件或环境变量中为它们填写代理，启动时会打印明确告警（`WARN`）并忽略，继续直连。
+- **三级继承与覆盖优先级（无兄弟账号借用兜底）**：
+  - 层级顺序：**账号级** > **渠道级** > **全局级**（全局默认留空即直连，不再从同渠道其它已登录账号借用代理，首个海外账号只需先配好渠道或全局代理即可登录）；
+  - 来源顺序（同一层级内）：**管理面板 > `C2A_*` 环境变量 > `network.yaml`**。
 - **三态代理语义**：
   - **留空 / 清除覆盖**：继承上一级配置（账号继承渠道，渠道继承全局，全局未配置时直连）；
   - **`direct`（强制直连，不区分大小写）**：忽略上一级设置，固定直连；
   - **代理 URL**：支持 `http://`、`https://`、`socks5://`、`socks5h://`（可带 `user:pass@` 认证信息）。
-- **管理面板三级配置与状态徽标（推荐，改完即时生效且优先于文件/环境变量）**：
-  - **全局级（设置 → 网络与代理）**：配置全局代理 URL（明文展示已存非脱敏地址）与 `noProxy` 直连例外，支持「设为直连」「清空」「测试连接」；保存前弹出影响面确认弹窗，提供 **「保存（仅应用到未配置项）」**（保留渠道/账号独立覆盖）与 **「保存并覆盖全部配置」**（原子清空全部渠道与账号的单独覆盖并统一跟随本次全局设置）。
-  - **渠道级（海外渠道页头「渠道代理」）**：支持本地端口预设、HTTP(S)/SOCKS5 填写、「测试当前连接」（未编辑时按当前生效链路实测出口 IP 与延迟）、「测试连接」（编辑草稿后试连新地址）、「强制直连」与「清除渠道覆盖」。
-  - **账号级（账号卡片「代理」按钮）**：按账号单独覆盖出口或强制直连，修改后立即热更新（旧连接池经 `close()` 优雅排空并在 30s 后兜底 `destroy()`）。
+- **管理面板配置与状态徽标（推荐，改完即时生效且优先于环境变量/文件）**：
+  - **全局级（设置 → 网络与代理）**：配置全局代理 URL（状态行与输入框回显已脱敏/剥离凭据后的地址标签）与 `noProxy` 直连例外，支持「设为直连」「清空」「测试连接」；保存前弹出影响面确认弹窗（列出受影响与已单独配置而不随「仅应用到未配置项」变动的渠道），提供 **「保存（仅应用到未配置项）」** 与 **「保存并覆盖全部配置」**（原子覆盖面板、文件及环境变量层的渠道与账号覆盖，统一跟随本次全局设置）。
+  - **渠道级（全部 9 个海外渠道页头「渠道代理」）**：支持本地端口预设、HTTP(S)/SOCKS5 填写、「测试当前连接」（未编辑时按当前生效链路实测出口 IP 与延迟）、「测试连接」（编辑草稿后试连新地址）、「强制直连」与「清除渠道覆盖」。
+  - **账号级（目前面板「代理」按钮覆盖 `gemini`、`opencode`、`qoder`、`minimaxintl` 4 个渠道；其余支持渠道可通过 `network.yaml` / `C2A_PROXY_<CH>_ACCOUNT_<ID>` 配置）**：按账号单独覆盖出口或强制直连，修改后立即热更新（旧连接池等待在途请求/SSE 流自然排空并关闭，仅在宿主关闭/销毁或临时探测时设有限兜底超时）。
   - **模式与层级徽标**：侧栏海外渠道标签右侧实时标注当前出网层级（`全局` / `渠道` / `直连`）；账号卡片状态区标注账号实际生效层级（`账号代理` / `账号直连` / `渠道代理` / `渠道直连` / `全局代理` / `全局直连` / `直连`）。
-- **文件与环境变量（重启生效，面板值优先）**：`$DSH_HOME/network.yaml`（可用 `C2A_NETWORK_CONFIG` 覆盖路径）与 `C2A_*` 环境变量（`C2A_PROXY_DEFAULT`、`C2A_PROXY_<CH>`、`C2A_PROXY_<CH>_ACCOUNT_<ID>`、`C2A_NO_PROXY`）在进程启动时加载并做格式校验（fail-fast，**不做**启动期端口连通性探测，避免 Clash 等代理晚启动导致容器反复重启）。
+- **文件与环境变量（重启生效，环境变量优先于 YAML）**：`$DSH_HOME/network.yaml`（可用 `C2A_NETWORK_CONFIG` 覆盖路径）与 `C2A_*` 环境变量（`C2A_PROXY_DEFAULT`、`C2A_PROXY_<CH>`、`C2A_PROXY_<CH>_ACCOUNT_<ID>`、`C2A_NO_PROXY`）在进程启动时加载并做格式校验（fail-fast，报错文案不回显原始代理输入且对内部异常做无 scheme/多 `@` 凭据脱敏；**不做**启动期端口连通性探测，避免 Clash 等代理晚启动导致容器反复重启）。注：`C2A_PROXY_<CH>_ACCOUNT_<ID>` 仅对 `[A-Za-z0-9._-]` 构成的账号 ID 做 `.`/`-`→`_` 归一化（碰撞时 fail-fast 报错），含空格或其它字符的账号 ID 请直接在面板或 `network.yaml` 的精确 `accounts` 键中配置。
 - **Docker 容器内配置代理注意事项（重要）**：
   1. **切勿在 bridge 容器内填 `127.0.0.1`**：容器内的 `127.0.0.1` / `localhost` 指向容器自身而非宿主机（即使本机已跑 Clash 也会连不上）。请改用：
      - Docker 默认 bridge 宿主机网关（Linux 常见为 `http://172.17.0.1:7890`）；或
@@ -1215,7 +1216,7 @@ lobsterai（模型目录每行 `limitedFree` 四件套的**绝对时刻**窗口�
   4. **生效时机差异**：管理面板内修改即时热生效，无需重启；改动 `network.yaml` 需重启进程/容器（`docker compose restart`）；改动 Compose 环境变量（`C2A_*`）必须执行 `docker compose up -d` 重建容器才会生效。
   5. **协议与 DNS 建议**：Clash / mihomo 优先使用混合端口（Mixed Port），若使用 SOCKS5 代理海外域名建议优先选 `socks5h://` 以免容器内本地 DNS 污染，配完后直接在面板点「测试连接」验证出口 IP。
 - **MonkeyCode 迁移提示（重要）**：旧版 `monkeycode` / `monkeycodeintl` 曾读取进程环境变量 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`。为彻底隔离全局代理以免污染其它渠道，现已完全移除对这组环境变量的读取，且国内版 `monkeycode` 固定保持直连；若此前依赖 `HTTP_PROXY` 为国际版 MonkeyCode 配代理，升级后请迁移至面板、`network.yaml` 的 `channels.monkeycodeintl.proxy` 或环境变量 `C2A_PROXY_MONKEYCODEINTL` 与 `C2A_NO_PROXY`。
-- **出口 IP 自测 RPC**：管理接口支持 `network.settings.get` / `previewGlobal` / `setGlobal` / `testGlobal` / `setChannel` / `testChannel` 与 `network.probeExit`（国内固定直连渠道返回 `effectiveMode: "direct"` 与 `source: "domestic_direct"`）；出于 SSRF 安全策略，所有连通性探测目标均已硬编码固定为 `https://api.ipify.org?format=json` 或固定上游探测端点，禁止外部传入任意探测 URL。
+- **网络管理与出口探测 RPC**：管理接口支持 `network.settings.get` / `previewGlobal` / `setGlobal` / `testGlobal` / `setChannel` / `testChannel` 与 `network.probeExit`（国内固定直连渠道走隔离直连池并返回 `effectiveMode: "direct"` 与 `source: "domestic_direct"`）；所有探测接口均硬编码固定探测目标（`probeExit` 固定为 `https://api.ipify.org?format=json`），禁止外部传入任意目标 `probeUrl`。
 ---
 
 ## 9. 账号备份与迁移

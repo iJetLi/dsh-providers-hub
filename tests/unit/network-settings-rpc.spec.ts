@@ -30,6 +30,7 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
+  vi.unstubAllEnvs()
   vi.useRealTimers()
   await closeAllChannelTransports(50)
   clearChannelAccountProxyLookups()
@@ -164,11 +165,11 @@ describe('渠道与全局代理：通过真实 AccountPool / FileStore 的后端
     expect(readdirSync(join(dir, 'jet-hub'))).toEqual(['state.json'])
   })
 
-  it('只摘除有效路由改变的池，新请求用新池，旧流先 close 后等到上限 destroy', async () => {
+  it('只摘除有效路由改变的池，新请求用新池，运行期等待在途流 close 完成不强杀，关闭宿主时按宽限兜底 destroy', async () => {
     vi.useFakeTimers()
     await globalSave(AUTH_PROXY)
     const hung = { close: vi.fn(() => new Promise<void>(() => {})), destroy: vi.fn() }
-    const untouched = { close: vi.fn(), destroy: vi.fn() }
+    const untouched = { close: vi.fn(() => new Promise<void>(() => {})), destroy: vi.fn() }
     const next = { close: vi.fn(), destroy: vi.fn() }
     const make = (handle: typeof untouched) => () => handle
     expect(getChannelTransport('gemini', '', TARGET, { poolFactory: () => hung }).transport).toBe(hung)
@@ -180,10 +181,14 @@ describe('渠道与全局代理：通过真实 AccountPool / FileStore 的后端
     expect(hung.close).toHaveBeenCalledOnce()
     expect(untouched.close).not.toHaveBeenCalled()
     expect(getChannelTransport('gemini', '', TARGET, { poolFactory: make(next) })).toMatchObject({ transport: next, effective: { mode: 'direct' } })
-    await vi.advanceTimersByTimeAsync(29_999)
+    // 运行期换池不设 30s 强杀定时器，避免切断长连接 SSE 流
+    await vi.advanceTimersByTimeAsync(600_000)
     expect(hung.destroy).not.toHaveBeenCalled()
-    await vi.advanceTimersByTimeAsync(1)
-    expect(hung.destroy).toHaveBeenCalledOnce()
+    // 宿主卸载 / 进程关闭（显式传 graceMs=500）时仍保留有界兜底 destroy
+    const closingAll = closeAllChannelTransports(500)
+    await vi.advanceTimersByTimeAsync(500)
+    await closingAll
+    expect(untouched.destroy).toHaveBeenCalledOnce()
   })
 
   it('临时验证不碰真实缓存或磁盘，草案、清空和省略分别走候选路由，且不回显认证资料', async () => {
@@ -257,5 +262,43 @@ describe('渠道与全局代理：通过真实 AccountPool / FileStore 的后端
     expect(pool.opencodeProxyFor('oc-1')).toBe('')
     expect(proxyUrl('gemini', 'gem-1', TARGET, pool.geminiProxyFor('gem-1'))).toBe(AUTH_PROXY)
     expect(proxyUrl('qoder')).toBe(AUTH_PROXY)
+  })
+
+  it('action=override_all 同时覆盖 network.yaml 与 C2A_* 的渠道/账号代理，且 previewGlobal 列出 unaffected 来源', async () => {
+    writeFileSync(join(dir, 'network.yaml'), [
+      'channels:',
+      '  gemini:',
+      `    proxy: ${OTHER_PROXY}`,
+      '    accounts:',
+      `      yaml-acc: ${OTHER_PROXY}`,
+    ].join('\n'), 'utf8')
+    vi.stubEnv('C2A_PROXY_QODER', 'http://127.0.0.1:7895')
+    vi.stubEnv('C2A_PROXY_QODER_ACCOUNT_ENV_ACC', 'http://127.0.0.1:7896')
+    initNetworkConfig({ home: dir, env: process.env })
+    pool = new AccountPool(context)
+
+    const pre = await rpc('previewGlobal', { proxy: AUTH_PROXY, noProxy: [] })
+    expect(pre.ok).toBe(true)
+    expect(pre.value.unaffected).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'gemini', origin: 'network.yaml' }),
+      expect.objectContaining({ id: 'qoder', origin: 'environment' }),
+    ]))
+
+    const saved = await globalSave(AUTH_PROXY, [], 'override_all')
+    expect(saved.ok).toBe(true)
+    for (const row of saved.value.channels) {
+      expect(row.setting.panelMode).toBe('inherit')
+      expect(row.inheritsGlobal).toBe(true)
+    }
+    expect(proxyUrl('gemini', 'yaml-acc')).toBe(AUTH_PROXY)
+    expect(proxyUrl('qoder', 'env-acc')).toBe(AUTH_PROXY)
+
+    // 重启后从磁盘恢复依然覆盖底层 YAML 与 ENV
+    await pool.setGatewayEnabled(false)
+    initNetworkConfig({ home: dir, env: process.env })
+    pool = new AccountPool(context)
+    activateNetworkPanelSettings(pool.getNetworkPanelSnapshot().settings)
+    expect(proxyUrl('gemini', 'yaml-acc')).toBe(AUTH_PROXY)
+    expect(proxyUrl('qoder', 'env-acc')).toBe(AUTH_PROXY)
   })
 })

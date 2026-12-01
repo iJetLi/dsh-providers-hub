@@ -8,11 +8,14 @@ import {
   PROXY_SUPPORTED_CHANNELS,
   initNetworkConfig,
   loadNetworkConfig,
+  normalizeEnvAccountKey,
   parseNetworkYaml,
   resolveEffectiveProxy,
   setActiveNetworkConfig,
   summarizeNetworkConfig,
 } from '../../src/network-config.js'
+import { normalizeProxy } from '../../src/opencode.js'
+import { maskProxyPassword } from '../../src/proxy-mask.js'
 
 const tempDirs: string[] = []
 
@@ -26,6 +29,7 @@ function makeTempConfigDir(yamlContent?: string): string {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   setActiveNetworkConfig(undefined)
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true })
@@ -376,5 +380,71 @@ channels:
     expect(() => loadNetworkConfig({
       env: { C2A_NETWORK_CONFIG: join(tmpdir(), 'definitely-missing-network-file.yaml') },
     })).toThrow(/不存在/)
+  })
+
+  it('对抗 P0/P1/P2：无 scheme/多 @ 口令绝不泄漏、拒绝端口 0 与原型污染、阻断环境变量账号碰撞', () => {
+    // 1. P0：无 scheme 带凭据的非法值，报错绝不含口令也不回显用户名/原串
+    for (const yaml of [
+      'defaults:\n  proxy: "user:SecretPass88@proxy.local"',
+      'channels:\n  gemini:\n    proxy: "user:SecretPass88@proxy.local"',
+      'channels:\n  gemini:\n    accounts:\n      acc1: "user:SecretPass88@proxy.local"',
+    ]) {
+      const dir = makeTempConfigDir(yaml)
+      expect(() => initNetworkConfig({ home: dir, env: {} })).toThrow(/代理地址无效/)
+      try {
+        initNetworkConfig({ home: dir, env: {} })
+      } catch (err) {
+        expect((err as Error).message).not.toContain('SecretPass88')
+        expect((err as Error).message).not.toContain('proxy.local')
+      }
+    }
+
+    // maskProxyPassword 也必须覆盖无 scheme、口令含 @、仅 token、以及用户名含空格等脏输入
+    expect(maskProxyPassword('user:topSecret99@proxy.local:8080')).toBe('user:***@proxy.local:8080')
+    expect(maskProxyPassword('http://user:p@ssSecret@host:1')).toBe('http://user:***@host:1')
+    expect(maskProxyPassword('http://bearerTokenSecret@host:1')).toBe('http://***@host:1')
+    expect(maskProxyPassword('http://a b:SecretSpace@host:1')).toBe('http://a b:***@host:1')
+    expect(maskProxyPassword('plain email user@example.com kept')).toBe('plain email user@example.com kept')
+
+    // 2. 端口 0 与越界端口均拒绝
+    expect(normalizeProxy('http://127.0.0.1:0').ok).toBe(false)
+    expect(normalizeProxy('http://127.0.0.1:65536').ok).toBe(false)
+
+    // 3. P1：拒绝 __proto__ / prototype / constructor 与大小写重复渠道键
+    for (const badYaml of [
+      'defaults:\n  __proto__:\n    proxy: http://10.1.1.1:1',
+      'channels:\n  gemini:\n    __proto__:\n      proxy: http://10.1.1.1:1',
+      'channels:\n  __proto__: http://10.1.1.1:1',
+      'channels:\n  prototype:\n    proxy: http://10.1.1.1:1',
+      'channels:\n  constructor:\n    proxy: http://10.1.1.1:1',
+      'channels:\n  Gemini:\n    proxy: http://10.1.1.1:1\n  gemini:\n    proxy: http://10.1.1.2:2',
+    ]) {
+      const dir = makeTempConfigDir(badYaml)
+      expect(() => loadNetworkConfig({ home: dir, env: {} })).toThrow()
+    }
+
+    // 4. P2：C2A_PROXY_<CH>_ACCOUNT_* 不匹配含空格/斜杠/冒号的账号，且多个环境变量碰撞同一个归一化键时 fail-fast
+    expect(normalizeEnvAccountKey('a-b.c_1')).toBe('A_B_C_1')
+    expect(normalizeEnvAccountKey('A B')).toBe('')
+    expect(normalizeEnvAccountKey('a/b')).toBe('')
+    expect(normalizeEnvAccountKey('a:b')).toBe('')
+
+    const dir = makeTempConfigDir()
+    const envCfg = loadNetworkConfig({
+      home: dir,
+      env: { C2A_PROXY_GEMINI_ACCOUNT_A_B: 'http://10.2.2.2:8080' },
+    })
+    expect(resolveEffectiveProxy(envCfg, 'gemini', 'a-b').mode).toBe('proxy')
+    expect(resolveEffectiveProxy(envCfg, 'gemini', 'A B').mode).toBe('direct')
+    expect(resolveEffectiveProxy(envCfg, 'gemini', 'a/b').mode).toBe('direct')
+    expect(resolveEffectiveProxy(envCfg, 'gemini', 'a:b').mode).toBe('direct')
+
+    expect(() => loadNetworkConfig({
+      home: dir,
+      env: {
+        'C2A_PROXY_GEMINI_ACCOUNT_A-B': 'http://10.2.2.2:8080',
+        'C2A_PROXY_GEMINI_ACCOUNT_A.B': 'http://10.3.3.3:8080',
+      },
+    })).toThrow(/归一化后均映射到同一账号键/)
   })
 })

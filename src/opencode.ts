@@ -204,6 +204,10 @@ export function normalizeProxy(input: string): { ok: true; proxy: NormalizedProx
   const hostOnly = auth.length > 0 ? rawHostPort.slice(rawHostPort.lastIndexOf('@') + 1) : rawHostPort
   const portMatch = /:(\d+)$/.exec(hostOnly)
   const port = portMatch?.[1] ?? parsed.port
+  const portNum = Number.parseInt(port, 10)
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65_535) {
+    return { ok: false, reason: '端口必须在 1-65535 之间（如 http://127.0.0.1:7897）' }
+  }
   const normalized = `${scheme}://${auth}${parsed.hostname}:${port}`
   return { ok: true, proxy: { kind, url: normalized, label: maskLabel(normalized) } }
 }

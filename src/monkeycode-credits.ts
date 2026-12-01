@@ -186,7 +186,7 @@ async function platformRequest(
   product: MonkeycodeProduct,
   deps: MonkeycodeCreditsDeps,
 ): Promise<PlatformResult> {
-  const fetcher = deps.fetchImpl ?? (product.id === 'monkeycodeintl' ? getChannelFetcher(product.id, deps.accountId ?? '') : fetch)
+  const fetcher = deps.fetchImpl ?? getChannelFetcher(product.id, deps.accountId ?? '')
   const headers = platformHeaders(cookie, product)
   if (init.body !== undefined) headers['content-type'] = 'application/json'
   let response: Response

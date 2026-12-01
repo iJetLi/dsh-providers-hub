@@ -190,7 +190,8 @@ export async function handleNetworkProbeRpc(
     const target = probeTarget(deps)
     const poolAccountProxy = supported ? readPoolProxyForChannel(pool, channel, accountId) : undefined
     const effective = supported ? resolveChannelRoute(channel, accountId, target, { poolAccountProxy }) : undefined
-    const fetcher = deps.fetcher ?? (supported ? getChannelFetcher(channel, accountId, { poolAccountProxy }) : fetch)
+    // 国内与未改造渠道也必须走 channelFetch（强制 direct 的隔离 Agent），绝不退回可能读取 NODE_USE_ENV_PROXY 的全局 fetch
+    const fetcher = deps.fetcher ?? getChannelFetcher(channel, accountId, supported ? { poolAccountProxy } : {})
     return await runNetworkExitProbe(channel, accountId, target, effective, fetcher)
   } catch {
     return probeFail('无法解析当前出口设置，请检查渠道代理配置', 'probe-network-error')

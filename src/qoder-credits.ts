@@ -67,6 +67,7 @@
  * `description: "每日 10:00（UTC+8）刷新，领取后 30 天有效"`）。
  */
 
+import { getChannelFetcher } from './channel-http-client.js'
 import { roundCredits, type CheckinStatus, type ClaimOutcome, type CreditBalance, type CreditPackage } from './credits.js'
 import { QODER_BILLING_UTC_OFFSET_MS } from './model-queue.js'
 import { networkBlockedHint } from './network-hint.js'
@@ -615,7 +616,7 @@ function toPackage(
 export async function fetchQoderCreditBalance(
   credential: QoderCredential,
   product: QoderProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<CreditBalance | null> {
   const detailed = await fetchQoderBalanceDetailed(credential, product, { fetcher })
   return detailed.balance
@@ -673,7 +674,7 @@ export async function fetchQoderBalanceDetailed(
   product: QoderProduct,
   options: QoderBalanceOptions = {},
 ): Promise<ProviderBalanceDetail> {
-  const fetcher = options.fetcher ?? fetch
+  const fetcher = options.fetcher ?? getChannelFetcher(product.id)
   const timeoutMs = options.timeoutMs ?? QODER_CREDITS_TIMEOUT_MS
   const url = `${product.openApiBase}${QODER_USAGE_PATH}`
   /**
@@ -1043,7 +1044,7 @@ async function loadCampaigns(
 export async function fetchQoderCheckinStatus(
   credential: QoderCredential,
   product: QoderProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
   nowMs: number = Date.now(),
 ): Promise<CheckinStatus | null> {
   const loaded = await loadCampaigns(credential, product, fetcher)
@@ -1149,7 +1150,7 @@ export async function claimQoderCampaign(
   credential: QoderCredential,
   product: QoderProduct,
   campaignId: string,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<ClaimOutcome> {
   const url = `${product.openApiBase}${QODER_CAMPAIGNS_PATH}/${encodeURIComponent(campaignId)}/claim`
   let response: Response
@@ -1231,7 +1232,7 @@ function describeNonJson(status: number, text: string): string {
 export async function claimQoderDailyCheckin(
   credential: QoderCredential,
   product: QoderProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
   nowMs: number = Date.now(),
 ): Promise<ClaimOutcome> {
   const loaded = await loadCampaigns(credential, product, fetcher)

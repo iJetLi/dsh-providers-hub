@@ -65,6 +65,7 @@ import { rewriteTencentContentFingerprints } from './openai-gateway/tencent-fing
 // ⚠️ `detail` 那条腿**只留一份实现**（`openai-compat.ts`）：本仓库 6 份同义的
 // `errorDetail` 各写一条判据必然漂移（IKLBSH A1）。
 import { detailFieldText, TOOL_RESULT_IMAGE_TEXT } from './openai-compat.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { readCacheTokenCount } from './cache-token-count.js'
 // ⚠️ 原生搜索的错误码与错误类型从**契约文件**取（`native-search-contract.ts`）：
 //    取数虽已下沉到本适配器，但「同一种失败在任何渠道报同一个码」这条不能破 ——
@@ -2086,13 +2087,14 @@ export class BuddyAdapter extends LlmAdapter {
    * @param credential - `resolveCredentialFor` 的返回值（本方法自己收窄）。
    * @param signal - 取消信号（调用方传多 query 的 batch signal）。
    */
-  /** 按账号取 fetch：显式单测 `fetchImpl` 优先 > `fetchFor(accountId)` > 全局 `fetch`。 */
+  /** 按账号取 fetch：显式单测 `fetchImpl` 优先 > `fetchFor(accountId)` > 渠道隔离直连 `channelFetch`。 */
   private fetcherForAccount(accountId?: string): typeof fetch {
     if (this.options.fetchImpl !== undefined) return this.options.fetchImpl
+    const effectiveAccountId = accountId ?? this.options.accountIdOverride ?? ''
     if (this.options.fetchFor !== undefined) {
-      return this.options.fetchFor(accountId ?? this.options.accountIdOverride ?? '')
+      return this.options.fetchFor(effectiveAccountId)
     }
-    return this.fetchImpl
+    return getChannelFetcher(this.product.id, effectiveAccountId)
   }
 
   /** @deprecated 请优先通过 `fetcherForAccount` 使用；保留字段兼容单测内部访问。 */
@@ -4936,7 +4938,7 @@ async function postBuddySearchJson(
   accessToken: string,
   product: BuddyProduct,
   signal: AbortSignal,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<unknown> {
   const timeout = AbortSignal.timeout(NATIVE_SEARCH_TIMEOUT_MS)
   const composed = AbortSignal.any([signal, timeout])
