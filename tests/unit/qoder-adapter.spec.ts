@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
@@ -3482,5 +3482,46 @@ describe('qoder：判据共享后的中文腿（issue #130 副产物）', () => 
      */
     expect(classifyQoderFailure('SERVER', '额度服务不可用（HTTP 500）', 500)).toBe('other')
     expect(classifyQoderFailure('SERVER', '附件服务不可用或读取失败', 500)).toBe('other')
+  })
+})
+
+/**
+ * ★★★ **响应头阶段超时**（GitHub #191「重试后无限等待」）。
+ *
+ * 缺陷：`sendEncrypted` 原先只透传 `options.signal`，而 `firstTokenTimeoutMs` /
+ * `chunkTimeoutMs` **都在拿到 `Response` 之后**才生效（它们包的是 `response.body`
+ * 的读取）⇒ 上游「收下请求但不回响应头」时**没有任何预算**，表现为
+ * 「重试发出去了 → 一直『深度求索中……x分x秒』」。
+ *
+ * 本用例把 `DSH_QODER_SSE_FIRST_TOKEN_TIMEOUT_MS` 压到 80ms，并让 `fetchImpl`
+ * **永不 resolve**（模拟不回响应头），断言 ① 在合理时间内**抛出**（不是挂住）
+ * ② 归成 TIMEOUT ③ 文案说清是「等待响应头」。
+ */
+describe('★★★ 响应头阶段超时必须生效（issue #191）', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
+  it('★★★ fetch 永不 resolve ⇒ 在预算内抛 TIMEOUT，绝不无限等待', async () => {
+    vi.stubEnv('DSH_QODER_SSE_FIRST_TOKEN_TIMEOUT_MS', '80')
+    /**
+     * 模拟「连接建立、但上游始终不回响应头」：
+     * promise **不会自己 settle**，只有 signal 被 abort 时才 reject
+     * （真实 undici 正是这个行为 —— 第一版把它写成「永不 settle 且忽略 signal」，
+     * 于是超时 abort 对它无效、用例挂到 vitest 5s 超时，反而证明了判据依赖 signal）。
+     */
+    const fetchImpl = vi.fn((_url: string, init?: { signal?: AbortSignal }) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted by header timeout')))
+    })) as unknown as typeof fetch
+    const adapter = makeAdapter({ fetchRemoteModels: async () => [remoteFast], fetchImpl })
+
+    const startedAt = Date.now()
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({ model: 'dmodel', messages: [{ role: 'user', content: 'hi' }] } as never)) {
+        // 不该产出任何 chunk
+      }
+    }).rejects.toThrow(/等待响应头超时/)
+    // 必须**远早于**任何 120s 级别的默认预算（这里是 80ms 预算，留足余量）
+    expect(Date.now() - startedAt).toBeLessThan(5_000)
   })
 })

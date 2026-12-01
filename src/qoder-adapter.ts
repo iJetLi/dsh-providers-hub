@@ -2871,14 +2871,60 @@ export class QoderAdapter extends LlmAdapter {
     //    载荷里（签名覆盖 payload + key + date + body + path），且只补缺失，
     //    所以不会碰 `Authorization` 里的 `Bearer COSY.<载荷>.<签名>`。
     applyQoderAlignmentHeaders(headers)
+    /**
+     * ★★★ **响应头阶段必须有超时**（GitHub #191「重试后无限等待」）。
+     *
+     * ## 缺陷
+     *
+     * 本方法原先只透传 `options.signal`。而 `consumeOpenAiSse` 的两个预算
+     * （`firstTokenTimeoutMs` / `chunkTimeoutMs`，默认各 120s）**都在拿到 `Response`
+     * 之后**才生效 —— 它们包的是 `response.body` 的读取。
+     *
+     * ⇒ 上游**收下请求却不回响应头**时，`await fetcher(...)` 会一直挂着：
+     *   既没有 first-token 计时器（还没进读取循环），也没有任何其它预算。
+     *   用户看到的就是「重试发出去了 → 一直『深度求索中……x分x秒』」，
+     *   直到宿主自己的工具超时或用户手动取消。
+     *
+     * ## 修法
+     *
+     * 给**fetch 这一步**单独一个 `AbortSignal`，预算复用 `firstTokenTimeoutMs`
+     * （语义一致：都是「多久还没收到任何东西就算超时」）。
+     *
+     * ⚠️⚠️ 必须**只作用于 fetch**：undici 会把请求的 signal 也绑到响应体上，
+     * 若直接用 `AbortSignal.timeout(...)` 长期挂在那里，**流到一半会被它掐断**
+     * （比如 5 分钟的长回复）。所以用独立 controller + `finally` 里 `clearTimeout`，
+     * 拿到响应头后该 controller **再也不会 abort** ⇒ 响应体不受影响。
+     */
+    const headerBudgetMs = resolveFirstTokenTimeoutMs()
+    const headerController = new AbortController()
+    const headerTimer = setTimeout(() => {
+      headerController.abort()
+    }, headerBudgetMs)
+    // `unref()`：不因为这一个计时器拖住进程退出。
+    ;(headerTimer as unknown as { unref?: () => void }).unref?.()
+    const headerSignal = options.signal === undefined
+      ? headerController.signal
+      : AbortSignal.any([options.signal, headerController.signal])
     try {
       return await fetcher(request.url, {
         method: 'POST',
         headers,
         body: request.body,
-        signal: options.signal,
+        signal: headerSignal,
       })
     } catch (error) {
+      /**
+       * 头阶段超时：`options.signal` **没被取消**，但我们的 controller 触发过 ⇒
+       * 归成明确的 TIMEOUT，而不是让它以裸 `AbortError` 漏上去（那会被上面
+       * `isTransportError` 判成不明传输错误，或更糟：被当成用户主动取消而静默）。
+       */
+      if (headerController.signal.aborted && options.signal?.aborted !== true) {
+        throw new LlmError(
+          `qoder: 等待响应头超时（${Math.round(headerBudgetMs / 1000)}s 内未收到任何响应头）`,
+          'TIMEOUT',
+          { cause: error as Error },
+        )
+      }
       if (options.signal?.aborted) throw error
       if (isTransportError(error)) {
         /**
