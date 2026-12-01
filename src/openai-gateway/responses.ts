@@ -74,7 +74,7 @@ import {
   GATEWAY_SOURCE_KIND,
   convertTools,
   createGatewayMessage,
-  gatewayToolResultBlock,
+  createGatewayToolResultMessage,
   parseModelRoute,
   partsFromContent,
   textFromContent,
@@ -581,9 +581,7 @@ async function toMessages(
       // 时必须照常保留（否则好调用变孤儿，上游照样拒）。判据见
       // {@link callIdAvailability}。
       if (!callIds.kept.has(callId) && callIds.dropped.has(callId)) continue
-      messages.push(createGatewayMessage('user', [
-        gatewayToolResultBlock(callId, await outputParts(raw.output, bridge, limits)),
-      ], { kind: 'tool', callId: callId as never }))
+      messages.push(createGatewayToolResultMessage(callId, await outputParts(raw.output, bridge, limits)))
       continue
     }
     if (type === 'reasoning') {
