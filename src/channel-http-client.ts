@@ -8,8 +8,8 @@
  *    也各自拥有独立条目，绝不互相干扰、不共用连接池。
  * 2. **绝不触碰全局默认传输层**：绝不调用 `setGlobalDispatcher()`，绝不读取
  *    `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NODE_USE_ENV_PROXY`。
- * 3. **优雅关闭与 30s 兜底销毁**：账号级代理变更/淘汰时对旧池先调用
- *    `close()` 放行在途流，并在 30 秒后由兜底定时器触发 `destroy()`，防止僵死句柄泄漏。
+ * 3. **优雅关闭与排空等待**：账号级代理变更/淘汰时对旧池调用 `close()` 放行在途流
+ *    与长连接 SSE；宿主卸载或临时探测场景额外传 `graceMs` 作为有界兜底 `destroy()`。
  * 4. **精准区分传输故障与上游 HTTP 4xx/5xx**：仅连接/握手/代理 407 阶段失败会标记为代理或直连传输失败
  *    （携带 `[channel=<channel>]` 与脱敏代理地址），收到上游 HTTP 4xx/5xx 原样交回渠道协议层处理。
  * 5. **敏感信息零泄漏**：异常消息均经 {@link maskProxyPassword} 处理，绝不打印账密/Cookie/Token。
@@ -83,6 +83,9 @@ interface PoolTableEntry {
   readonly channel: string
   readonly accountKey: string
   readonly specKey: string
+  readonly httpKey: string
+  readonly mode: 'proxy' | 'direct'
+  noProxyBypass: boolean
   readonly transport: IsolatedPoolHandle
   /** 每个曾实际使用该池的目的地与账号级输入；只保存 origin，不保留业务 URL 或请求体。 */
   readonly liveRoutes: Map<string | undefined, { accountId: string; poolAccountProxy?: string }>
@@ -117,6 +120,15 @@ function accountKeyOf(accountId: string): string {
   return accountId
 }
 
+function httpSpecKeyOf(http: {
+  connectTimeoutMs: number
+  tlsHandshakeTimeoutMs: number
+  keepAliveTimeoutMs: number
+  maxConnections: number
+}): string {
+  return `c=${http.connectTimeoutMs}|t=${http.tlsHandshakeTimeoutMs}|k=${http.keepAliveTimeoutMs}|n=${http.maxConnections}`
+}
+
 function poolSpecKeyOf(
   effective: EffectiveProxyResolution,
   http: {
@@ -127,7 +139,7 @@ function poolSpecKeyOf(
   },
 ): string {
   const route = effective.mode === 'proxy' ? `proxy:${effective.proxy.url}` : 'direct'
-  return `${route}|c=${http.connectTimeoutMs}|t=${http.tlsHandshakeTimeoutMs}|k=${http.keepAliveTimeoutMs}|n=${http.maxConnections}`
+  return `${route}|${httpSpecKeyOf(http)}`
 }
 
 function gracefulClosePool(
@@ -184,7 +196,7 @@ export function activateChannelNetworkConfig(
 
 /**
  * 优雅淘汰指定 `(channel, accountId)` 之前缓存的隔离连接池。
- * 账号级代理变更或删号时调用：从活跃表摘除，调用 `close()` + 30s 兜底 `destroy()`。
+ * 账号级代理变更或删号时调用：从活跃表摘除并调用 `close()`（可选传 `graceMs` 兜底 `destroy()`）。
  */
 export function evictAccountTransports(
   channel: string,
@@ -271,9 +283,33 @@ export function createTemporaryChannelFetcher(
   }
 }
 
+function evictStaleForAccount(
+  channel: string,
+  accountKey: string,
+  keepCompositeKey: string,
+  effective: EffectiveProxyResolution,
+  httpKey: string,
+  isNoProxyBypass: boolean,
+): void {
+  for (const [k, oldEntry] of activePools.entries()) {
+    if (oldEntry.channel !== channel || oldEntry.accountKey !== accountKey || k === keepCompositeKey) {
+      continue
+    }
+    // 同一 (channel, accountKey) 下允许「当前代理池」与「命中 noProxy 的直连旁路池」并存，
+    // 避免同一账号在代理目标与直连目标间交替时每请求重建并销毁连接池。
+    const keepForNoProxyCoexistence = oldEntry.httpKey === httpKey && (
+      (isNoProxyBypass && oldEntry.mode === 'proxy')
+      || (effective.mode === 'proxy' && oldEntry.noProxyBypass)
+    )
+    if (keepForNoProxyCoexistence) continue
+    activePools.delete(k)
+    void gracefulClosePool(oldEntry.transport)
+  }
+}
+
 /**
  * 获取 `(channel, accountId)` 专属的独立传输池实例。
- * 同一 `(channel, accountId)` 配置变更时，自动优雅淘汰其旧连接池。
+ * 同一 `(channel, accountId)` 路由变更时自动优雅淘汰旧池，同时允许代理池与 `noProxy` 直连旁路池共存并受 LRU 上限约束。
  */
 export function getChannelTransport(
   channel: string,
@@ -286,26 +322,26 @@ export function getChannelTransport(
   const effective = resolveEffectiveProxy(config, channel, accountId, { poolAccountProxy, targetUrl })
   const http = httpSettingsForChannel(config, channel)
   const accountKey = accountKeyOf(accountId)
+  const httpKey = httpSpecKeyOf(http)
   const specKey = poolSpecKeyOf(effective, http)
   const compositeKey = `${channel}\u0000${accountKey}\u0000${specKey}`
+  const isNoProxyBypass = effective.mode === 'direct' && effective.source === 'no_proxy'
 
   const liveOrigin = options.config === undefined ? effectiveTargetOrigin(targetUrl) : undefined
   const existing = activePools.get(compositeKey)
   if (existing !== undefined) {
     if (options.config === undefined) existing.liveRoutes.set(liveOrigin, { accountId, poolAccountProxy })
+    if (!isNoProxyBypass) {
+      existing.noProxyBypass = false
+      evictStaleForAccount(channel, accountKey, compositeKey, effective, httpKey, isNoProxyBypass)
+    }
     // LRU touch
     activePools.delete(compositeKey)
     activePools.set(compositeKey, existing)
     return { transport: existing.transport, effective }
   }
 
-  // 只要同一 (channel, accountKey) 下有效路由/连接池规格发生变化（含 proxy ↔ direct），立即优雅回收旧池
-  for (const [k, oldEntry] of activePools.entries()) {
-    if (oldEntry.channel === channel && oldEntry.accountKey === accountKey && k !== compositeKey) {
-      activePools.delete(k)
-      void gracefulClosePool(oldEntry.transport)
-    }
-  }
+  evictStaleForAccount(channel, accountKey, compositeKey, effective, httpKey, isNoProxyBypass)
 
   const transport = buildChannelDispatcher(effective, http, options.poolFactory)
   const liveRoutes: PoolTableEntry['liveRoutes'] = new Map()
@@ -315,6 +351,9 @@ export function getChannelTransport(
     channel,
     accountKey,
     specKey,
+    httpKey,
+    mode: effective.mode,
+    noProxyBypass: isNoProxyBypass,
     transport,
     liveRoutes,
   })
@@ -332,7 +371,14 @@ export function getChannelTransport(
   return { transport, effective }
 }
 
+function isTestRuntime(): boolean {
+  return process.env.VITEST === 'true'
+    || process.env.VITEST === '1'
+    || process.env.NODE_ENV === 'test'
+}
+
 export function isGlobalFetchStubbed(): boolean {
+  if (!isTestRuntime()) return false
   const current = globalThis.fetch
   if (current !== INITIAL_NATIVE_FETCH) return true
   const maybeMock = (current as unknown as { mock?: unknown }).mock

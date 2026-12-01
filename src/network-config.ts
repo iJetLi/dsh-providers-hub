@@ -355,31 +355,62 @@ export function parsePanelChannelSetting(raw: unknown): string | undefined {
   return parsePanelProxy(raw)
 }
 
-export function sanitizeNetworkPanelSettings(raw: unknown): NetworkPanelSettings | undefined {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+export function sanitizeNetworkPanelSettings(
+  raw: unknown,
+  options?: { onDrop?: (field: string) => void },
+): NetworkPanelSettings | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    options?.onDrop?.('networkPanel')
+    return undefined
+  }
   const input = raw as Record<string, unknown>
-  const readProxy = (value: unknown): string | undefined => {
-    try { return parsePanelProxy(value) } catch { return undefined }
+  const onDrop = options?.onDrop
+  const readProxy = (value: unknown, field: string): string | undefined => {
+    try { return parsePanelProxy(value) } catch {
+      onDrop?.(field)
+      return undefined
+    }
   }
-  const readChannelProxy = (value: unknown): string | undefined => {
-    try { return parsePanelChannelSetting(value) } catch { return undefined }
+  const readChannelProxy = (value: unknown, field: string): string | undefined => {
+    try { return parsePanelChannelSetting(value) } catch {
+      onDrop?.(field)
+      return undefined
+    }
   }
-  const global = Object.hasOwn(input, 'global') ? readProxy(input.global) : undefined
+  const global = Object.hasOwn(input, 'global') && input.global !== undefined
+    ? readProxy(input.global, 'global')
+    : undefined
   const channels: Partial<Record<SupportedProxyChannel, string>> = {}
-  if (Object.hasOwn(input, 'channels') && typeof input.channels === 'object' && input.channels !== null && !Array.isArray(input.channels)) {
-    for (const [id, rawProxy] of Object.entries(input.channels)) {
-      if (FORBIDDEN_CONFIG_KEYS.has(id) || !isProxySupportedChannel(id)) continue
-      const proxy = readChannelProxy(rawProxy)
-      if (proxy !== undefined) channels[id] = proxy
+  if (Object.hasOwn(input, 'channels') && input.channels !== undefined) {
+    if (typeof input.channels === 'object' && input.channels !== null && !Array.isArray(input.channels)) {
+      for (const [id, rawProxy] of Object.entries(input.channels)) {
+        if (FORBIDDEN_CONFIG_KEYS.has(id) || !isProxySupportedChannel(id)) {
+          onDrop?.('channels.<unsupported>')
+          continue
+        }
+        const proxy = rawProxy === undefined ? undefined : readChannelProxy(rawProxy, `channels.${id}`)
+        if (proxy !== undefined) channels[id] = proxy
+      }
+    } else {
+      onDrop?.('channels')
     }
   }
   const rules = new Set<string>()
-  if (Object.hasOwn(input, 'noProxy') && Array.isArray(input.noProxy)) {
-    for (const value of input.noProxy.slice(0, 256)) {
-      try {
-        const rule = normalizePanelNoProxyRule(value)
-        if (rule !== undefined) rules.add(rule)
-      } catch { /* 跳过损坏条目，不回显原始数据。 */ }
+  if (Object.hasOwn(input, 'noProxy') && input.noProxy !== undefined) {
+    if (Array.isArray(input.noProxy)) {
+      let droppedNoProxy = input.noProxy.length > 256
+      for (const value of input.noProxy.slice(0, 256)) {
+        try {
+          const rule = normalizePanelNoProxyRule(value)
+          if (rule !== undefined) rules.add(rule)
+        } catch {
+          droppedNoProxy = true
+        }
+      }
+      if (droppedNoProxy) onDrop?.('noProxy')
+    } else {
+      onDrop?.('noProxy')
     }
   }
   const noProxy = [...rules]
@@ -1030,7 +1061,7 @@ export function resolveEffectiveProxy(
     readonly targetUrl?: string | URL
   } = {},
 ): EffectiveProxyResolution {
-  const ch = channel.trim().toLowerCase()
+  const ch = typeof channel === 'string' ? channel.trim().toLowerCase() : ''
   // 国内渠道及未接入代理的渠道始终强制直连，绝不继承 defaults.proxy / C2A_PROXY_DEFAULT
   if (!isProxySupportedChannel(ch)) {
     return { mode: 'direct', source: 'none', forcedDirect: false }

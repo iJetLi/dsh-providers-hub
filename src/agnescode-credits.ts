@@ -21,6 +21,7 @@
  * @module src/agnescode-credits.ts
  */
 
+import { getChannelFetcher } from './channel-http-client.js'
 import type { CreditBalance, CreditPackage } from './credits.js'
 import { fetchAgnescodeBalance } from './agnescode.js'
 import { parseAgnescodeCredential, type AgnescodeCredential } from './agnescode.js'
@@ -58,7 +59,7 @@ function packageOf(name: string, remaining: number, expiryUnknown: boolean): Cre
 export async function fetchAgnescodeBalanceDetailed(
   product: AgnescodeProduct,
   credential: unknown,
-  fetcher: typeof fetch = globalThis.fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<ProviderBalanceDetail> {
   const text = typeof credential === 'string'
     ? credential

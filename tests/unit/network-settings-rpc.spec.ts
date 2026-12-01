@@ -55,7 +55,7 @@ async function rpc(method: string, body: unknown = {}, deps?: Parameters<typeof 
 
 async function globalSave(proxy: string | undefined, noProxy: string[] = [], action = 'save') {
   const draft = { ...(proxy === undefined ? {} : { proxy }), noProxy }
-  const preview = await rpc('previewGlobal', draft)
+  const preview = await rpc('previewGlobal', { ...draft, action })
   expect(preview.ok).toBe(true)
   return await rpc('setGlobal', { ...draft, action, confirmation: preview.value.confirmation })
 }
@@ -125,7 +125,7 @@ describe('渠道与全局代理：通过真实 AccountPool / FileStore 的后端
     expect((await rpc('setGlobal', { ...draft, proxy: OTHER_PROXY, action: 'save', confirmation: preview.value.confirmation })).error?.code).toBe('conflict')
     const [update, stale] = await Promise.all([
       rpc('setChannel', { channel: 'gemini', proxy: 'direct' }),
-      rpc('setGlobal', { ...draft, action: 'direct', confirmation: preview.value.confirmation }),
+      rpc('setGlobal', { ...draft, action: 'direct', confirmation: preview.value.confirmations.direct }),
     ])
     expect(update.ok).toBe(true)
     expect(stale.error?.code).toBe('conflict')
@@ -300,5 +300,101 @@ describe('渠道与全局代理：通过真实 AccountPool / FileStore 的后端
     activateNetworkPanelSettings(pool.getNetworkPanelSnapshot().settings)
     expect(proxyUrl('gemini', 'yaml-acc')).toBe(AUTH_PROXY)
     expect(proxyUrl('qoder', 'env-acc')).toBe(AUTH_PROXY)
+  })
+
+  it('confirmation 严格绑定 action，禁止跨操作重放（预览 save 不得用来执行 override_all 删账号代理）', async () => {
+    await pool.addAccount({ id: 'gem-keep', provider: 'gemini', nickname: 'gem-keep', enabled: true, geminiProxy: OTHER_PROXY } as any)
+    const draft = { proxy: AUTH_PROXY, noProxy: [] }
+
+    const defaultPreview = await rpc('previewGlobal', draft)
+    expect(defaultPreview.ok).toBe(true)
+    expect(defaultPreview.value.action).toBe('save')
+    expect(defaultPreview.value.confirmation).toBe(defaultPreview.value.confirmations.save)
+    expect(defaultPreview.value.confirmations.override_all).toBeDefined()
+    expect(defaultPreview.value.confirmations.override_all).not.toBe(defaultPreview.value.confirmations.save)
+
+    // 重放默认(save) confirmation 执行 override_all 必须 conflict，且账号级代理纹丝不动
+    const replayDefaultAsOverride = await rpc('setGlobal', {
+      ...draft,
+      action: 'override_all',
+      confirmation: defaultPreview.value.confirmation,
+    })
+    expect(replayDefaultAsOverride).toMatchObject({ ok: false, error: { code: 'conflict' } })
+    expect(pool.geminiProxyFor('gem-keep')).toBe(OTHER_PROXY)
+
+    // 显式预览 action='save' 只签发 save token，不签发 override_all token
+    const saveOnlyPreview = await rpc('previewGlobal', { ...draft, action: 'save' })
+    expect(saveOnlyPreview.ok).toBe(true)
+    expect(Object.keys(saveOnlyPreview.value.confirmations)).toEqual(['save'])
+    const replaySaveOnlyAsOverride = await rpc('setGlobal', {
+      ...draft,
+      action: 'override_all',
+      confirmation: saveOnlyPreview.value.confirmation,
+    })
+    expect(replaySaveOnlyAsOverride).toMatchObject({ ok: false, error: { code: 'conflict' } })
+    expect(pool.geminiProxyFor('gem-keep')).toBe(OTHER_PROXY)
+
+    // 显式预览 override_all 拿到的 token 也不得用于 save 或 direct，也不接受非法 action
+    const overridePreview = await rpc('previewGlobal', { ...draft, action: 'override_all' })
+    expect(overridePreview.ok).toBe(true)
+    expect(await rpc('setGlobal', { ...draft, action: 'save', confirmation: overridePreview.value.confirmation }))
+      .toMatchObject({ ok: false, error: { code: 'conflict' } })
+    expect(await rpc('setGlobal', { ...draft, action: 'direct', confirmation: overridePreview.value.confirmation }))
+      .toMatchObject({ ok: false, error: { code: 'conflict' } })
+    expect((await rpc('previewGlobal', { ...draft, action: 'invalid' })).ok).toBe(false)
+    expect(pool.geminiProxyFor('gem-keep')).toBe(OTHER_PROXY)
+  })
+
+  it('启动读盘丢弃无效面板条目时打印安全日志（不漏密码），且 network.settings.get 与运行态一致', async () => {
+    logger.warn.mockClear()
+    mkdirSync(join(dir, 'jet-hub'), { recursive: true })
+    writeFileSync(statePath, JSON.stringify({
+      accounts: [],
+      disabledModels: [],
+      networkPanel: {
+        global: 'http://user:SecretBadPw@bad-no-port',
+        channels: {
+          gemini: OTHER_PROXY,
+          qodercn: OTHER_PROXY,
+        },
+        noProxy: ['http://bad/url', '10.0.0.0/8'],
+      },
+    }), 'utf8')
+
+    await pool.setGatewayEnabled(false)
+    pool = new AccountPool(context)
+    activateNetworkPanelSettings(pool.getNetworkPanelSnapshot().settings)
+
+    const loaded = await rpc('get')
+    expect(loaded.ok).toBe(true)
+    expect(loaded.value.global).toMatchObject({ panelMode: 'inherit', mode: 'inherit' })
+    expect(findChannel(loaded.value, 'gemini').setting).toMatchObject({ mode: 'proxy', panelMode: 'proxy', label: OTHER_PROXY })
+    expect(loaded.value.noProxy).toEqual(['10.0.0.0/8'])
+    expect(proxyUrl('gemini')).toBe(OTHER_PROXY)
+    expect(proxyUrl('qoder')).toBe('direct')
+
+    // 日志必须包含被丢弃字段名，且严禁泄漏脏代理凭据/主机名
+    const warnMessages = logger.warn.mock.calls.map(([msg]) => String(msg))
+    expect(warnMessages.some((msg) => msg.includes('global') && msg.includes('channels.<unsupported>') && msg.includes('noProxy'))).toBe(true)
+    expect(warnMessages.join('\n')).not.toMatch(/SecretBadPw|bad-no-port|bad\/url/)
+
+    // 即便注入未经清洗的 mock pool 快照，network.settings.get 也不得显示未清洗脏值
+    const dirtyPool = {
+      getNetworkPanelSnapshot: () => ({
+        revision: 1,
+        settings: {
+          global: 'http://user:DirtyPw@dirty-no-port',
+          channels: { gemini: OTHER_PROXY },
+          noProxy: ['http://invalid/rule', '192.168.0.0/16'],
+        } as any,
+      }),
+      updateNetworkPanelSettings: async () => {},
+    }
+    const dirtyGet = await handleNetworkSettingsRpc(dirtyPool, 'network.settings.get', {}) as { ok: boolean; value?: any }
+    expect(dirtyGet.ok).toBe(true)
+    expect(dirtyGet.value.global).toMatchObject({ panelMode: 'inherit', mode: 'inherit' })
+    expect(findChannel(dirtyGet.value, 'gemini').setting).toMatchObject({ mode: 'proxy', panelMode: 'proxy', label: OTHER_PROXY })
+    expect(dirtyGet.value.noProxy).toEqual(['192.168.0.0/16'])
+    expect(JSON.stringify(dirtyGet)).not.toMatch(/DirtyPw|dirty-no-port/)
   })
 })

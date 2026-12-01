@@ -71,9 +71,10 @@ function tier(
 
 function networkState(
   base: LoadedNetworkConfig,
-  panel: NetworkPanelSettings | undefined,
+  rawPanel: NetworkPanelSettings | undefined,
   account?: { channel: SupportedProxyChannel; accountId: string },
 ): NetworkState {
+  const panel = sanitizeNetworkPanelSettings(rawPanel)
   const merged = mergeNetworkPanelSettings(base, panel)
   const global = tier(panel?.global, merged.defaults.proxy, merged.defaults.proxyOrigin)
   const channels = PROXY_SUPPORTED_CHANNELS.map((id) => {
@@ -142,6 +143,12 @@ function globalDraft(input: Record<string, unknown>): { keepProxy: boolean; prox
   return { keepProxy, proxy: keepProxy ? undefined : parsePanelProxy(input.proxy), noProxy: [...noProxy] }
 }
 
+type GlobalSaveAction = 'save' | 'override_all' | 'direct'
+
+function isGlobalSaveAction(raw: unknown): raw is GlobalSaveAction {
+  return raw === 'save' || raw === 'override_all' || raw === 'direct'
+}
+
 function planGlobalSave(
   base: LoadedNetworkConfig,
   current: NetworkPanelSettings | undefined,
@@ -152,7 +159,7 @@ function planGlobalSave(
   affected: AffectedChannel[]
   unaffected: UnaffectedChannel[]
   unaffectedCount: number
-  confirmation: string
+  confirmationFor: (action: GlobalSaveAction) => string
 } {
   const candidate = sanitizeNetworkPanelSettings({
     ...current,
@@ -166,12 +173,13 @@ function planGlobalSave(
     .map(({ id, name, setting }) => ({ id, name, origin: setting.origin }))
   const unaffectedCount = unaffected.length
   const merged = mergeNetworkPanelSettings(base, candidate)
-  // HMAC 绑定实际候选（含认证信息）、低层配置、受影响与未受影响列表，不把认证原文或摘要交给前端。
-  const confirmation = createHmac('sha256', confirmationKey).update(JSON.stringify([
-    revision, current, draft.keepProxy, candidate, merged.defaults.proxy, merged.defaults.noProxy,
-    PROXY_SUPPORTED_CHANNELS.map((id) => merged.channels.get(id)?.proxy), affected, unaffected, unaffectedCount,
+  const proxySnapshot = PROXY_SUPPORTED_CHANNELS.map((id) => merged.channels.get(id)?.proxy)
+  // HMAC 绑定 action 与实际候选（含认证信息）、低层配置、受影响与未受影响列表，防止「预览 A、执行 B」。
+  const confirmationFor = (action: GlobalSaveAction): string => createHmac('sha256', confirmationKey).update(JSON.stringify([
+    action, revision, current, draft.keepProxy, candidate, merged.defaults.proxy, merged.defaults.noProxy,
+    proxySnapshot, affected, unaffected, unaffectedCount,
   ])).digest('hex')
-  return { candidate, affected, unaffected, unaffectedCount, confirmation }
+  return { candidate, affected, unaffected, unaffectedCount, confirmationFor }
 }
 
 function sameConfirmation(submitted: string, expected: string): boolean {
@@ -210,9 +218,35 @@ export async function handleNetworkSettingsRpc(
     }
     if (method === 'network.settings.previewGlobal') {
       const draft = globalDraft(input)
+      if (input.action !== undefined && !isGlobalSaveAction(input.action)) {
+        return fail('不支持的全局代理保存操作')
+      }
       const { settings, revision } = pool.getNetworkPanelSnapshot()
-      const { affected, unaffected, unaffectedCount, confirmation } = planGlobalSave(base, settings, revision, draft)
-      return ok({ affected, unaffected, unaffectedCount, confirmation })
+      const { affected, unaffected, unaffectedCount, confirmationFor } = planGlobalSave(base, settings, revision, draft)
+      if (input.action !== undefined) {
+        const token = confirmationFor(input.action)
+        return ok({
+          affected,
+          unaffected,
+          unaffectedCount,
+          action: input.action,
+          confirmation: token,
+          confirmations: { [input.action]: token },
+        })
+      }
+      const confirmations: Record<GlobalSaveAction, string> = {
+        save: confirmationFor('save'),
+        override_all: confirmationFor('override_all'),
+        direct: confirmationFor('direct'),
+      }
+      return ok({
+        affected,
+        unaffected,
+        unaffectedCount,
+        action: 'save' as const,
+        confirmation: confirmations.save,
+        confirmations,
+      })
     }
     if (method === 'network.settings.testChannel') {
       if (Object.hasOwn(input, 'probeUrl') || Object.hasOwn(input, 'url')) return fail('探测目标固定，不接受自定义 URL')
@@ -270,13 +304,13 @@ export async function handleNetworkSettingsRpc(
     } else {
       const draft = globalDraft(input)
       const { action, confirmation } = input
-      if (action !== 'save' && action !== 'override_all' && action !== 'direct') return fail('不支持的全局代理保存操作')
+      if (!isGlobalSaveAction(action)) return fail('不支持的全局代理保存操作')
       if (typeof confirmation !== 'string') return fail('请先预览全局代理影响范围')
       clearAccountProxies = action === 'override_all'
       mutate = (current, revision) => {
         const baseCfg = getBaseNetworkConfig()
         const plan = planGlobalSave(baseCfg, current, revision, draft)
-        if (!sameConfirmation(confirmation, plan.confirmation)) throw new NetworkSettingsConflict()
+        if (!sameConfirmation(confirmation, plan.confirmationFor(action))) throw new NetworkSettingsConflict()
         if (action === 'override_all') {
           // 对底层 network.yaml / C2A_* 已设过渠道级或账号级代理的渠道写入显式 inherit，真正覆盖全部渠道与账号
           const channels: Partial<Record<SupportedProxyChannel, string>> = {}

@@ -13,7 +13,7 @@ import { createPermanentLockStore } from './permanent-lock-store.js'
 import type { PermanentLockRead, PermanentLockStore } from './permanent-lock-store.js'
 import { normalizeOpencodeGeneration } from './opencode-auth.js'
 import { maskProxyPassword } from './proxy-mask.js'
-import type { NetworkPanelSettings } from './network-config.js'
+import { sanitizeNetworkPanelSettings, type NetworkPanelSettings } from './network-config.js'
 import { qoderWebRefName } from './qoder-web-usage.js'
 import { qoderTrafficGuardEnabled, type QoderTrafficProvider } from './qoder-traffic-guard.js'
 // ⚠️ `model-queue.ts` **零 import**（纯函数模块，见其模块头）⇒ 不引入环。
@@ -677,7 +677,15 @@ export class AccountPool {
     const state = this.store.load()
     this.loaded = true
     if (state !== undefined) {
-      this.networkPanelCache = state.networkPanel
+      const droppedFields = new Set<string>()
+      this.networkPanelCache = sanitizeNetworkPanelSettings(state.networkPanel, {
+        onDrop: (field) => droppedFields.add(field),
+      })
+      if (droppedFields.size > 0) {
+        this.ctx.logger?.warn?.(
+          `[network-config] 已清洗面板代理配置中的无效条目，忽略字段：${[...droppedFields].join(', ')}`,
+        )
+      }
       // ⚠️ 这里的 `state.accounts` **已经过去重**：两种后端（SettingsStore /
       // FileStore）的 `load()` 都经 `sanitizeAccounts`，而它按 id 去重。
       // 故历史遗留的重复条目会在**下次载入时自愈**（只留第一条）。

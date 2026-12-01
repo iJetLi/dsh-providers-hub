@@ -2292,7 +2292,15 @@ class FileStore implements JetHubStore {
         minimaxXff?: unknown
         providerClosed?: unknown
       }
-      const networkPanel = sanitizeNetworkPanelSettings(value.networkPanel)
+      const droppedFields = new Set<string>()
+      const networkPanel = sanitizeNetworkPanelSettings(value.networkPanel, {
+        onDrop: (field) => droppedFields.add(field),
+      })
+      if (droppedFields.size > 0) {
+        this.logger?.warn?.(
+          `[network-config] state.json 中的面板代理配置包含无效条目，已自动忽略字段：${[...droppedFields].join(', ')}`,
+        )
+      }
       return {
         ...(networkPanel === undefined ? {} : { networkPanel }),
         accounts: sanitizeAccounts(value.accounts),

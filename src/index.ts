@@ -1304,7 +1304,15 @@ export function apply(ctx: Context): void {
   try {
     // 启动认证、模型 bootstrap 与其它网络活动前，先清洗再恢复上次保存的渠道/全局路由（单条坏值不影响其余有效配置）。
     const rawPanel = pool.getNetworkPanelSnapshot().settings
-    const cleanPanel = sanitizeNetworkPanelSettings(rawPanel)
+    const droppedFields = new Set<string>()
+    const cleanPanel = sanitizeNetworkPanelSettings(rawPanel, {
+      onDrop: (field) => droppedFields.add(field),
+    })
+    if (droppedFields.size > 0) {
+      ctx.logger?.warn?.(
+        `[network-config] 启动恢复面板代理设置时已忽略无效字段：${[...droppedFields].join(', ')}`,
+      )
+    }
     activateNetworkPanelSettings(cleanPanel)
   } catch {
     ctx.logger?.warn?.('[network-config] 暂未能读取面板代理设置，仅使用文件和环境配置')

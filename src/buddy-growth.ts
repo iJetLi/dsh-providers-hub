@@ -75,6 +75,7 @@
  *    逐条等待 {@link MP_CHAT_EVENT_GAP_MS}，宁可慢不可白报。
  */
 import { createHash } from 'node:crypto'
+import { getChannelFetcher } from './channel-http-client.js'
 import {
   BUDDY_DEPLOYMENT_TYPE,
   HTTP_HEADER_DOMAIN,
@@ -913,7 +914,7 @@ function tasksOf(result: GrowthCallResult): GrowthTaskItem[] {
 export async function fetchGrowthTaskCodes(
   credential: BuddyCredential,
   product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
   options: GrowthTaskQueryOptions = {},
 ): Promise<GrowthTaskQuery> {
   const includeInProgress = options.includeInProgress === true
@@ -1037,7 +1038,7 @@ export async function fetchGrowthTaskCodes(
 export async function claimAllGrowth(
   credential: BuddyCredential,
   product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
   options: GrowthClaimOptions = {},
 ): Promise<ClaimOutcome> {
   const runExotic = options.runExotic === true
@@ -1238,7 +1239,7 @@ const LOTTERY_DRAW_CAP = 20
 export async function claimStreakExtras(
   credential: BuddyCredential,
   product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
   deadlineAt?: number,
 ): Promise<StreakExtrasReport> {
   const notes: string[] = []
@@ -1575,7 +1576,7 @@ export async function claimStreakExtras(
 export async function keepStreakActive(
   credential: BuddyCredential,
   product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<{ ok: boolean; message: string }> {
   const body = {
     /**
@@ -1704,7 +1705,7 @@ export async function keepStreakActive(
 export async function fetchStreakStatus(
   credential: BuddyCredential,
   product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<{ ok: boolean; days: number; makeupCards: number }> {
   const result = await getGrowthJson(GROWTH_STREAK_PATH, credential, product, fetcher)
   if (!result.ok || result.body.code !== 0) {
@@ -1740,7 +1741,7 @@ export async function fetchStreakStatus(
 export async function createCanvasTask(
   credential: BuddyCredential,
   product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<{ ok: boolean; conversationId?: string; message: string }> {
   try {
     const response = await fetcher(`${baseOf(product)}/console/as/conversations/`, {
@@ -2509,7 +2510,7 @@ async function reportTaskEvents(
 export async function fetchMarketExpertList(
   credential: BuddyCredential,
   product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
   expertType: 'agent' | 'team' = 'agent',
 ): Promise<{ ok: boolean; experts: MarketExpert[]; message: string }> {
   const query = {
@@ -2661,7 +2662,7 @@ async function listAllGrowthTaskCodes(
 export async function claimGrowthTaskReward(
   credential: BuddyCredential,
   product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
   taskCode: string,
 ): Promise<ClaimResult> {
   // ⚠️ 必须在发请求前判空：空基址会拼出 `undefined/...` 或 `/activity/...`（相对路径），
@@ -3698,7 +3699,7 @@ async function runMpEventTask(
 export async function runGrowthTaskCompletions(
   credential: BuddyCredential,
   product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
   options: GrowthCompletionOptions = {},
 ): Promise<GrowthCompletionReport> {
   /**
@@ -4337,9 +4338,10 @@ export async function collectBuddyGrowth(
       error: '本轮时间预算已用尽，未执行成长任务（再点一次即可继续）',
     }
   }
+  const fetcher = getChannelFetcher(product?.id ?? 'buddy', entry.id)
   let report: Awaited<ReturnType<typeof runGrowthTaskCompletions>>
   try {
-    report = await runGrowthTaskCompletions(credential, product, fetch, { budgetMs })
+    report = await runGrowthTaskCompletions(credential, product, fetcher, { budgetMs })
   } catch (error) {
     return {
       accountId: entry.id, nickname: entry.nickname,
@@ -4356,7 +4358,7 @@ export async function collectBuddyGrowth(
   // 达标」的奖励领走；反之这里失败也不回改任务结果。全部幂等，重复点不重复计分。
   let extras: StreakExtrasReport | undefined
   try {
-    extras = await claimStreakExtras(credential, product, fetch, roundDeadlineAt)
+    extras = await claimStreakExtras(credential, product, fetcher, roundDeadlineAt)
   } catch (error) {
     // 连登链整体异常不吞任务结果，如实附一行说明。
     extras = {

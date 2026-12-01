@@ -61,6 +61,7 @@
  * 漏掉会让积分停在「待确认」而不入账。
  */
 
+import { getChannelFetcher } from './channel-http-client.js'
 import { signRequestHuawei } from './sign.js'
 import type { CodeArtsCredential } from './types.js'
 import type { ClaimOutcome, CreditBalance, CreditPackage } from './credits.js'
@@ -582,7 +583,7 @@ function parseCreditBalance(
  */
 export async function fetchCodeArtsAccountInfo(
   credential: CodeArtsCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher('codearts'),
 ): Promise<CodeArtsAccountInfo | null> {
   const result = await fetchCodeArtsAccountInfoDetailed(credential, fetcher)
   return result.ok ? result.info : null
@@ -621,7 +622,7 @@ export type CodeArtsAccountInfoResult =
  */
 export async function fetchCodeArtsAccountInfoDetailed(
   credential: CodeArtsCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher('codearts'),
 ): Promise<CodeArtsAccountInfoResult> {
   const url = `${CODEARTS_SNAP_ENGINE_URL}${CODEARTS_PACKAGE_INFO_PATH}`
   const result = await signedSnapRequest('GET', url, credential, undefined, fetcher)
@@ -674,7 +675,7 @@ function parseActivity(item: Record<string, unknown>): CodeArtsOpsActivity {
  */
 export async function fetchCodeArtsOpsActivities(
   credential: CodeArtsCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher('codearts'),
 ): Promise<CodeArtsOpsActivity[] | null> {
   const result = await fetchCodeArtsOpsActivitiesDetailed(credential, fetcher)
   return result.ok ? result.activities : null
@@ -693,7 +694,7 @@ export type CodeArtsActivitiesResult =
 /** 查询活动列表，失败时保留底层原因。 */
 export async function fetchCodeArtsOpsActivitiesDetailed(
   credential: CodeArtsCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher('codearts'),
 ): Promise<CodeArtsActivitiesResult> {
   const url = `${CODEARTS_SNAP_ENGINE_URL}${CODEARTS_OPS_DELIVERY_PATH}?channel=${CODEARTS_OPS_CHANNEL}`
   const result = await signedSnapRequest('GET', url, credential, undefined, fetcher)
@@ -748,7 +749,7 @@ export function findDailyCheckinActivity(
  */
 export async function claimCodeArtsDailyCheckin(
   credential: CodeArtsCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher('codearts'),
 ): Promise<ClaimOutcome> {
   const infoResult = await fetchCodeArtsAccountInfoDetailed(credential, fetcher)
   if (!infoResult.ok) {
@@ -857,7 +858,7 @@ export async function claimCodeArtsDailyCheckin(
  */
 export async function claimCodeArtsBenefit(
   credential: CodeArtsCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher('codearts'),
   /**
    * ⚠️ **必须接调用方的 signal**（2026-10-27 审计修）。
    *

@@ -31,6 +31,7 @@ import {
   type MinimaxProduct,
 } from './minimax-product.js'
 import { describeMinimaxGeoRoute, minimaxFetch, minimaxHeadersFor, type MinimaxCredential } from './minimax.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { roundCredits, type CheckinStatus, type ClaimOutcome, type CreditBalance, type CreditPackage } from './credits.js'
 
 /** 单日状态（asar `SigninDayStatus`）。 */
@@ -488,7 +489,7 @@ function withTimezone(
  */
 export async function fetchMinimaxSigninStatus(
   credential: MinimaxCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
   xff?: string,
 ): Promise<CheckinStatus | null> {
@@ -515,7 +516,7 @@ export async function fetchMinimaxSigninStatus(
  */
 export async function fetchMinimaxSigninStatusDetailed(
   credential: MinimaxCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
   xff?: string,
 ): Promise<{ status: CheckinStatus | null; error?: string }> {
@@ -524,7 +525,8 @@ export async function fetchMinimaxSigninStatusDetailed(
     MINIMAX_SIGNIN_STATUS_PATH,
     resolveMinimaxTimezoneId(),
   )
-  const result = await requestEnvelope(url, credential, { method: 'GET' }, fetcher, product, xff)
+  const effectiveFetcher = fetcher ?? getChannelFetcher(product.id)
+  const result = await requestEnvelope(url, credential, { method: 'GET' }, effectiveFetcher, product, xff)
   if (!result.ok) return { status: null, error: result.message }
   const panel = parseMinimaxSigninPanel(unwrapEnvelopeData(result.payload))
   if (panel === undefined) {
@@ -543,7 +545,7 @@ export async function fetchMinimaxSigninStatusDetailed(
  */
 export async function claimMinimaxDailyCheckin(
   credential: MinimaxCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
   xff?: string,
 ): Promise<ClaimOutcome> {
@@ -552,7 +554,8 @@ export async function claimMinimaxDailyCheckin(
     MINIMAX_SIGNIN_CLAIM_PATH,
     resolveMinimaxTimezoneId(),
   )
-  const result = await requestEnvelope(url, credential, { method: 'POST', body: '{}' }, fetcher, product, xff)
+  const effectiveFetcher = fetcher ?? getChannelFetcher(product.id)
+  const result = await requestEnvelope(url, credential, { method: 'POST', body: '{}' }, effectiveFetcher, product, xff)
   if (!result.ok) {
     return { kind: 'failed', code: result.code, message: result.message }
   }
@@ -638,7 +641,7 @@ export async function claimMinimaxDailyCheckin(
  */
 export async function fetchMinimaxCreditBalance(
   credential: MinimaxCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
   xff?: string,
 ): Promise<CreditBalance | null> {
@@ -656,7 +659,7 @@ export async function fetchMinimaxCreditBalance(
  */
 export async function fetchMinimaxCreditBalanceDetailed(
   credential: MinimaxCredential,
-  fetcher: typeof fetch = fetch,
+  fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
   xff?: string,
 ): Promise<{ balance: CreditBalance | null; error?: string }> {
@@ -726,9 +729,10 @@ export async function fetchMinimaxCreditBalanceDetailed(
    * ⇒ 先按大窗口取；**失败才退**回裸请求（拿到 20 条 = 旧行为，至少能用）。
    *    这样最坏情况退化成修复前的样子，不会比修复前更差。
    */
-  let result = await requestEnvelope(sizedUrl, credential, { method: 'GET' }, fetcher, product, xff)
+  const effectiveFetcher = fetcher ?? getChannelFetcher(product.id)
+  let result = await requestEnvelope(sizedUrl, credential, { method: 'GET' }, effectiveFetcher, product, xff)
   if (!result.ok) {
-    result = await requestEnvelope(bareUrl, credential, { method: 'GET' }, fetcher, product, xff)
+    result = await requestEnvelope(bareUrl, credential, { method: 'GET' }, effectiveFetcher, product, xff)
   }
   if (!result.ok) return { balance: null, error: result.message }
   // ⚠️ 余额响应是**平铺**的（`details` / `total_count` 与 `base_resp` 同级，

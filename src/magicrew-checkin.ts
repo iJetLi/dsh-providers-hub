@@ -67,6 +67,7 @@ import {
 import { magicrewApiHeaders } from './magicrew-credits.js'
 import { DECIMAL_LITERAL_RE, magicrewDecimalOf } from './magicrew-number.js'
 import type { ClaimOutcome } from './credits.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import type { RpcOnboardingClaimResponse, RpcOnboardingStatusResponse } from './types.js'
 
 /** 已知**不支持手动完成**的任务 code —— 别再白试（服务端回 9303）。 */
@@ -163,7 +164,7 @@ async function magicrewRequest(
         + '该站的业务 API 会回「用户所在组织不存在」',
     }
   }
-  const fetchImpl = params.fetchImpl ?? fetch
+  const fetchImpl = params.fetchImpl ?? getChannelFetcher(product.id)
   let response: Response
   try {
     response = await fetchImpl(`${product.host}${path}`, {

@@ -184,7 +184,9 @@ function NetworkProxyForm({ settings, onUpdated }) {
     setBusy(true)
     setError('')
     try {
-      const next = await onUpdated.save(confirmation.draft, confirmation.impact.confirmation, action)
+      const token = confirmation.impact?.confirmations?.[action]
+        ?? (action === (confirmation.impact?.action ?? 'save') ? confirmation.impact?.confirmation : '')
+      const next = await onUpdated.save(confirmation.draft, token, action)
       setProxy(undefined)
       if (Array.isArray(next?.noProxy)) setNoProxy(next.noProxy.join('\n'))
       setConfirmation(null)

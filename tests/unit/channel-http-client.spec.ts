@@ -11,6 +11,7 @@ import {
   closeAllChannelTransports,
   evictAccountTransports,
   getChannelTransport,
+  isGlobalFetchStubbed,
   resolveChannelRoute,
 } from '../../src/channel-http-client.js'
 import { loadNetworkConfig, setActiveNetworkConfig } from '../../src/network-config.js'
@@ -299,6 +300,93 @@ channels:
       expect(res.status).toBe(200)
       expect(await res.json()).toEqual({ ok: true })
     } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('proxy 与 noProxy 目标交替访问时不反复拆建连接池，切回直连才淘汰旧代理池', async () => {
+    const created: string[] = []
+    const closed: string[] = []
+    let seq = 0
+    const poolFactory = () => {
+      const id = `pool-${++seq}`
+      created.push(id)
+      return {
+        close: () => { closed.push(id) },
+        destroy: vi.fn(),
+      }
+    }
+    const proxyCfg = loadNetworkConfig({
+      env: {
+        C2A_PROXY_GEMINI: 'http://127.0.0.1:7890',
+        C2A_NO_PROXY: 'oauth2.googleapis.com',
+      },
+    })
+    const directCfg = loadNetworkConfig({ env: {} })
+    const proxiedUrl = 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist'
+    const noProxyUrl = 'https://oauth2.googleapis.com/token'
+
+    const seenProxyHandles = new Set<unknown>()
+    const seenDirectHandles = new Set<unknown>()
+    for (let i = 0; i < 5; i += 1) {
+      const p = getChannelTransport('gemini', 'alt-1', proxiedUrl, { config: proxyCfg, poolFactory })
+      const d = getChannelTransport('gemini', 'alt-1', noProxyUrl, { config: proxyCfg, poolFactory })
+      expect(p.effective.mode).toBe('proxy')
+      expect(d.effective).toMatchObject({ mode: 'direct', source: 'no_proxy' })
+      seenProxyHandles.add(p.transport)
+      seenDirectHandles.add(d.transport)
+    }
+
+    // 反序（先 noProxy 再 proxy）也不得抖动重建
+    for (let i = 0; i < 3; i += 1) {
+      const d = getChannelTransport('gemini', 'alt-2', noProxyUrl, { config: proxyCfg, poolFactory })
+      const p = getChannelTransport('gemini', 'alt-2', proxiedUrl, { config: proxyCfg, poolFactory })
+      expect(d.effective).toMatchObject({ mode: 'direct', source: 'no_proxy' })
+      expect(p.effective.mode).toBe('proxy')
+    }
+
+    await Promise.resolve()
+    expect(created).toHaveLength(4)
+    expect(closed).toEqual([])
+    expect(seenProxyHandles.size).toBe(1)
+    expect(seenDirectHandles.size).toBe(1)
+    expect(activeChannelPoolCount('gemini')).toBe(4)
+
+    // 真正把 alt-1 切到直连（不再是 noProxy 旁路）时，必须淘汰它之前的代理池
+    getChannelTransport('gemini', 'alt-1', proxiedUrl, { config: directCfg, poolFactory })
+    await Promise.resolve()
+    expect(closed).toEqual(['pool-1'])
+    expect(activeChannelPoolCount('gemini')).toBe(3)
+  })
+
+  it('非测试环境下包装 globalThis.fetch 不得让国内直连绕过隔离连接池', async () => {
+    const domesticServer = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ isolated: true }))
+    })
+    const directCfg = loadNetworkConfig({ env: {} })
+    const originalFetch = globalThis.fetch
+    const wrappedCalls: string[] = []
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      wrappedCalls.push(String(input))
+      return Promise.reject(new Error('should-not-use-global-fetch'))
+    }) as typeof fetch
+    vi.stubEnv('VITEST', '')
+    vi.stubEnv('NODE_ENV', 'production')
+    try {
+      expect(isGlobalFetchStubbed()).toBe(false)
+      const res = await channelFetch(
+        'codearts',
+        '',
+        `${domesticServer.url}/ping`,
+        { method: 'GET' },
+        { config: directCfg },
+      )
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ isolated: true })
+      expect(wrappedCalls).toEqual([])
+    } finally {
+      globalThis.fetch = originalFetch
       vi.unstubAllEnvs()
     }
   })

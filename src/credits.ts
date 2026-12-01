@@ -26,6 +26,7 @@ import {
   HTTP_HEADER_PRODUCT,
   HTTP_HEADER_PRODUCT_CODE,
 } from './buddy.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import type { BuddyCredential } from './buddy.js'
 import type { BuddyProduct } from './product.js'
 
@@ -669,7 +670,7 @@ function describeNonJsonResponse(status: number, text: string): string {
 export async function fetchCheckinStatus(
   credential: BuddyCredential,
   product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<CheckinStatus | null> {
   const result = await postJson(CHECKIN_ACTIVITY_STATUS_PATH, credential, product, fetcher)
   if (!result.ok) return null
@@ -703,7 +704,7 @@ export async function fetchCheckinStatus(
 export async function claimDailyCheckin(
   credential: BuddyCredential,
   product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<ClaimOutcome> {
   const result = await postJson(DAILY_CHECKIN_PATH, credential, product, fetcher)
   if (!result.ok) {
@@ -829,7 +830,7 @@ function parseCreditPackage(entry: Record<string, unknown>): CreditPackage {
 export async function fetchCreditBalance(
   credential: BuddyCredential,
   product: BuddyProduct,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<CreditBalance | null> {
   const result = await postJson(USER_RESOURCE_PATH, credential, product, fetcher)
   if (!result.ok) return null

@@ -10,6 +10,7 @@
  * @module src/today-credits.ts
  */
 
+import { getChannelFetcher } from './channel-http-client.js'
 import type { CreditBalance, CreditPackage } from './credits.js'
 import type { TodayProduct } from './today-product.js'
 import {
@@ -90,7 +91,7 @@ export function parseTodayBalanceFromStatus(status: Record<string, unknown>): Cr
 export async function fetchTodayBalanceDetailed(
   product: TodayProduct,
   credential: unknown,
-  fetcher: typeof fetch = globalThis.fetch,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
 ): Promise<ProviderBalanceDetail> {
   const text = typeof credential === 'string' ? credential : JSON.stringify(credential ?? {})
   const parsed: TodayCredential | undefined = parseTodayCredential(text, product.realm)

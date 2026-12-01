@@ -214,7 +214,13 @@ const impactFixture = {
   affected: [{ id: 'gemini', name: 'Gemini' }],
   unaffected: [{ id: 'opencode', name: 'OpenCode', origin: 'network.yaml' }],
   unaffectedCount: 1,
+  action: 'save',
   confirmation: 'signed-token',
+  confirmations: {
+    save: 'signed-token',
+    override_all: 'override-all-token',
+    direct: 'direct-token',
+  },
 }
 
 describe('Jet Hub 设置弹窗内的网络与代理', () => {
@@ -283,7 +289,7 @@ describe('Jet Hub 设置弹窗内的网络与代理', () => {
     await button(dialogTree, '保存并覆盖全部配置').props.onClick()
     expect(rpcCall).toHaveBeenCalledWith('network.settings.setGlobal', {
       noProxy: ['*.example.org'],
-      confirmation: 'signed-token',
+      confirmation: 'override-all-token',
       action: 'override_all',
     })
     expect(dispatched).toEqual([NETWORK_SETTINGS_CHANGED])

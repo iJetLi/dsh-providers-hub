@@ -230,9 +230,7 @@ function buddyFamilyExpiry(product: BuddyProduct): ProviderExpiry {
       context?.cachedBalance === undefined
         ? undefined
         : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
-      product.id === WORKBUDDY.id
-        ? getChannelFetcher(WORKBUDDY.id, context?.accountId ?? '')
-        : undefined,
+      getChannelFetcher(product.id, context?.accountId ?? ''),
     ),
   }
 }
@@ -338,6 +336,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        getChannelFetcher(AGNESCODE.id, context?.accountId ?? ''),
       ),
     },
     agnescodeintl: {
@@ -357,6 +356,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        getChannelFetcher(TODAY.id, context?.accountId ?? ''),
       ),
     },
     todayintl: {
@@ -497,6 +497,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
            * ⇒ 两站都显式传，判据同形。
            */
           product: MAGICREW,
+          fetchImpl: getChannelFetcher(MAGICREW.id, context?.accountId ?? ''),
           ...context?.cachedBalance === undefined
             ? {}
             : {
@@ -634,11 +635,12 @@ function minimaxFamilyExpiry(product: MinimaxProduct, deps: ProviderExpiryDeps):
        * 一致性由 `expiry-runtime-parity.spec.ts` 的真跑 `apply()` 锁住。
        */
       product.id === 'minimaxintl'
-        && deps.minimaxIntlFetchFor !== undefined
-        && context?.accountId !== undefined
-        && context.accountId !== ''
-        ? deps.minimaxIntlFetchFor(context.accountId)
-        : undefined,
+        ? (deps.minimaxIntlFetchFor !== undefined
+            && context?.accountId !== undefined
+            && context.accountId !== ''
+            ? deps.minimaxIntlFetchFor(context.accountId)
+            : undefined)
+        : getChannelFetcher(product.id, context?.accountId ?? ''),
     ),
   }
 }
