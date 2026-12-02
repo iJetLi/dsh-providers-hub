@@ -10,6 +10,19 @@
     "sourceMap": true,
     "outDir": "lib",
     "rootDir": "src",
+    /**
+     * ⚠️⚠️ **必须是 true**（GitHub #211）：`tsc` 默认「有类型错误也照常 emit」，
+     * 于是宿主版本一变（如 `0.2.2-rc.5` 把 `LlmError.code` 收窄成封闭表 ⇒ 132 个 TS2345），
+     * `npm run build` 会**退出码 2 但仍然写出 lib/**，且**只写出能过的那些文件** ⇒
+     * 产物是**新旧混合**的：编译「看起来成功」（有 lib/）、内容是半新半旧、**没有任何提示**。
+     *
+     * 实测（issue #211 报障者）：rc.5 下 `TSC_EXIT=2` 但 `lib/index.js` 照样生成、
+     * 新代码也在产物里 ⇒ 用户拿到的插件行为无法预测。
+     *
+     * ⇒ 打开本项后：**有类型错误就一个产物都不写**，把「静默混装」变成「构建失败」。
+     * 对当前支持的最低宿主（`0.2.2-rc.1`，0 错）无影响。
+     */
+    "noEmitOnError": true,
     "skipLibCheck": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
