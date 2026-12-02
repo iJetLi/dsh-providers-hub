@@ -1001,3 +1001,52 @@ node_modules\typescript -> ..\.agents\worktrees\codearts-model-desc\node_modules
    否则你无法知道旧夹具测的是不是空气。
 5. **固定端口的回环服务必须 `Connection: close`** —— keep-alive + 固定端口 +
    重启服务 = 死 socket 复用，这是**确定性**失败，不是偶发。
+
+## ⚠️⚠️ 宿主 `0.2.2-rc.2+` 收窄 `LlmError.code` ⇒ 本仓 132 个 TS2345（issue #211，2026-12-02）
+
+### 事实（报障者实测，两端各编一次）
+
+| 宿主 | `tsc -p tsconfig.json --noEmit` |
+|---|---|
+| `0.2.2-rc.1` | **0 错** |
+| `0.2.2-rc.5` | **132 个 TS2345**（29 文件） |
+
+根因：rc.2 起 `dsh-llm` 把 `LlmError` 的 `code` 从 `string` 收窄成封闭表
+`BuiltinLlmFailureCode = keyof typeof LLM_FAILURE_CODES | \`HTTP_${number}\``。
+本仓用了 `QUOTA_EXCEEDED`(59) / `QUEUE`(13) / `PERMISSION_DENIED`(11) / `BAD_REQUEST`(6) … 等**不在表里**的码。
+
+**⚠️ 这些码不能改成宿主常量**：`QUOTA_EXCEEDED` → `QUOTA` 会让 DSH 客户端
+（`packages/client/ui-chat/src/client/apply.ts` 的 `if (code === 'QUOTA' || code === 'ACCOUNT_QUOTA')`）
+**吞掉带解禁时间的文案**（Gitee IKJVCW 的既有实测结论；rc.5 仍然如此）。
+
+**⚠️ 这是纯类型问题，不是运行时**：rc.5 的 `LlmError` 构造函数只校验 code 是非空字符串、**不查表**；
+`DEFAULT_RETRYABLE_CODES` 与 rc.1 逐字相同 ⇒ 重试行为不变。
+
+### 已做（`961659a2`）
+
+`tsconfig.json` 打开 `"noEmitOnError": true`。**理由不是洁癖**：`tsc` 默认「有类型错误也照常 emit」
+⇒ rc.5 下 `npm run build` **退出码 2 但仍写出 lib/**，且只写能过的文件 ⇒ **产物新旧混装、零提示**
+（报障者实测 `lib/index.js` 照样生成、新代码也在里面）。这是最坏形态。
+
+**副作用是好的**（同一轮实测登记）：`prepare` 是 `tsc && copy-assets && build:client` 串联
+⇒ `tsc` 失败时后两步也不跑 ⇒ **整个 `lib/` 停在上一次成功构建的状态**
+（用户拿到的是一个**自洽的旧版本**，而不是混合体）。
+
+### 待做：132 处的类型适配（取向已定）
+
+**运行时码一字不改，只让类型过。** 关键约束（两条都是实测踩出来的）：
+
+1. **不能硬编码 `BuiltinLlmFailureCode`** —— 该类型名 **rc.1 不存在**，硬编码就等于砍掉 rc.1 支持。
+   可移植写法：`type LlmFailureCode = ConstructorParameters<typeof LlmError>[1]`（**两端都成立**，已实测 rc.1/rc.5 各 EXIT=0）。
+2. **守卫不能 `import { LLM_FAILURE_CODES }`** —— 该导出**也是 rc.2+ 才有**，rc.1 下 `TS2614`。
+   可移植写法：`import * as llm` + `(llm as Record<string, unknown>).LLM_FAILURE_CODES`（rc.1 下为 `undefined`）。
+
+**守卫要有牙，必须做两份**：
+- **A（rc.5 运行时）**：跑单测时断言我们的码**不在**宿主表里 ⇒ 上游哪天把 `QUOTA_EXCEEDED` 收进表就红；
+- **B（版本无关）**：断言**本仓码集常量**与**基线快照**逐字一致 ⇒ 我们哪天误改成 `QUOTA` 就红。
+  （`A` 在 rc.1 下是空转的 —— 宿主没有表，无从判「在不在表里」，所以必须有 `B`。）
+
+**落地形态（建议）**：把断言与 helper **单独成文件**（如 `src/hub-failure-code.ts`），文件头写明
+「这是 rc.2+ 的临时适配点，宿主一旦提供正式失败码出口就整个文件删掉」。
+⚠️ 改面很大（326 处 `new LlmError`、55 个文件 import 自 `dsh-llm`）⇒ **应单独一个 PR**，
+并按「两端都能编译」验收（rc.1 零回归 + rc.5 0 错）。
