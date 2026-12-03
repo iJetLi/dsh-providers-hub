@@ -1728,6 +1728,114 @@ function errorDetail(body: string): string {
 const GATEWAY_PROMPT_TOO_LONG = /\bprompt\s+is\s+too\s+long\b[\s\S]{0,40}?\b\d[\d,]*\s+tokens?\s*>/i
 
 /**
+ * ★★★ **还原网关 JSON 的 HTML 转义**（GitHub issue #212）。
+ *
+ * 腾讯网关是 Go 服务，`json.Marshal` 默认把 `<` `>` `&` 转义成 `\u003c` `\u003e` `\u0026`。
+ * 原始响应体里那条报文实际长这样（注意是**转义序列**，不是字面 `>`）：
+ *
+ *     {"code":11115,"msg":"prompt is too long: 100001 tokens \u003e 100000 maximum"}
+ *
+ * 而 `GATEWAY_PROMPT_TOO_LONG` 要求**字面 `>`** ⇒ 不命中 ⇒ 归成 `INVALID_REQUEST`。
+ * 后果不对称（见 `httpErrorCode` 的注释）：会话每轮报废，用户只能换 provider。
+ *
+ * ⚠️ 用户看到的提示却像是溢出 —— `errorDetail()` 走 `JSON.parse`，`\u003e` 会被解回 `>`。
+ * 「提示像溢出、系统当非法请求」是最容易把排查带偏的一格。
+ */
+export function unescapeGatewayJson(body: string): string {
+  if (!body.includes('\\u00')) return body
+  return body
+    .replace(/\\u003c/gi, '<')
+    .replace(/\\u003e/gi, '>')
+    .replace(/\\u0026/gi, '&')
+}
+
+/**
+ * 带**上限数字**的溢出报文 —— 用来区分「上下文窗口溢出」与「图片预算超限」。
+ *
+ * ⚠️ 必须在 `unescapeGatewayJson()` **之后**匹配（见上一条）。
+ */
+const GATEWAY_TOO_LONG_WITH_LIMIT = /\bprompt\s+is\s+too\s+long\b[\s\S]{0,40}?\b\d[\d,]*\s+tokens?\s*>\s*([\d,]+)\s*maximum/i
+
+/**
+ * 腾讯网关**单次请求的图片视觉 token 预算**（不是上下文窗口）。
+ *
+ * 依据：同一会话纯文本 prompt 到 345,687 token 仍被接受，而 `src/product.ts` 给该模型声明
+ * 1,000,000 窗口 ⇒ `100000` 只能是**图片侧预算**；`100001` 是 `limit + 1` 的常量哨兵。
+ *
+ * ⚠️ **不要从 `@deepseek-ai/dsh-llm` import `IMAGE_OFFLOAD_REQUIRED_CODE`**：
+ * 本仓 peer 允许 `^0.1.2`，那些版本没有该导出，而 **ESM 命名导入缺失是加载期 SyntaxError**
+ * （整个 jet hub 挂掉）。跨版本协议常量**写死**更安全。
+ */
+export const IMAGE_REQUEST_BUDGET_TOKENS = 100_000
+
+/** 与宿主协议对齐的字面量（写死理由见上一条注释）。 */
+const IMAGE_OFFLOAD_REQUIRED_CODE = 'IMAGE_OFFLOAD_REQUIRED'
+
+/**
+ * 折叠后**保留**的安全图片张数。
+ *
+ * 推导：单张按 `DEFAULT_IMAGE_PIXEL_BUDGET / 410`（最坏折算）≈ 1561 视觉 token
+ * ⇒ 10 万预算约 64 张；折半取 32 留文本侧余量，下限 8 张。
+ * ⇒ 每次折叠后 `retained` 必然**下降**（收敛，不会无限重试）。
+ */
+const IMAGE_SAFE_COUNT = 32
+
+/** 统计历史里**仍然存在**的图片块（按 `attachmentId` 去重，与 `collectImages` 同口径）。 */
+function retainedImageCount(messages: readonly unknown[]): number {
+  const seen = new Set<string>()
+  for (const message of messages) {
+    if (typeof message !== 'object' || message === null) continue
+    const content = (message as { content?: unknown }).content
+    if (!Array.isArray(content)) continue
+    for (const raw of content) {
+      if (typeof raw !== 'object' || raw === null) continue
+      const block = raw as { type?: unknown; attachment?: { attachmentId?: unknown } }
+      if (block.type !== 'image') continue
+      const id = block.attachment?.attachmentId
+      if (typeof id === 'string') seen.add(id)
+    }
+  }
+  return seen.size
+}
+
+/**
+ * ★★★ **图片预算超限**必须走 `IMAGE_OFFLOAD_REQUIRED`，不能混进压缩（issue #212）。
+ *
+ * 三条恢复通道各自的门禁：
+ *
+ * | 通道 | 门禁 |
+ * |---|---|
+ * | 自动重试 | `DEFAULT_RETRYABLE_CODES`（不含本码）|
+ * | 溢出压缩 `dsh-compaction-basic` | `code === CONTEXT_WINDOW_EXCEEDED` |
+ * | 图片折叠 `dsh-compaction-image-offload` | `code === IMAGE_OFFLOAD_REQUIRED` **且**带 `failure.offloadImages` |
+ *
+ * ⇒ 归成 `CONTEXT_WINDOW_EXCEEDED` 也救不了：窗口是 1M，压的却是那 10 万图片预算。
+ * ⇒ 无图（`retained === 0`）时返回 `undefined`，交给调用方按溢出处理 —— 至少让压缩试一次。
+ */
+function imageOffloadFailure(
+  productId: string,
+  status: number,
+  body: string,
+  messages: readonly unknown[],
+): LlmError | undefined {
+  if (status !== 400) return undefined
+  const matched = GATEWAY_TOO_LONG_WITH_LIMIT.exec(unescapeGatewayJson(body))
+  if (matched === null) return undefined
+  const limit = Number(String(matched[1]).replace(/,/g, ''))
+  if (limit !== IMAGE_REQUEST_BUDGET_TOKENS) return undefined
+  const retained = retainedImageCount(messages)
+  if (retained <= 0) return undefined
+  const offloadImages = retained > IMAGE_SAFE_COUNT ? retained - IMAGE_SAFE_COUNT : Math.max(1, Math.floor(retained / 2))
+  return new LlmError(
+    `${productId}: 本会话历史里还有 ${retained} 张图片，超出网关单次请求的图片预算`
+    + `（${IMAGE_REQUEST_BUDGET_TOKENS} 视觉 token，与上下文窗口无关）。`
+    + `请先折叠 ${offloadImages} 张再重试（/compact，或让图片折叠插件自动处理）。`,
+    IMAGE_OFFLOAD_REQUIRED_CODE as never,
+    { status, offloadImages } as never,
+  )
+}
+
+/**
  * 漏判为什么必须修（后果是**不对称**的）：
  *
  * - `INVALID_REQUEST` **不在** harness 的 `DEFAULT_RETRYABLE_CODES`
@@ -1745,7 +1853,10 @@ function httpErrorCode(status: number, body: string): string {
   if (status === 400) {
     // 先判上下文超限，再退回通用 INVALID_REQUEST。
     // 两条判据：harness 的通用分类器 + 本仓库补的网关措辞（见上）。
-    if (isContextWindowExceededError(body) || GATEWAY_PROMPT_TOO_LONG.test(body)) {
+    // ⚠️ 必须用**还原转义后**的报文：网关把 `>` 转义成 `\u003e`，对原始 body 跑正则恒不命中
+    // （issue #212 实测：字面 `>` → true、`\u003e` → false）⇒ 溢出被误报成 INVALID_REQUEST。
+    const unescaped = unescapeGatewayJson(body)
+    if (isContextWindowExceededError(body) || GATEWAY_PROMPT_TOO_LONG.test(unescaped)) {
       return CONTEXT_WINDOW_EXCEEDED_CODE
     }
     return 'INVALID_REQUEST'
@@ -3832,6 +3943,11 @@ export class BuddyAdapter extends LlmAdapter {
           //    途中**中断**，池里其余可用账号一个都试不到。
           if (!isRateLimited(errorText, response.status)) {
             // 新账号失败但不是限流：按原错误分类抛出，不要再吞成"均受限"
+            // ★ 图片预算超限必须走 IMAGE_OFFLOAD_REQUIRED（否则三条恢复通道全绕过，issue #212）
+            const rotationOffload = imageOffloadFailure(
+              this.product.id, response.status, errorText, options.messages,
+            )
+            if (rotationOffload !== undefined) throw rotationOffload
             throw new LlmError(`${this.product.id}: ${errorDetail(errorText)}`, httpErrorCode(response.status, errorText), { status: response.status })
           }
           // ⑤ 仍是限流 → 继续下一轮（重置时间已在上方记录）。
@@ -3855,6 +3971,9 @@ export class BuddyAdapter extends LlmAdapter {
         }
         throw new LlmError(`${this.product.id}: 模型 ${options.model} 所有账号均受限，请稍后再试`, 'QUOTA_EXCEEDED')
       }
+      // ★ 单账号路径同样要判：换号路径漏了这条，单账号用户就再也拿不到图片折叠信号（issue #212）
+      const singleOffload = imageOffloadFailure(this.product.id, response.status, errorText, options.messages)
+      if (singleOffload !== undefined) throw singleOffload
       throw new LlmError(`${this.product.id}: ${errorDetail(errorText)}`, httpErrorCode(response.status, errorText), { status: response.status })
     }
 

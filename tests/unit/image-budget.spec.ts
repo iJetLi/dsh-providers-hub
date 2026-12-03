@@ -67,6 +67,8 @@ interface DriveOptions {
   product?: BuddyProduct
   /** 附件引用（默认一张 1721×997 的截图）。 */
   attachment?: unknown
+  /** 不带任何图片（用于「无图时回退到上下文溢出」的对照）。 */
+  noImage?: boolean
 }
 
 interface DriveResult {
@@ -115,7 +117,9 @@ async function drive(options: DriveOptions = {}): Promise<DriveResult> {
       model: 'deepseek-v4.1-flash',
       messages: [{
         role: 'user',
-        content: [{ type: 'text', text: '看这张图' }, { type: 'image', attachment: options.attachment ?? SCREENSHOT }],
+        content: options.noImage === true
+          ? [{ type: 'text', text: '纯文本' }]
+          : [{ type: 'text', text: '看这张图' }, { type: 'image', attachment: options.attachment ?? SCREENSHOT }],
       }] as never,
       signal: new AbortController().signal,
     } as never)) {
@@ -454,19 +458,61 @@ describe('11115「请求过大」的分类不得依赖 extError 是否存在', (
     displayMsg: { zh: '内容过长，请精简或新建任务' },
   })
 
+  /**
+   * ⚠️⚠️ **必须区分「上下文窗口溢出」与「图片预算超限」**（GitHub issue #212）。
+   *
+   * `100000` 不是窗口（`src/product.ts` 给该模型声明 1,000,000），它是**单次请求的图片视觉
+   * token 预算**；把图片超限归成 `CONTEXT_WINDOW_EXCEEDED` 救不了 —— 窗口是 1M，
+   * 压的却是那 10 万图片预算，而图片折叠插件（`dsh-compaction-image-offload`）
+   * 只认 `IMAGE_OFFLOAD_REQUIRED` + `failure.offloadImages`。
+   */
   it.each([
-    ['带 extError 的报文', WITH_EXT_ERROR],
-    ['⚠️ 只有 msg + displayMsg（原先漏判的那条）', ONLY_MSG],
-  ])('%s → CONTEXT_WINDOW_EXCEEDED', async (_name, bodyText) => {
+    ['带 extError 的报文（有图）', WITH_EXT_ERROR],
+    ['⚠️ 只有 msg + displayMsg（有图，原先漏判的那条）', ONLY_MSG],
+  ])('%s → IMAGE_OFFLOAD_REQUIRED（图片预算，不是窗口）', async (_name, bodyText) => {
     const { error } = await drive({
       readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
       failWith: { status: 400, body: bodyText },
     })
     expect(error).toBeInstanceOf(LlmError)
-    // 归错的代价不对称：`INVALID_REQUEST` 既不在 harness 的 DEFAULT_RETRYABLE_CODES
-    // （[EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT]），也不触发溢出压缩
-    // （`dsh-compaction-basic` 的 listener 第一行就 `if (code !== CONTEXT_WINDOW_EXCEEDED) return`）
-    // → 会话每轮直接报废；而归成溢出最多让压缩白试一次。
+    expect((error as LlmError).code).toBe('IMAGE_OFFLOAD_REQUIRED')
+    // 必须带 offloadImages，否则图片折叠插件的门禁不过（它要求该字段存在）
+    // ⚠️ 事实挂在 `error.failure` 上（不是 error 顶层）—— 图片折叠插件读的就是这一处
+    expect(((error as LlmError).failure as { offloadImages?: number }).offloadImages).toBeGreaterThan(0)
+  })
+
+  it('★★★ **无图**时退回 CONTEXT_WINDOW_EXCEEDED（至少让压缩试一次）', async () => {
+    const { error } = await drive({
+      noImage: true,
+      failWith: { status: 400, body: ONLY_MSG },
+    })
+    expect((error as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
+  })
+
+  it('★★★ **转义形态**（`\\u003e`）必须被认出来 —— 这就是本 issue 的根因', async () => {
+    /**
+     * 网关是 Go 服务，`json.Marshal` 会把 `>` 转义成 `\u003e`。
+     * 旧判据要求**字面 `>`** ⇒ 恒不命中 ⇒ `INVALID_REQUEST` ⇒ 三条恢复通道全绕过。
+     */
+    const escaped = JSON.stringify({
+      code: 11115,
+      msg: 'prompt is too long: 100001 tokens > 100000 maximum',
+      displayMsg: { zh: '内容过长，请精简或新建任务' },
+    }).replace(/>/g, '\\u003e')
+    expect(escaped).toContain('\\u003e')
+    const { error } = await drive({
+      readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
+      failWith: { status: 400, body: escaped },
+    })
+    expect((error as LlmError).code).toBe('IMAGE_OFFLOAD_REQUIRED')
+  })
+
+  it('★★ 上限是**真实窗口**（1048576）时仍归 CONTEXT_WINDOW_EXCEEDED（不得一律当图片）', async () => {
+    const body = JSON.stringify({ code: 11115, msg: 'prompt is too long: 1048577 tokens > 1048576 maximum' })
+    const { error } = await drive({
+      readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
+      failWith: { status: 400, body },
+    })
     expect((error as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
   })
 
