@@ -691,3 +691,37 @@ describe('★★★ 图片折叠的「状态推进」守卫（issue #212 作者�
     expect((error as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
   })
 })
+
+describe('★★★ 11133 的三个子原因必须分开（issue #213）', () => {
+  /** 真机实测：孤儿 tool 结果 / tool_call_id 不匹配 / 多轮夹孤儿 ⇒ 都是这条文案。 */
+  const HISTORY_CORRUPT = JSON.stringify({
+    code: 11133,
+    msg: 'Invalid request parameters',
+    displayMsg: { zh: '请求参数有误' },
+  })
+  /** 同一 code 的另一支：`function.name` 为空串（序列化缺陷，改历史没用）。 */
+  const NAME_EMPTY = JSON.stringify({
+    code: 11133,
+    msg: 'the request parameters were rejected by the model provider',
+  })
+
+  it('★★★ 历史配对坏了 ⇒ 给出**可行动**文案（新建会话），码仍是 INVALID_REQUEST', async () => {
+    const { error } = await drive({ noImage: true, failWith: { status: 400, body: HISTORY_CORRUPT } })
+    expect((error as LlmError).code).toBe('INVALID_REQUEST')
+    // 必须告诉用户「新建会话」，而不是照抄上游的「Invalid request parameters」
+    expect((error as Error).message).toContain('新建会话')
+    expect((error as Error).message).not.toMatch(/^buddy: Invalid request parameters$/)
+  })
+
+  it('★★★ 同一 11133 但文案是 name 为空串 ⇒ **不得**误报成历史损坏（处置完全不同）', async () => {
+    const { error } = await drive({ noImage: true, failWith: { status: 400, body: NAME_EMPTY } })
+    expect((error as LlmError).code).toBe('INVALID_REQUEST')
+    expect((error as Error).message).not.toContain('新建会话')
+  })
+
+  it('★ 转义形态（\\u003e 等）不影响该判据（两个判据都过 unescape）', async () => {
+    const escaped = HISTORY_CORRUPT.replace(/"/g, '\\u0022')
+    const { error } = await drive({ noImage: true, failWith: { status: 400, body: escaped } })
+    expect((error as LlmError).code).toBe('INVALID_REQUEST')
+  })
+})

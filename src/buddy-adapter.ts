@@ -1819,6 +1819,45 @@ function retainedImageCount(messages: readonly unknown[]): number {
 }
 
 /**
+ * ★★★ **11133 的子原因之一：会话历史里的工具配对坏了**（GitHub issue #213）。
+ *
+ * ## 为什么必须单独认出来
+ *
+ * 报障者用真实凭据实测，`11133` 至少有**三个成因完全不同**的子原因：
+ *
+ * | 上游 msg | 真因 | 处置 |
+ * |---|---|---|
+ * | **`Invalid request parameters`** | **历史里 tool 配对坏了**（孤儿 tool 结果 / `tool_call_id` 不匹配 / 多轮中夹着孤儿） | **改历史（新建会话）** |
+ * | `the request parameters were rejected by the model provider` | `tool_calls[].function.name` 为空串 | 修序列化 |
+ * | `extError.code = model_param_invalid` | `reasoning_effort` 枚举非法 | 改参数 |
+ *
+ * ⇒ **不可合并判据**：前者的修法是「新建会话」，后两者改历史毫无用处。
+ * 故这里**只认五个词 `Invalid request parameters`**，不泛化到 11133 全体。
+ *
+ * ## 危害（作者的既有记录）
+ *
+ * 坏块一旦落进历史，**之后每轮都被拒**（历史每轮重放），而 `INVALID_REQUEST`
+ * 不在 `DEFAULT_RETRYABLE_CODES`、也不触发压缩 ⇒ 会话每轮报废，
+ * 用户看到的是上游原话「Invalid request parameters」⇒ 会去反复改代理、重登账号、换模型，**全是错方向**。
+ *
+ * ⇒ 本判据**不改变错误码**（`INVALID_REQUEST` 是对的：重试与压缩都救不了），
+ * 只把文案换成**可行动的**（新建会话 + 说明为什么每轮都会复发）。
+ */
+function historyCorruptFailure(productId: string, status: number, body: string): LlmError | undefined {
+  if (status !== 400) return undefined
+  const text = unescapeGatewayJson(body)
+  if (!/\b11133\b/.test(text)) return undefined
+  // ⚠️ 只看这五个词：另外两支（name:'' / model_param_invalid）文案不同，处置也不同
+  if (!/Invalid request parameters/i.test(text)) return undefined
+  return new LlmError(
+    `${productId}: 会话历史里的工具调用记录不完整（工具结果找不到对应的调用），本轮请求被上游拒绝。`
+    + '请**新建会话**后重试 —— 原会话的坏记录会在每轮重放时再次触发，改配置/换账号都无效。',
+    'INVALID_REQUEST',
+    { status },
+  )
+}
+
+/**
  * ★★★ **图片预算超限**必须走 `IMAGE_OFFLOAD_REQUIRED`，不能混进压缩（issue #212）。
  *
  * 三条恢复通道各自的门禁：
@@ -3973,6 +4012,9 @@ export class BuddyAdapter extends LlmAdapter {
           //    途中**中断**，池里其余可用账号一个都试不到。
           if (!isRateLimited(errorText, response.status)) {
             // 新账号失败但不是限流：按原错误分类抛出，不要再吞成"均受限"
+            // ★ 历史工具配对损坏 ⇒ 可行动文案（issue #213，码仍为 INVALID_REQUEST）
+            const rotationCorrupt = historyCorruptFailure(this.product.id, response.status, errorText)
+            if (rotationCorrupt !== undefined) throw rotationCorrupt
             // ★ 图片预算超限必须走 IMAGE_OFFLOAD_REQUIRED（否则三条恢复通道全绕过，issue #212）
             const rotationOffload = imageOffloadFailure(
               this.product.id, response.status, errorText, options.messages,
@@ -4001,6 +4043,9 @@ export class BuddyAdapter extends LlmAdapter {
         }
         throw new LlmError(`${this.product.id}: 模型 ${options.model} 所有账号均受限，请稍后再试`, 'QUOTA_EXCEEDED')
       }
+      // ★ 单账号路径同样要判历史损坏（issue #213）
+      const singleCorrupt = historyCorruptFailure(this.product.id, response.status, errorText)
+      if (singleCorrupt !== undefined) throw singleCorrupt
       // ★ 单账号路径同样要判：换号路径漏了这条，单账号用户就再也拿不到图片折叠信号（issue #212）
       const singleOffload = imageOffloadFailure(this.product.id, response.status, errorText, options.messages)
       if (singleOffload !== undefined) throw singleOffload
