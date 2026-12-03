@@ -1791,6 +1791,26 @@ function retainedImageCount(messages: readonly unknown[]): number {
       if (typeof raw !== 'object' || raw === null) continue
       const block = raw as { type?: unknown; attachment?: { attachmentId?: unknown } }
       if (block.type !== 'image') continue
+      /**
+       * ⚠️⚠️ **已折叠的图不算「还会发出去」**（issue #212 作者真机实测，seq 17024-17038）。
+       *
+       * 图片折叠插件(`dsh-compaction-image-offload`)折一张图的方式是**给块打
+       * `offloaded: true`**，块本身**仍留在 messages 里**（DSH 在下发前用
+       * `projectOffloadedImages` 换成占位文本）。若这里不跳过它：
+       *
+       * | seq | 事件 | 上报 retained | 折叠 |
+       * |---|---|---|---|
+       * | 17025 | 失败 | 45 | — |
+       * | 17026 | offload | — | 折 13 |
+       * | 17028 | 失败 | **仍 45** | — |
+       * | 17029 | offload | — | 又折 13 |
+       *
+       * ⇒ **数字纹丝不动 ⇒ 反复折同一批图，直到重试预算耗尽**。实测累计折了 47 张、数字没变。
+       *
+       * 一般化纪律：**「还要折几张」的判据必须与「DSH 实际下发的内容」一致**，
+       * 不能与「事件里的原始块」一致。
+       */
+      if ((block as { offloaded?: unknown }).offloaded === true) continue
       const id = block.attachment?.attachmentId
       if (typeof id === 'string') seen.add(id)
     }
@@ -1824,8 +1844,18 @@ function imageOffloadFailure(
   const limit = Number(String(matched[1]).replace(/,/g, ''))
   if (limit !== IMAGE_REQUEST_BUDGET_TOKENS) return undefined
   const retained = retainedImageCount(messages)
-  if (retained <= 0) return undefined
-  const offloadImages = retained > IMAGE_SAFE_COUNT ? retained - IMAGE_SAFE_COUNT : Math.max(1, Math.floor(retained / 2))
+  /**
+   * ⚠️⚠️ **到了安全线就停手，不要叠着折**（issue #212 作者真机实测）。
+   *
+   * 第一版写成「超了就砍到 32，已在阈值内则折半」⇒ 45 张一路折成 32→16→8→4→2→1→**0**，
+   * **视觉上下文全废、请求仍然失败**。折叠**不是无损**：被折的图对模型**永久不可见**，
+   * 只剩一段带本地路径的占位文本。
+   *
+   * ⇒ 只处理「明显超预算」；真到安全线以内还被拒，说明问题不在图片（多半是文本侧），
+   * 此时归 `CONTEXT_WINDOW_EXCEEDED` 交压缩才是对的。
+   */
+  if (retained <= IMAGE_SAFE_COUNT) return undefined
+  const offloadImages = retained - IMAGE_SAFE_COUNT
   return new LlmError(
     `${productId}: 本会话历史里还有 ${retained} 张图片，超出网关单次请求的图片预算`
     + `（${IMAGE_REQUEST_BUDGET_TOKENS} 视觉 token，与上下文窗口无关）。`

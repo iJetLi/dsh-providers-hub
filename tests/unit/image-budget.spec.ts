@@ -69,6 +69,9 @@ interface DriveOptions {
   attachment?: unknown
   /** 不带任何图片（用于「无图时回退到上下文溢出」的对照）。 */
   noImage?: boolean
+  /** 造 N 张图，其中前 `offloadedCount` 张标记为已折叠（`offloaded: true`）。 */
+  images?: number
+  offloadedCount?: number
 }
 
 interface DriveResult {
@@ -119,7 +122,16 @@ async function drive(options: DriveOptions = {}): Promise<DriveResult> {
         role: 'user',
         content: options.noImage === true
           ? [{ type: 'text', text: '纯文本' }]
-          : [{ type: 'text', text: '看这张图' }, { type: 'image', attachment: options.attachment ?? SCREENSHOT }],
+          : options.images !== undefined
+            ? [
+              { type: 'text', text: '多张图' },
+              ...Array.from({ length: options.images }, (_unused, index) => ({
+                type: 'image',
+                attachment: { attachmentId: 'att-' + String(index), width: 1721, height: 997 },
+                ...(index < (options.offloadedCount ?? 0) ? { offloaded: true } : {}),
+              })),
+            ]
+            : [{ type: 'text', text: '看这张图' }, { type: 'image', attachment: options.attachment ?? SCREENSHOT }],
       }] as never,
       signal: new AbortController().signal,
     } as never)) {
@@ -467,18 +479,22 @@ describe('11115「请求过大」的分类不得依赖 extError 是否存在', (
    * 只认 `IMAGE_OFFLOAD_REQUIRED` + `failure.offloadImages`。
    */
   it.each([
-    ['带 extError 的报文（有图）', WITH_EXT_ERROR],
-    ['⚠️ 只有 msg + displayMsg（有图，原先漏判的那条）', ONLY_MSG],
-  ])('%s → IMAGE_OFFLOAD_REQUIRED（图片预算，不是窗口）', async (_name, bodyText) => {
+    ['带 extError 的报文', WITH_EXT_ERROR],
+    ['⚠️ 只有 msg + displayMsg（原先漏判的那条）', ONLY_MSG],
+  ])('%s → **不再是 INVALID_REQUEST**（这张图在安全线内 ⇒ 归压缩）', async (_name, bodyText) => {
+    /**
+     * ⚠️⚠️ 这两条**曾经**断言 `IMAGE_OFFLOAD_REQUIRED`，但按「折叠不可逆、到安全线就停手」
+     * 的实测结论（issue #212 作者，坑 2），**1 张图不该触发折叠** ——
+     * 45 张一路折到 0 会把视觉上下文全毁而请求照样失败。
+     * ⇒ 图数在安全线（32）内 ⇒ 交给压缩，只保证**不再误报 `INVALID_REQUEST`**。
+     */
     const { error } = await drive({
       readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
       failWith: { status: 400, body: bodyText },
     })
     expect(error).toBeInstanceOf(LlmError)
-    expect((error as LlmError).code).toBe('IMAGE_OFFLOAD_REQUIRED')
-    // 必须带 offloadImages，否则图片折叠插件的门禁不过（它要求该字段存在）
-    // ⚠️ 事实挂在 `error.failure` 上（不是 error 顶层）—— 图片折叠插件读的就是这一处
-    expect(((error as LlmError).failure as { offloadImages?: number }).offloadImages).toBeGreaterThan(0)
+    // 归错的代价不对称：`INVALID_REQUEST` 既不在 DEFAULT_RETRYABLE_CODES，也不触发压缩
+    expect((error as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
   })
 
   it('★★★ **无图**时退回 CONTEXT_WINDOW_EXCEEDED（至少让压缩试一次）', async () => {
@@ -501,6 +517,7 @@ describe('11115「请求过大」的分类不得依赖 extError 是否存在', (
     }).replace(/>/g, '\\u003e')
     expect(escaped).toContain('\\u003e')
     const { error } = await drive({
+      images: 45,
       readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
       failWith: { status: 400, body: escaped },
     })
@@ -634,5 +651,43 @@ describe('RaccoonAdapter：请求版本优先（该家按请求体字节设限�
   it('未配置桥接时保持既有行为（发原图）', async () => {
     const { body } = await captureRaccoonBody({})
     expect(body).toContain('data:image/png;base64,AQID')
+  })
+})
+
+describe('★★★ 图片折叠的「状态推进」守卫（issue #212 作者真机实测的两轮空转）', () => {
+  const ESCAPED = JSON.stringify({
+    code: 11115,
+    msg: 'prompt is too long: 100001 tokens > 100000 maximum',
+  }).replace(/>/g, '\\u003e')
+
+  it('★★★ 45 张全未折 ⇒ 折 13 张（45 − 32）', async () => {
+    const { error } = await drive({
+      images: 45,
+      readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
+      failWith: { status: 400, body: ESCAPED },
+    })
+    expect((error as LlmError).code).toBe('IMAGE_OFFLOAD_REQUIRED')
+    expect(((error as LlmError).failure as { offloadImages?: number }).offloadImages).toBe(13)
+  })
+
+  it('★★★ **已折叠的图不得重复计入**（否则「45 张」永远不变 ⇒ 反复折同一批直到重试耗尽）', async () => {
+    // 60 张里 40 张已折 ⇒ 只剩 20 张会真发出去 ⇒ 20 ≤ 32 ⇒ 不折，交给压缩
+    const { error } = await drive({
+      images: 60,
+      offloadedCount: 40,
+      readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
+      failWith: { status: 400, body: ESCAPED },
+    })
+    expect((error as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
+    expect(((error as LlmError).failure as { offloadImages?: number }).offloadImages).toBeUndefined()
+  })
+
+  it('★★ 到安全线以内仍被拒 ⇒ 不再叠着折（折叠不可逆，一路折到 0 会毁掉视觉上下文）', async () => {
+    const { error } = await drive({
+      images: 20,
+      readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/png' }),
+      failWith: { status: 400, body: ESCAPED },
+    })
+    expect((error as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
   })
 })
