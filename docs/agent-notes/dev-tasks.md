@@ -1050,3 +1050,56 @@ node_modules\typescript -> ..\.agents\worktrees\codearts-model-desc\node_modules
 「这是 rc.2+ 的临时适配点，宿主一旦提供正式失败码出口就整个文件删掉」。
 ⚠️ 改面很大（326 处 `new LlmError`、55 个文件 import 自 `dsh-llm`）⇒ **应单独一个 PR**，
 并按「两端都能编译」验收（rc.1 零回归 + rc.5 0 错）。
+
+## ⚠️⚠️ 虚拟适配器重入 `ctx.llm.stream()` 丢身份 ⇒ 与 `llm/stream` 中间件互递归 OOM（GitHub #214，2026-12-03）
+
+### 事实（报障者实测，单请求单进程）
+
+| 选择 | `llm/stream` 监听器进入次数 |
+|---|---|
+| `aggregate/auto` | **1402** |
+| `aggregate/deepseek-v4-1-flash`（也是虚拟模型） | **1402** |
+| `jet-hub-auto/auto` | **1402** |
+| `workbuddy/…` / `codearts/…`（直连） | 2 |
+
+递归到上限即 `RangeError: Maximum call stack size exceeded` + 堆 OOM（exit 134，约 4 GB）。
+
+### 机制
+
+1. 宿主 `ctx.llm.stream()` **总是**跑 `llm/stream` waterfall（`streamWithRegistration`），
+   **适配器内部调用同一入口也会再跑一遍**，没有「已在适配器内就跳过」的豁免；
+2. 本插件两个虚拟适配器用**展开造新对象**后重入：
+   `aggregate-adapter.ts` 的 `{ ...options, provider, model }` 与 `auto-adapter.ts` 的同型写法；
+3. 中间件把重入标记打在**自己造的那个 options 对象**上（`WeakSet`），
+   而展开出来的**是新对象** ⇒ 身份判据失效 ⇒ 中间件再包一层 ⇒ 无限互递归。
+
+### ⚠️ 本插件已有上下文标记，但**没用于阻止重入**
+
+`src/aggregate-dispatch-context.ts` 的 `isInsideAggregateDispatch()` / `bindAggregateDispatch()`
+（`AsyncLocalStorage`）——注释里已写明「聚合经宿主公共入口派发，中间要过 `llm/stream` 中间件」，
+说明这条路径**当时就意识到了**；但使用点只有两处「把上游排队改判成候选失败」：
+`llm-adapter.ts` 与 `qoder-adapter.ts`。
+
+`src/auto-adapter.ts`（`jet-hub-auto/*`）**完全没有用这套标记**（连 ALS 都没引入）。
+
+⇒ 所以「补标记」只是让下游判据对 `jet-hub-auto/*` 也生效（与 `aggregate/*` 对齐），
+**不是**根因修复：真正阻断互递归需要「适配器重入时绕过瀑布」，
+而**宿主当前不提供该 API**（`dsh-llm` 的 `stream()` 必然过瀑布）。
+
+### 三条候选路线（取向未定，先记事实）
+
+| 路线 | 可行性 | 代价 |
+|---|---|---|
+| **A. 给 `auto-adapter` 补 `bindAggregateDispatch`** | 立即可做 | **有行为副作用**：标记的既有语义是「聚合派发中 ⇒ 排队改判成候选失败」，`auto` 挂上后同一条排队路径的处置会变；必须按 `aggregate-adapter` 的「只在还有下一个候选时才挂」口径逐格对齐，否则会把可恢复的排队翻成硬失败 |
+| **B. 专用派发入口（不回到公共入口）** | **需宿主支持** | 最彻底；等 `dsh-llm` 提供 `streamNested()` / 绕过瀑布的入口 |
+| **C. 跨插件约定字段（如 `__jetHubNested`）** | 需生态统一 | 单方面加字段只有自己认，中间件仍会包 |
+
+**注意**：下游 `dsh-model-fallback-queue` 已在 **queue 侧**用 `AsyncLocalStorage` 做了重入守卫
+（临时缓解，登记于 HelloQingTao/dsh-model-fallback-queue#6）——但那是下游打补丁，
+queue 一升级就会被覆盖，**不能当本插件不修的理由**。
+
+### 为什么这条不能靠「让用户别装中间件」绕过
+
+`aggregate/*` 与 `jet-hub-auto/*` 是**界面上的普通模型条目**，用户无法从名字判断
+「哪些是会重入的虚拟模型」；且中间件类插件（fallback / 重试 / 路由）是常见组合。
+⇒ 这是「两个都正常的东西放在一起就崩」的形态，必须在任一侧加结构性防线。
