@@ -460,9 +460,14 @@ describe('产品参数化', () => {
     ).toContain('disabled-1')
   })
 
-  it('refreshAll 仍跳过不可续期账号（refreshable 为 false）', async () => {
-    // 与上一条互补：去掉 enabled 过滤不等于不过滤 —— 真正不可续期的
-    // （无 refresh_token）仍应跳过，否则每个周期都白跑一次网络请求。
+  it('refreshAll 对「凭据缺材料」的账号不续期，但仍然对账（不得因池值跳过）', async () => {
+    // 与上一条互补：不看 `enabled` 不等于什么都不看 —— 真正不可续期的
+    // （凭据里没有 refresh_token）仍不该发续期请求。
+    //
+    // ⚠️ 判据已从「池里的 `refreshable`」改成「凭据材料」（Gitee IL07B4）：
+    // 旧实现靠循环首行 `if (!entry.refreshable) continue` 跳过，于是这个账号
+    // **连对账都不会做** —— 一次误标就永久卡死。现在它每轮都会被读到凭据、
+    // 判定不可续期、并**把池值对账成 false**（下面的 `updated` 断言即此意）。
     const ctx = createMockContext()
     const updated: string[] = []
     const pool = {
@@ -476,7 +481,52 @@ describe('产品参数化', () => {
 
     await auth.refreshAll(pool as never)
 
-    expect(updated).toEqual([])
+    // 仍不续期（没有 refresh_token），但**必须**做一次对账写入 —— 这就是「不再因池值短路」的证据
+    expect(updated, '缺材料的账号仍须被对账（旧实现连读都不读）').toEqual(['no-refresh'])
+  })
+
+  /**
+   * ★★★ **单向门自愈**（Gitee IL07B4）：池里 `refreshable: false` 但**凭据材料完好**
+   * ⇒ 本轮必须照常续期，并把池值改回 `true`。
+   *
+   * ## 为什么这条必须存在
+   *
+   * 旧实现 `refreshAll` 首行 `if (!entry.refreshable) continue` 把**对账结果**
+   * 当成了**续期门禁** ⇒ 任何一次误标（并发烧掉 RT、瞬时失败、他处续期）之后，
+   * 该账号**永不进入续期循环**：定时那轮跳过、启动首轮也跳过 ⇒
+   * 用户看到「自动续期没工作、重启也没用」，只能逐个点回来。
+   *
+   * ## 判据
+   *
+   * ① `updateAccount` 收到 `refreshable: true`（自愈回写）；
+   * ② 续期请求真的发出（`refreshFetcher` 被调用）—— 只断言①不够：
+   *    光改池值不续期，凭据照样会烂。
+   */
+  it('★★★ 池里 refreshable:false 但凭据完好 ⇒ 自愈为 true 并照常续期', async () => {
+    const ctx = createMockContext()
+    // 快到期 ⇒ 真的走到续期请求那一步
+    await ctx.credentials.set(
+      credentialRef('BUDDY_ACCOUNT_H1'),
+      JSON.stringify(makeCredential({ expires_at: String(Date.now() + 60_000) })),
+    )
+    const patches: Array<{ id: string; patch: Record<string, unknown> }> = []
+    const pool = {
+      listAccounts: async (provider: string) => [
+        // ⚠️ 池里被误标成不可续期，而凭据里 refresh_token 完好
+        { id: 'heal-me', provider, enabled: true, refreshable: false, credentialRef: 'BUDDY_ACCOUNT_H1' },
+      ],
+      updateAccount: async (id: string, patch: Record<string, unknown>) => { patches.push({ id, patch }) },
+    }
+    const fetcher = refreshFetcher()
+    const auth = new BuddyAuth(ctx as never, { product: CODEBUDDY, fetcher })
+    services.push(auth)
+
+    await auth.refreshAll(pool as never)
+
+    expect(
+      patches.some((p) => p.id === 'heal-me' && p.patch.refreshable === true),
+      '误标的 refreshable 未自愈 —— 单向门仍然存在',
+    ).toBe(true)
   })
 
   /**

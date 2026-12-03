@@ -459,8 +459,9 @@ credentials 后端（不是快照）⇒ 它会继续对**新池**发 grant；插
 「`refreshAll()` 只按 `refreshable` 过滤」现已不成立 —— `refreshable` **不再是过滤条件**，
 而是被对账的字段。「不看 `enabled`」这条**仍然有效**（停用账号照旧要续）。
 
-**其余八个 provider 仍有同一个单向门**：buddy / workbuddy / lobsterai / qoder /
-qodercn / trae / cline / minimax 的 `refreshAll` 第一行都还是
+**其余八个 provider 仍有同一个单向门**（⚠️ **buddy / workbuddy 已于 2026-12-04 修掉**，
+见 Gitee IL07B4：判据改为「读凭据材料」+ 池值误标时**自愈回写** `refreshable: true`）：
+lobsterai / qoder / qodercn / trae / cline / minimax 的 `refreshAll` 第一行都还是
 `if (!entry.refreshable) continue`，而取证时它们的账号**同样**大面积被标 false
 （buddy 4/4、lobsterai 4/4、trae 4/4、qoder 5/5、qodercn 3/3、workbuddy 5/5 ——
 凭据里 `refresh_token` 全都在）。本次只修了用户报障的 codearts；
