@@ -44,6 +44,7 @@
  */
 
 import { foldSystemIntoMessages } from './system-prompt-fold.js'
+import { sanitizeToolSchema } from './buddy-adapter.js'
 
 /** DSH 的工具 schema（`GenerateOptions.tools` 的形状）。 */
 export interface QiniuHarnessTool {
@@ -77,7 +78,35 @@ export function buildQiniuTools(
       ...(typeof tool.description === 'string' && tool.description.length > 0
         ? { description: tool.description }
         : {}),
-      ...(tool.parameters === undefined ? {} : { parameters: tool.parameters }),
+      /**
+       * ⚠️⚠️ **`parameters` 必须做 schema 规范化**（GitHub issue #217）。
+       *
+       * 原实现是原样透传 `tool.parameters`，而 qiniu 走 OpenAI 兼容网关，
+       * 校验器要求 `parameters` 是**合法 JSON Schema**（且根级应为 `type:'object'`）。
+       * DSH 侧给的形态五花八门 —— 实测这五类都会被上游 400：
+       *
+       * | DSH 给的 | 原样发出的 wire | 上游 |
+       * |---|---|---|
+       * | `{}` | `"{}"`（无 `type`）| ❌ |
+       * | `{description:'x'}` | 无 `type` | ❌ |
+       * | `{type:'object'}` | 缺 `properties` | ❌ |
+       * | `{type:'array'}` | 缺 `items` | ❌ |
+       * | 根级带 `$schema`/`$id` | 原样 | ❌ |
+       *
+       * ⇒ **复用** `buddy-adapter` 的 `sanitizeToolSchema`（已导出、经对抗审计）：
+       * 剥根级 `$schema`/`$id`、裸 schema 才补 `type:'object'`、`object` 缺 `properties` 补 `{}`、
+       * `array` 缺 `items` 补、`pattern` 里的 `\0` → `\x00`、递归 12 处子 schema 位置。
+       *
+       * ⚠️ **不要照抄骨架自写第二份**：那份的判据是踩坑收紧过的
+       * （嵌套层**不得**剥 `$id` —— 会改变相对 `$ref` 的解析基准；只有「没有任何约束关键字」
+       * 的裸 schema 才补 `type`），照抄必然漏抄语义（`AGENTS.md` §5.1 的事故形态）。
+       *
+       * ⚠️ **仍保持「无 `parameters` ⇒ 整个省略该字段」**：既有契约，且
+       * `tests/unit/qiniu-messages.spec.ts` 逐字钉住；只修「带了就必须合规」。
+       */
+      ...(tool.parameters === undefined
+        ? {}
+        : { parameters: sanitizeToolSchema(tool.parameters) }),
     },
   }))
 }
