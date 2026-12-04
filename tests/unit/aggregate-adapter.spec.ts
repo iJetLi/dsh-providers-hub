@@ -4482,3 +4482,52 @@ describe('aggregate：目录加载不得同步折算余额（实测 7 秒）', (
     ).toBe(afterPrewarm)
   })
 })
+
+/**
+ * ★★★ **下游提前收工时的收尾**（GitHub #214 的衍生缺陷，由报障者实测发现）。
+ *
+ * ## 缺陷形态
+ *
+ * 只要有「拿到 `finish` 就收工」的中间件（`dsh-model-fallback-queue` 就是这样），
+ * 它会对适配器的生成器调 `return()` —— 那是**正常结束**，于是 `for await` **之后**
+ * 的收尾语句（写 `activeProviderByModel`）**永不执行** ⇒
+ * 用量徽标永远停在「聚合 · 待首次请求」，而请求其实是成功的。
+ *
+ * ⚠️ 这类缺陷**不会报错**，只是静默不执行 —— 所以必须用「消费到 finish 就 break」
+ * 的消费者来锁，普通 drain 到底的用例**抓不到**它（原 164 条全绿就是因为全都 drain 到底）。
+ *
+ * ⚠️ `it.return()` / `finally` 都救不了：`return()` 会跳到 `finally`、
+ * **跳过 `return` 之前的收尾语句**；所以提交必须发生在 `finish` 帧**交出之前**。
+ */
+describe('★★★ 下游拿到 finish 就收工（issue #214 衍生）', () => {
+  it('★★★ 消费者在 finish 处 break ⇒ 徽标渠道仍必须已记录', async () => {
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listProviders: () => [{ id: 'buddy', name: 'b' }],
+        listModels: async () => ([{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }]),
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: () => (async function* () {
+          yield { type: 'text', text: 'ok' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })(),
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, { accountPool: makePool(), expiryProbe: async () => 100 })
+    const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+
+    // 模拟中间件：拿到 finish 立刻跳出循环（生成器被 return() 提前终止）
+    let sawFinish = false
+    for await (const chunk of call.stream({
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    } as never)) {
+      if ((chunk as { type?: string }).type === 'finish') { sawFinish = true; break }
+    }
+
+    expect(sawFinish, '用例前提：必须真的拿到 finish 帧').toBe(true)
+    expect(
+      adapter.activeProvider(),
+      '下游提前收工后徽标渠道未记录 ⇒ 会永远停在「聚合 · 待首次请求」（静默错）',
+    ).toBe('buddy')
+  })
+})

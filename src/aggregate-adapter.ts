@@ -2931,6 +2931,20 @@ export class AggregateAdapter extends LlmAdapter {
          * 的「只在成功时写」）—— 见产出内容处的注释与流结束后的提交处。
          */
         let pendingProvider: string | undefined
+        /**
+         * **幂等**提交「本轮实际服务的渠道」到徽标数据源。
+         *
+         * 两处调用：`finish` 帧交出**之前**（主路径，防下游提前 `return()` 截断）与
+         * 流正常结束处（保底，`finish` 帧缺失的形态）。重复调用无副作用。
+         */
+        const commitActiveProvider = (): void => {
+          if (pendingProvider === undefined) return
+          // ⚠️ 是**实际发往**的 `target.provider`，不是候选序第一个（带图改道时可能不同）。
+          // ⚠️ 同时更新「最近一次」指针：`Map` 的迭代顺序是**插入顺序**，
+          //    覆盖已存在的键**不改变**其位置 ⇒ 不能靠它取「最近」。
+          self.activeProviderByModel.set(modelKey, pendingProvider)
+          self.lastActiveProvider = pendingProvider
+        }
         try {
           // ⚠️ 派发必须带上「聚合调用」标记（见 `aggregate-dispatch-context.ts`）：
           //    渠道据此把「暂时排队」改判为「本候选失败」，让这里能切到下一个候选，
@@ -3105,17 +3119,27 @@ export class AggregateAdapter extends LlmAdapter {
               //   （即候选真的把整轮跑完）才提交进 Map。见下方 `return` 之前的提交处。
               pendingProvider = target.provider
             }
+            /**
+             * ⚠️⚠️ **提交必须发生在 `finish` 帧交出之前**（GitHub #214 的衍生缺陷）。
+             *
+             * 下游只要有「拿到 `finish` 就收工」的中间件（`dsh-model-fallback-queue` 就是），
+             * 它会对本生成器调 `return()` —— 那是**正常结束**，于是下面 `for await`
+             * 之后的收尾代码**永不执行** ⇒ `activeProviderByModel` 不写 ⇒
+             * 用量徽标永远停在「聚合 · 待首次请求」（请求其实是成功的，静默错）。
+             *
+             * ⚠️ 不能靠 `finally` / `return()` 回调补救：`return()` 会跳到 `finally`、
+             * **跳过 `return` 之前的收尾语句**；而这里需要的是「已经成功的证据」——
+             * `finish` 帧本身就是那个证据（错误帧在上面已处理、不会走到这里）。
+             */
+            if ((chunk as { type?: unknown }).type === 'finish') {
+              if (pendingProvider !== undefined) commitActiveProvider()
+            }
             yield chunk
           }
           if (pendingUsage !== undefined) yield pendingUsage
           // ⚠️ 走到这里 = 该候选的流**正常结束**（没有抛错、没有失败帧）⇒ 提交「实际选中」。
-          if (pendingProvider !== undefined) {
-            // ⚠️ 是**实际发往**的 `target.provider`，不是候选序第一个（带图改道时可能不同）。
-            // ⚠️ 同时更新「最近一次」指针：`Map` 的迭代顺序是**插入顺序**，
-            //    覆盖已存在的键**不改变**其位置 ⇒ 不能靠它取「最近」。
-            self.activeProviderByModel.set(modelKey, pendingProvider)
-            self.lastActiveProvider = pendingProvider
-          }
+          // 保底提交（主路径已在 `finish` 帧交出前提交过；`finish` 缺失时靠这里）
+          commitActiveProvider()
           return
         } catch (error) {
           lastError = error
