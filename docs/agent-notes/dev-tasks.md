@@ -1103,3 +1103,36 @@ queue 一升级就会被覆盖，**不能当本插件不修的理由**。
 `aggregate/*` 与 `jet-hub-auto/*` 是**界面上的普通模型条目**，用户无法从名字判断
 「哪些是会重入的虚拟模型」；且中间件类插件（fallback / 重试 / 路由）是常见组合。
 ⇒ 这是「两个都正常的东西放在一起就崩」的形态，必须在任一侧加结构性防线。
+
+## ModelScope（魔搭）国际版 `modelscope.ai` 与国内版**完全同构**（issue #215，2026-12-04 真机实测）
+
+## ⚠️ 国际版（`modelscope.ai`）与国内版**完全同构**（2026-12-04 真机实测，issue #215）
+
+报障者给的临时 API Key 实测：**三个端点逐字段同构，只有 host 的 TLD 不同**。
+
+| 用途 | 国内版 | 国际版（实测 200） |
+|---|---|---|
+| 推理 / 模型目录 | `https://api-inference.modelscope.cn/v1` | `https://api-inference.modelscope.ai/v1` |
+| 余额（魔粒） | `https://www.modelscope.cn/openapi/v1/magicubes/balance` | `https://www.modelscope.ai/openapi/v1/magicubes/balance` |
+| 流水（签到判定用） | `https://www.modelscope.cn/openapi/v1/magicubes/transactions` | `https://www.modelscope.ai/openapi/v1/magicubes/transactions` |
+
+实测响应（`success:true, data:{total_balance, available_balance, frozen_amount, is_disabled}`）与国内版
+**字段名逐个一致**；模型 id **同样带命名空间**（如 `zai-org/GLM-5.2`、`stepfun-ai/Step-5-Preview`）；
+`POST /v1/chat/completions` 返回标准 OpenAI 响应（含 `reasoning_content`）。
+
+⇒ **接入国际版不需要新协议**：只需
+`ModelscopeProduct` 多一份常量（`baseUrl` / `balanceUrl` / `siteBase` 换 `.ai`）+
+registry 一条 + runtime 注册 + adapter 实例；`credits` / `checkin` 链路可整条复用。
+
+### 待实施清单（本轮未做，`master` 保持在 `34540592`）
+
+1. `src/modelscope-product.ts`：接口加 `siteBase`（现在 `modelscope-checkin.ts` 里硬编码
+   `MODELSCOPE_SITE = 'https://www.modelscope.cn'`）+ 新增 `MODELSCOPE_INTL`；
+2. `src/modelscope-checkin.ts`：`MODELSCOPE_SITE` 改为从 product 取（否则国际版签到打到国内站）；
+3. `src/provider-registry.ts`：新增 `modelscopeintl` 条目（`channel: true`、`credits`、`checkin` 能力位
+   **已实测为真**，不是猜的）；
+4. `src/index.ts` / `provider-runtime.ts`：注册 auth / credits / expiry / adapter 实例
+   （**账本与冷却必须按 id 分开**：`MODELSCOPE` 与 `MODELSCOPE_INTL` 是两家）；
+5. 对拍用例：注册表 ↔ runtime 一致（漏一家点名）、双站隔离（国际版的账本/冷却不污染国内版）。
+
+⚠️ **不要把测试用的临时 Key 写进仓库或用例**；接入验证请用自己的凭据跑一次性探针。
