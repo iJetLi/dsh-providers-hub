@@ -165,6 +165,15 @@ export async function handleModelscopeRpc(
             + '可在 https://modelscope.cn/my/myaccesstoken 生成）',
           )
         }
+        /**
+         * ⚠️ **非法 region 必须报错，不能静默落国内**（对抗审计 P2，2026-12-04）。
+         *
+         * 静默回退的后果是「用户以为自己加的是国际站，实际加的是国内站」——
+         * 面板上看不出差别，直到第一条请求 401。
+         */
+        if (req.region !== undefined && req.region !== 'cn' && req.region !== 'intl') {
+          return fail('站点参数只能是「国内」或「国际」')
+        }
         const region = req.region === 'intl' ? 'intl' as const : 'cn' as const
         const { id, refName } = modelscopeSlotNamesOf(apiKey, region)
         // ⚠️ 重复 Key 必须**复用**同一账号：同 Key 加两次会让用户误以为是
@@ -174,7 +183,8 @@ export async function handleModelscopeRpc(
         }
         const nickname = typeof req.nickname === 'string' && req.nickname.trim().length > 0
           ? req.nickname.trim()
-          : `ModelScope ${apiKey.slice(-6)}`
+          // ★ 默认昵称带站点标记：两站都能用同一个 Key，卡片上不标就分不清谁是谁（对抗审计 P2）
+          : `ModelScope ${apiKey.slice(-6)}${region === 'intl' ? '（国际）' : ''}`
         await ctx.credentials.set(credentialRef(refName), JSON.stringify({
           // ⚠️ 字段名必须是 `access_token`（AccountPool 身份反查用，见 modelscope.ts）。
           access_token: apiKey,

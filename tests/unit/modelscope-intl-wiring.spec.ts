@@ -91,3 +91,39 @@ describe('★★★ 接线：凭据 ref 恢复时必须还原 canonical id（P2�
  * 若将来结构变化导致锚点失效，断言会**失败并提示同步**，而不是静默跳过。
  */
 void _UnusedGuard
+
+/**
+ * ★★★ 对抗审计（2026-12-04）用 9 组变异实测出的**假绿缺口**：
+ * 「余额+签到 region 强制国内」「addAccount 不写 region」「checkin 强制国内」
+ * 三组改坏实现后**全部 79 passed**。下面三条专补这些接线点。
+ */
+describe('★★★ 对抗审计补漏：三条「改坏仍全绿」的接线点', () => {
+  it('★★★ `addAccount` 必须把 region 写进凭据（不写 ⇒ 加的是国际站、跑的是国内站）', () => {
+    const src = read('modelscope-rpc.ts')
+    const at = src.indexOf("case 'modelscope.addAccount'")
+    expect(at, '找不到 addAccount 分支').toBeGreaterThan(0)
+    const end = src.indexOf("case '", at + 10)
+    const block = src.slice(at, end === -1 ? undefined : end)
+    expect(
+      /region:\s*'intl'|\.\.\.region\s*===\s*'intl'/.test(block),
+      'addAccount 没把 region 写进凭据 ⇒ 该账号后续所有请求都按国内站发（面板上看不出来）',
+    ).toBe(true)
+  })
+
+  it('★★★ 余额链路必须按 `modelscopeSiteOf(...)` 取 host 与 referer（硬编码 .cn ⇒ 国际账号积分永远失败）', () => {
+    const src = read('modelscope-credits.ts')
+    expect(/modelscopeSiteOf\(credential\?\.region\)\.balanceUrl/.test(src), '余额 URL 没按站点').toBe(true)
+    expect(/modelscopeSiteOf\(credential\?\.region\)\.siteBase/.test(src), 'Referer / 文案没按站点').toBe(true)
+    // 反例：出现硬编码的 .cn 站点根就说明又写死了
+    expect(/referer:\s*'https:\/\/www\.modelscope\.cn/.test(src), 'Referer 又硬编码回 .cn').toBe(false)
+  })
+
+  it('★★★ 签到链路必须把 region 透传给 web 读取（否则国际账号签到打到国内站）', () => {
+    const src = read('modelscope-checkin.ts')
+    expect(/modelscopeSiteOf\(region\)\.siteBase/.test(src), '签到 URL 没按站点').toBe(true)
+    // 硬编码站点常量必须已经不存在
+    expect(/MODELSCOPE_SITE\s*=/.test(src), '又出现了硬编码的站点常量').toBe(false)
+    // 调用方必须把 region 透下去
+    expect(/readModelscopeWeb\([^)]*region\s*\)/.test(src), '签到内部没透传 region').toBe(true)
+  })
+})
