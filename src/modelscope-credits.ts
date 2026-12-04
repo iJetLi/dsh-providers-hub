@@ -108,7 +108,9 @@ export async function fetchModelscopeBalanceDetailed(
       method: 'GET',
       headers: {
         ...modelscopeHeaders(apiKey, 'application/json'),
-        referer: 'https://www.modelscope.cn/my/overview',
+        // ★ Referer 也按站点（issue #215，正向审计 P1-2）：写死 `.cn` 会让国际站
+        //   看到一个「从国内站来的」来源；本仓未知它是否校验 referer，故按站给最稳。
+        referer: `${modelscopeSiteOf(credential?.region).siteBase}/my/overview`,
       },
       signal: AbortSignal.timeout(product.balanceTimeoutMs),
       redirect: 'error',
@@ -124,7 +126,7 @@ export async function fetchModelscopeBalanceDetailed(
   const text = await response.text().catch(() => '')
 
   if (response.status === 401) {
-    return { balance: null, error: 'API Key 无效或已失效（魔搭返回 401），请到 modelscope.cn 重新生成访问令牌' }
+    return { balance: null, error: `API Key 无效或已失效（魔搭返回 401），请到 ${modelscopeSiteOf(credential?.region).siteBase.replace('https://www.', '')} 重新生成访问令牌` }
   }
 
   let body: RawMagicubeBalance
@@ -142,7 +144,7 @@ export async function fetchModelscopeBalanceDetailed(
     //    是端点侧拒绝（常见于账号未完善个人信息/未实名）。
     return {
       balance: null,
-      error: `魔搭未返回魔粒余额。若该账号刚注册，可能需要先在 modelscope.cn 完善个人信息并实名认证（平台规则：魔粒需个人信息完善后方可使用）`,
+      error: `魔搭未返回魔粒余额。若该账号刚注册，可能需要先在 ${modelscopeSiteOf(credential?.region).siteBase.replace('https://www.', '')} 完善个人信息并实名认证（平台规则：魔粒需个人信息完善后方可使用）`,
     }
   }
 

@@ -74,7 +74,7 @@ export function ModelscopeKeyModal({ error, busy, inputRef, onSubmit, onClose })
    * 见本文件「为什么输入框内容不进 React state」（hook 数量必须稳定，
    * 否则弹窗开关两次就触发 React #310、整个设置页白屏）。
    */
-  const regionRef = React.useRef ? React.useRef(null) : { current: null }
+  const regionRef = React.useRef(null)
   const submit = () => {
     const value = inputRef && inputRef.current ? inputRef.current.value : ''
     // 空串 = 没填就点确认：静默关弹窗，不报错。
@@ -108,7 +108,7 @@ export function ModelscopeKeyModal({ error, busy, inputRef, onSubmit, onClose })
           '在 ' + TOKEN_URL + '（国际版：' + TOKEN_URL_INTL + '）生成访问令牌（形如 ms-…）后粘贴到下方。'),
         // ★ 站点选择（issue #215）
         React.createElement('p', { className: 'dim-jh-hint' },
-          '先选站点：国内站与国际站（modelscope.ai）是**两套独立额度**，Key 不可混用 —— '
+          '先选站点：国内站与国际站（modelscope.ai）是两套独立额度，Key 不可混用 —— '
           + '选错的表现是「添加成功但立刻 401」。'),
         React.createElement('label', {
           className: 'dim-jh-hint',
@@ -221,7 +221,7 @@ export function ModelscopeKeyEditModal({ error, busy, currentMasked, inputRef, o
       ),
       React.createElement('div', { className: 'dim-jh-modalBody' },
         React.createElement('p', { className: 'dim-jh-modalHint' },
-          '在 ' + TOKEN_URL + ' 生成访问令牌（形如 ms-…）后粘贴到下方。'
+          '在 ' + TOKEN_URL + '（国际版：' + TOKEN_URL_INTL + '）生成访问令牌（形如 ms-…）后粘贴到下方。'
           + (currentMasked ? '当前：' + currentMasked : '当前：尚未设置')),
         React.createElement('div', { className: 'dim-jh-formRows' },
           React.createElement('input', {

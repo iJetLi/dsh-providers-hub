@@ -68,7 +68,7 @@ import {
   type ModelscopeProduct,
   type ModelscopeRegion,
 } from './modelscope-product.js'
-import { modelscopeChatUrl, modelscopeHeaders, modelscopeModelsUrl, normalizeModelscopeModelId } from './modelscope.js'
+import { modelscopeChatUrl, modelscopeHeaders, normalizeModelscopeModelId } from './modelscope.js'
 import { normalizeModelKey } from './canonical-models.js'
 import { buildModelscopePayload } from './modelscope-messages.js'
 import { collectImages, consumeOpenAiSse, httpErrorCode, serializeMessages } from './openai-compat.js'
@@ -639,7 +639,18 @@ export class ModelscopeAdapter extends LlmAdapter {
     }
     // ⚠️ **不要**在适配器上再 memoize 一份：那会让目录永不过期。
     // 刷新职责交给带 TTL 的 `loadModelscopeCatalog`。
-    const entries = await loadModelscopeCatalog(this.options.fetchRemoteCatalog, slot.apiKey)
+    /**
+     * ⚠️ **region 必须传满 5 参**（issue #215，正向审计 P0-2）：它是第 5 个形参，
+     * 漏传时 `fetchRemoteCatalog` 收到 `undefined` ⇒ 目录恒打国内站、缓存键恒 `cn`
+     * ——「切站不串目录」这条**永远不生效**，而参数可选 ⇒ **tsc 全绿**。
+     */
+    const entries = await loadModelscopeCatalog(
+      this.options.fetchRemoteCatalog,
+      slot.apiKey,
+      undefined,
+      undefined,
+      slot.region,
+    )
     // 留给 `listAllModels()`（它必须同步返回）。只记远端**成功**的结果；
     // 兜底表已由 `loadModelscopeCatalog` 在失败时返回，记不记都一样。
     this.lastCatalog = entries

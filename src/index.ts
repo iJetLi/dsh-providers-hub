@@ -5368,12 +5368,25 @@ export function apply(ctx: Context): void {
         try {
           const parsed = JSON.parse(resolved.value) as ModelscopeCredential
           if (typeof parsed.access_token !== 'string' || parsed.access_token.length === 0) return undefined
-          return { id: entry.id, apiKey: parsed.access_token }
+          /**
+           * ★ `region` **必须带出**（issue #215，正向审计 P0-1）。
+           *
+           * 漏了它的症状极具误导性：**面板「重测」是绿的、发消息却 401** ——
+           * probe 那条接线带了 region，而这条**真实推理槽**没带；
+           * 且 `ModelscopeSlot.region` 是可选字段 ⇒ **tsc 全绿**。
+           */
+          return {
+            id: entry.id,
+            apiKey: parsed.access_token,
+            // 只在确实是国际站时才带这个键（`exactOptionalPropertyTypes` 下
+            // `region: undefined` 与「省略」不是一回事）
+            ...parsed.region === 'intl' ? { region: 'intl' as const } : {},
+          }
         } catch {
           return undefined
         }
       }))
-      return usable.filter((s): s is { id: string; apiKey: string } => s !== undefined)
+      return usable.filter((s): s is NonNullable<typeof s> => s !== undefined)
     },
     accountPool: pool,
     product: MODELSCOPE,

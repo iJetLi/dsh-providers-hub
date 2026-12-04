@@ -2211,7 +2211,18 @@ function accountFromCredentialRef(ref: string): ProviderAccountEntry | undefined
   // 避免这里再写一份「前缀 → provider」的映射。
   const provider = REF_PREFIX_TO_PROVIDER.find(([candidate]) => candidate === prefix)?.[1]
   if (provider === undefined) return undefined
-  const id = `${provider}-${suffix.toLowerCase()}`
+  /**
+   * ⚠️⚠️ **站点后缀 `_INTL` 必须转成 `-intl`**（issue #215）。
+   *
+   * 凭据 ref 必须是 POSIX 标识符，**不能含连字符** ⇒ 国际站账号的 ref 只能是
+   * `MODELSCOPE_ACCOUNT_<TAIL>_INTL`；而它的**账号 id**（`modelscopeSlotNamesOf` 产出）
+   * 是 `modelscope-<tail>-intl`。若这里直接 `provider-suffix` 拼，会得到
+   * `modelscope-<tail>_intl` —— 与 canonical id 不一致，后果是
+   * 「恢复出来的账号与已有账号对不上 ⇒ 旧账号变孤儿、同一 Key 出现两条」。
+   */
+  const canonicalSuffix = suffix.toLowerCase()
+    .replace(/_intl$/, '-intl')
+  const id = `${provider}-${canonicalSuffix}`
   return {
     id,
     provider,

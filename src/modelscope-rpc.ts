@@ -222,6 +222,12 @@ export async function handleModelscopeRpc(
           //    期间面板上的这条账号会短暂消失，用户可能重复点击）。
           await ctx.credentials.set(credentialRef(refName), JSON.stringify({
             access_token: apiKey,
+            /**
+             * ★ **必须带 region**（issue #215，正向审计 P1-1）。
+             * `credentials.set` 是**整值替换**：漏掉这个键 = 把国际账号
+             * 静默退回国内站（现象是「改完 Key 就 401 / 目录变国内」）。
+             */
+            ...editRegion === 'intl' ? { region: 'intl' } : {},
             // ⚠️ 昵称**沿用旧的**：改 Key 不该顺手把用户起的名字冲掉。
             nickname: typeof old.nickname === 'string' && old.nickname.length > 0
               ? old.nickname
@@ -241,6 +247,9 @@ export async function handleModelscopeRpc(
         }
         await ctx.credentials.set(credentialRef(refName), JSON.stringify({
           access_token: apiKey,
+          // ★ 换 Key 分支同样必须带 region（新 id 带 `-intl`，凭据里却没 region ⇒
+          //   「账号属于国际站、请求却打国内站」，是最难查的一种半改状态）
+          ...editRegion === 'intl' ? { region: 'intl' } : {},
           // ⚠️ 昵称**继承旧的**（含用户手改过的），别让改 Key 顺手改名。
           nickname: typeof old.nickname === 'string' && old.nickname.length > 0
             ? old.nickname
@@ -276,7 +285,12 @@ export async function handleModelscopeRpc(
 
 /** 供单测用：判断一个 ref 是否是本 provider 的账号 ref。 */
 export function isModelscopeAccountRef(ref: string): boolean {
-  return /^MODELSCOPE_ACCOUNT_[0-9A-Za-z]+$/.test(ref)
+  /**
+   * ⚠️ 国际站账号 ref 带 `_INTL` 后缀（`MODELSCOPE_ACCOUNT_<TAIL>_INTL`，见
+   * `modelscopeSlotNamesOf`）—— 正则漏了它的表现是「该 ref 不被认作本 provider 账号」，
+   * 在合并导入 / 占用检查里被当成陌生 ref。
+   */
+  return /^MODELSCOPE_ACCOUNT_[0-9A-Za-z]+(_INTL)?$/.test(ref)
 }
 
 export { parseModelscopeCredential }
