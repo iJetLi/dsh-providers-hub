@@ -48,6 +48,13 @@ import { maskModelscopeKey } from './modelscope.js'
 export interface RpcModelscopeAddAccountRequest {
   apiKey: string
   nickname?: string
+  /**
+   * ★ 站点（issue #215）：`'cn'` 国内（缺省）/ `'intl'` 国际。
+   *
+   * 一个 provider 双站 —— 面板只有一个 ModelScope 条目，添加 Key 时选站点，
+   * 每个账号记住自己的站点（模型目录/余额/签到各按站点走）。
+   */
+  region?: 'cn' | 'intl'
 }
 
 export interface RpcModelscopeAddAccountResponse {
@@ -98,14 +105,33 @@ export interface ModelscopePoolLike {
 const KEY_PATTERN = /^ms-[A-Za-z0-9_-]{16,}$/
 
 /** 账号 id / credentialRef 由 Key 尾段派生，使重复 Key 落到同一账号。 */
-export function modelscopeSlotNamesOf(apiKey: string): { id: string; refName: string } {
+export function modelscopeSlotNamesOf(
+  apiKey: string,
+  region?: 'cn' | 'intl',
+): { id: string; refName: string } {
   const tail = apiKey.slice(-8)
+  /**
+   * ⚠️ **国内站保持旧形态（存量兼容）**，国际站加 `-intl` / `_INTL` 后缀。
+   *
+   * 两个理由：
+   * 1. 存量账号的 id / credentialRef 已落盘，改形态会让它们变成「新账号」
+   *    （旧条目变孤儿、模型选择器里那条账号消失）；
+   * 2. **同一个 Key 在两站必须是两个账号**（两站额度桶不同）。若 id 不含站点，
+   *    先加国内再加国际会命中「重复 Key 复用」分支 ⇒ 国际站账号**永远加不进去**。
+   */
+  const isIntl = region === 'intl'
   return {
-    id: `${MODELSCOPE.id}-${tail.toLowerCase()}`,
+    id: isIntl
+      ? `${MODELSCOPE.id}-${tail.toLowerCase()}-intl`
+      : `${MODELSCOPE.id}-${tail.toLowerCase()}`,
     // ⚠️ 前缀必须是 `MODELSCOPE` —— `jet-hub-store.ts` 的
     // `REF_PREFIX_TO_PROVIDER` 按它反推 provider，漏登记会让
     // `MODELSCOPE_ACCOUNT_*` 的账号在 `state.json` 缺失时**静默消失**。
-    refName: `MODELSCOPE_ACCOUNT_${tail.toUpperCase()}`,
+    // ⚠️ 国际站也必须保持 `MODELSCOPE_ACCOUNT_` 前缀 —— `REF_PREFIX_TO_PROVIDER`
+    //    按前缀反推 provider，换前缀会让该账号在 `state.json` 缺失时静默消失。
+    refName: isIntl
+      ? `MODELSCOPE_ACCOUNT_${tail.toUpperCase()}_INTL`
+      : `MODELSCOPE_ACCOUNT_${tail.toUpperCase()}`,
   }
 }
 
@@ -139,7 +165,8 @@ export async function handleModelscopeRpc(
             + '可在 https://modelscope.cn/my/myaccesstoken 生成）',
           )
         }
-        const { id, refName } = modelscopeSlotNamesOf(apiKey)
+        const region = req.region === 'intl' ? 'intl' as const : 'cn' as const
+        const { id, refName } = modelscopeSlotNamesOf(apiKey, region)
         // ⚠️ 重复 Key 必须**复用**同一账号：同 Key 加两次会让用户误以为是
         // 两个独立额度桶，实际请求仍会打到同一份额度上（并在限额时一起被跳过）。
         if (pool.listAccountsByProvider(MODELSCOPE.id).some((a) => a.id === id)) {
@@ -152,6 +179,8 @@ export async function handleModelscopeRpc(
           // ⚠️ 字段名必须是 `access_token`（AccountPool 身份反查用，见 modelscope.ts）。
           access_token: apiKey,
           nickname,
+          // ★ 站点写进凭据：adapter / credits / checkin 都从这里取 host
+          ...region === 'intl' ? { region } : {},
         }))
         await pool.addAccount({
           id,
@@ -182,7 +211,12 @@ export async function handleModelscopeRpc(
         const old = pool.listAccountsByProvider(MODELSCOPE.id).find((a) => a.id === req.accountId)
         if (!old) return fail(`未找到账号 ${req.accountId}`)
 
-        const { id, refName } = modelscopeSlotNamesOf(apiKey)
+        /**
+         * ⚠️ **必须按该账号自己的站点算 id**：国际账号（id 以 `-intl` 结尾）若按国内
+         * 口径计算会得到另一个 id ⇒ 命中「id 变了」分支 ⇒ 删旧建新（用户看到账号换了）。
+         */
+        const editRegion = req.accountId.endsWith('-intl') ? 'intl' as const : 'cn' as const
+        const { id, refName } = modelscopeSlotNamesOf(apiKey, editRegion)
         if (id === req.accountId) {
           // ⚠️ 同一条 Key：只刷新凭据内容，**不动**账号（否则会先删后建、
           //    期间面板上的这条账号会短暂消失，用户可能重复点击）。

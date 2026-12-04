@@ -54,7 +54,7 @@ import { modelscopeHeaders } from './modelscope.js'
 import type { ModelscopeCredential } from './modelscope.js'
 import { modelscopeDailyGrantExpiry } from './modelscope-checkin.js'
 import { roundCredits, type CreditBalance, type CreditPackage } from './credits.js'
-import { MODELSCOPE, type ModelscopeProduct } from './modelscope-product.js'
+import { modelscopeSiteOf, MODELSCOPE, type ModelscopeProduct } from './modelscope-product.js'
 
 /**
  * 上游余额报文（只取用得到的字段，其余忽略）。
@@ -103,7 +103,8 @@ export async function fetchModelscopeBalanceDetailed(
 
   let response: Response
   try {
-    response = await fetch(product.balanceUrl, {
+    // ★ host 按**账号站点**解析（一个 provider 双站，issue #215）
+    response = await fetch(modelscopeSiteOf(credential?.region).balanceUrl, {
       method: 'GET',
       headers: {
         ...modelscopeHeaders(apiKey, 'application/json'),
@@ -196,7 +197,8 @@ export async function fetchModelscopeBalanceDetailed(
 
   // 余额是聚合标量，发放记录不能证明某笔还有多少剩余。
   const dailyGrantExpiresAt = available > 0
-    ? await modelscopeDailyGrantExpiry(apiKey).catch(() => undefined)
+    // ★ 站点随账号（一个 provider 双站，issue #215）
+    ? await modelscopeDailyGrantExpiry(apiKey, Date.now(), credential?.region).catch(() => undefined)
     : undefined
 
   return {

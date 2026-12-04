@@ -205,7 +205,7 @@ import type { AstudioCredential } from './astudio.js'
 // 见 `docs/agent-notes/providers-modelscope.md` 与 `src/modelscope-product.ts` 模块头的逐条出处表。
 import { ModelscopeAuth } from './modelscope-auth.js'
 import { ModelscopeAdapter, registerModelscopeLlm } from './modelscope-adapter.js'
-import { MODELSCOPE } from './modelscope-product.js'
+import { MODELSCOPE, type ModelscopeRegion } from './modelscope-product.js'
 import { modelscopeModelsUrl, modelscopeHeaders, type ModelscopeCredential } from './modelscope.js'
 // 腾讯 Marvis（2026-11-09）。OpenAI 兼容 + OAuth 授权码（QQ / 微信），
 // 目录**只有**一条（上行槽位 `deepseek-v4-pro-external`；上游无目录端点），
@@ -900,7 +900,12 @@ export const probeById: Record<string, NonNullable<ProviderRuntime['probe']>> = 
   modelscope: {
     createProbeAdapter: (ref, credential) => new ModelscopeAdapter({
       credentialRef: credentialRef(ref),
-      slots: async () => [{ id: MODELSCOPE.id, apiKey: (credential as ModelscopeCredential).access_token }],
+      // ★ 站点随账号（一个 provider 双站，issue #215）：probe 也要按该账号的站点打
+      slots: async () => [{
+        id: MODELSCOPE.id,
+        apiKey: (credential as ModelscopeCredential).access_token,
+        region: (credential as ModelscopeCredential).region,
+      }],
       product: MODELSCOPE,
       // ⚠️ 不传 `warn`：`probeById` 是**模块级**常量（在 `apply()` 之前求值），
       //    此处**没有 `ctx`**。与 cline / lobsterai 的 probe 条目同款。
@@ -5389,7 +5394,8 @@ export function apply(ctx: Context): void {
     // ⚠️ **必须带超时**：桌面版到外部域名的 fetch 可能永不 settle
     //（opencode 的真机事故 2026-10-02：没有超时 ⇒ listModels 永不返回 ⇒
     //  模型列表与徽标同时空白）。超时后回退兜底表，UI 立刻可用。
-    fetchRemoteCatalog: (apiKey: string, signal?: AbortSignal) => fetch(modelscopeModelsUrl(MODELSCOPE), {
+    // ★ 目录也按**账号站点**拉（issue #215）——缺省国内，存量账号行为不变
+    fetchRemoteCatalog: (apiKey: string, signal?: AbortSignal, region?: ModelscopeRegion) => fetch(modelscopeModelsUrl(MODELSCOPE, region), {
       headers: modelscopeHeaders(apiKey),
       signal: signal ?? AbortSignal.timeout(10_000),
     }),

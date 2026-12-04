@@ -66,6 +66,7 @@ import {
   type ModelscopeErrorKind,
   type ModelscopeFallbackModel,
   type ModelscopeProduct,
+  type ModelscopeRegion,
 } from './modelscope-product.js'
 import { modelscopeChatUrl, modelscopeHeaders, modelscopeModelsUrl, normalizeModelscopeModelId } from './modelscope.js'
 import { normalizeModelKey } from './canonical-models.js'
@@ -105,7 +106,11 @@ export function clearModelscopeCatalogCache(): void {
 }
 
 /** 远端目录拉取（注入以便单测离线）。 */
-export type ModelscopeCatalogFetcher = (apiKey: string, signal?: AbortSignal) => Promise<Response>
+export type ModelscopeCatalogFetcher = (
+  apiKey: string,
+  signal?: AbortSignal,
+  region?: ModelscopeRegion,
+) => Promise<Response>
 
 /** 拉目录时的凭据提供者（返回 undefined 表示无可用账号）。 */
 export type ModelscopeCredentialProvider = () => Promise<{ apiKey: string } | undefined>
@@ -342,12 +347,18 @@ export async function loadModelscopeCatalog(
   apiKey: string,
   ttlMs: number = DEFAULT_CATALOG_TTL_MS,
   signal?: AbortSignal,
+  region?: ModelscopeRegion,
 ): Promise<readonly ModelscopeCatalogEntry[]> {
-  const cached = catalogCache.get(apiKey)
+  /**
+   * ⚠️ 缓存键必须**带站点**：同一个 apiKey 在不同站会看到不同目录，
+   * 只按 apiKey 缓存会让「切站后仍看到上一站的模型」。
+   */
+  const cacheKey = `${region ?? 'cn'}\u0000${apiKey}`
+  const cached = catalogCache.get(cacheKey)
   if (cached !== undefined && ttlMs > 0 && Date.now() - cached.at < ttlMs) return cached.entries
   let entries: readonly ModelscopeCatalogEntry[]
   try {
-    const response = await fetchCatalog(apiKey, signal)
+    const response = await fetchCatalog(apiKey, signal, region)
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
     const parsed = parseModelscopeCatalog(await response.json())
     if (parsed.length === 0) throw new Error('空目录')
@@ -362,7 +373,7 @@ export async function loadModelscopeCatalog(
   } catch {
     entries = fallbackCatalogEntries()
   }
-  catalogCache.set(apiKey, { at: Date.now(), entries })
+  catalogCache.set(cacheKey, { at: Date.now(), entries })
   return entries
 }
 
@@ -370,6 +381,11 @@ export async function loadModelscopeCatalog(
 export interface ModelscopeSlot {
   readonly id: string
   readonly apiKey: string
+  /**
+   * ★ 该账号所属站点（issue #215）。缺省 `'cn'` —— 存量账号凭据里没有这个字段，
+   * 缺省成国际会让升级后所有老账号立刻打到 `.ai` 并 401。
+   */
+  readonly region?: ModelscopeRegion
 }
 
 export interface ModelscopeAdapterOptions {
@@ -866,7 +882,8 @@ export class ModelscopeAdapter extends LlmAdapter {
         ? { reasoningEffort: String(options.reasoningEffort) }
         : {},
     })
-    const response = await fetch(modelscopeChatUrl(this.product), {
+    // ★ 推理 host 按**该槽的站点**解析（一个 provider 双站，issue #215）
+    const response = await fetch(modelscopeChatUrl(this.product, slot.region), {
       method: 'POST',
       headers: modelscopeHeaders(slot.apiKey, 'text/event-stream'),
       body: JSON.stringify(payload),

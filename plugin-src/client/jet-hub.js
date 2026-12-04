@@ -6285,11 +6285,23 @@ function ProviderPanel({
    *    收尾语义逐字节相同（关弹窗 / 刷新 / `existed` 提示 / 错误留在弹窗内），
    *    本仓库红线是「同一份语义不许有两套实现」。
    */
-  const submitModelscopeKey = async (rawKey) => {
+  /**
+   * 添加 ModelScope 账号。
+   *
+   * ★ `region`（issue #215）：一个 provider 双站 —— 弹窗里先选国内/国际，
+   * 站点随 Key 一起提交，服务端写进凭据（缺省国内，与存量账号一致）。
+   *
+   * @param rawKey - 粘贴的 `ms-…` 令牌
+   * @param region - `'cn'` / `'intl'`
+   */
+  const submitModelscopeKey = async (rawKey, region) => {
     const key = String(rawKey == null ? '' : rawKey).trim();
     // 空串 = 没填就点确认：静默关弹窗，不报错（与 opencode 同款，不制造无谓报错）。
     if (key === '') return;
-    await submitOpencodeEntry('modelscope.addAccount', { apiKey: key });
+    await submitOpencodeEntry(
+      'modelscope.addAccount',
+      region === 'intl' ? { apiKey: key, region: 'intl' } : { apiKey: key },
+    );
   };
 
   /**
@@ -9137,7 +9149,7 @@ function ProviderPanel({
           error: keyModal.error,
           busy: creating,
           inputRef: keyInputRef,
-          onSubmit: (value) => void submitModelscopeKey(value),
+          onSubmit: (value, region) => void submitModelscopeKey(value, region),
           onClose: () => setKeyModal(null),
         })
       : null,

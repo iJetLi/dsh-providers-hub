@@ -57,6 +57,8 @@ import * as React from 'react'
  * 「弹窗说去 A、报错说去 B」之间来回，而两边都不算错，只是无法照做。
  */
 const TOKEN_URL = 'https://modelscope.cn/my/myaccesstoken'
+/** ★ 国际站令牌页（issue #215）。两站是不同站点，不是同一站点的子路径。 */
+const TOKEN_URL_INTL = 'https://modelscope.ai/my/myaccesstoken'
 
 /**
  * 弹窗组件本体（**组件**，用 `React.createElement(ModelscopeKeyModal, props)` 渲染）。
@@ -64,6 +66,15 @@ const TOKEN_URL = 'https://modelscope.cn/my/myaccesstoken'
  * @param props `{ error, busy, inputRef, onSubmit(value), onClose }`
  */
 export function ModelscopeKeyModal({ error, busy, inputRef, onSubmit, onClose }) {
+  /**
+   * ★ 站点选择（issue #215）：**一个 provider 双站** —— 面板只有一个 ModelScope 条目，
+   * 添加 Key 时先选国内还是国际，账号各自记住站点。
+   *
+   * ⚠️ 与输入框同款做法：**不进 React state**，用 ref + DOM 读值 ——
+   * 见本文件「为什么输入框内容不进 React state」（hook 数量必须稳定，
+   * 否则弹窗开关两次就触发 React #310、整个设置页白屏）。
+   */
+  const regionRef = React.useRef ? React.useRef(null) : { current: null }
   const submit = () => {
     const value = inputRef && inputRef.current ? inputRef.current.value : ''
     // 空串 = 没填就点确认：静默关弹窗，不报错。
@@ -73,7 +84,9 @@ export function ModelscopeKeyModal({ error, busy, inputRef, onSubmit, onClose })
       if (onClose) onClose()
       return
     }
-    onSubmit(value)
+    // ★ 站点随提交交给上层（缺省国内 = 与存量账号口径一致）
+    const region = regionRef && regionRef.current && regionRef.current.value === 'intl' ? 'intl' : 'cn'
+    onSubmit(value, region)
   }
   return React.createElement('div', {
     className: 'dim-jh-modalOverlay',
@@ -92,7 +105,26 @@ export function ModelscopeKeyModal({ error, busy, inputRef, onSubmit, onClose })
       // 否则弹窗较高时内容会被裁掉（见 jet-hub.js 既有 modal 的注释）。
       React.createElement('div', { className: 'dim-jh-modalBody' },
         React.createElement('p', { className: 'dim-jh-modalHint' },
-          '在 ' + TOKEN_URL + ' 生成访问令牌（形如 ms-…）后粘贴到下方。'),
+          '在 ' + TOKEN_URL + '（国际版：' + TOKEN_URL_INTL + '）生成访问令牌（形如 ms-…）后粘贴到下方。'),
+        // ★ 站点选择（issue #215）
+        React.createElement('p', { className: 'dim-jh-hint' },
+          '先选站点：国内站与国际站（modelscope.ai）是**两套独立额度**，Key 不可混用 —— '
+          + '选错的表现是「添加成功但立刻 401」。'),
+        React.createElement('label', {
+          className: 'dim-jh-hint',
+          style: { display: 'flex', gap: '8px', alignItems: 'center', margin: '6px 0' },
+        },
+          React.createElement('span', null, '站点'),
+          React.createElement('select', {
+            ref: regionRef,
+            className: 'dim-jh-input',
+            defaultValue: 'cn',
+            'aria-label': 'ModelScope 站点',
+          },
+            React.createElement('option', { value: 'cn' }, '国内站（modelscope.cn）'),
+            React.createElement('option', { value: 'intl' }, '国际站（modelscope.ai）'),
+          ),
+        ),
         // ⚠️ 这一句是**用户会踩的坑**：魔搭控制台的令牌有「有效期」一栏，
         // 选短期会让账号过一阵就失效，而本插件**无法续期**（没有 refresh 端点）。
         React.createElement('p', { className: 'dim-jh-hint' },

@@ -184,6 +184,70 @@ export interface ModelscopeFallbackModel {
  * 不做 Buddy 那样的「以兜底表为准」裁剪 —— 魔搭的模型池由平台侧随时增删，
  * 本地表必然滞后。⚠️ 本表只在**远端拉取失败**时生效。
  */
+/**
+ * ★★★ **ModelScope 国际版与国内版共用一个 provider，站点由账号凭据决定**（issue #215）。
+ *
+ * ## 为什么是「一个 provider + 账号级站点」而不是「两个 provider」
+ *
+ * 本仓对「同协议两站」有两种既有做法：
+ *
+ * | 做法 | 例子 |
+ * |---|---|
+ * | **两个 provider id** | `buddy` / `workbuddy`、`agnescode` / `agnescodeintl`、`minimax` / `minimaxintl`、`qodercn` / `qoder` |
+ * | **一个 provider、账号级区分** | 本文件现在这种（用户明确要求「模仿国际国内一个 provider，添加 key 时先选国际还是国内」）|
+ *
+ * 用户选择后者：**面板上只有一个 ModelScope 条目**，添加 Key 时选「国内 / 国际」，
+ * 每个账号记住自己的站点。好处是模型列表不会因为两家并排而混乱；
+ * 代价是**所有 URL 必须按账号解析**，不能再用模块级常量 —— 见下。
+ *
+ * ## 实测依据（2026-12-04，真机，四个端点全 200）
+ *
+ * | 用途 | 国内 | 国际 |
+ * |---|---|---|
+ * | 推理 / 目录 | `https://api-inference.modelscope.cn/v1` | `https://api-inference.modelscope.ai/v1` |
+ * | 余额（魔粒） | `https://www.modelscope.cn/openapi/v1/magicubes/balance` | `https://www.modelscope.ai/openapi/v1/magicubes/balance` |
+ * | 流水 / 签到判定 | `https://www.modelscope.cn/openapi/v1/...` | `https://www.modelscope.ai/openapi/v1/...` |
+ *
+ * 余额响应**逐字段同构**（`success` / `data.total_balance` / `available_balance` /
+ * `frozen_amount` / `is_disabled`），模型 id 都在同一命名空间规则下（`zai-org/GLM-5.2`）。
+ * ⇒ **协议层零差异，只有 host 的 TLD 不同**。
+ */
+export type ModelscopeRegion = 'cn' | 'intl'
+
+/** 一个站点的全部 host 侧入口。 */
+export interface ModelscopeSite {
+  /** 推理与目录（OpenAI 兼容 `…/v1`）。 */
+  baseUrl: string
+  /** 余额端点（注意前缀是 `/openapi/`，不是 `/v1/` —— 本仓踩过 12 条 404）。 */
+  balanceUrl: string
+  /** 网页站点根（签到/流水等走它的 `/openapi/v1/...`，Referer 也用它）。 */
+  siteBase: string
+}
+
+/** 国内站（历史默认值）。 */
+export const MODELSCOPE_CN_SITE: ModelscopeSite = {
+  baseUrl: 'https://api-inference.modelscope.cn/v1',
+  balanceUrl: 'https://www.modelscope.cn/openapi/v1/magicubes/balance',
+  siteBase: 'https://www.modelscope.cn',
+}
+
+/** 国际站（`modelscope.ai`，2026-12-04 真机实测与国内站同构）。 */
+export const MODELSCOPE_INTL_SITE: ModelscopeSite = {
+  baseUrl: 'https://api-inference.modelscope.ai/v1',
+  balanceUrl: 'https://www.modelscope.ai/openapi/v1/magicubes/balance',
+  siteBase: 'https://www.modelscope.ai',
+}
+
+/**
+ * 按账号的站点选择解析站点入口。
+ *
+ * ⚠️ **缺省必须是国内站**：存量账号的凭据里没有 `region` 字段，
+ * 若缺省成国际站，升级后所有老账号会立刻打到 `.ai` 并认证失败（静默变成 401）。
+ */
+export function modelscopeSiteOf(region: ModelscopeRegion | undefined): ModelscopeSite {
+  return region === 'intl' ? MODELSCOPE_INTL_SITE : MODELSCOPE_CN_SITE
+}
+
 export const MODELSCOPE_FALLBACK_MODELS: readonly ModelscopeFallbackModel[] = [
   // ── DeepSeek 系（仓库实测 1_048_576：officeace-product.ts 的 deepseek-v4.1-flash
   //    与 loomy-product.ts 的 deepseek-v4-flash-0731 均为该值）──
