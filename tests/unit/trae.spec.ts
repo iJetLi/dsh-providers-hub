@@ -1638,3 +1638,71 @@ describe('模块导出面', () => {
     expect(traeModule).toHaveProperty('TRAE_ENT_USAGE_PATH')
   })
 })
+
+/**
+ * ★★★ **SOLO 请求体的两处必填语义**（GitHub issue #218）。
+ *
+ * ## ① `session_id` 必须在**请求体**里
+ *
+ * 上游对零费率新用户促销模型要求 body 带 `session_id`，否则对每个 function 恒定回
+ * `{"code":2001,"message":"missing new user promo request identity"}` 且**永不自愈**。
+ * ⚠️ 本仓库一直只把它放在**请求头** `Vscode-Sessionid` —— 头/体互不替代，
+ * 于是这条一直是坏的，而网页端能用，用户只会认为「插件坏了」。
+ *
+ * ## ② `parameters` 必须是 `type:'object'` 的 JSON Schema
+ *
+ * 原实现只 `JSON.stringify`：无 `parameters` / `{}` / 缺 `type` 但有 `properties` /
+ * `type:'array'` 全被上游 4027 拒，且**藏在流内、HTTP 是 200**（只看状态码会误判成
+ * 「成功但没内容」）。报错里的 `tools.22` 不代表第 22 个工具，只是位置。
+ */
+describe('★★★ SOLO 请求体：session_id 与 tools.parameters（issue #218）', () => {
+  const bodyOf = (openai: Record<string, unknown>, sessionId?: string) =>
+    transformToSOLOBody(openai, undefined, undefined, sessionId)
+
+  it('★★★ 调用方没给 body.session_id ⇒ 用传入的会话 id', () => {
+    const b = bodyOf({ model: 'glm-5.2', messages: [] }, 'sess-abc')
+    expect(b.session_id).toBe('sess-abc')
+  })
+
+  it('★★★ 两处都没给 ⇒ 兜底一个非空 uuid（上游要求字段**存在**）', () => {
+    const b = bodyOf({ model: 'glm-5.2', messages: [] })
+    expect(typeof b.session_id).toBe('string')
+    expect((b.session_id as string).length).toBeGreaterThan(10)
+  })
+
+  it('★★ 调用方 body 里已有 session_id ⇒ **保留**，不被覆盖', () => {
+    const b = bodyOf({ model: 'glm-5.2', messages: [], session_id: 'keep-me' }, 'sess-abc')
+    expect(b.session_id).toBe('keep-me')
+  })
+
+  const toolsOf = (parameters: unknown) => {
+    const b = bodyOf({ model: 'glm-5.2', messages: [], tools: [{ type: 'function', function: { name: 'f', parameters } }] })
+    const t = (b.tools as Array<{ function: { parameters: string } }>)[0]!
+    return JSON.parse(t.function.parameters) as Record<string, unknown>
+  }
+
+  it('★★★ `parameters: {}` ⇒ 补成 `type:object` + `properties:{}`（原样发 `{}` 必 4027）', () => {
+    const p = toolsOf({})
+    expect(p.type).toBe('object')
+    expect(p.properties).toEqual({})
+  })
+
+  it('★★★ **缺 `type` 但有 `properties` ⇒ 补 `type` 且保留原 properties**（兜底不得丢掉参数定义）', () => {
+    const p = toolsOf({ properties: { x: { type: 'string' } }, required: ['x'] })
+    expect(p.type).toBe('object')
+    expect((p.properties as Record<string, unknown>).x).toBeDefined()
+    expect(p.required).toEqual(['x'])
+  })
+
+  it('★★★ `parameters` 缺失（`undefined`）⇒ 兜底成 object schema，而不是让字段缺失', () => {
+    const p = toolsOf(undefined)
+    expect(p.type).toBe('object')
+    expect(p.properties).toEqual({})
+  })
+
+  it('★★ type:array 的 schema ⇒ 不被当成合法 object 放行（必须归一成 object schema）', () => {
+    const p = toolsOf({ type: 'array' })
+    // trae 要求根级 object ⇒ 实测实现会归一成 object schema
+    expect(p.type).toBe('object')
+  })
+})
