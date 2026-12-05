@@ -39,8 +39,8 @@
 import {
   CONTEXT_WINDOW_EXCEEDED_CODE,
   LlmAdapter,
-  LlmError,
-} from '@deepseek-ai/dsh-llm'
+  } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 import type {
   GenerateOptions,
   LlmModelInfo,

@@ -47,7 +47,6 @@
 
 import {
   LlmAdapter,
-  LlmError,
   ReasoningEffortId,
   type GenerateOptions,
   type LlmModelInfo,
@@ -55,6 +54,7 @@ import {
   type LlmResolvedModelInfo,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 
 import { createModelCatalog, isCatalogFreshFor, type ModelCatalog } from './model-catalog.js'
 import { collectImages, consumeOpenAiSse, serializeMessages } from './openai-compat.js'

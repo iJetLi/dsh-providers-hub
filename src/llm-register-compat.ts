@@ -72,6 +72,7 @@
  */
 
 import { withDeadModelPruning } from './dead-model-store.js'
+import { LlmError } from './llm-error-compat.js'
 import { withAnalyzeImageScoping } from './codearts-vision.js'
 import { withStrongestReasoningDefault } from './reasoning-default.js'
 

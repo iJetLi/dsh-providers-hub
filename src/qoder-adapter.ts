@@ -23,9 +23,10 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { LlmError } from './llm-error-compat.js'
 import { randomUUID } from 'node:crypto'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
-import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { AccountPool } from './account-pool.js'
 import { getChannelFetcher } from './channel-http-client.js'

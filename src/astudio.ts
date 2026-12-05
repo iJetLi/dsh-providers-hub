@@ -24,6 +24,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { LlmError } from './llm-error-compat.js'
 import { readCacheTokenCount } from './cache-token-count.js'
 import { maskLobsteraiPhoneTail } from './lobsterai.js'
 import {

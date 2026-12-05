@@ -7,10 +7,10 @@
  */
 
 import { createHash } from 'node:crypto'
+import { LlmError } from './llm-error-compat.js'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   LlmAdapter,
-  LlmError,
   type GenerateOptions,
   type LlmModelInfo,
   type LlmProviderInfo,

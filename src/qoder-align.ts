@@ -61,6 +61,7 @@
  */
 
 import { hostname } from 'node:os'
+import { LlmError } from './llm-error-compat.js'
 
 /**
  * 是否启用补头（默认**开**；`DSH_QODER_ALIGN_HEADERS=0` 关）。

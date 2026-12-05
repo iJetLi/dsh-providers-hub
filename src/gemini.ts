@@ -53,8 +53,9 @@
  */
 
 import { randomBytes } from 'node:crypto'
+import { LlmError } from './llm-error-compat.js'
 import type { LlmModelReasoningInfo } from '@deepseek-ai/dsh-llm'
-import { LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { DEFAULT_IMAGE_PIXEL_BUDGET } from './image-budget.js'
 
 // ---------------------------------------------------------------------------

@@ -33,7 +33,8 @@
  * @module src/baizhi-adapter.ts
  */
 
-import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 import type {
   GenerateOptions,
   LlmModelInfo,

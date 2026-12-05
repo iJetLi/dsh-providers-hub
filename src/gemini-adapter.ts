@@ -23,9 +23,9 @@ import {
   CONTEXT_WINDOW_EXCEEDED_CODE,
   isContextWindowExceededError,
   LlmAdapter,
-  LlmError,
   ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 import type {
   GenerateOptions,
   LlmModelInfo,

@@ -48,7 +48,8 @@
  * @module src/monkeycode-adapter.ts
  */
 
-import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 import type {
   GenerateOptions,
   LlmModelInfo,

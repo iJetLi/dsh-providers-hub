@@ -37,7 +37,8 @@
  */
 
 import type { StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
-import { LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { readCacheTokenCount } from './cache-token-count.js'
 import { createDsmlMarkerNormalizer, fixDsmlMarkers, readWithIdleTimeout } from './sse.js'
 

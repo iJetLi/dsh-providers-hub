@@ -1,6 +1,7 @@
 import { performance } from 'node:perf_hooks'
+import { LlmError } from './llm-error-compat.js'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { LlmError } from '@deepseek-ai/dsh-llm'
+
 
 const MIN_REQUEST_GAP_MS = 400
 const accounts = new Map<string, { active: boolean; lastDispatch: number }>()

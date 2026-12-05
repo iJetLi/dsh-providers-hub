@@ -33,8 +33,9 @@
  * 「帧被认成纯 usageMetadata 帧 ⇒ 无内容块 ⇒ 抛『模型未返回任何内容块』」，
  * 即**参考实现记录过的「读 camelCase 名会静默得到 0 个工具调用」同型缺陷**。
  */
-import { LlmError } from '@deepseek-ai/dsh-llm'
+
 import { consumeGeminiSse } from './gemini-messages.js'
+import { LlmError } from './llm-error-compat.js'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 
 /**

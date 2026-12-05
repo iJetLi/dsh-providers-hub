@@ -15,6 +15,7 @@
  */
 
 import { isContextWindowExceededError } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 
 import { nextUtc8DayStartMs } from './model-queue.js'
 import { isTransportError } from './openai-compat.js'

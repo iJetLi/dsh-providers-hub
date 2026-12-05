@@ -34,7 +34,8 @@
  *   重试；正确做法是判 `max-tokens` 让 dsh 重试。
  */
 
-import { LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import {
   createBlankReasoningSuppressor,

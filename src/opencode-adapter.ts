@@ -28,7 +28,8 @@ function inputModalitiesOf(
  * 指纹派生的作用是**防关联**与满足形状门禁，不参与配额计算。
  */
 
-import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 import type {
   GenerateOptions,
   LlmModelInfo,

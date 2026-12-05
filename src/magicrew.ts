@@ -47,6 +47,7 @@ import {
   refreshMagicrewKey,
   type MagicrewCredential,
 } from './magicrew-auth.js'
+import { LlmError } from './llm-error-compat.js'
 import { MAGICREW, type MagicrewProduct } from './magicrew-product.js'
 import { MagicrewAdapter, type MagicrewReadImage } from './magicrew-adapter.js'
 import type { MagicrewAuth } from './magicrew-auth.js'

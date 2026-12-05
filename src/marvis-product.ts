@@ -26,6 +26,7 @@
  */
 
 import { MARVIS_BASE_URL, MARVIS_DEFAULT_CLIENT_VERSION } from './marvis.js'
+import { LlmError } from './llm-error-compat.js'
 import { retryAfterMsFromRecord } from './retry-after.js'
 
 /** 产品常量。 */

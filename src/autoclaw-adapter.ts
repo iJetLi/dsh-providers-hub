@@ -6,9 +6,9 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { LlmError } from './llm-error-compat.js'
 import {
   LlmAdapter,
-  LlmError,
   ReasoningEffortId,
   type LlmModelInfo,
   type LlmResolvedModelInfo,

@@ -33,7 +33,8 @@ import {
   getDoubaoConversation,
   setDoubaoConversation,
 } from './doubao-conversation.js'
-import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
+import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmModelInfo,

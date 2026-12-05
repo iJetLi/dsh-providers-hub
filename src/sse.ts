@@ -9,7 +9,8 @@
  * TIMEOUT，harness 才能重试该步骤，把控制权交还给用户。
  */
 
-import { EMPTY_RESPONSE_CODE, LlmError } from '@deepseek-ai/dsh-llm'
+import { EMPTY_RESPONSE_CODE } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 import type { FinishReason } from '@deepseek-ai/dsh-llm'
 import { normalizeHarnessMessages } from './message-shape.js'
 

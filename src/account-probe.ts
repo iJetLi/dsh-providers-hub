@@ -29,7 +29,8 @@
  *    `getAvailableAccount`（自动选择，只认启用账号）。
  */
 
-import { createUserMessage, LlmError, type LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 import {
   creditExhaustedResetAtMs,
   explicitRateResetAtMs,

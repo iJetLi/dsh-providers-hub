@@ -64,12 +64,13 @@
  * 驱动器的 `activation` 同样是进程内语义，不做持久化（没有格式变更风险）。
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { LlmError } from './llm-error-compat.js'
 // 仅有类型用途：本文件不 import dsh-agent 的任何运行时值，故它只进
 // devDependencies。这行 `import type {}` 的作用是**加载该包的类型声明**
 // （`Events` 的 `agent/error` / `agent/status`、`Context.agents` 的声明合并），
 // 与 `deepseek-account` 的 `account-tasks.ts` 同一手法。
 import type {} from '@deepseek-ai/dsh-agent'
-import { createUserMessage, LlmError } from '@deepseek-ai/dsh-llm'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { REASONING_LOOP_CODE, resolveReasoningLoopGuardFlag } from './sse.js'
 

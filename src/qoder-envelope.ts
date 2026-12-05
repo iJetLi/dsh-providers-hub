@@ -28,7 +28,7 @@
  * （共约 15.5 秒），而服务端要求等 30 秒 —— **永远等不到**。
  * 现在改为保真转发 `{code, message, type}`。
  */
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 
 /** 信封里的单帧结构。 */
 interface QoderEnvelope {

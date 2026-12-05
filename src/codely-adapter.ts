@@ -43,7 +43,8 @@
  * 兜底表 → 黑名单 → 三态回填。
  */
 
-import { LlmAdapter, LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 // 消息序列化**复用** `openai-compat.ts` 的权威实现：它已处理
 // `tool_calls` / `role:'tool'` / `content:null` 规范 / 孤儿工具调用清理
 // （`resolveToolPairing`）。自己再写一份必然漂移（仓库首条红线）。

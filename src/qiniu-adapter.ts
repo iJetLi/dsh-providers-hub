@@ -49,9 +49,9 @@
 import {
   CONTEXT_WINDOW_EXCEEDED_CODE,
   LlmAdapter,
-  LlmError,
   ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 import type {
   GenerateOptions,
   LlmModelInfo,
