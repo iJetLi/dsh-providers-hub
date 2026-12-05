@@ -1592,11 +1592,64 @@ export async function fetchZcodeCaptchaConfig(
  *
  * 失败返回 `undefined`，由调用方回退兜底表（**不让目录拉取失败让 provider 不可用**）。
  */
+/**
+ * ★★★ **模型目录请求专用的最低客户端版本**（Gitee issue IL0M2O）。
+ *
+ * ## 为什么目录要单独抬版本
+ *
+ * 模型清单来自 **`GET /api/v1/client/configs` 的 `data.builtinModels`** ——
+ * 它是**客户端配置**，服务端按 `app_version` 下发。而用户凭据里记的 `app_version`
+ * 是他**登录那一刻**的客户端版本（本机实测 `4.0.0`），此后 IDE 升级到 `4.1.2`
+ * 也不会回头改凭据 ⇒ 目录就永远停在“旧版本客户端看得见的那些模型”。
+ *
+ * 报障者实测（2026-12-05）：ZCode **4.1.2** 的 `api.z.ai/api/anthropic/v1/models`
+ * 返回 **13 条，其中含 `glm-5.4`**（2026-11-23 上线），而插件里只到 `GLM-5.3`。
+ *
+ * ## 为什么只抬**目录**这一条路径
+ *
+ * 与既有的「只对门控路径覆盖版本」同一理由（见 `zcodeVersionGatedAppVersion` 的注释）：
+ * 推理路径的既有实测结论（含 `3012` 的消融矩阵）都是在旧版本上取到的，
+ * 无证据地整体抬版本会把那些结论一起作废。目录只是一个**只读清单**。
+ *
+ * ⚠️ 这**不改**凭据里的 `app_version`，也**不**动推理用的版本门控。
+ */
+export const ZCODE_MODEL_CATALOG_MIN_APP_VERSION = '4.1.2'
+
+/**
+ * 目录请求该报的版本：`max(凭据版本, ZCODE_MODEL_CATALOG_MIN_APP_VERSION)`。
+ *
+ * 用「取较大」而不是「一律用常量」：用户凭据版本**更新**时（例如 4.2 出了）
+ * 应当用他自己的版本，否则我们会白白看不到他其实有的新模型。
+ */
+export function zcodeModelCatalogAppVersion(
+  credential: Pick<ZcodeCredential, 'app_version'>,
+): string {
+  const own = zcodeCredentialAppVersion(credential)
+  return compareZcodeVersion(own, ZCODE_MODEL_CATALOG_MIN_APP_VERSION) >= 0
+    ? own
+    : ZCODE_MODEL_CATALOG_MIN_APP_VERSION
+}
+
+/** 比较两个 `x.y.z` 版本号（缺失段按 0；无法解析时按「不高于」处理）。 */
+function compareZcodeVersion(a: string, b: string): number {
+  const pa = a.split('.').map((x) => Number.parseInt(x, 10))
+  const pb = b.split('.').map((x) => Number.parseInt(x, 10))
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const x = pa[i] ?? 0
+    const y = pb[i] ?? 0
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return -1
+    if (x !== y) return x > y ? 1 : -1
+  }
+  return 0
+}
+
 export async function fetchZcodeModels(
   credential: ZcodeCredential,
   fetchImpl: typeof fetch = fetch,
 ): Promise<ZcodeRemoteModelLike[] | undefined> {
-  const appVersion = zcodeCredentialAppVersion(credential)
+  // ★ 目录专用版本（见 `ZCODE_MODEL_CATALOG_MIN_APP_VERSION`）：凭据里的版本可能
+  //   落后于用户已升级的 IDE，不抬就会永远看不到新模型（issue IL0M2O）。
+  const appVersion = zcodeModelCatalogAppVersion(credential)
   const url = `${ZCODE_CLIENT_CONFIGS_URL}?app_version=${encodeURIComponent(appVersion)}&platform=unknown`
   try {
     const response = await fetchWithTimeout(fetchImpl, url, {

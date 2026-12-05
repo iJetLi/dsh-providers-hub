@@ -252,15 +252,24 @@ describe('★★ 版本号：门控口径与凭据口径各司其职，且脏值
       return new Response('{}', { status: 500 })
     }) as never
 
-    // ① 正常凭据：query 与头都应是凭据版本（而不是头 3.16.3 / query 3.14.3）
+    /**
+     * ① 正常凭据：query 与头都应是**同一个版本**（不是头一个、query 另一个）。
+     *
+     * ⚠️ 目录路径的版本**不是**凭据版本：`fetchZcodeModels` 会抬到
+     * `max(凭据版本, ZCODE_MODEL_CATALOG_MIN_APP_VERSION=4.1.2)` ——
+     * 凭据里记的是「登录那一刻」的客户端版本，用户后来升级 IDE 不会回头改它，
+     * 不抬就永远看不到新模型（Gitee IL0M2O 的 `glm-5.4`）。
+     * 本条只钉「头与 query 一致」这个不变量，版本值由目录门控决定。
+     */
     await fetchZcodeModels(
       { zcode_jwt: 'jwt', device_mid: 'mid-A', app_version: '3.14.3' } as never,
       fetchImpl,
     )
     expect(seen).toHaveLength(1)
     const first = seen[0]!
-    expect(new URL(first.url).searchParams.get('app_version')).toBe('3.14.3')
-    expect(first.headers['X-ZCode-App-Version'], '同一请求里出现了两个版本号').toBe('3.14.3')
+    const expectVersion = '4.1.2'
+    expect(new URL(first.url).searchParams.get('app_version')).toBe(expectVersion)
+    expect(first.headers['X-ZCode-App-Version'], '同一请求里出现了两个版本号').toBe(expectVersion)
 
     // ② 脏凭据：即使值里带换行，也不得进头/URL（且两边回落成同一个值）
     seen.length = 0
