@@ -59,10 +59,38 @@ export type { HostCodeParam }
  * 宿主内置失败码表（rc.1 无此导出 ⇒ 返回 `undefined`，调用方按「未知」处理）。
  */
 export function hostFailureCodes(): ReadonlySet<string> | undefined {
-  const raw = (llm as unknown as Record<string, unknown>).LLM_FAILURE_CODES
+  return failureCodesFrom((llm as unknown as Record<string, unknown>).LLM_FAILURE_CODES)
+}
+
+/**
+ * 把宿主的 `LLM_FAILURE_CODES` **任意形状**解析成码集合（纯函数，便于逐形状测）。
+ *
+ * 为什么要单独抽出来：本地开发基线是 rc.1（**没有**这个导出），无法在测试里
+ * 从真宿主取到 rc.5 的对象形态 —— 只能把「形状解析」这件事本身做成可测的纯函数，
+ * 否则那段 `typeof raw === 'object'` 分支将**永远没有用例覆盖**（本次就是这样漏的）。
+ */
+export function failureCodesFrom(raw: unknown): ReadonlySet<string> | undefined {
   if (raw === undefined || raw === null) return undefined
+  /**
+   * ⚠️ **三种形状都要认，且顺序不能变**（GitHub #211，作者 rc.5 实测纠正）。
+   *
+   * 宿主 `0.2.2-rc.5` 的 `LLM_FAILURE_CODES` 既不是 `Set` 也不是 `Array`，而是
+   * **一个普通对象**（53 个键、值都是 `{}`）：
+   *
+   * ```
+   * {"ABORTED":{},"ACCOUNT_QUOTA":{},"ACCOUNT_SIGN_IN_REQUIRED":{},…}
+   * ```
+   *
+   * ⇒ 旧实现两个分支都不匹配、直接 `return undefined` ⇒
+   * `codesOutsideHostTable()` 走「宿主没有这张表」的分支、**原样返回全部输入** ⇒
+   * 「我们的码不在宿主表里」这个判据**从未真正执行过**（守卫无牙）。
+   *
+   * ⚠️ `Set` / `Array` 分支必须排在普通对象分支**之前**：`Object.keys(new Set())` 是 `[]`
+   * （对 Set 来说键是索引而非成员），顺序颠倒会把 Set 形态读成空表。
+   */
   if (raw instanceof Set) return raw as ReadonlySet<string>
   if (Array.isArray(raw)) return new Set(raw.filter((x): x is string => typeof x === 'string'))
+  if (typeof raw === 'object') return new Set(Object.keys(raw as Record<string, unknown>))
   return undefined
 }
 

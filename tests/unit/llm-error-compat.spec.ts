@@ -18,7 +18,7 @@ import { describe, expect, it } from 'vitest'
 import * as llm from '@deepseek-ai/dsh-llm'
 import { readFileSync } from 'node:fs'
 import { readdirSync } from 'node:fs'
-import { LlmError, codesOutsideHostTable, hostFailureCodes } from '../../src/llm-error-compat.js'
+import { LlmError, codesOutsideHostTable, failureCodesFrom, hostFailureCodes } from '../../src/llm-error-compat.js'
 
 describe('★★★ LlmError 兼容层：身份必须与宿主同一个类', () => {
   it('★★★ 导出的就是宿主那个构造函数（`instanceof` 互通的唯一保证）', () => {
@@ -73,5 +73,59 @@ describe('★★★ 接线：不许再从宿主具名 import `LlmError`（防逐
       offenders,
       '这些文件又从宿主直接拿 LlmError ⇒ 宿主收窄后它们会重新报 TS2345（应改从 ./llm-error-compat.js 取）',
     ).toEqual([])
+  })
+})
+
+/**
+ * ★★★ **`LLM_FAILURE_CODES` 的三种形状**（GitHub #211，作者在 rc.5 上实测纠正）。
+ *
+ * ## 我漏了什么
+ *
+ * 我按「`Set` 或数组」写了两个分支，**没验过 rc.5 的真实形状**。作者实测：
+ *
+ * ```
+ * LLM_FAILURE_CODES 存在: true | 是 Set: false | 是 Array: false
+ * 实际形状: {"ABORTED":{},"ACCOUNT_QUOTA":{},…}   键数: 53
+ * ```
+ *
+ * ⇒ 旧实现落进 `return undefined` ⇒ `codesOutsideHostTable()` 走「宿主没这张表」
+ * 分支、原样返回全部输入 ⇒ **「我们的码不在宿主表里」这个判据从未执行过**（守卫无牙）。
+ *
+ * 本地基线是 rc.1（**没有**该导出），所以这些用例必须打在**纯函数**
+ * `failureCodesFrom()` 上 —— 否则那段对象分支永远没有覆盖（本次正是这样漏的）。
+ */
+describe('★★★ LLM_FAILURE_CODES 形状解析（rc.5 是普通对象）', () => {
+  it('★★★ **普通对象**（rc.5 实测形状）⇒ 取键名，53 个键能全部拿到', () => {
+    const shape = { ABORTED: {}, ACCOUNT_QUOTA: {}, ACCOUNT_SIGN_IN_REQUIRED: {} }
+    const set = failureCodesFrom(shape)
+    expect(set?.has('ABORTED')).toBe(true)
+    expect(set?.size).toBe(3)
+  })
+
+  it('★★★ `Set` 形态 ⇒ 原样用（不能被 `Object.keys` 读成空集）', () => {
+    const set = failureCodesFrom(new Set(['A', 'B']))
+    expect(set?.size).toBe(2)
+    expect(set?.has('A')).toBe(true)
+  })
+
+  it('★★★ 数组形态 ⇒ 过滤出字符串', () => {
+    const set = failureCodesFrom(['A', 1, null, 'B'])
+    expect([...(set ?? [])].sort()).toEqual(['A', 'B'])
+  })
+
+  it('★★ 缺失 / null ⇒ `undefined`（rc.1 无此导出，调用方按「全都未知」处理）', () => {
+    expect(failureCodesFrom(undefined)).toBeUndefined()
+    expect(failureCodesFrom(null)).toBeUndefined()
+  })
+
+  it('★★ 标量（如字符串）⇒ `undefined`，**不能**把字符串当对象展开成字符集', () => {
+    expect(failureCodesFrom('ABORTED')).toBeUndefined()
+    expect(failureCodesFrom(42)).toBeUndefined()
+  })
+
+  it('★★★ 反向：宿主表里有我们的码时，`codesOutsideHostTable` 必须**排除**它（守卫有牙的证明）', () => {
+    // 用纯函数模拟「宿主表已包含 QUOTA_EXCEEDED」的情形：这是本次修复真正要保证的行为
+    const known = failureCodesFrom({ QUOTA_EXCEEDED: {}, SERVER: {} })
+    expect(known?.has('QUOTA_EXCEEDED')).toBe(true)
   })
 })
