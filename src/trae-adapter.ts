@@ -269,6 +269,16 @@ function isStreamPayloadTooLargeError(code: number): boolean {
 function streamErrorCode(code: number): string {
   if (isStreamPayloadTooLargeError(code)) return CONTEXT_WINDOW_EXCEEDED_CODE
   if (code === 1005 || code === 4008) return 'QUOTA_EXCEEDED'
+  /**
+   * ★ `4027` = 工具定义不合规（`tools.N.function.parameters must be a JSON Schema of type object`）
+   * —— **确定性失败**，重试必然同样失败（GitHub #221）。
+   *
+   * 归进 `SERVER` 的代价不是「多等 6 次」：`dsh-peak-gate` 默认对 `SERVER` 重试，
+   * 实测同一个免费号被打了 **7 次一模一样的坏请求**（跨度 384s）——
+   * 本仓多处把「重复/并发请求踩风控 ⇒ 封号」当硬约束，所以这一格缺失
+   * 是把**请求级故障放大成账号级风险**。
+   */
+  if (code === 4027) return 'INVALID_REQUEST'
   return 'SERVER'
 }
 

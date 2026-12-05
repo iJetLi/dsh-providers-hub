@@ -5253,6 +5253,22 @@ async function readBuddyErrorDetail(response: Response): Promise<string> {
  * - **结构共享友好**：没变就返回**原对象**（`===` 可判），避免整棵 schema 深拷贝；
  * - `\0` 判断用**字符串里真有那两个字符**（反斜杠 + `0`），不是 `\u0000`。
  */
+/**
+ * 该值是否「形似一个 schema 节点」（用于识别 DSH authoring 裸属性表，GitHub #221）。
+ *
+ * 判据刻意收窄到「对象 + 至少一个 schema 标志键」：
+ * 裸属性表的每个值都是 `{type:'string'}` / `{enum:[…]}` / `{$ref:'…'}` 这种形态，
+ * 而合法 schema 的根部**不会**长这样（那个位置是 `properties`）。
+ */
+function isSchemaLikeNode(value: unknown): boolean {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const node = value as Record<string, unknown>
+  return 'type' in node || 'enum' in node || '$ref' in node || 'const' in node
+    || 'description' in node || 'properties' in node || 'items' in node
+    || 'oneOf' in node || 'anyOf' in node || 'allOf' in node
+
+}
+
 export function sanitizeToolSchema<T>(node: T, isRoot = true): T {
   if (node === null || typeof node !== 'object' || Array.isArray(node)) return node
   const src = node as unknown as Record<string, unknown>
@@ -5302,7 +5318,45 @@ export function sanitizeToolSchema<T>(node: T, isRoot = true): T {
   const hasConstraint = CONSTRAINT_KEYS.some((key) => key in out)
 
   if (out.type === undefined && !hasConstraint) {
-    out = { ...out, type: 'object', properties: {} }
+    /**
+     * ★★★ **DSH authoring 裸属性表**（GitHub #221）：
+     * `{url:{type:'string'}, page:{type:'integer'}}` —— 根部**没有任何 schema 关键字**，
+     * 但每个值都是「形似 schema 节点」的对象。
+     *
+     * ⚠️ 这是真实会出现的形状，不是用户乱写：DSH 有两条注册入口 ——
+     * `defineTool()`（authoring 裸属性表，宿主会编译）与 `ctx.tools.register()`
+     * （**已编译的** JSON Schema，宿主原样投影）。凡是绕过前者、按前者习惯写的插件，
+     * 发到线上的就是这个裸表。
+     *
+     * 旧实现把它当成「空对象 schema」⇒ 补出 `properties: {}`、原参数留在根部成为
+     * **未知关键字** ⇒ 模型看到「这个工具不收参数」，调用必然缺参，而且**没有任何报错**。
+     * 故障从「响的」变成「哑的」。
+     *
+     * ⇒ 只在**根级**、且**每个值都形似 schema 节点**时搬运一次（判据保守：
+     * 合法 schema 的根部不会是这个形状，`properties` 才是这个位置）。
+     */
+    const entries = Object.entries(out)
+    const looksLikePropertyMap = isRoot && entries.length > 0
+      && entries.every(([key, value]) => !key.startsWith('$') && isSchemaLikeNode(value))
+    if (looksLikePropertyMap) {
+      const properties: Record<string, unknown> = {}
+      const required: string[] = []
+      for (const [key, value] of entries) {
+        const node = value as Record<string, unknown>
+        // authoring 写法把 `required: true` 放在**参数节点**上；合法 JSON Schema 的
+        // `required` 在**根部**且是字符串数组 ⇒ 提升并就地删掉，否则子 schema 里那个键非法。
+        if (node.required === true) {
+          required.push(key)
+          const { required: _drop, ...rest } = node
+          properties[key] = rest
+        } else {
+          properties[key] = node
+        }
+      }
+      out = { type: 'object', properties, ...required.length > 0 ? { required } : {} }
+    } else {
+      out = { ...out, type: 'object', properties: {} }
+    }
   }
 
   // ① `type:'object'` 缺 `properties` → 补空对象（腾讯校验器要求键存在）。
