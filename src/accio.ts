@@ -260,6 +260,26 @@ export function accioHeaders(options: {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'text/event-stream',
+    /**
+     * ★★★ **User-Agent 必须伪装成官方客户端**（GitHub issue #223：反代检测）。
+     *
+     * ## 为什么这条是真缺陷
+     *
+     * 我们此前**不发** `User-Agent` ⇒ Node 的 `fetch` 会带上默认值（`node`）。
+     * 而官方客户端是 `OneChat` 桌面/应用端 —— 一个请求自称 `node`、其余头却全是
+     * `appKey: OneChat` / `version` / `utdid`，这本身就是**最显眼的反代特征**
+     * （报障者：登录后「很快」就被判反代并封号）。
+     *
+     * ## 为什么用 `OneChat/${appVersion}`
+     *
+     * 不是随手编的：这两个值**本来就是官方客户端的标识**（`ACCIO.appKey = 'OneChat'`、
+     * `appVersion = '0.34.4'`，从官方 SDK 的 `~/.accio` 数据与请求头对齐得来），
+     * 用它们拼 UA 比 `node` 更接近真实，也不引入**未实测**的新头。
+     *
+     * ⚠️ 但这仍是**推断**（我们没抓到官方 UA 原文）：若上游校验 UA 与 TLS 指纹/其它头
+     * 的一致性，单改 UA 可能不足，也可能需要更精确的串。如实告知用户，不承诺治本。
+     */
+    'User-Agent': `OneChat/${ACCIO.appVersion}`,
     utdid: options.utdid,
     version: ACCIO.appVersion,
     appKey: ACCIO.appKey,

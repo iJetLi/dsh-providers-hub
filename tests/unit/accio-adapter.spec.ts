@@ -27,6 +27,7 @@ import { normalizeAccioModel } from '../../src/accio-auth.js'
 import { ACCIO } from '../../src/accio-product.js'
 import type { AccioCredential } from '../../src/accio.js'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { accioHeaders } from '../../src/accio.js'
 
 // ---------------------------------------------------------------------------
 // 测试脚手架
@@ -1598,5 +1599,31 @@ describe('AccioAdapter · prepareCall', () => {
     // ⚠️ **上行必须是上游 `modelCode`**（不是 slug）—— `prepareCall` 路径同样走
     //    `stream`，若那条缝里漏了映射，这里的断言会红。
     expect(sentBody(fetcher).model).toBe('1Nova-Q3xM8vJ1rH6z')
+  })
+})
+
+/**
+ * ★★★ **请求必须自称官方客户端**（GitHub issue #223：反代检测导致封号）。
+ *
+ * ## 缺陷
+ *
+ * 我们此前**不发** `User-Agent` ⇒ Node 的 `fetch` 带默认值（`node`）。
+ * 而官方客户端是 `OneChat` —— 一个请求自称 `node`、其余头却全是
+ * `appKey: OneChat` / `version` / `utdid`，这本身就是**最显眼的反代特征**
+ * （报障者：登录后「很快」就被判反代并封号）。
+ *
+ * ⚠️ 这是**推断性对齐**（没抓到官方 UA 原文）：UA 用 `OneChat/${appVersion}`，
+ * 两个值都取自官方客户端的既有标识，不引入未实测的新头。
+ */
+describe('★★★ accio 请求头：UA 必须伪装成官方 OneChat', () => {
+  it('★★★ 发出 `OneChat/<appVersion>`，**不能**是 Node 默认值', () => {
+    const headers = accioHeaders({ utdid: 'ut-1', token: 't' } as never) as Record<string, string>
+    expect(headers['User-Agent']).toMatch(/^OneChat\//)
+    expect(headers['User-Agent']).not.toBe('node')
+  })
+
+  it('★★★ UA 里的版本与 `version` 头一致（自相矛盾比没有 UA 更可疑）', () => {
+    const headers = accioHeaders({ utdid: 'ut-1', token: 't' } as never) as Record<string, string>
+    expect(headers['User-Agent']).toBe(`OneChat/${headers.version}`)
   })
 })
