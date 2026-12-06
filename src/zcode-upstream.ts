@@ -1643,6 +1643,47 @@ function compareZcodeVersion(a: string, b: string): number {
   return 0
 }
 
+/**
+ * ★★★ **已知模型的能力覆盖表**（GitHub #222 作者提供，2026-12-06）。
+ *
+ * ## 为什么需要这张表
+ *
+ * `builtin_provider_config_json` 那份 CDN 清单只回答「**有哪些模型**」——
+ * 报障者核实：那些 rule 的 `config` 只有 `enabled`，**没有**
+ * `contextWindow` / `maxCompletionTokens` / 模态 / 档位。
+ *
+ * 而 `builtinModels` 里又没有新模型（`GLM-5.4` 就不在里面）⇒ 并入的条目只能靠保守默认
+ * （200k / 32768 / 无视觉），那是**明显低估**：模型有 500k 窗口，插件只报 200k，
+ * DSH 会过早触发上下文压缩。
+ *
+ * ## 数据来源（官方客户端显示的权威值）
+ *
+ * 报障者在 **ZCode 客户端「start plan」** 里读到：
+ *
+ * > `GLM-5.4` 上下文窗口 **500K**、最大输出 **128K**、
+ * > 支持 **文本 / 图片 / 视频 / PDF**、推理等级 **low / high / max**
+ *
+ * ⚠️ 这是**静态表**，会随上游更新腐坏 —— 一旦 `builtinModels` 开始下发该模型，
+ * 本表就不再被使用（`builtinModels` 优先）。新增条目时**只填有实测来源的**。
+ */
+const ZCODE_KNOWN_MODEL_CAPABILITIES: Readonly<Record<string, {
+  readonly contextWindow: number
+  readonly maxTokens: number
+  readonly supportsImage: boolean
+  readonly reasoningLevels?: readonly string[]
+}>> = {
+  'glm-5.4': {
+    // 500K 上下文（官方客户端显示）
+    contextWindow: 512_000,
+    // 128K 最大输出
+    maxTokens: 131_072,
+    // 支持文本/图片/视频/PDF ⇒ 有视觉输入能力
+    supportsImage: true,
+    // 档位按 IDE 展示序；`orderReasoningLevels` 只对**已知**档位排序，这里已是目标序
+    reasoningLevels: ['low', 'high', 'max'],
+  },
+}
+
 export async function fetchZcodeModels(
   credential: ZcodeCredential,
   fetchImpl: typeof fetch = fetch,
@@ -1733,12 +1774,15 @@ export async function fetchZcodeModels(
       for (const id of extraIds) {
         if (seen.has(id.toLowerCase())) continue
         seen.add(id.toLowerCase())
+        // ★ 已知能力表优先（`builtinModels` 里没有这个模型时，这是唯一准确来源）
+        const known = ZCODE_KNOWN_MODEL_CAPABILITIES[id.toLowerCase()]
         models.push({
           id,
           name: id,
-          contextWindow: 200_000,
-          maxTokens: 32_768,
-          supportsImage: false,
+          contextWindow: known?.contextWindow ?? 200_000,
+          maxTokens: known?.maxTokens ?? 32_768,
+          supportsImage: known?.supportsImage ?? false,
+          ...known?.reasoningLevels !== undefined ? { reasoningLevels: [...known.reasoningLevels] } : {},
         })
       }
     }

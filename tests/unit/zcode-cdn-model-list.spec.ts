@@ -101,3 +101,43 @@ describe('★★★ 端到端：GLM-5.4 必须进目录，且原有条目不被�
     expect((models ?? []).map((m) => m.id)).toEqual(['glm-5.3'])
   })
 })
+
+/**
+ * ★★★ **已知模型的能力值必须与官方客户端一致**（GitHub #222 作者 2026-12-06 提供）。
+ *
+ * 报障者在 ZCode 客户端「start plan」读到：`GLM-5.4` 上下文 **500K**、最大输出 **128K**、
+ * 支持文本/图片/视频/PDF、推理等级 **low/high/max**。
+ *
+ * ⚠️ 若并入时仍用保守默认（200k / 32768 / 无视觉），模型明明有 500k 窗口却只报 200k，
+ * DSH 会**过早触发上下文压缩** —— 那是「并进来了但不好用」的第二种故障。
+ */
+describe('★★★ GLM-5.4 的能力值来自官方客户端', () => {
+  const configsBody = {
+    data: {
+      builtinModels: { 0: { modelId: 'glm-5.3' } },
+      configs: { builtin_provider_config_json: 'https://cdn-zcode.z.ai/x.json' },
+    },
+  }
+  const cdn = { config: { providerConfigRules: { providerRules: [{ config: { builtinModelIds: ['GLM-5.4'] } }] } } }
+  const routed = () => vi.fn(async (input: unknown) => (String(input).includes('cdn-zcode.z.ai') ? json(cdn) : json(configsBody)))
+
+  it('★★★ 512K 窗口 / 128K 输出 / 支持图片 / 三档推理', async () => {
+    const models = await fetchZcodeModels(cred(), routed() as never)
+    const m = (models ?? []).find((x) => x.id === 'GLM-5.4')
+    expect(m).toBeDefined()
+    expect(m!.contextWindow).toBe(512_000)
+    expect(m!.maxTokens).toBe(131_072)
+    expect(m!.supportsImage).toBe(true)
+    expect(m!.reasoningLevels).toEqual(['low', 'high', 'max'])
+  })
+
+  it('★★★ **未知模型仍走保守默认**（能力表不能变成「所有模型都一样」）', async () => {
+    const cdn2 = { config: { providerConfigRules: { providerRules: [{ config: { builtinModelIds: ['GLM-9.9'] } }] } } }
+    const fetchImpl = vi.fn(async (input: unknown) => (String(input).includes('cdn-zcode.z.ai') ? json(cdn2) : json(configsBody)))
+    const models = await fetchZcodeModels(cred(), fetchImpl as never)
+    const m = (models ?? []).find((x) => x.id === 'GLM-9.9')
+    expect(m!.contextWindow).toBe(200_000)
+    expect(m!.maxTokens).toBe(32_768)
+    expect(m!.supportsImage).toBe(false)
+  })
+})
