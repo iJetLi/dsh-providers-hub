@@ -10,10 +10,12 @@ import {
   candidateToggleAction,
   describeCandidateState,
   expiryLabel,
+  filterModelsForPanel,
   isAllCandidatesRejected,
   isRejected,
   moveCandidate,
   moveCandidateTo,
+  normalizeAggregateSearchKey,
   pendingOrderFromRoster,
   rankCandidatesForPanel,
   rejectionsFromCatalog,
@@ -1674,5 +1676,76 @@ describe('★★ 聚合面板的启用/关闭开关（行为级接线，2026-11-
       .toMatch(/onToggleProvider\s*:/)
     expect(callArgs, 'AggregatePanel 调用点必须传 providerStatuses（否则开关读数永远是默认）')
       .toMatch(/providerStatuses\s*[,:]/)
+  })
+})
+
+describe('filterModelsForPanel / normalizeAggregateSearchKey：聚合模型搜索', () => {
+  it('normalizeAggregateSearchKey 把空格、点号、下划线和斜杠统一归一为连字符', () => {
+    expect(normalizeAggregateSearchKey('  GLM-5.3 ')).toBe('glm-5-3')
+    expect(normalizeAggregateSearchKey('DeepSeek V4.1 Flash')).toBe('deepseek-v4-1-flash')
+    expect(normalizeAggregateSearchKey('zai_glm/5.3')).toBe('zai-glm-5-3')
+    expect(normalizeAggregateSearchKey(null)).toBe('')
+  })
+
+  it('支持按展示名、canonicalId、归一化片段、aggregate/ 前缀与中文过滤，且不改原数组', () => {
+    const list = [
+      model('glm-5-3', 'GLM-5.3', [candidate('buddy', 'glm-5.3')]),
+      model('deepseek-v4-1-flash', 'DeepSeek V4.1 Flash', [candidate('codearts', 'deepseek-v4.1-flash')]),
+      model('doubao-2-1-pro', '豆包 2.1 Pro', [candidate('doubao', '5')]),
+      model('minimax-m4', 'minimax-m4', [candidate('minimax', 'MiniMax-M4')]),
+    ]
+    const snapshot = [...list]
+
+    expect(filterModelsForPanel(list, '')).toEqual(list)
+    expect(filterModelsForPanel(list, '   ')).toEqual(list)
+    expect(filterModelsForPanel(list, 'aggregate/')).toEqual(list)
+
+    expect(filterModelsForPanel(list, 'glm-5-3').map((m) => m.canonicalId)).toEqual(['glm-5-3'])
+    expect(filterModelsForPanel(list, 'deepseek-v4-1').map((m) => m.canonicalId)).toEqual(['deepseek-v4-1-flash'])
+    expect(filterModelsForPanel(list, 'doubao-2-1-pro').map((m) => m.canonicalId)).toEqual(['doubao-2-1-pro'])
+    expect(filterModelsForPanel(list, '豆包').map((m) => m.canonicalId)).toEqual(['doubao-2-1-pro'])
+    expect(filterModelsForPanel(list, 'aggregate/MiniMax-M4').map((m) => m.canonicalId)).toEqual(['minimax-m4'])
+    expect(filterModelsForPanel(list, 'minimax m4').map((m) => m.canonicalId)).toEqual(['minimax-m4'])
+    expect(filterModelsForPanel(list, 'not-exist')).toEqual([])
+
+    expect(filterModelsForPanel(null, 'glm')).toEqual([])
+    expect(filterModelsForPanel([null, model('glm-5', 'GLM-5', [])], 'glm').map((m) => m.canonicalId)).toEqual([
+      'glm-5',
+    ])
+    expect(list).toEqual(snapshot)
+  })
+})
+
+describe('聚合说明卡片重设计与搜索框接线守卫', () => {
+  it('AggregatePanel 使用结构化说明卡（无原始 ** 星号）与原生搜索框', () => {
+    const read = (rel) => readFileSync(resolve(here, '../..', rel), 'utf8')
+    const source = read('plugin-src/client/jet-hub.js')
+    const start = source.indexOf('function AggregatePanel(')
+    const end = source.indexOf('\nexport function ', start)
+    const body = source.slice(start, end > 0 ? end : undefined)
+    const code = body.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+
+    expect(code, '不得残留原始 Markdown 星号文案').not.toContain('**默认不参与轮换**')
+    expect(code, '必须存在规则说明折叠开关').toContain("className: 'dim-jh-aggRulesBtn'")
+    expect(code, '必须存在规则详情容器').toContain("className: 'dim-jh-aggRulesBox'")
+    expect(code, '必须调用 filterModelsForPanel 过滤模型').toContain('filterModelsForPanel(sortedModels, searchQuery)')
+    expect(code, '必须渲染搜索框').toContain("className: 'dim-jh-aggSearch'")
+    expect(code, '必须渲染搜索无结果空态').toContain("className: 'dim-jh-aggSearchEmpty'")
+
+    const styles = read('plugin-src/client/jet-hub-styles.js')
+    for (const dead of ['.dim-jh-aggIntroLine', '.dim-jh-aggIntroWarn']) {
+      expect(styles, `死样式 ${dead} 必须已清理`).not.toMatch(new RegExp(`^\\${dead}\\s*\\{`, 'm'))
+    }
+    for (const cls of [
+      '.dim-jh-aggSummary',
+      '.dim-jh-aggIntroMeta',
+      '.dim-jh-aggChip',
+      '.dim-jh-aggRulesBtn',
+      '.dim-jh-aggRulesBox',
+      '.dim-jh-aggSearch',
+      '.dim-jh-aggSearchEmpty',
+    ]) {
+      expect(styles, `缺少样式规则 ${cls}`).toContain(cls)
+    }
   })
 })

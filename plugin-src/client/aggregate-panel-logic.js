@@ -806,3 +806,46 @@ export function startExpiryReprobe(options) {
     cancel(handle)
   }
 }
+
+/**
+ * 归一化聚合模型检索词：转小写并把空白 / 点号 / 下划线 / 斜杠统一收口为连字符。
+ *
+ * 这样用户输入 `glm-5-3`、`deepseek-v4-1`、`doubao-2-1` 等规范 ID 片段时，
+ * 能匹配 `GLM-5.3`、`DeepSeek V4.1 Flash`、`豆包 2.1 Pro` 等展示名。
+ *
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function normalizeAggregateSearchKey(raw) {
+  if (typeof raw !== 'string') return ''
+  return raw.trim().toLowerCase().replace(/[\s._/]+/g, '-')
+}
+
+/**
+ * 按搜索词过滤聚合模型列表（纯函数，不改入参）。
+ *
+ * - 支持去掉可选的 `aggregate/` 前缀（不区分大小写）；
+ * - 同时比对 `model.name` 与 `model.canonicalId`（原小写子串或归一化匹配）；
+ * - 畸形入参一律安全退化为空数组或原列表浅拷贝。
+ *
+ * @template T
+ * @param {readonly T[] | null | undefined} models
+ * @param {unknown} query
+ * @returns {T[]}
+ */
+export function filterModelsForPanel(models, query) {
+  if (!Array.isArray(models)) return []
+  const raw = typeof query === 'string' ? query.trim().toLowerCase().replace(/^aggregate\//, '') : ''
+  if (raw.length === 0) return [...models]
+  const normalizedQuery = normalizeAggregateSearchKey(raw)
+  return models.filter((entry) => {
+    if (typeof entry !== 'object' || entry === null) return false
+    const record = /** @type {{ name?: unknown, canonicalId?: unknown }} */ (entry)
+    const fields = [record.name, record.canonicalId].filter((value) => typeof value === 'string' && value.length > 0)
+    return fields.some((field) => {
+      const text = /** @type {string} */ (field)
+      if (text.trim().toLowerCase().includes(raw)) return true
+      return normalizedQuery.length > 0 && normalizeAggregateSearchKey(text).includes(normalizedQuery)
+    })
+  })
+}

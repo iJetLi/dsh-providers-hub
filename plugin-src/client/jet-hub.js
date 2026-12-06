@@ -150,6 +150,7 @@ import {
   candidateToggleAction,
   describeCandidateState,
   expiryLabel,
+  filterModelsForPanel,
   // ⚠️ `moveCandidateTo` **必须留着** —— 鼠标拖动落点用的就是它
   //（`onDrop` 里 `moveCandidateTo(orderOf(model), from, options.index)`）。
   // ⚠️ 我清理「上下箭头」时曾把它连同 `moveCandidate` 一起从 import 删掉，被
@@ -11554,6 +11555,11 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
   const [rejectBusy, setRejectBusy] = React.useState(false);
   /** 按临期排序上次探测的时刻（工具行显示「N 分钟前」；null = 还没探过）。 */
   const [lastProbeAt, setLastProbeAt] = React.useState(null);
+  /** 聚合说明区「规则说明」折叠态（默认收起，减少顶部视觉占位）。 */
+  const [rulesOpen, setRulesOpen] = React.useState(false);
+  /** 聚合模型搜索词（按展示名或规范 ID 实时筛选）。 */
+  const [searchQuery, setSearchQuery] = React.useState('');
+  const searchInputRef = React.useRef(null);
 
   /**
    * 拉取目录。
@@ -12133,6 +12139,8 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
   //    不需要再显示渠道了，因为渠道在每个模型的展开展示参与轮换的子列表中显示了」）
   //    ⇒ 模型平铺，全局按候选渠道数降序。厂商信息仍可在展开后的子列表里逐条看到。
   const sortedModels = sortModelsForPanel(models ?? []);
+  const filteredModels = filterModelsForPanel(sortedModels, searchQuery);
+  const hasSearchQuery = searchQuery.trim().length > 0;
   // 探测时间的人话（工具行显示「N 分钟前」，让用户知道看到的是多旧的数据）。
   const probedAgoText = lastProbeAt === null ? '' : (() => {
     const minutes = Math.floor((Date.now() - lastProbeAt) / 60_000);
@@ -12184,47 +12192,125 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
         },
       },
       React.createElement('span', { className: 'dim-jh-providerSwitchThumb' }))),
-    React.createElement('p', { className: 'dim-jh-aggIntroLine' },
-      '把同一个模型在各渠道的条目聚合成一个名字，请求时按「积分最快作废」自动选渠道。'),
-    React.createElement('p', { className: 'dim-jh-aggIntroLine' },
-      '三层开关互不影响：关渠道（各渠道自己的面板）、关模型（模型选择器）、'
-      + '以及本页子列表里逐条控制某个候选是否参与轮换（只影响这一个模型）。'),
-    React.createElement('p', { className: 'dim-jh-aggIntroWarn' },
-      '本 provider 无需登录、没有账号池；积分与限流由各渠道自己管理。'),
-    // ⚠️ 文案必须**说真话**（2026-10-15 改写）：未接入折算的渠道现在**也出现在目录里**
-    //    且可逐条手工打开，故不能再写「不参与轮换（仍可直连使用）」那句 ——
-    //    它会让用户以为这里做什么都没用。
-    React.createElement('p', { className: 'dim-jh-aggIntroLine' },
-      '没有临期积分折算的渠道**默认不参与轮换**（它们现在也出现在目录里，'
-      + '展开模型后可以逐条手工打开）。'),
-    // ⚠️ 这一句是**必须**的：手工打开的未接入候选与「无临期积分」的已接入候选
-    //    都是 `NEVER` ⇒ 它们排在能算出临期的候选**之后**。用户看到「我明明手工打开了
-    //    却排在最后」时，若面板从没说过这件事，就会以为是缺陷。
-    React.createElement('p', { className: 'dim-jh-aggIntroLine' },
-      '「按手工排序」模式下可以拖动候选调整顺序。手工打开的「无临期积分」候选'
-      + '排在所有能算出临期的候选之后（两者没有可比较的到期时间），'
-      + '这种混合顺序是正常的、不是缺陷。')),
+    React.createElement('p', { className: 'dim-jh-aggSummary' },
+      '同名模型跨渠道自动聚合，请求时优先消耗最快到期的积分，失败自动切换下一个候选。'),
+    React.createElement('div', { className: 'dim-jh-aggIntroMeta' },
+      React.createElement('div', { className: 'dim-jh-aggChips' },
+        React.createElement('span', { className: 'dim-jh-aggChip' },
+          React.createElement('svg', {
+            className: 'dim-jh-aggChipIcon',
+            viewBox: '0 0 16 16',
+            fill: 'none',
+            'aria-hidden': 'true',
+          },
+          React.createElement('circle', {
+            cx: 8,
+            cy: 5.5,
+            r: 2.5,
+            stroke: 'currentColor',
+            strokeWidth: 1.4,
+          }),
+          React.createElement('path', {
+            d: 'M3.2 13c.7-2 2.5-3 4.8-3s4.1 1 4.8 3',
+            stroke: 'currentColor',
+            strokeWidth: 1.4,
+            strokeLinecap: 'round',
+          })),
+          '无需登录 · 复用各渠道账号积分'),
+        React.createElement('span', { className: 'dim-jh-aggChip' },
+          React.createElement('svg', {
+            className: 'dim-jh-aggChipIcon',
+            viewBox: '0 0 16 16',
+            fill: 'none',
+            'aria-hidden': 'true',
+          },
+          React.createElement('path', {
+            d: 'M2.5 5h11M2.5 11h11',
+            stroke: 'currentColor',
+            strokeWidth: 1.4,
+            strokeLinecap: 'round',
+          }),
+          React.createElement('circle', {
+            cx: 6,
+            cy: 5,
+            r: 1.7,
+            fill: 'var(--dsw-alias-bg-layer-1, #fff)',
+            stroke: 'currentColor',
+            strokeWidth: 1.4,
+          }),
+          React.createElement('circle', {
+            cx: 10.5,
+            cy: 11,
+            r: 1.7,
+            fill: 'var(--dsw-alias-bg-layer-1, #fff)',
+            stroke: 'currentColor',
+            strokeWidth: 1.4,
+          })),
+          '三层独立开关 · 渠道 / 模型 / 候选互不干扰'),
+        React.createElement('span', { className: 'dim-jh-aggChip' },
+          React.createElement('svg', {
+            className: 'dim-jh-aggChipIcon',
+            viewBox: '0 0 16 16',
+            fill: 'none',
+            'aria-hidden': 'true',
+          },
+          React.createElement('path', {
+            d: 'M5 3.5v9M5 3.5L3 5.5M5 3.5l2 2M11 12.5v-9M11 12.5l-2-2M11 12.5l2-2',
+            stroke: 'currentColor',
+            strokeWidth: 1.4,
+            strokeLinecap: 'round',
+            strokeLinejoin: 'round',
+          })),
+          '手工模式可拖拽排序')),
+      React.createElement('button', {
+        type: 'button',
+        className: 'dim-jh-aggRulesBtn',
+        'aria-expanded': String(rulesOpen),
+        onClick: () => setRulesOpen((prev) => !prev),
+      },
+      React.createElement('span', null, '规则说明'),
+      React.createElement('svg', {
+        className: 'dim-jh-aggRulesChevron',
+        'data-open': rulesOpen ? 'true' : undefined,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        'aria-hidden': 'true',
+      },
+      React.createElement('path', {
+        d: 'M4.5 6.2L8 9.7l3.5-3.5',
+        stroke: 'currentColor',
+        strokeWidth: 1.5,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+      })))),
+    rulesOpen
+      ? React.createElement('div', {
+          className: 'dim-jh-aggRulesBox',
+          role: 'region',
+          'aria-label': '聚合轮换规则说明',
+        },
+        React.createElement('ul', { className: 'dim-jh-aggRulesList' },
+          React.createElement('li', null,
+            React.createElement('strong', null, '三层开关互不影响'),
+            '：关闭单个渠道（各渠道自己的面板）、关闭模型（模型选择器），以及在本页展开模型后逐条控制某个候选是否参与轮换，三者独立生效。'),
+          // ⚠️ 文案必须**说真话**（2026-10-15 改写）：未接入折算的渠道现在**也出现在目录里**
+          //    且可逐条手工打开，故不能再写「不参与轮换（仍可直连使用）」那句 ——
+          //    它会让用户以为这里做什么都没用。
+          React.createElement('li', null,
+            React.createElement('strong', null, '无临期折算渠道'),
+            '：没有临期积分折算的渠道',
+            React.createElement('strong', null, '默认不参与轮换'),
+            '（它们也会出现在目录里，展开模型后可逐条手工打开）。'),
+          // ⚠️ 这一句是**必须**的：手工打开的未接入候选与「无临期积分」的已接入候选
+          //    都是 `NEVER` ⇒ 它们排在能算出临期的候选**之后**。用户看到「我明明手工打开了
+          //    却排在最后」时，若面板从没说过这件事，就会以为是缺陷。
+          React.createElement('li', null,
+            React.createElement('strong', null, '混合排序规则'),
+            '：「按手工排序」模式下可以拖动候选调整顺序；手工打开的「无临期积分」候选排在所有能算出临期的候选之后（两者没有可比较的到期时间），这种混合顺序是正常的、不是缺陷。')))
+      : null),
   // ── 工具行 ──
-  // ⚠️⚠️ **顺序：按钮在前、计数在后**（用户 2026-10-16 第三次验收：
-  //    「43 个聚合模型应该显示在按钮下面」）。
-  //    原先计数在最前 ⇒ 它占掉第一行的一个位置。⇒ 现在按钮先排，计数放**最后**
-  //    并由 CSS 的 flex-basis: 100% 强制换行 ⇒ 恒定显示在按钮**下面**。
+  // ⚠️⚠️ **顺序：按钮在前、计数在后**（遵循 tests/unit/aggregate-panel-logic.spec.ts 的位置守卫）。
   React.createElement('div', { className: 'dim-jh-aggToolbar' },
-    // ⚠️⚠️ 排序模式改成**单个切换按钮**（用户 2026-10-16 验收要求：
-    //    「图2的排序按手工还是按临期应该是一个按钮的点击切换（就像解锁永久积分和
-    //     锁定永久积分一样）」）。
-    //    形态照 `permanentLockCopy` 那个按钮：按钮文字说**当前状态**，点击切到另一种，
-    //    变化与代价放 `title`；激活态（按手工）用 `data-kind='primary'` 区分。
-    //    ⚠️ 原来的两段式 `dim-jh-aggSegmented` 已删除 —— 两段在窄面板下各占一列，
-    //    会把工具行挤成竖排（同一个验收截图里的现象）。
-    // ⚠️⚠️ **必须用 `.dim-jh-btn`**（用户 2026-10-16 第二次验收：
-    //    「拒绝非临期和切换排序为什么还是没有按按钮样式（图2）显示」）。
-    //    根因：我原先给聚合工具栏用的是自造的 `.dim-jh-aggRefresh`（圆角 6px、**无背景色**、
-    //    `primary` 只是描边变蓝），而全站按钮的标准类 `.dim-jh-btn` 是
-    //    圆角 8px + 有底色 + hover 变蓝 + `primary` = **实心蓝底白字**（图2 那个
-    //    「解锁永久积分」正是它）⇒ 两套样式看起来不像同一个 UI。
-    //    ⇒ 排序切换与「拒绝非临期」「刷新」全部改用 `.dim-jh-btn`，
-    //      激活态沿用 `data-kind='primary'`（与「锁定永久积分」**逐字同一形态**）。
     React.createElement('button', {
       type: 'button',
       className: 'dim-jh-btn',
@@ -12262,10 +12348,74 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
       title: '重新读取各渠道的模型目录（绕过 60 秒缓存）',
       onClick: () => { void load(true); },
     }, busy ? '刷新中…' : '刷新'),
-    // ⚠️ 计数**放最后**（见工具行开头的注释）：CSS 的 flex-basis: 100% 让它
-    //    恒定换行到按钮**下一行**（用户要求「应该显示在按钮下面」）。
     React.createElement('span', { className: 'dim-jh-aggCount' },
-      models === null ? '读取中…' : `${models.length} 个聚合模型`)),
+      models === null ? '读取中…' : `${models.length} 个聚合模型`),
+    React.createElement('label', {
+      className: 'dim-jh-aggSearch',
+      title: '按名称或 ID 搜索聚合模型',
+    },
+    React.createElement('svg', {
+      className: 'dim-jh-aggSearchIcon',
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      'aria-hidden': 'true',
+    },
+    React.createElement('circle', {
+      cx: 7.2,
+      cy: 7.2,
+      r: 4.6,
+      stroke: 'currentColor',
+      strokeWidth: 1.4,
+    }),
+    React.createElement('path', {
+      d: 'M10.6 10.6L13.5 13.5',
+      stroke: 'currentColor',
+      strokeWidth: 1.4,
+      strokeLinecap: 'round',
+    })),
+    React.createElement('input', {
+      ref: searchInputRef,
+      type: 'text',
+      role: 'searchbox',
+      className: 'dim-jh-aggSearchInput',
+      value: searchQuery,
+      placeholder: '搜索聚合模型…',
+      'aria-label': '搜索聚合模型',
+      autoComplete: 'off',
+      spellCheck: false,
+      onChange: (event) => setSearchQuery(event.target.value),
+      onKeyDown: (event) => {
+        if (event.key === 'Escape' && searchQuery.length > 0) {
+          event.preventDefault();
+          setSearchQuery('');
+        }
+      },
+    }),
+    hasSearchQuery
+      ? React.createElement('span', {
+          className: 'dim-jh-aggSearchCount',
+          'aria-label': `匹配 ${filteredModels.length} / ${sortedModels.length} 个聚合模型`,
+          'aria-live': 'polite',
+        }, `${filteredModels.length} / ${sortedModels.length}`)
+      : null,
+    searchQuery.length > 0
+      ? React.createElement('button', {
+          type: 'button',
+          className: 'dim-jh-aggSearchClear',
+          'aria-label': '清空搜索',
+          onClick: () => {
+            setSearchQuery('');
+            searchInputRef.current?.focus();
+          },
+        },
+        React.createElement('svg', { viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
+          React.createElement('path', {
+            d: 'M4.5 4.5l7 7M11.5 4.5l-7 7',
+            stroke: 'currentColor',
+            strokeWidth: 1.5,
+            strokeLinecap: 'round',
+          })))
+      : null)),
   notice !== null
     ? React.createElement('div', { className: 'dim-jh-aggNotice' }, notice)
     : null,
@@ -12282,8 +12432,20 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
         + '（' + AGG_WIRED_CHANNEL_IDS.map(id => providerLabel(id)).join(' / ') + '）登录账号；'
         + '或者登录其它渠道后，在本页展开模型、把候选逐条手工打开。')
     : null,
+  models !== null && models.length > 0 && hasSearchQuery && filteredModels.length === 0
+    ? React.createElement('div', { className: 'dim-jh-aggSearchEmpty', role: 'status' },
+        React.createElement('span', null, '没有匹配的聚合模型'),
+        React.createElement('button', {
+          type: 'button',
+          className: 'dim-jh-btn',
+          onClick: () => {
+            setSearchQuery('');
+            searchInputRef.current?.focus();
+          },
+        }, '清空搜索'))
+    : null,
   // ── 模型列表（**平铺**，全局按候选渠道数降序；不再有厂商分组标题）──
-  sortedModels.map((model) => renderModel(model)),
+  filteredModels.map((model) => renderModel(model)),
   // ── 页脚说明 ──
   React.createElement('footer', { className: 'dim-jh-aggFooter' },
     React.createElement('p', null,
