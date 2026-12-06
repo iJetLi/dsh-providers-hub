@@ -1657,7 +1657,9 @@ export async function fetchZcodeModels(
       headers: buildZcodeHeaders(credential, { authorization: `Bearer ${credential.zcode_jwt}`, json: false, appVersion }),
     }, 20_000)
     if (!response.ok) return undefined
-    const parsed = await response.json() as { data?: { builtinModels?: unknown } }
+    const parsed = await response.json() as {
+      data?: { builtinModels?: unknown; configs?: { builtin_provider_config_json?: unknown } }
+    }
     const raw = parsed.data?.builtinModels
     if (typeof raw !== 'object' || raw === null) return undefined
     /**
@@ -1704,7 +1706,97 @@ export async function fetchZcodeModels(
         ...defaultReasoningLevel !== undefined ? { defaultReasoningLevel } : {},
       })
     }
+    /**
+     * ★★★ **并读 `builtin_provider_config_json` 指向的 CDN 清单**（GitHub #222）。
+     *
+     * ## 为什么只读 `builtinModels` 不够
+     *
+     * 报障者实测（2026-12-05，四档 `app_version` 全试过）：`data.builtinModels`
+     * **恒为 `GLM-5.3` / `GLM-5.3-Flash` 两条**，抬版本不改变它 ——
+     * 也就是说 #220 那条「目录版本门控」修的是**另一个**缺陷，与本条无关。
+     *
+     * 而 `GLM-5.4` 就在**同一次响应指出的另一份清单**里：
+     * `data.configs.builtin_provider_config_json` → CDN JSON（289 KB，**无需 token 即 200**），
+     * 其 `config.providerConfigRules.providerRules[*].config.builtinModelIds`
+     * 各套餐首位都是 `GLM-5.4`。
+     *
+     * ## 边界：只补「有哪些模型」，不补能力参数
+     *
+     * 那些 rule 的 `config` **只有 `enabled` 标志**，没有
+     * `contextWindow` / `maxCompletionTokens` / `reasoning` ——
+     * 能力参数仍以 `builtinModels` 为准；CDN 只回答「这个 id 存在」。
+     * 故并进来的条目用与 `builtinModels` 缺字段时**同一套保守默认值**。
+     */
+    const extraIds = await fetchZcodeCdnModelIds(parsed.data?.configs?.builtin_provider_config_json, fetchImpl)
+    if (extraIds !== undefined) {
+      const seen = new Set(models.map((model) => model.id.toLowerCase()))
+      for (const id of extraIds) {
+        if (seen.has(id.toLowerCase())) continue
+        seen.add(id.toLowerCase())
+        models.push({
+          id,
+          name: id,
+          contextWindow: 200_000,
+          maxTokens: 32_768,
+          supportsImage: false,
+        })
+      }
+    }
     return models.length > 0 ? models : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 从 `builtin_provider_config_json` 指向的 **CDN JSON** 里取出模型 id 集合（GitHub #222）。
+ *
+ * 为什么单独一个函数：它是**无鉴权**的一次额外请求（报障者实测不带 token 也 200），
+ * 失败必须**完全静默地**降级为「没有额外模型」，绝不能影响主目录（那才是主源）。
+ *
+ * 安全边界（这是唯一一处「服务端给 URL、我们去 GET」的地方，必须自己收紧）：
+ * - 只接受 `https:`；
+ * - 主机名必须是 `z.ai` 及其子域（`cdn-zcode.z.ai`）—— 否则一份被篡改的
+ *   `client/configs` 响应就能让插件去打任意地址（SSRF 面）；
+ * - 超时 20s，失败/解析不了/形状不对一律 `undefined`。
+ */
+export async function fetchZcodeCdnModelIds(
+  configsUrl: unknown,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string[] | undefined> {
+  if (typeof configsUrl !== 'string' || configsUrl.trim().length === 0) return undefined
+  let target: URL
+  try {
+    target = new URL(configsUrl.trim())
+  } catch {
+    return undefined
+  }
+  if (target.protocol !== 'https:') return undefined
+  if (!/(^|\.)z\.ai$/i.test(target.hostname)) return undefined
+  try {
+    const response = await fetchWithTimeout(fetchImpl, target.toString(), { method: 'GET' }, 20_000)
+    if (!response.ok) return undefined
+    const json = await response.json() as {
+      config?: {
+        providerConfigRules?: { providerRules?: unknown }
+        modelConfigRules?: { builtinProviderModelRules?: unknown }
+      }
+    }
+    const ids = new Set<string>()
+    const collect = (rules: unknown): void => {
+      if (!Array.isArray(rules)) return
+      for (const rule of rules) {
+        if (typeof rule !== 'object' || rule === null) continue
+        const config = (rule as { config?: unknown }).config
+        if (typeof config !== 'object' || config === null) continue
+        const list = (config as { builtinModelIds?: unknown }).builtinModelIds
+        if (!Array.isArray(list)) continue
+        for (const id of list) if (typeof id === 'string' && id.trim().length > 0) ids.add(id.trim())
+      }
+    }
+    collect(json.config?.providerConfigRules?.providerRules)
+    collect(json.config?.modelConfigRules?.builtinProviderModelRules)
+    return ids.size > 0 ? [...ids] : undefined
   } catch {
     return undefined
   }
