@@ -267,17 +267,46 @@ function consumeChunk(state: Accumulated, chunk: StreamChunk): Record<string, un
       if (!hasUsableToolName(tool.name)) return undefined
       // ★ 首次真正发帧时才占号（P2-2：被抑制的调用不得留下 index 空洞）。
       tool.openAiIndex ??= state.nextToolIndex++
+      /**
+       * ★★★ **`id` 与 `function.name` 只在首帧发一次**（GitHub #226）。
+       *
+       * ## 缺陷（#226 实测两帧逐字）
+       *
+       * 旧实现**每一帧**都带完整 `id` + `function.name`：
+       *
+       * ```
+       * data: {"delta":{"tool_calls":[{"index":0,"id":"call_…","function":{"name":"get_track_metadata","arguments":"{""}}]}}
+       * data: {"delta":{"tool_calls":[{"index":0,"id":"call_…","function":{"name":"get_track_metadata","arguments":"index":17}"}}]}}
+       * ```
+       *
+       * 而 OpenAI 兼容客户端（含官方 SDK）是**按增量拼接**的：`name += delta.name`
+       * ⇒ 两帧就拼成 `get_track_metadataget_track_metadata`，
+       * 客户端随后报 `unknown tool "get_track_metadataget_track_metadata…"`。
+       *
+       * 这正是 issue #201（`ReadReadRead…`）的**出站侧成因**：入站解析层没有 `+=`，
+       * 是我们自己在编码层把这个形态造出来的。
+       *
+       * ## 协议依据
+       *
+       * OpenAI 流式规范里 `tool_calls[].id` / `function.name` 属**首帧字段**，
+       * 后续增量帧只应带 `index` + `function.arguments`（官方 SDK 的
+       * `ChoiceDeltaToolCall.id` 本就是 Optional）。
+       */
+      const isFirstFrame = tool.sentArguments.length === 0
       // 首帧把**已累积**的参数一次带出（此前一帧都没发过）；之后发增量。
-      const payload = tool.sentArguments.length === 0 ? tool.arguments : chunk.argumentsDelta
+      const payload = isFirstFrame ? tool.arguments : chunk.argumentsDelta
       tool.sentArguments += payload
       return {
         delta: {
           tool_calls: [{
             // ★ 出站用**稠密**索引，不是 DSH 块索引。
             index: tool.openAiIndex,
-            id: tool.id,
-            type: 'function',
-            function: { name: tool.name, arguments: payload },
+            // ⚠️ `id` / `type` / `function.name` **只在首帧出现**；
+            //    后续帧重复下发会被客户端 `+=` 拼成重复工具名（#226 / #201）。
+            ...isFirstFrame ? { id: tool.id, type: 'function' } : {},
+            function: isFirstFrame
+              ? { name: tool.name, arguments: payload }
+              : { arguments: payload },
           }],
         },
       }
