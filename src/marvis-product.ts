@@ -292,8 +292,28 @@ export function classifyMarvisError(
   // ② 认证（业务码先于状态码：实测可能 HTTP 200）
   if (code === 4100403 || status === 401) return { kind: 'auth', detail }
 
-  // ③ 风控（4100404 实测是 403；不按文案抢判，避免「登录」二字把风控误判成 auth）
-  if (code === 4100404 || status === 403) return { kind: 'risk', detail }
+  /**
+   * ③ 风控（4100404 实测是 403；不按文案抢判，避免「登录」二字把风控误判成 auth）
+   *
+   * ★★★ **`4100404` 是 `uskey` 门禁，不是普通风控**（GitHub #225 报障者实证 + 本仓
+   * `docs/agent-notes/providers-marvis.md` 的「2026-11-18：`uskey` 门禁生效」一节）：
+   *
+   * - 本渠道对**所有非官方进程**回 403 / 4100404，与内容、头、账号、`scene` 全部无关；
+   * - 真 `uskey` 由 **QIMEI SDK 在官方 agent 进程内加密生成**（524 字符 / 解码 392 字节 /
+   *   前缀恒 `CsDVDCER` / 有效期约 60 秒），**不可离线复刻** ——
+   *   报障者用「524 字符 + `CsDVDCER` 前缀但内容随机」实测仍 403，坐实校验的是密文本身；
+   * - 报障者另用 **Python（OpenSSL）与 .NET（SChannel）两种 TLS 栈**各打一次，**同样 403**
+   *   ⇒ TLS 指纹假设被**双重排除**。
+   *
+   * ⇒ 失败文案必须给出**正确指引**：这不是账号/网络问题，换号、换 IP、重登、换 TLS 都无效；
+   *   否则用户会在这四件事上白费大量时间（#225 的报障者就为此做了 11 组实验）。
+   */
+  if (code === 4100404 || status === 403) {
+    const gate = code === 4100404
+      ? '（上游 uskey 门禁：QIMEI 设备证明，2026-11-18 生效，官方客户端进程内生成，本插件无法通过 — 换号/换 IP/重登/换 TLS 栈均无效；官方通道开放前该渠道不可用）'
+      : ''
+    return { kind: 'risk', detail: `${detail}${gate}` }
+  }
 
   // ④ 限流
   if (
