@@ -3026,26 +3026,47 @@ col.dim-jh-ledgerColAccount { width: 12.68%; }
 .dim-jh-aggPanel > .dim-jh-aggToolbar,
 .dim-jh-aggPanel > .dim-jh-aggNotice,
 .dim-jh-aggPanel > .dim-jh-aggEmpty,
+.dim-jh-aggPanel > .dim-jh-aggSearchEmpty,
 .dim-jh-aggPanel > .dim-jh-aggModel,
 .dim-jh-aggPanel > .dim-jh-aggFooter { flex: none; }
-.dim-jh-aggIntro { display: flex; flex-direction: column; gap: 4px; }
-.dim-jh-aggTitle { margin: 0; font-size: 16px; font-weight: 600; color: var(--dsw-alias-label-primary, #1a1a1a); }
-.dim-jh-aggIntroLine { margin: 0; font-size: 12px; line-height: 1.7; color: var(--dsw-alias-label-secondary); }
-.dim-jh-aggIntroWarn { margin: 0; font-size: 12px; line-height: 1.7; color: var(--dsw-alias-label-tertiary); }
+.dim-jh-aggIntro { display: flex; flex-direction: column; gap: 10px; padding: 15px 18px; border: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 18%, var(--dsw-alias-border-l2, #d0d3d9)); border-radius: 12px; background: linear-gradient(180deg, color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 5%, var(--dsw-alias-bg-layer-1, #fff)) 0%, var(--dsw-alias-bg-layer-2, #f7f8fa) 100%); box-shadow: 0 1px 3px rgb(31 35 41 / 5%); }
+.dim-jh-aggTitle { margin: 0; font-size: 16px; line-height: 22px; font-weight: 650; letter-spacing: 0.1px; color: var(--dsw-alias-label-primary, #1f2329); }
+.dim-jh-aggSummary { margin: 0; font-size: 13px; line-height: 1.65; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-aggIntroMeta { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 10px; }
+.dim-jh-aggChips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dim-jh-aggChip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 16%, var(--dsw-alias-border-l2, #d0d3d9)); border-radius: 999px; background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 6%, var(--dsw-alias-bg-layer-1, #fff)); color: var(--dsw-alias-label-secondary, #4e5969); font-size: 11.5px; line-height: 17px; white-space: nowrap; }
+.dim-jh-aggChipIcon { flex: none; width: 13px; height: 13px; color: var(--dsw-alias-brand-primary, #1677ff); }
+.dim-jh-aggRulesBtn { appearance: none; display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 999px; background: var(--dsw-alias-bg-layer-1, #fff); color: var(--dsw-alias-label-secondary, #4e5969); font: inherit; font-size: 11.5px; line-height: 17px; cursor: pointer; white-space: nowrap; transition: border-color .15s ease, color .15s ease, background .15s ease; }
+.dim-jh-aggRulesBtn:hover { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 48%, var(--dsw-alias-border-l2, #d0d3d9)); color: var(--dsw-alias-brand-primary, #1677ff); background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 10%, var(--dsw-alias-bg-layer-1, #fff)); }
+.dim-jh-aggRulesBtn:focus-visible { outline: 2px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 45%, transparent); outline-offset: 2px; }
+.dim-jh-aggRulesChevron { width: 13px; height: 13px; transition: transform .15s ease; }
+.dim-jh-aggRulesChevron[data-open='true'] { transform: rotate(180deg); }
+.dim-jh-aggRulesBox { padding: 10px 13px; border: 1px solid var(--dsw-alias-border-l2, #e5e6eb); border-left: 3px solid var(--dsw-alias-brand-primary, #1677ff); border-radius: 8px; background: color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 88%, var(--dsw-alias-bg-layer-2, #f7f8fa)); }
+.dim-jh-aggRulesList { display: grid; gap: 6px; margin: 0; padding-left: 16px; font-size: 12px; line-height: 1.65; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-aggRulesList strong { color: var(--dsw-alias-label-primary, #1f2329); font-weight: 600; }
 /* ⚠️⚠️ 工具行必须**允许换行**（真实缺陷，用户 2026-10-16 验收截图）：
-   原本是 display: flex 且默认 nowrap ⇒ 面板一窄，「排序：按临期」/「拒绝非临期」
-   这些多字按钮被压到只剩几个字符宽，**文字竖排**逐字折行（截图里正是那样）。
-   ⇒ flex-wrap: wrap 让它们换行，而不是被压扁。
-   ⚠️ 本文件是模板字符串：注释里**绝不能出现反引号**（会提前闭合模板，报错却指向
-   注释那一行，看起来像 CSS 写错了 —— AGENTS.md 有专条记录，我这次又踩了一次）。 */
-.dim-jh-aggToolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-/* ⚠️ 计数**独占一行**（用户 2026-10-16：「43 个聚合模型应该显示在按钮下面」）。
-   两道措施：
-   ① HTML 里它排在全部按钮**之后**（见 jet-hub.js 的工具行注释）；
-   ② 这里给 flex-basis: 100% —— 强制换行到下一行，而不是「面板够宽时又跑到按钮右侧」。
-      用户要的是**位置**（在按钮下面），不是「窄的时候才换行」。
-   order: 1 是纵深防御：即使将来有人把它的 HTML 顺序挪回前面，它仍排在按钮之后。 */
-.dim-jh-aggCount { flex-basis: 100%; order: 1; font-size: 12px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+   flex-wrap: wrap 让按钮与右侧搜索框在窄面板下自动换行，而不是被压扁。
+   ⚠️ 本文件是模板字符串：注释里**绝不能出现反引号**。 */
+.dim-jh-aggToolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 2px 0 0; }
+.dim-jh-aggToolbar > .dim-jh-btn { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 11px; line-height: 1; font-weight: 500; }
+/* 计数与按钮及右侧搜索框同行对齐；在 HTML 中仍位于全部操作按钮之后。 */
+.dim-jh-aggCount { flex-basis: auto; order: 0; margin: 0 2px; font-size: 12px; line-height: 30px; color: var(--dsw-alias-label-tertiary, #8f959e); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dim-jh-aggSearch { box-sizing: border-box; flex: 0 1 280px; min-width: 190px; margin-left: auto; height: 30px; display: flex; align-items: center; gap: 6px; padding: 0 8px 0 9px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 8px; background: var(--dsw-alias-bg-input, var(--dsw-alias-bg-layer-1, #fff)); transition: border-color .15s ease, box-shadow .15s ease; }
+.dim-jh-aggSearch:hover { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 38%, var(--dsw-alias-border-l2, #d0d3d9)); }
+.dim-jh-aggSearch:focus-within { border-color: var(--dsw-alias-brand-primary, #1677ff); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 15%, transparent); }
+.dim-jh-aggSearchIcon { flex: none; width: 13.5px; height: 13.5px; color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-jh-aggSearchInput { flex: 1 1 auto; min-width: 0; border: 0; padding: 0; background: transparent; color: var(--dsw-alias-label-primary, #1f2329); font: inherit; font-size: 12px; line-height: 18px; outline: none; }
+.dim-jh-aggSearchInput::placeholder { color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-jh-aggSearchCount { flex: none; padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 10%, var(--dsw-alias-bg-layer-1, #fff)); color: var(--dsw-alias-brand-primary, #1677ff); font-size: 11px; line-height: 16px; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dim-jh-aggSearchClear { appearance: none; flex: none; display: grid; place-items: center; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 50%; background: var(--dsw-alias-bg-layer-2, #f4f5f7); color: var(--dsw-alias-label-tertiary, #8f959e); cursor: pointer; transition: background .15s ease, color .15s ease; }
+.dim-jh-aggSearchClear svg { width: 11px; height: 11px; }
+.dim-jh-aggSearchClear:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 14%, var(--dsw-alias-bg-layer-2, #f4f5f7)); color: var(--dsw-alias-label-primary, #1f2329); }
+.dim-jh-aggSearchClear:focus-visible { outline: 2px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 45%, transparent); outline-offset: 1px; }
+.dim-jh-aggSearchEmpty { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 16px 12px; border: 1px dashed var(--dsw-alias-border-l2, #d0d3d9); border-radius: 9px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 12.5px; }
+@media (max-width: 720px) {
+  .dim-jh-aggSearch { flex: 1 1 100%; min-width: 0; margin-left: 0; }
+  .dim-jh-aggChip { white-space: normal; }
+}
 /* ⚠️⚠️ 工具栏的按钮**不再有自己的样式类**（2026-10-16，用户第二次验收）。
    原先这里是自造的 .dim-jh-aggRefresh / .dim-jh-aggBtn（圆角 6px、无背景色、
    primary 只是描边变蓝），与全站标准按钮 .dim-jh-btn（圆角 8px、有底色、
