@@ -3137,6 +3137,11 @@ export interface RpcUsageAutoCheckinState {
    */
   enabled: boolean
   /**
+   * 「全部签到只包含已开启供应商」的生效值；true 时还要求至少一个启用账号。
+   * 默认 false，保留旧行为。旧宿主字段缺席时客户端不渲染该开关。
+   */
+  onlyOpenProviders: boolean
+  /**
    * 每天两个执行时刻（`HH:MM`，UTC+8，升序）。
    *
    * 用户 2026-10-18：「每天几点自动启动…一天两次实现无遗漏」—— 用**两个时段**
@@ -3227,6 +3232,8 @@ export interface RpcUsageAutoCheckinState {
  */
 export interface RpcUsageAutoCheckinRequest {
   enabled?: boolean
+  /** opt-in：全部签到只包含已开启且至少有一个启用账号的供应商。 */
+  onlyOpenProviders?: boolean
   /**
    * 改写两个执行时刻（`HH:MM`，UTC+8）。
    *

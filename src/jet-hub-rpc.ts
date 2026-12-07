@@ -517,6 +517,7 @@ import { createReasoningPreferenceStore } from './reasoning-preferences.js'
 import { createLoginPreferenceStore } from './login-preferences.js'
 import { createUsageBadge, type BadgeRpcResult } from './usage-badge.js'
 import { createAutoCheckin, createAutoCheckinStore } from './auto-checkin.js'
+import { selectCheckinProviders } from './checkin-targets.js'
 
 /** Jet Hub RPC API 路径 */
 export const JET_HUB_API_PATH = '/api/jet-hub'
@@ -4736,8 +4737,15 @@ function registerJetHubEndpoints(
     store: createAutoCheckinStore(ctx),
     listProviderIds: async () => {
       const accounts = await pool.listAllAccounts()
-      return [...new Set(accounts.map((entry) => entry.provider))].sort()
+      const candidates = [...new Set(accounts.map((entry) => entry.provider))].sort()
+      return selectCheckinProviders(
+        pool,
+        candidates,
+        autoCheckin.state().onlyOpenProviders,
+        (message) => ctx.logger?.warn?.(message),
+      )
     },
+    hasAccountCandidates: async () => (await pool.listAllAccounts()).length > 0,
     claim: (provider) =>
       handleMethod('credits.claimAll', { provider }).then((result) => {
         // ⚠️ 自动签到路径**绕过**了 RPC 请求入口那处清理（它直接调 `handleMethod`）
@@ -9839,6 +9847,23 @@ function registerJetHubEndpoints(
       // ⚠️ **表从 `auths` 现造，不查全局注册表**（与 `credits.balances` 同法，
       //   理由见 `registerJetHubRpc` 的注释与设计复审 C1）：本函数持有本次注册的
       //   auth 实例，查全局表会让测试无法注入桩、并重开「位置/时序错位」那扇门。
+      // 手动全部签到先读取目标；onlyOpenProviders=false 时保持原候选集合。
+      case 'credits.claimTargets': {
+        const req = payload as { providers?: unknown }
+        if (!Array.isArray(req.providers) || req.providers.some((id) => typeof id !== 'string' || id.length === 0)) {
+          return {
+            ok: false,
+            error: { code: 'bad-request', message: 'providers 必须是字符串数组' },
+          }
+        }
+        const providers = await selectCheckinProviders(
+          pool,
+          req.providers as string[],
+          autoCheckin.state().onlyOpenProviders,
+          (message) => ctx.logger?.warn?.(message),
+        )
+        return { ok: true, value: { providers } }
+      }
       case 'credits.claimAll': {
         const req = payload as RpcCreditsClaimAllRequest
         /**
@@ -14196,6 +14221,23 @@ function registerJetHubEndpoints(
             const value: RpcUsageAutoCheckinResponse = { autoCheckin: await autoCheckin.dismiss() }
             return { ok: true, value }
           }
+        }
+        if (req.onlyOpenProviders !== undefined) {
+          if (typeof req.onlyOpenProviders !== 'boolean') {
+            return {
+              ok: false,
+              error: { code: 'bad-request', message: 'onlyOpenProviders 必须是布尔值' },
+            }
+          }
+          if (req.enabled !== undefined || req.dismiss !== undefined || req.times !== undefined || req.jitterMinutes !== undefined) {
+            return {
+              ok: false,
+              error: { code: 'bad-request', message: '一次请求只能改一件事：onlyOpenProviders 不能与其它字段同时下发' },
+            }
+          }
+          await autoCheckin.setOnlyOpenProviders(req.onlyOpenProviders)
+          const value: RpcUsageAutoCheckinResponse = { autoCheckin: autoCheckin.state() }
+          return { ok: true, value }
         }
         /**
          * 写两个执行时刻（`HH:MM`，UTC+8）。

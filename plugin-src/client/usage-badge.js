@@ -806,7 +806,7 @@ export function UsageBadge(props) {
  *    —— 实测那是一条**恒真的假用例**（把功能改成永不执行，用例照样全绿）。
  */
 function UsageBadgeActive(props) {
-  const { provider, providerLabel, readBadge, writePreference, setAutoCheckin, dismissAutoCheckin, claimCredits } = props;
+  const { provider, providerLabel, readBadge, writePreference, setAutoCheckin, dismissAutoCheckin, claimCredits, readCheckinTargets } = props;
   const { sessionId, readRotation, writeRotation } = props;
   /** ★ 读「严格手动顺序」开关（2026-11-18，供弹窗按后端选号机制排序）。未注入时视为关闭。 */
   const readStrictManualOrder = props.readStrictManualOrder;
@@ -1333,7 +1333,8 @@ function UsageBadgeActive(props) {
       : '设定时刻';
     if (auto === undefined) return `${what}：状态读取中…`;
     if (auto.enabled !== true) {
-      return `${what}（当前：关闭）—— 点击开启后，每天 ${slots} 会自动为全部渠道签到`;
+      const scope = auto?.onlyOpenProviders === true ? '已开启且有启用账号的渠道' : '全部渠道';
+      return `${what}（当前：关闭）—— 点击开启后，每天 ${slots} 会自动为${scope}签到`;
     }
     if (auto.running === true) return `${what}（当前：开启，正在执行）—— 串行遍历有账号的渠道，请稍候`;
     const last = auto.lastResult === '' ? '' : `；上次：${auto.lastResult}`;
@@ -1450,7 +1451,18 @@ function UsageBadgeActive(props) {
      * 不该抛，但本仓库的红线是「不该抛」不等于「不会抛」）。
      */
     try {
-      const providers = checkinProviders();
+      let providers;
+      try {
+        const target = await readCheckinTargets();
+        providers = Array.isArray(target?.providers) ? target.providers : [];
+      } catch (error) {
+        setClaimNotice({ tone: 'warn', text: error?.message || '读取可签到渠道失败', notes: [] });
+        return;
+      }
+      if (providers.length === 0) {
+        setClaimNotice({ tone: 'ok', text: '全部渠道：没有已开启且存在启用账号的可签到渠道', notes: [] });
+        return;
+      }
       setClaiming('all');
       setClaimNotice(null);
       setClaimProgress({ done: 0, total: providers.length });
@@ -3534,7 +3546,9 @@ function UsageBadgeActive(props) {
           // —— 硬编码必然腐坏，改成 `checkinProviders().length` 现算（该函数本文件已 import）。
           // 2026-11-01 三审（本分支）：自动签到的语义已从「每天首次启动」改成「每天两个时段」，
           // 文案必须跟着改，否则与面板「下次执行：21:00」自相矛盾。
-          title: `串行签到全部支持签到的渠道（${checkinProviders().length} 个；Cline 后端没有签到接口）${auto?.enabled === true ? '；自动签到已开启，每天按设定时刻自动执行' : ''}`,
+          title: `${auto?.onlyOpenProviders === true
+            ? '串行签到设置中已开启且存在启用账号的渠道'
+            : `串行签到全部支持签到的渠道（${checkinProviders().length} 个；Cline 后端没有签到接口）`}${auto?.enabled === true ? '；自动签到已开启，每天按设定时刻自动执行' : ''}`,
           onClick: () => { void onClaimAll(); },
         }, allBusy
           ? (claimProgress === null ? '签到中…' : `签到中 ${claimProgress.done}/${claimProgress.total}…`)

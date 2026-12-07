@@ -13537,6 +13537,22 @@ export function JetHubPage({ rpcCall }) {
     }
   };
 
+  /** 写「全部签到只包含已开启供应商」，以宿主回显为准，不做乐观更新。 */
+  const toggleOnlyOpenProviders = async (enabled) => {
+    setAutoCheckinBusy(true);
+    setAutoCheckinError('');
+    try {
+      const res = await rpcCall('usage.autoCheckin', { onlyOpenProviders: enabled });
+      const next = res?.autoCheckin || null;
+      setAutoCheckin(next);
+      if (Array.isArray(next?.times) && next.times.length === 2) setTimeDraft([...next.times]);
+    } catch (error) {
+      setAutoCheckinError(error?.message || '签到范围保存失败');
+    } finally {
+      setAutoCheckinBusy(false);
+    }
+  };
+
   /**
    * 写豆包的「自动签到」开关（2026-11-22 用户需求）。
    *
@@ -13623,6 +13639,25 @@ export function JetHubPage({ rpcCall }) {
   const checkinAll = async () => {
     setCheckinBusy(true);
     setCheckinNotice(null);
+    let providers;
+    try {
+      const target = await rpcCall('credits.claimTargets', { providers: checkinProviders() });
+      providers = Array.isArray(target?.providers) ? target.providers : [];
+      if (!mounted.current) return;
+    } catch (error) {
+      if (!mounted.current) return;
+      setCheckinNotice({ tone: 'warn', text: error?.message || '读取可签到渠道失败', notes: [] });
+      setCheckinBusy(false);
+      setVersion((v) => v + 1);
+      return;
+    }
+    if (!mounted.current) return;
+    if (providers.length === 0) {
+      setCheckinNotice({ tone: 'ok', text: '一键签到：没有已开启且存在启用账号的可签到渠道', notes: [] });
+      setCheckinBusy(false);
+      setVersion((v) => v + 1);
+      return;
+    }
     const parts = [];
     // 需要用户操作的提示（如「该账号尚未开通，请先用官方客户端登录一次」）。
     // 单独收集、单独渲染：混进计数行会被读漏，而这类提示的价值就在于被看到。
@@ -13636,7 +13671,7 @@ export function JetHubPage({ rpcCall }) {
     //   留一个恒为 0 的变量 + 一句会骗人的注释，比删掉它危险得多。
     const totalByUnit = { token: 0, credit: 0 };
     let failed = 0;
-    for (const provider of checkinProviders()) {
+    for (const provider of providers) {
       const label = PROVIDERS.find(p => p.id === provider)?.label || provider;
       try {
         const res = await rpcCall('credits.claimAll', { provider });
@@ -13895,7 +13930,9 @@ export function JetHubPage({ rpcCall }) {
     return React.createElement('div', { className: 'dim-jh-railActions' },
       React.createElement('button', {
         className: 'dim-jh-btn dim-jh-railAction',
-        title: '依次签到全部支持签到的渠道（CodeBuddy / LobsterAI / CodeArts / Qoder / TRAE）。'
+        title: (autoCheckin?.onlyOpenProviders === true
+          ? '依次签到设置中已开启且存在启用账号的渠道。'
+          : '依次签到全部支持签到的渠道（CodeBuddy / LobsterAI / CodeArts / Qoder / TRAE）。')
           + '串行执行以避免触发风控。',
         disabled: checkinBusy,
         onClick: () => void checkinAll(),
@@ -14447,6 +14484,21 @@ export function JetHubPage({ rpcCall }) {
               React.createElement('span', null, '豆包自动签到')),
             React.createElement('span', { className: 'dim-jh-checkinHint' },
               '关掉后豆包不参与每天两次的自动签到；仍可在账号卡片上手动点「一键领取积分」。'))
+        : null,
+      // ★ 全部签到范围开关（opt-in）：旧宿主字段缺席时不渲染，避免假开关。
+      typeof a?.onlyOpenProviders === 'boolean'
+        ? React.createElement('div', { className: 'dim-jh-checkinRow' },
+            React.createElement('label', { className: 'dim-jh-checkinToggle' },
+              React.createElement('input', {
+                type: 'checkbox',
+                className: 'dim-jh-switch',
+                checked: a.onlyOpenProviders,
+                disabled: busy,
+                onChange: (event) => void toggleOnlyOpenProviders(event.target.checked),
+              }),
+              React.createElement('span', null, '全部签到只包含已开启供应商')),
+            React.createElement('span', { className: 'dim-jh-checkinHint' },
+              '开启后要求供应商未关闭且至少一个启用账号；关闭时保留原行为。'))
         : null,
       renderCheckinStatus(a),
       autoCheckinError === ''
