@@ -19,6 +19,7 @@ import { dirname, resolve } from 'node:path'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const read = (rel: string) => readFileSync(resolve(here, '../..', rel), 'utf8')
+const badgeIndex = read('plugin-src/client/index.js')
 
 /**
  * 去掉注释后的源码（块注释 + **整行** `//` 注释都要去）。
@@ -933,9 +934,10 @@ describe('用量徽标：签到（本渠道 + 全部渠道）', () => {
     expect(badge).toMatch(/canClaimCurrent\s*\n\s*\? null\s*\n\s*: React\.createElement\('div', \{ key: 'nocount'/)
   })
 
-  it('「全部渠道签到」串行遍历能力表推导出的渠道集合（不新增后端端点）', () => {
+  it('「全部渠道签到」先读取筛选目标，再串行遍历（opt-in 后端筛选）', () => {
     // 用户 2026-10-02 选 B：弹窗里同时提供「仅本渠道」与「全部渠道」
-    expect(badge).toContain('const providers = checkinProviders();')
+    expect(badge).toContain('const target = await readCheckinTargets();')
+    expect(badgeIndex).toContain("readCheckinTargets: () => rpcCall('credits.claimTargets'")
     // ⚠️ 必须串行 await：真实领积分的写操作，跨渠道并发会触发风控
     expect(badge).toMatch(/for \(let index = 0; index < providers\.length; index \+= 1\)/)
     expect(badgeCode).not.toContain('Promise.all')
@@ -1131,7 +1133,7 @@ describe('用量徽标：弹窗的紧凑布局（信息一项不少）', () => {
     expect(badge).toContain("const what = '自动签到开关';")
     // ⚠️ 2026-11-01 审计：语义已从「每天首次启动跑一次」改成「每天两个固定时刻」
     //   （默认 10:05/21:00），文案里凡出现「首次启动」都是过期的自相矛盾描述。
-    expect(badge).toMatch(/点击开启后，每天 \$\{slots\} 会自动为全部渠道签到/)
+    expect(badge).toMatch(/点击开启后，每天 \$\{slots\} 会自动为\$\{scope\}签到/)
     expect(badge).not.toContain('每天首次启动 DSH')
     expect(badge).toMatch(/title: autoTitle/)
   })

@@ -82,6 +82,7 @@ import { installJetHubStyles } from './jet-hub-styles.js'
 // ⚠️ `JetHubPage` 已不在本文件使用：两处入口（含 `settings.section`）都由
 //    `panel-entry.js` 注册。本文件只留它真正用到的两个符号。
 import { JET_HUB_RPC_CHANNEL, providerLabel } from './jet-hub.js'
+import { checkinProviders } from './credits-capabilities.js'
 import { startCarrierContribution } from './zcode-carrier.js'
 import { UsageBadge } from './usage-badge.js'
 import { registerJetHubPanelEntries } from './panel-entry.js'
@@ -376,6 +377,7 @@ export function apply(ctx) {
       // budgetMs 缺省由宿主取 10 分钟；传 0 或负数表示不限时。
       claimCredits: (provider, runTasks, budgetMs) =>
         rpcCall('credits.claimAll', { provider, runTasks, budgetMs }),
+      readCheckinTargets: () => rpcCall('credits.claimTargets', { providers: checkinProviders() }),
       /**
        * ★ 读「严格手动顺序」开关（2026-11-18 加）。
        *

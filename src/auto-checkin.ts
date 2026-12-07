@@ -105,6 +105,13 @@ const SCHEMA = 'dsh-codearts-auth/auto-checkin/v1'
  */
 export interface AutoCheckinDoc {
   /**
+   * 「全部签到」是否只包含已开启且至少有一个启用账号的供应商。
+   *
+   * opt-in，缺席 = false：默认保留旧行为，兼容「供应商不用于推理但继续签到」。
+   * 打开后同时作用于手动全部签到与自动签到；关闭时删键，避免无意义状态堆积。
+   */
+  onlyOpenProviders?: true
+  /**
    * 自动签到开关。**默认打开**（用户 2026-10-02 明确要求：「自动签到默认保持打开
    * 状态」）—— 故判据是「只有显式 `false` 才算关闭」，与本仓库账号的
    * `enabled !== false` 惯例一致。
@@ -324,6 +331,7 @@ export function sanitizeAutoCheckin(raw: unknown): AutoCheckinDoc {
     // 「默认保持打开状态」相反。`'false'` / `0` 这些非布尔值一律按打开处理 ——
     // 它们不是用户点出来的值。
     enabled: record.enabled !== false,
+    ...(record.onlyOpenProviders === true ? { onlyOpenProviders: true } : {}),
     ...(record.modelscopeEnabled === false ? { modelscopeEnabled: false } : {}),
     // ⚠️ **只有显式 `true` 才算打开**（默认关，见 `AutoCheckinDoc.zcodeEnabled`）：
     // 判据与上一格正好相反，不是笔误。`'true'` / `1` 这些「不是用户点出来的值」
@@ -701,6 +709,7 @@ class FileAutoCheckinStore implements AutoCheckinStore {
     writeFileSync(tmp, JSON.stringify({
       schema: SCHEMA,
       enabled: doc.enabled,
+      onlyOpenProviders: doc.onlyOpenProviders,
       modelscopeEnabled: doc.modelscopeEnabled,
       zcodeEnabled: doc.zcodeEnabled,
       doubaoEnabled: doc.doubaoEnabled,
@@ -1037,6 +1046,13 @@ export interface AutoCheckinDeps {
    * `handleMethod`）。本模块不认任何具体渠道，只按返回的信封判「跳过 / 失败」。
    */
   claim(provider: string): Promise<BadgeRpcResult<RpcCreditsClaimAllResponse>>
+  /**
+   * 判断账号池里是否真的存在账号。
+   *
+   * 仅在 onlyOpenProviders=true 且筛后目标为空时用于区分两种终态：
+   * 「池真空」沿用旧重试；「有账号但都被筛掉」是本轮正常结束。
+   */
+  hasAccountCandidates?(): Promise<boolean>
   now?(): number
   /** 延迟毫秒数；默认读环境变量。 */
   delayMs?: number
@@ -1074,6 +1090,8 @@ export interface AutoCheckin {
    * 不是「现在就跑」；想立刻领请点面板的「一键领取积分」）。
    */
   setDoubaoEnabled(enabled: boolean): Promise<void>
+  /** 写「全部签到只包含已开启供应商」；不立刻跑一轮，下一时段生效。 */
+  setOnlyOpenProviders(enabled: boolean): Promise<void>
   /** 写开关；**打开时若有时段没跑，立刻跑一轮**（否则用户会以为开关没生效）。 */
   setEnabled(enabled: boolean): Promise<RpcUsageAutoCheckinState>
   /**
@@ -1116,6 +1134,7 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
     const todayKey = `${today()}#`
     return {
       enabled: doc.enabled,
+      onlyOpenProviders: doc.onlyOpenProviders === true,
       times: [...doc.times],
       jitterMinutes: doc.jitterMinutes,
       lastSlot: doc.lastSlot,
@@ -1362,6 +1381,34 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
         unretryable.add(provider)
         costlyFailed.add(provider)
       }
+    }
+
+    if (providers.length === 0 && doc.onlyOpenProviders === true && await deps.hasAccountCandidates?.() === true) {
+      // 有账号但都被 opt-in 条件筛掉：这是本轮正常终态，不是可恢复失败。
+      // 推进水位线，避免反复退避和面板停留上一轮旧结果。
+      const finishedSlot = targetSlot === '' ? doc.lastSlot : targetSlot
+      doc = {
+        ...doc,
+        lastDate: today(),
+        lastSlot: finishedSlot,
+        pendingSlot: '',
+        providerSlots: prunedSlots,
+        lastResult: '没有已开启且存在启用账号的可签到渠道',
+        lastAt: now(),
+        channels,
+        dismissedRunAt: 0,
+      }
+      try {
+        await deps.store.save(doc)
+        dueFailures = 0
+        lagAttempts = 0
+        lagSince = 0
+      } catch (error) {
+        dueFailures += 1
+        deps.warn?.(`[jet-hub] 自动签到零目标结果写入失败: ${String(error)}`)
+      }
+      deps.warn?.(`[jet-hub] 自动签到完成（${finishedSlot || today()}）：没有已开启且存在启用账号的可签到渠道`)
+      return
     }
 
     if (providers.length === 0) {
@@ -1649,6 +1696,14 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
       //    删键等于抹掉用户的表态、退回「跟随 registry」，面板下次打开又会显示
       //    成「没设置过」，与本仓库「设置没生效看起来像保存成功」是同一类坑。
       const next = { ...doc, doubaoEnabled: enabled }
+      await deps.store.save(next)
+      doc = next
+    },
+    async setOnlyOpenProviders(enabled) {
+      // opt-in：开才落 true，关闭删键（缺席 = false = 保留旧行为）。
+      const next = { ...doc }
+      if (enabled) next.onlyOpenProviders = true
+      else delete next.onlyOpenProviders
       await deps.store.save(next)
       doc = next
     },
