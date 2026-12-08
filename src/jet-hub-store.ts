@@ -2046,6 +2046,10 @@ const REF_PREFIX_TO_PROVIDER: ReadonlyArray<readonly [string, string]> = [
   //    但同样必须登记 —— 漏了它，`state.json` 里的账号列表损坏/缺失时，
   //    从凭据 ref 反推 provider 会失败 ⇒ 账号在重启后**静默消失**。
   ['BAIZHI', 'baizhi'],
+  // ⚠️ QuWork（`QURWORK_ACCOUNT_*`，2026-12-08）：与 BAIZHI 同款。
+  //    漏加 = `state.json` 缺失/损坏时，账号从凭据 ref 反推 provider 失败
+  //    ⇒ 重启后**静默消失**（凭据还在 `.credentials.yaml` 里）。
+  ['QURWORK', 'qurwork'],
   // ⚠️ 第 14 个 provider（gemini，2026-10-03）—— 同款坑第 **三** 次。
   // 漏加 = `GEMINI_ACCOUNT_*` 的账号在 `state.json` 缺失时静默消失
   //（凭据还在 `.credentials.yaml` 里，只是索引建不出来，用户只能重新授权）。

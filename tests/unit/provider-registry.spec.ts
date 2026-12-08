@@ -70,9 +70,10 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
     //    ⚠️ 声明位置刻意在 **magicrew 之前**（不是紧邻 aggregate）：上面那条
     //    「magicrewintl 必须紧邻 aggregate、magicrew 紧邻它」是硬断言
     //（`ia - ii === 1` / `ii - im === 1`），插在两者之间会把它们挤开 ⇒ 直接红。
-    expect(PROVIDER_REGISTRY).toHaveLength(35)
+    expect(PROVIDER_REGISTRY).toHaveLength(36)
     // doubao（豆包）已翻 `channel: true` 接入聚合路由，故 channel 计数 33 -> 34。
-    expect(PROVIDER_REGISTRY.filter((d) => d.channel).length).toBe(34)
+    // QuWork（2026-12-08）接入后 34 -> 35。
+    expect(PROVIDER_REGISTRY.filter((d) => d.channel).length).toBe(35)
     expect(
       PROVIDER_REGISTRY.find((d) => d.id === 'codely')?.channel,
       'codely 已接线完成，必须是 channel: true（否则它的模型永不进聚合目录）',

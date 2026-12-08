@@ -142,6 +142,9 @@ import {
 import { claimBaizhiDailyCheckin, fetchBaizhiBalanceDetailed } from './baizhi-credits.js'
 import type { BaizhiCredential } from './baizhi.js'
 import { BAIZHI } from './baizhi-product.js'
+// ⚠️ QuWork（2026-12-08）：积分在账号域 `llm.rrzu.com`，与模型网关不同域。
+import { fetchQurworkBalanceDetailed } from './qurwork-credits.js'
+import type { QurworkCredential } from './qurwork.js'
 import type { MonkeycodeCredential } from './monkeycode.js'
 import { MONKEYCODE, MONKEYCODE_INTL } from './monkeycode-product.js'
 
@@ -1408,6 +1411,22 @@ export function createProviderCredits(
           { warn: call.warn },
         ),
       precheckStatus: false,
+    },
+    /**
+     * QuWork（2026-12-08，本 fork 独有）。
+     *
+     * 余额来自账号域 `/api/user/self`（`points_entitlement`），不是模型网关；
+     * `access_token` 过期时实现内部会用 `/api/user/refresh` 换新并落盘。
+     *
+     * ⚠️ **没有 `claim`**：本次只做渠道接入，每日签到不在范围内 ——
+     * registry 里也显式登记 `dailyCheckin: false`，两处一致。
+     */
+    qurwork: {
+      fetchBalanceDetailed: async (credential, call) =>
+        fetchQurworkBalanceDetailed(
+          credential as QurworkCredential,
+          call,
+        ),
     },
     /**
      * AgnesCode 国内站（2026-11-19，本 fork 独有）。

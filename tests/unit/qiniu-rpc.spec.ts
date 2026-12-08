@@ -236,6 +236,10 @@ describe('方法归属', () => {
 })
 describe('★ 端到端：经真实 registerJetHubRpc 驱动（守卫 handleMethod 的改道）', () => {
   it('★★ qiniu.addAccount 不再回 unknown method（改道必须排在主 switch 之前）', async () => {
+    // ⚠️ 默认 5s 在「provider 数量持续增长」后已贴边：本用例内部会
+    //    `await import('../../src/jet-hub-rpc.js')`，而该模块要装配全部
+    //    provider 的协议模块（QuWork 接入后本机实测 5.0–6.1s）。
+    //    ⇒ 用例末尾显式放宽到 15s；判据本身不变。
     const { registerJetHubRpc, JET_HUB_API_PATH } = await import('../../src/jet-hub-rpc.js')
     let handler: ((request: Request) => Promise<Response>) | undefined
     const ctx = {
@@ -280,5 +284,5 @@ describe('★ 端到端：经真实 registerJetHubRpc 驱动（守卫 handleMeth
       'qiniu.addAccount 未被改道（落进主 switch 的 default ⇒ unknown method）：'
       + (body.result.error?.message ?? ''),
     ).toBe(true)
-  })
+  }, 15_000)
 })

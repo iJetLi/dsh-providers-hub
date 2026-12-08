@@ -374,6 +374,10 @@ import { parseBaizhiCredential, handleBaizhiRpc, baizhiSlotNamesOf } from './bai
 import type { TodayAuth } from './today-auth.js'
 import { TODAY, TODAY_INTL } from './today-product.js'
 import { handleTodayRpc } from './today-rpc.js'
+// QuWork（`qurwork`，2026-12-08）：网页登录型渠道，凭据是 `llm_token`。
+import type { QurworkAuth } from './qurwork-auth.js'
+import { QURWORK } from './qurwork-product.js'
+import { qurworkDisplayName, type QurworkCredential } from './qurwork.js'
 import { clearDeadModels, deadModelIdsFor } from './dead-model-store.js'
 import { OPENCODE } from './opencode-product.js'
 import type {
@@ -2011,6 +2015,15 @@ export interface JetHubAuths {
    *    `tests/unit/credits-balance-self-heal.spec.ts` 的 `SELF_HEAL_EXEMPT` 记录理由。
    */
   readonly baizhi: BaizhiAuth
+  /**
+   * QuWork（`qurwork`，2026-12-08）—— **本 fork 独有**。
+   *
+   * ⚠️ 凭据 `llm_token` 只在网页登录响应里下发一次，**没有 refresh 端点**
+   *    ⇒ 与 monkeycode / qiniu 同格：刻意**不进**
+   *    `SELF_HEAL_REFRESHABLE_PROVIDERS`，由
+   *    `tests/unit/credits-balance-self-heal.spec.ts` 的 `SELF_HEAL_EXEMPT` 记录理由。
+   */
+  readonly qurwork: QurworkAuth
   /**
    * 腾讯 Marvis（`marvis`，2026-11-09）—— **本 fork 独有**。
    *
@@ -3758,6 +3771,10 @@ function registerJetHubEndpoints(
         //    漏这一家 ⇒ 宿主崩溃/重启后那张「凭据未配置」的幽灵卡片**永不收口**，
         //    用户只能自己删号（且删除会连带清掉可能已写好的凭据）。
         && entry.provider !== MARVIS.id
+        // ⚠️ QuWork（2026-12-08）同款：`account.create { mode:'browser' }` 也登记
+        //    `magicrewBrowserLoginPendingAt`；漏这一家会让「登录中途关窗」的占位卡片
+        //    永不收口。
+        && entry.provider !== QURWORK.id
       ) continue
       // 判据 1：有在途任务 ⇒ 用户可能正在窗口里登录，绝不碰。
       if (magicrewBrowserLoginInFlight.has(entry.id)) continue
@@ -5448,6 +5465,7 @@ function registerJetHubEndpoints(
           req.provider === 'magicrew' || req.provider === 'magicrewintl'
           || req.provider === MONKEYCODE.id || req.provider === MONKEYCODE_INTL.id
           || req.provider === BAIZHI.id
+          || req.provider === QURWORK.id
         ) {
           await sweepAbandonedMagicrewBrowserLogins()
         }
@@ -6380,6 +6398,100 @@ function registerJetHubEndpoints(
               await task
             } catch {
               // 不该发生：上面两个分支都把异常收成了返回值；仍兜住以免跳过清理。
+            }
+            magicrewBrowserLoginInFlight.delete(id)
+            magicrewBrowserLoginPendingAt.delete(id)
+          })()
+          return { ok: true, value: { accountId: id, loginUrl: '' } }
+        }
+
+        /**
+         * QuWork（`qurwork`，2026-12-08）**网页登录**（`mode: 'browser'`）
+         * —— 两步式的第一步。
+         *
+         * 与 baizhi / monkeycode 同构：
+         * ① 先登记占位条目（`login.poll` 靠它知道 id 存在）；
+         * ② 后台任务开可见浏览器，等用户在 `quwork.cn/chat/login` 登完，
+         *    从 `localStorage['quwork-chat-auth'].session.llmToken` 读回模型令牌；
+         * ③ 立刻返回 `{ accountId, loginUrl: '' }`，客户端走 `login.poll` 轮询。
+         *
+         * ⚠️ **绝不 await 用户**：登录是分钟级的，同步等会让客户端按钮闸门
+         *    提前释放，用户再点一次就开第二个窗口。
+         * ⚠️ 失败 / 未完成一律走 `failLogin`：它先判「凭据是否其实已落库」，
+         *    再记终态供 `login.poll` 报出原因并清掉占位条目。
+         */
+        if (provider === QURWORK.id && req.mode === 'browser') {
+          await pool.addAccount({
+            id,
+            provider: QURWORK.id,
+            nickname: QURWORK.displayName,
+            enabled: true,
+            credentialRef: refName,
+            // `llm_token` 没有换发端点 ⇒ 诚实标记为不可续期。
+            refreshable: false,
+            createdAt: Date.now(),
+          })
+          magicrewBrowserLoginPendingAt.set(id, Date.now())
+          const task = (async (): Promise<{ done: boolean, success?: boolean, error?: string }> => {
+            let credential: QurworkCredential | undefined
+            try {
+              credential = await auths.qurwork.loginViaBrowser()
+            } catch (error) {
+              const message = await failLogin(id, error)
+              return message === undefined
+                ? { done: true, success: true }
+                : { done: true, success: false, error: message }
+            }
+            if (credential === undefined) {
+              const message = await failLogin(id, new Error('网页登录未完成（超时或窗口已关闭）'))
+              return message === undefined
+                ? { done: true, success: true }
+                : { done: true, success: false, error: message }
+            }
+            // 这一步之后凭据已在库里 ⇒ 任何失败都不得再删号（`failLogin` 自己会判）。
+            /**
+             * ⚠️ 判重按 **`user_id`**：`llm_token` 虽然看起来长期有效，但上游有权
+             * 在重新登录时换发；拿它当身份会在「同一账号重登」时多出一张卡
+             * （AutoClaw / MonkeyCode 都踩过同型事故）。拿不到 `user_id` 时
+             * **不做判重**（宁可多一张卡，也不误并两个不同账号）。
+             */
+            const duplicateUser = credential.user_id
+            let duplicate: { id: string, credentialRef: string } | undefined
+            if (typeof duplicateUser === 'string' && duplicateUser !== '') {
+              for (const entry of pool.listAccountsByProvider(QURWORK.id)) {
+                if (entry.id === id) continue
+                const raw = await ctx.credentials.resolve(credentialRef(entry.credentialRef))
+                if (raw === undefined) continue
+                try {
+                  const parsed = JSON.parse(raw.value) as { user_id?: unknown }
+                  if (parsed.user_id === duplicateUser) {
+                    duplicate = { id: entry.id, credentialRef: entry.credentialRef }
+                    break
+                  }
+                } catch {
+                  continue
+                }
+              }
+            }
+            if (duplicate !== undefined) {
+              rememberLoginMergedRedirect(id, duplicate.id)
+              // ⚠️ 先删自己的占位条目，再写旧卡：`removeAccount` 会 unset 自己的 ref，
+              //    反过来会误删刚写进旧卡的那份凭据。
+              await pool.removeAccount(id)
+              await ctx.credentials.set(credentialRef(duplicate.credentialRef), JSON.stringify(credential))
+              await pool.updateAccount(duplicate.id, { nickname: qurworkDisplayName(credential) })
+              return { done: true, success: true }
+            }
+            await ctx.credentials.set(credentialRef(refName), JSON.stringify(credential))
+            await pool.updateAccount(id, { nickname: qurworkDisplayName(credential) })
+            return { done: true, success: true }
+          })()
+          magicrewBrowserLoginInFlight.set(id, task)
+          void (async () => {
+            try {
+              await task
+            } catch {
+              // 上面两个分支都把异常收成了返回值；仍兜住以免跳过清理。
             }
             magicrewBrowserLoginInFlight.delete(id)
             magicrewBrowserLoginPendingAt.delete(id)
@@ -8975,6 +9087,8 @@ function registerJetHubEndpoints(
             // ⚠️ 百智云的 `account.create { mode:'browser' }` 也进这张表
             //    （`baizhi.startSession` 用的是 `baizhiSessionInFlight`，另一张）。
             || entry.provider === BAIZHI.id
+            // ⚠️ QuWork 的 `account.create { mode:'browser' }` 同样进这张表。
+            || entry.provider === QURWORK.id
           ) {
             const shared = magicrewBrowserLoginInFlight.get(req.accountId)
             if (shared !== undefined) return { ok: true, value: await shared }

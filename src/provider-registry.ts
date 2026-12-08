@@ -1284,6 +1284,42 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
   },
 
   {
+    /**
+     * QuWork（`quwork.cn`，2026-12-08 接入）。
+     *
+     * QuWork 是**基于 DeepSeek Harness 的 AI 工作台**，同时提供一个标准
+     * OpenAI 兼容模型网关（`https://llm.quwork.cn/v1`）⇒ 本插件把它当作
+     * 普通渠道接入：网页登录一次拿到 `llm_token`，之后模型调用与账号池
+     * 与其他 provider 完全同构。
+     *
+     * ## 能力登记依据（2026-12-08 真机）
+     *
+     * - `balance: true`：`GET https://llm.rrzu.com/api/user/self` 实测 200，
+     *   `data.points_entitlement = { total_points: "107.58",
+     *   limited_points: "0.00", permanent_points: "107.58" }`。
+     * - `dailyCheckin: false`：QuWork 有每日签到端点，但本次 PR 只做渠道
+     *   接入（模型 + 账号 + 积分展示），签到不在范围内 —— 显式 `false`
+     *   表示「本次没接」，而不是「忘了登记」。
+     * - `creditPackages: true`：余额确实是多个命名桶（永久 / 限时 / 订阅），
+     *   卡片 hover 应能看到明细；没有到期时刻的桶标 `expiryUnknown`，不编日期。
+     * - `rateLimit` 省略（= true）：适配器会写模型级限流标记（429/402），
+     *   限流按钮必须有。
+     * - `accountTest` 省略：探活要真发一次推理，消耗真实积分。
+     * - `permanentLock` / `usesExpiryWindow` 省略：上游只给聚合标量、
+     *   没有逐包到期时间，两档都以「包带到期时间」为前提。
+     *
+     * ⚠️ **声明序必须在 marvis 之前**：`provider-registry.spec.ts` 锁了
+     *    「marvis / magicrew / magicrewintl 紧邻 aggregate 之前」的声明序。
+     */
+    id: 'qurwork',
+    label: 'QuWork',
+    displayName: 'QuWork',
+    logoClass: 'qurwork',
+    credits: { balance: true, dailyCheckin: false },
+    creditPackages: true,
+    channel: true,
+  },
+  {
     // 腾讯 Marvis（2026-11-09 接入）。
     //
     // ## 为什么只有一条模型

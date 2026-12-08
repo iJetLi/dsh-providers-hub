@@ -88,6 +88,8 @@ import { parseTodayCredential } from '../../src/today.js'
 import { DoubaoAdapter } from '../../src/doubao-adapter.js'
 // ⚠️ **本 fork 独有**（qiniu/七牛云，2026-10-29）。
 import { QiniuAdapter } from '../../src/qiniu-adapter.js'
+import { QurworkAdapter } from '../../src/qurwork-adapter.js'
+import { QURWORK } from '../../src/qurwork-product.js'
 import { CodelyAdapter } from '../../src/codely-adapter.js'
 import { ClineAdapter } from '../../src/cline-adapter.js'
 import { CodeArtsAdapter, CODEARTS_FALLBACK_CONTEXT_WINDOW } from '../../src/llm-adapter.js'
@@ -733,6 +735,19 @@ id: 'autoclaw',
         slots: async () => [{ id: 'qiniu', apiKey: 'qiniu-wire-test-key-0123456' }],
       } as never),
     },
+    // QuWork（2026-12-08）：`channel: true` ⇒ 必须进本表，否则它不过本段任何
+    // 对拍。不注入 `fetchRemoteCatalog` ⇒ 走内置兜底表（零网络）。
+    {
+      id: 'qurwork',
+      make: () => new QurworkAdapter({
+        ...NO_CRED,
+        slots: async () => [{
+          id: 'qurwork',
+          credential: { llm_token: 'qurwork-wire-test-token' } as never,
+        }],
+        product: QURWORK,
+      } as never),
+    },
     // ⚠️ 超级麦吉（Magicrew，2026-10-29）：`channel: true` ⇒ 必须进本表，
     //    否则它不过本段任何对拍（目录 / 模态 / 窗口 / 档位全部零覆盖）。
     //    ⚠️ `fetchRemoteModels` 不给 ⇒ 走静态兜底表（27 条），那是**可预期**的目录；
@@ -1067,7 +1082,8 @@ id: 'autoclaw',
     // ⚠️ 2026-11-19 加 agnescode + agnescodeintl（AgnesCode 两站）⇒ 29 → 31。
     // ⚠️ 加 today + todayintl（Today 两站）⇒ 31 → 33。
     // ⚠️ 加 doubao（豆包翻 channel: true 接入聚合路由）⇒ 33 → 34。
-    expect(CASES).toHaveLength(34)
+    // ⚠️ 加 qurwork（QuWork，2026-12-08）⇒ 34 → 35。
+    expect(CASES).toHaveLength(35)
   })
 
   it('★★ `catalog` 具备 `refresh` 的家，适配器上必须**存在** `refresh` 成员（转发接线）', () => {

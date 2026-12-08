@@ -337,6 +337,11 @@ export const WRITES_RATE_LIMIT_PROVIDERS: readonly string[] = Object.freeze([
   'agnescodeintl',
   'today',
   'todayintl',
+  // ⚠️ QuWork（2026-12-08，本 fork 独有）：`qurwork-adapter.ts` **会写**
+  //    `modelRateLimits`（429 → 指数退避封顶 30 分钟、402 额度耗尽 → 对齐
+  //    UTC+8 次日零点）。漏登记 = 标记写进去却在 `probeById` 里查不到
+  //    ⇒「重测 / 重置」清不掉（qiniu / baizhi 同型同因）。
+  'qurwork',
   ])
 
 /** **期望**注册进 `probeById` 的 provider id（会写标记 − {@link PROBE_EXEMPT}）。 */
