@@ -1650,6 +1650,17 @@ export interface ChromiumSessionOptions {
 }
 
 /**
+ * 等 CDP WebSocket `open` 事件的上限（毫秒），与各登录器用的 CDP 单次调用
+ * `CDP_TIMEOUT_MS = 15_000` **同口径**。
+ *
+ * ⚠️ 必须存在（2026-12-08 对抗审计 P1）：`new WebSocket(url)` 的 open 原先
+ * **没有任何超时**。`/json/version` 已应答、但调试端口随后被中间层吞掉
+ * （代理 / 半开连接 / 浏览器卡在 renderer 启动）时，这个 Promise 永不 settle
+ * ⇒ 上层的 `login.poll` 也永不返回 ⇒ 客户端 5 分钟超时表永远轮不到（spinner 永续）。
+ */
+const WS_OPEN_TIMEOUT_MS = 15_000
+
+/**
  * 一个常驻的 chromium 会话：进程 + 调试端口 + CDP 通道。
  *
  * 生命周期：`start()` → 用 `cdp.send(…)` → `kill()`（只杀进程树 + 关通道）
@@ -2033,8 +2044,34 @@ export class ChromiumSession {
 
     const ws = new WebSocket(debuggerUrl)
     await new Promise<void>((resolve, reject) => {
-      ws.addEventListener('open', () => resolve(), { once: true })
-      ws.addEventListener('error', () => reject(new Error(`${label}: 连接浏览器调试端口失败`)), { once: true })
+      // ⚠️ open / error / 超时三选一，先到者定胜负；超时后必须 `ws.close()`，
+      //    否则那条半开的 socket 会挂到进程退出（且 `this.ws` 永远不会被赋值，
+      //    调用方 dispose 也收不掉它）。
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        try {
+          ws.close()
+        } catch {
+          // 尽力而为。
+        }
+        reject(new Error(
+          `${label}: 连接浏览器调试端口超时（${WS_OPEN_TIMEOUT_MS}ms）`,
+        ))
+      }, WS_OPEN_TIMEOUT_MS)
+      ws.addEventListener('open', () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve()
+      }, { once: true })
+      ws.addEventListener('error', () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        reject(new Error(`${label}: 连接浏览器调试端口失败`))
+      }, { once: true })
     })
     this.ws = ws
     this.cdp = new CdpConnection(ws)

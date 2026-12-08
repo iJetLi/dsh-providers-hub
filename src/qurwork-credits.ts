@@ -38,10 +38,22 @@ import {
   type QurworkCredential,
 } from './qurwork.js'
 
+/**
+ * 积分查询请求超时（毫秒），与 `credits.ts` 的签到请求**同口径**（30s）。
+ *
+ * ⚠️ 两个请求（`/api/user/self` 与 `/api/user/refresh`）都必须带它：原先只有
+ * `await fetcher(...)` + `response.text()`，上游静默时会被 undici 默认的 ~300s
+ * 连接超时拖住；而 `refreshAccessToken` 在第一次超时之后再打一次 ⇒ 极端情况下
+ * 一次积分查询可拖 5–10 分钟，面板一直转圈。
+ */
+export const QURWORK_REQUEST_TIMEOUT_MS = 30_000
+
 /** 可注入依赖（单测禁用真实网络）。 */
 export interface QurworkCreditsDeps {
   readonly fetcher?: typeof fetch
   readonly product?: QurworkProduct
+  /** 请求超时（毫秒）；缺省 {@link QURWORK_REQUEST_TIMEOUT_MS}（单测注入小值）。 */
+  readonly requestTimeoutMs?: number
 }
 
 /** 上游带状态码的错误。 */
@@ -162,8 +174,14 @@ async function readJson(
   url: string,
   init: RequestInit,
   fetcher: typeof fetch,
+  timeoutMs: number,
 ): Promise<{ status: number, json: unknown, text: string }> {
-  const response = await fetcher(url, init)
+  // ⚠️ 超时必须自己持有（`AbortSignal.timeout` 的返回值即可），不要指望
+  //    undici 的默认连接超时 —— 它按 ~300s 计，对面板是不可接受的。
+  const response = await fetcher(url, {
+    ...init,
+    signal: init.signal ?? AbortSignal.timeout(timeoutMs),
+  })
   const text = await response.text().catch(() => '')
   let json: unknown
   try {
@@ -179,13 +197,14 @@ async function refreshAccessToken(
   credential: QurworkCredential,
   product: QurworkProduct,
   fetcher: typeof fetch,
+  timeoutMs: number,
 ): Promise<QurworkCredential | undefined> {
   if (credential.access_token === undefined) return undefined
   try {
     const result = await readJson(qurworkRefreshUrl(product), {
       method: 'GET',
       headers: { Authorization: `Bearer ${credential.access_token}` },
-    }, fetcher)
+    }, fetcher, timeoutMs)
     if (result.status !== 200) return undefined
     const data = (result.json as { data?: unknown } | null)?.data
     if (typeof data !== 'object' || data === null) return undefined
@@ -214,6 +233,7 @@ export async function fetchQurworkBalanceDetailed(
   deps: QurworkCreditsDeps = {},
 ): Promise<ProviderBalanceDetail> {
   const product = deps.product ?? QURWORK
+  const timeoutMs = deps.requestTimeoutMs ?? QURWORK_REQUEST_TIMEOUT_MS
   const fetcher = deps.fetcher
     ?? getChannelFetcher(product.id, call.accountId ?? '')
   const parsed = typeof credential === 'string'
@@ -232,11 +252,11 @@ export async function fetchQurworkBalanceDetailed(
   const requestSelf = async (): Promise<{ status: number, json: unknown, text: string }> =>
     await readJson(qurworkSelfUrl(product), {
       headers: { Authorization: `Bearer ${current.access_token ?? ''}` },
-    }, fetcher)
+    }, fetcher, timeoutMs)
   try {
     let result = await requestSelf()
     if (result.status === 401) {
-      const refreshed = await refreshAccessToken(current, product, fetcher)
+      const refreshed = await refreshAccessToken(current, product, fetcher, timeoutMs)
       if (refreshed === undefined) {
         return { balance: null, error: '网页登录态已过期，请重新登录 QuWork 账号以刷新积分' }
       }

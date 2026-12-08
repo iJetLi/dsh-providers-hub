@@ -89,9 +89,15 @@ export function parseQurworkChatSession(raw: unknown): QurworkChatSession | unde
   }
 }
 
-/** 会话 → 可持久化凭据；缺 `llmToken`（未激活账号）返回 `undefined`。 */
+/**
+ * 会话 → 可持久化凭据；缺 `llmToken`（未激活账号）返回 `undefined`。
+ *
+ * ⚠️ **空白串必须与「缺失」同判**：`llm_token` 是推理请求的 Bearer，
+ * 写进去一个空串等于把账号标成「已登录但永远 401」——`QurworkAuth` 的
+ * 「未下发模型令牌」文案也会因此被绕过（真实缺陷：网页会话里该字段为 `''`）。
+ */
 export function buildQurworkCredential(session: QurworkChatSession): QurworkCredential | undefined {
-  if (session.llmToken === undefined) return undefined
+  if (session.llmToken === undefined || session.llmToken.trim().length === 0) return undefined
   const user = session.user ?? {}
   const userId = typeof user.id === 'number' || typeof user.id === 'string'
     ? String(user.id)
@@ -106,7 +112,7 @@ export function buildQurworkCredential(session: QurworkChatSession): QurworkCred
     ? user.phone.trim()
     : undefined
   return {
-    llm_token: session.llmToken,
+    llm_token: session.llmToken.trim(),
     ...session.accessToken === undefined ? {} : { access_token: session.accessToken },
     ...session.expiresAt === undefined ? {} : { access_expires_at: session.expiresAt },
     ...userId === undefined ? {} : { user_id: userId },

@@ -7420,7 +7420,17 @@ function ProviderPanel({
     let pollInFlight = false;
     pollRef.current = setInterval(async () => {
       if (!mounted.current) { stopPoll(); return; }
-      if (pollInFlight) return;
+      /**
+       * ⚠️⚠️ **deadline 判据必须排在 `pollInFlight` 之前**（2026-12-08 对抗审计
+       * P1，真实缺陷）。原先顺序相反：只要某一拍 `login.poll` **永不 settle**
+       * （触发点：宿主侧 `new WebSocket` 的 open promise 无超时 ⇒
+       * `login.poll` 的 handler 永远挂着），`pollInFlight` 就恒为 true，
+       * 之后每一拍都在第一行 return ⇒ **5 分钟超时表永远轮不到**，
+       * spinner 永续、用户连一句「超时」都看不到。
+       * 先判 deadline 则不论在飞的那一拍是否回来，到点都能收口（`stopPoll()`
+       * 会清掉 interval；已在飞的请求回来时 `mounted` 仍为真，但它只会
+       * 在 `finally` 里把标志复位，不会再发新请求）。
+       */
       if (Date.now() > deadline) {
         // ⚠️ 超时**必须给用户一句话**（Gitee issue IKLI7J 期望 3）。
         //   原先这里只是关窗 + 停表：用户看到「转圈 5 分钟后悄悄恢复」，
@@ -7444,6 +7454,8 @@ function ProviderPanel({
         if (onSettled) onSettled();
         return;
       }
+      // ⚠️ 单飞闸门仍在（只是排在 deadline 之后）：上一拍没回来就不再叠新请求。
+      if (pollInFlight) return;
       pollInFlight = true;
       try {
         const pollRes = await rpcCall('login.poll', { accountId, provider });
