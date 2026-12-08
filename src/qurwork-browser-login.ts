@@ -144,6 +144,7 @@ function pickPageTarget(targets: unknown): { targetId: string } | undefined {
  */
 export async function readQurworkSessionViaCdp(
   session: Pick<QurworkLoginSession, 'cdp'>,
+  onError?: (error: unknown) => void,
 ): Promise<QurworkChatSession | undefined> {
   const cdp = session.cdp
   if (cdp === undefined) return undefined
@@ -167,7 +168,8 @@ export async function readQurworkSessionViaCdp(
       attachedId,
     ) as { result?: { value?: unknown } } | undefined
     return parseQurworkChatSession(evaluated?.result?.value)
-  } catch {
+  } catch (error) {
+    onError?.(error)
     return undefined
   } finally {
     if (sessionId !== undefined) {
@@ -182,6 +184,7 @@ export async function readQurworkSessionViaCdp(
 
 class ChromiumQurworkLogin implements QurworkBrowserLogin {
   private closed = false
+  private lastReadError: string | undefined
   private readonly defaultTimeoutMs: number
   private readonly sleep: (ms: number) => Promise<void>
   private readonly now: () => number
@@ -203,7 +206,14 @@ class ChromiumQurworkLogin implements QurworkBrowserLogin {
       if (this.closed || this.session.exited) return undefined
       const read = deps.readSession
       if (read !== undefined) return await read(this.session)
-      return await readQurworkSessionViaCdp(this.session)
+      const session = await readQurworkSessionViaCdp(this.session, (error) => {
+        const message = error instanceof Error ? error.message : String(error)
+        if (this.lastReadError === message) return
+        this.lastReadError = message
+        this.log?.(`[qurwork] 读取登录态失败（CDP）：${message}`)
+      })
+      if (session !== undefined) this.lastReadError = undefined
+      return session
     }
   }
 
@@ -218,7 +228,8 @@ class ChromiumQurworkLogin implements QurworkBrowserLogin {
   }
 
   async waitForLogin(timeoutMs: number = this.defaultTimeoutMs): Promise<QurworkChatSession | undefined> {
-    const deadline = this.now() + normalizeTimeoutMs(timeoutMs)
+    const timeout = normalizeTimeoutMs(timeoutMs)
+    const deadline = this.now() + timeout
     while (this.now() < deadline) {
       if (this.closed) return undefined
       const session = await this.read()
@@ -232,6 +243,7 @@ class ChromiumQurworkLogin implements QurworkBrowserLogin {
       }
       await this.sleep(this.pollIntervalMs)
     }
+    this.log?.(`[qurwork] 等待网页登录超时（${timeout}ms），未读到 llmToken`)
     return undefined
   }
 }

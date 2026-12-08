@@ -57,7 +57,7 @@ localStorage['quwork-chat-auth'] = {
   "access_token": "JWT",
   "access_expires_at": 1796724986000,
   "user_id": "1",
-  "phone": "13800138000",
+  "phone": "138****8000",
   "nickname": "QuWork 用户"
 }
 ```

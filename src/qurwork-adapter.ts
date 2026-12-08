@@ -393,7 +393,9 @@ export class QurworkAdapter extends LlmAdapter {
         return
       } catch (error) {
         if (delivered) throw error
-        if (error instanceof LlmError && error.code === 'QUOTA_EXCEEDED') throw error
+        // ⚠️ 上游 402 在 `streamVia` 里也映射成 `QUOTA_EXCEEDED`：必须继续走到下面的
+        // `quota` 分支换号并写冷却。这里若按 code 提前抛出，402 会**永不换号**、
+        // 也**不写冷却**（逐格用例锁死）。
         if (isAbortLike(error, options.signal)) throw error
         const info = classifyQurworkFailure(error)
         if (info.kind === 'invalid_request') {

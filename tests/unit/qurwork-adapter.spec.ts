@@ -2,9 +2,14 @@
  * QuWork 适配器与网页登录读取逻辑的单测（全部离线）。
  */
 
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { QurworkAdapter, classifyQurworkResponse, qurworkRetryAfterMs } from '../../src/qurwork-adapter.js'
+import {
+  QurworkAdapter,
+  classifyQurworkResponse,
+  qurworkRetryAfterMs,
+  type QurworkAdapterOptions,
+} from '../../src/qurwork-adapter.js'
 import { QURWORK } from '../../src/qurwork-product.js'
 import {
   QURWORK_SESSION_EXPRESSION,
@@ -140,5 +145,135 @@ describe('QuWork 网页登录读取', () => {
     expect(session?.llmToken).toBe('sk-late')
     expect(reads).toBe(3)
     login.close()
+  })
+})
+
+describe('QurworkAdapter 轮换：类别 → 动作（逐格）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  function streamOptions(): never {
+    return {
+      provider: 'qurwork',
+      model: 'deepseek-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    } as never
+  }
+
+  async function drain(stream: AsyncIterable<unknown>): Promise<void> {
+    for await (const _chunk of stream) { /* 消费 */ }
+  }
+
+  function twoSlotAdapter(overrides: Partial<QurworkAdapterOptions> = {}): QurworkAdapter {
+    return new QurworkAdapter({
+      slots: async () => [
+        { id: 'qurwork-1', credential: { llm_token: 'sk-1' } },
+        { id: 'qurwork-2', credential: { llm_token: 'sk-2' } },
+      ],
+      product: QURWORK,
+      ...overrides,
+    })
+  }
+
+  /** 装一个按 Bearer token 记账的 fetch 替身。 */
+  function installFetch(
+    make: (token: string, call: number) => Response | Promise<Response>,
+  ): string[] {
+    const tokens: string[] = []
+    vi.stubGlobal('fetch', async (_input: string | URL | Request, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>
+      const token = String(headers.Authorization ?? '').replace(/^Bearer\s+/u, '')
+      tokens.push(token)
+      return await make(token, tokens.length)
+    })
+    return tokens
+  }
+
+  function limitedRecorder(): Array<{ slotId: string; modelId: string; resetAtMs: number }> {
+    return []
+  }
+
+  it.each([401, 403])('%i 认证失败：只换号，不写模型限流', async (status) => {
+    const tokens = installFetch(() => new Response('bad key', { status }))
+    const limited = limitedRecorder()
+    const warn = vi.fn()
+    const adapter = twoSlotAdapter({
+      markLimited: async (slotId, modelId, resetAtMs) => { limited.push({ slotId, modelId, resetAtMs }) },
+      warn,
+    })
+    await expect(drain(adapter.stream(streamOptions()))).rejects.toMatchObject({ code: 'AUTH' })
+    expect(tokens).toEqual(['sk-1', 'sk-2'])
+    expect(limited).toEqual([])
+    // 认证类不得落进「server/transport」分支（那条会 warn，且同样不写冷却）。
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  it.each([429, 402])('%i 限流/额度：换号并写模型冷却', async (status) => {
+    const before = Date.now()
+    const tokens = installFetch(() => new Response('limited', {
+      status,
+      ...(status === 429 ? { headers: { 'retry-after': '7' } } : {}),
+    }))
+    const limited = limitedRecorder()
+    const adapter = twoSlotAdapter({
+      markLimited: async (slotId, modelId, resetAtMs) => { limited.push({ slotId, modelId, resetAtMs }) },
+    })
+    await expect(drain(adapter.stream(streamOptions()))).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' })
+    expect(tokens).toEqual(['sk-1', 'sk-2'])
+    expect(limited.map((entry) => entry.slotId)).toEqual(['qurwork-1', 'qurwork-2'])
+    expect(limited.every((entry) => entry.modelId === 'deepseek-flash')).toBe(true)
+    if (status === 429) {
+      expect(limited[0]?.resetAtMs).toBeGreaterThanOrEqual(before + 6_000)
+      expect(limited[0]?.resetAtMs).toBeLessThanOrEqual(before + 8_000)
+    } else {
+      expect(limited[0]?.resetAtMs).toBeGreaterThan(before)
+    }
+  })
+
+  it('400 参数错误：不换号、不写冷却', async () => {
+    const tokens = installFetch(() => new Response('invalid tools', { status: 400 }))
+    const limited = limitedRecorder()
+    const adapter = twoSlotAdapter({
+      markLimited: async (slotId, modelId, resetAtMs) => { limited.push({ slotId, modelId, resetAtMs }) },
+    })
+    await expect(drain(adapter.stream(streamOptions()))).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+    expect(tokens).toEqual(['sk-1'])
+    expect(limited).toEqual([])
+  })
+
+  it('400 上下文超限：不换号、不写冷却', async () => {
+    const tokens = installFetch(
+      () => new Response('maximum context length is 1000000 tokens', { status: 400 }),
+    )
+    const limited = limitedRecorder()
+    const adapter = twoSlotAdapter({
+      markLimited: async (slotId, modelId, resetAtMs) => { limited.push({ slotId, modelId, resetAtMs }) },
+    })
+    await expect(drain(adapter.stream(streamOptions()))).rejects.toThrow(/上下文超出模型窗口/u)
+    expect(tokens).toEqual(['sk-1'])
+    expect(limited).toEqual([])
+  })
+
+  it('5xx：换号但不写冷却', async () => {
+    const tokens = installFetch(() => new Response('boom', { status: 503 }))
+    const limited = limitedRecorder()
+    const adapter = twoSlotAdapter({
+      markLimited: async (slotId, modelId, resetAtMs) => { limited.push({ slotId, modelId, resetAtMs }) },
+    })
+    await expect(drain(adapter.stream(streamOptions()))).rejects.toMatchObject({ code: 'SERVER' })
+    expect(tokens).toEqual(['sk-1', 'sk-2'])
+    expect(limited).toEqual([])
+  })
+
+  it('传输失败：换号但不写冷却', async () => {
+    const tokens = installFetch(() => { throw new Error('network down') })
+    const limited = limitedRecorder()
+    const adapter = twoSlotAdapter({
+      markLimited: async (slotId, modelId, resetAtMs) => { limited.push({ slotId, modelId, resetAtMs }) },
+    })
+    await expect(drain(adapter.stream(streamOptions()))).rejects.toThrow('network down')
+    expect(tokens).toEqual(['sk-1', 'sk-2'])
+    expect(limited).toEqual([])
   })
 })
