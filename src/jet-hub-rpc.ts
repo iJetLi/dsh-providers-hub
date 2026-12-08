@@ -4236,11 +4236,31 @@ function registerJetHubEndpoints(
         }
       })()
       if (own !== undefined) return 'yes'
-      const resolved = await ctx.credentials.resolve(credentialRef(name)).catch(() => {
-        // ⚠️ **不要**把失败并进 `undefined`（那样就退化成"没有凭据"）。
-        readFailed = true
-        return undefined
-      })
+      /**
+       * ⚠️⚠️ **`ctx.credentials` 的取值本身也会同步抛，`.catch()` 接不住**
+       *（GitHub issue #233；真实 P0：宿主 shutdown 竞态下整机退出）。
+       *
+       * 宿主 shutdown / fiber 失活之后，cordis 的注入服务在取用时是**同步**抛
+       * `cannot get required service "credentials" in inactive context`。
+       * 旧写法把属性取值放在 Promise **之前**
+       *（`ctx.credentials.resolve(...).catch(...)`）⇒ 那一抛发生在 Promise
+       * 产生之前，**根本走不到 `.catch()`**，于是从本函数逃逸成一条
+       * unhandled rejection，被宿主当成 fatal load failure ⇒ 整个进程退出。
+       *
+       * ⇒ 与上面 `own` 分支**同一取向、同一形态**：把取值一起罩进 try/catch。
+       * 读失败 ⇒ `readFailed = true` ⇒ 本函数最终回 `'unknown'`
+       *（**不是** `'no'`：`failLogin` 据此走「不删账号、只记终态」的安全腿）。
+       * ⚠️ 不得退回 `.catch()` —— 它只接 Promise 的拒绝，接不住 getter 的同步 throw。
+       */
+      const resolved = await (async () => {
+        try {
+          return await ctx.credentials.resolve(credentialRef(name))
+        } catch {
+          // ⚠️ **不要**把失败并进 `undefined`（那样就退化成"没有凭据"）。
+          readFailed = true
+          return undefined
+        }
+      })()
       if (resolved !== undefined && resolved.value.length > 0) return 'yes'
     }
     return readFailed ? 'unknown' : 'no'
