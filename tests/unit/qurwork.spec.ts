@@ -1,0 +1,177 @@
+/**
+ * QuWork 纯函数单测：凭据解析、登录会话解析、模型目录过滤、积分组装。
+ *
+ * 全部离线（无网络、无浏览器），与仓库其余 provider 的纯函数用例同约定。
+ */
+
+import { describe, expect, it } from 'vitest'
+
+import {
+  buildQurworkCredential,
+  isQurworkChatModel,
+  parseQurworkChatSession,
+  parseQurworkCredential,
+  parseQurworkModels,
+  parseQurworkSelf,
+  qurworkDisplayName,
+  qurworkIdentityOf,
+} from '../../src/qurwork.js'
+import { buildQurworkBalance } from '../../src/qurwork-credits.js'
+
+describe('QuWork 凭据解析', () => {
+  it('解析合法凭据并保留可选字段', () => {
+    const parsed = parseQurworkCredential(JSON.stringify({
+      llm_token: 'sk-test',
+      access_token: 'jwt',
+      access_expires_at: 1_900_000_000_000,
+      user_id: '42',
+      phone: '13800138000',
+      nickname: '测试号',
+    }))
+    expect(parsed).toEqual({
+      llm_token: 'sk-test',
+      access_token: 'jwt',
+      access_expires_at: 1_900_000_000_000,
+      user_id: '42',
+      phone: '13800138000',
+      nickname: '测试号',
+    })
+  })
+
+  it('缺 llm_token / 非法 JSON 一律 undefined（不伪造空凭据）', () => {
+    expect(parseQurworkCredential('{}')).toBeUndefined()
+    expect(parseQurworkCredential('not-json')).toBeUndefined()
+    expect(parseQurworkCredential('')).toBeUndefined()
+  })
+
+  it('身份优先 user_id → phone → llm_token（token 可换发，只做最后兜底）', () => {
+    expect(qurworkIdentityOf({ user_id: '1', phone: '138', llm_token: 'sk' })).toBe('1')
+    expect(qurworkIdentityOf({ phone: '138', llm_token: 'sk' })).toBe('138')
+    expect(qurworkIdentityOf({ llm_token: 'sk' })).toBe('sk')
+  })
+
+  it('展示名按 昵称 → 用户名 → 打码手机号 → 短哈希 回退', () => {
+    expect(qurworkDisplayName({ nickname: '昵称', llm_token: 'sk' })).toBe('昵称')
+    expect(qurworkDisplayName({ username: 'user', llm_token: 'sk' })).toBe('user')
+    expect(qurworkDisplayName({ phone: '13800138000', llm_token: 'sk' })).toBe('138****8000')
+    expect(qurworkDisplayName({ llm_token: 'sk' })).toMatch(/^QuWork-[0-9a-f]{8}$/u)
+  })
+})
+
+describe('QuWork 网页登录会话', () => {
+  const raw = JSON.stringify({
+    version: 2,
+    session: {
+      accessToken: 'jwt',
+      expiresAt: 1_900_000_000_000,
+      llmToken: 'sk-from-login',
+      user: { id: 7, phone: '13800138000', displayName: 'QuWork 用户' },
+      createdAt: 1,
+      updatedAt: 2,
+    },
+  })
+
+  it('从 quwork-chat-auth 结构读出会话', () => {
+    const session = parseQurworkChatSession(raw)
+    expect(session?.llmToken).toBe('sk-from-login')
+    expect(session?.accessToken).toBe('jwt')
+    expect(session?.expiresAt).toBe(1_900_000_000_000)
+  })
+
+  it('llmToken 为 null（未激活账号）时不产出凭据', () => {
+    const session = parseQurworkChatSession(JSON.stringify({
+      version: 2,
+      session: { accessToken: 'jwt', expiresAt: 1, llmToken: null, user: { id: 7 } },
+    }))
+    expect(session?.llmToken).toBeUndefined()
+    expect(buildQurworkCredential(session!)).toBeUndefined()
+  })
+
+  it('会话 → 凭据时回填用户身份字段', () => {
+    const credential = buildQurworkCredential(parseQurworkChatSession(raw)!)
+    expect(credential).toEqual({
+      llm_token: 'sk-from-login',
+      access_token: 'jwt',
+      access_expires_at: 1_900_000_000_000,
+      user_id: '7',
+      phone: '13800138000',
+      nickname: 'QuWork 用户',
+    })
+  })
+})
+
+describe('QuWork 模型目录过滤', () => {
+  it('保留文本 / 视觉模型，剔除出图、视频、音频、向量模型', () => {
+    expect(isQurworkChatModel({ id: 'deepseek-flash', ability_tags: ['text', '视觉'] })).toBe(true)
+    expect(isQurworkChatModel({ id: 'glm-4.7' })).toBe(true)
+    expect(isQurworkChatModel({ id: 'Doubao-Seedream-5.0', ability_tags: ['image'] })).toBe(false)
+    expect(isQurworkChatModel({ id: 'wan3.0-video', ability_tags: ['video', 'audio'] })).toBe(false)
+    expect(isQurworkChatModel({ id: 'text-embedding-v4' })).toBe(false)
+    expect(isQurworkChatModel({ id: 'mimo-v2.5-tts' })).toBe(false)
+    expect(isQurworkChatModel({ id: '' })).toBe(false)
+  })
+
+  it('远端只给 id 时窗口/输出上限从兜底表补齐；未知模型不编造数字', () => {
+    const models = parseQurworkModels({
+      data: [
+        { id: 'deepseek-flash', ability_tags: ['text', '视觉'] },
+        { id: 'some-new-text-model', ability_tags: ['text'] },
+      ],
+    })
+    expect(models).toHaveLength(2)
+    const deepseek = models.find((m) => m.id === 'deepseek-flash')
+    expect(deepseek?.contextWindow).toBe(1_000_000)
+    expect(deepseek?.maxTokens).toBe(384_000)
+    expect(deepseek?.supportsImage).toBe(true)
+    expect(deepseek?.efforts).toEqual(['off', 'low', 'high', 'max'])
+    const unknown = models.find((m) => m.id === 'some-new-text-model')
+    expect(unknown?.contextWindow).toBeUndefined()
+    expect(unknown?.maxTokens).toBeUndefined()
+    expect(unknown?.supportsImage).toBe(false)
+  })
+
+  it('非 data 数组 / 空体返回空数组（调用方回退兜底表）', () => {
+    expect(parseQurworkModels({})).toEqual([])
+    expect(parseQurworkModels(null)).toEqual([])
+    expect(parseQurworkModels({ data: 'x' })).toEqual([])
+  })
+})
+
+describe('QuWork 积分组装', () => {
+  it('永久 + 限时 + 订阅三桶，差额补成「其他积分」', () => {
+    const self = parseQurworkSelf({
+      data: {
+        id: 7,
+        phone: '13800138000',
+        activated: 1,
+        points_entitlement: {
+          total_points: '150.00',
+          limited_points: '20.00',
+          permanent_points: '107.58',
+          active_subscription: {
+            plan_name: 'Pro',
+            total_points: '100',
+            used_points: '80',
+            remaining_points: '20',
+            expires_at: '2026-12-31T00:00:00+08:00',
+          },
+        },
+      },
+    })
+    const balance = buildQurworkBalance(self)
+    expect(balance).not.toBeNull()
+    expect(balance?.total).toBe(150)
+    expect(balance?.packages.map((p) => p.name)).toEqual(['QuWork Pro', '永久积分', '限时积分', '其他积分'])
+    const sum = balance!.packages.reduce((acc, p) => acc + p.remaining, 0)
+    expect(sum).toBeCloseTo(150, 2)
+    // 限时积分没有到期时刻 ⇒ 必须标 expiryUnknown（绝不编日期）
+    expect(balance?.packages.find((p) => p.name === '限时积分')?.expiryUnknown).toBe(true)
+    // 订阅池有到期时刻 ⇒ 走 deductionEndTime
+    expect(balance?.packages.find((p) => p.name === 'QuWork Pro')?.deductionEndTime).toBeTypeOf('number')
+  })
+
+  it('没有 points_entitlement 时返回 null（不把「查不到」写成 0）', () => {
+    expect(buildQurworkBalance(parseQurworkSelf({ data: { id: 7 } }))).toBeNull()
+    expect(buildQurworkBalance(undefined)).toBeNull()
+  })
+})

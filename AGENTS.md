@@ -1039,4 +1039,5 @@ cmd /c mklink /J "D:\...\wt-a1\node_modules" "D:\...\主工作区\node_modules"
 | `docs/agent-notes/providers-qoder.md` | `qoder` / `qodercn` | WASM 签名与 `COSY_VERSION` 门槛、`chat ∪ app` 场景去重、`QoderAuth.fetchModels(pool)`、企业版 `orgResourcePackage` 与 `expiryUnknown`、出口代理三域修复、业务码 `110` 链 |
 | `docs/agent-notes/providers-trae.md` | `trae` | `Cloud-IDE-JWT` 与多身份头、多通道合并档位保护、`code=4006` 映射 `CONTEXT_WINDOW_EXCEEDED` 防 5 次大包重发、`ScreenName` 脱敏与倍率字段解析 |
 | `docs/agent-notes/providers-workbuddy-intl-checkin.md` | `workbuddy` 国际版 | 签到端点与国内版同形、`41000`/`40901` 归 `inactive`、`userId` 必填激活 `/v2/report` 连登、`DSH_WORKBUDDY_INTL_WEB_SESSION` 防污染会话 |
+| `docs/agent-notes/providers-qurwork.md` | `qurwork` | QuWork 标准 OpenAI 兼容网关、网页登录读 `localStorage['quwork-chat-auth'].session.llmToken`、`access_token` 只服务积分且会自动续期、出图/视频/向量模型过滤、未接签到与临期折算 |
 | `docs/agent-notes/providers-zcode.md` | `zcode` | `3012` 版本号与身份块同代不变式、`405` 与 `a_bogus`/captcha、按模型分桶（取号传空防死锁）、`marketing/touch` 版本抬升与 `pendingPlans` 防提前派发 |

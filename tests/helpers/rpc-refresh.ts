@@ -140,6 +140,10 @@ export const REFRESH_PROVIDERS = [
   'agnescodeintl',
   'today',
   'todayintl',
+  // QuWork（2026-12-08）：`llm_token` 无换发端点，但 `refreshAccountCredential`
+  // 仍按统一接口做有效期对账并回写池内 `expiresAt`（与 qiniu / baizhi 同型）⇒
+  // 必须登记，否则 account.refresh 的行为覆盖为零。
+  'qurwork',
 ] as const
 
 /**

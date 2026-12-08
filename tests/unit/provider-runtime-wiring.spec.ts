@@ -122,6 +122,10 @@ const AUTH_SERVICE_OF: ReadonlyArray<readonly [string, string]> = [
   // 但 `refreshAccountCredential` 要做有效期对账回写池内 `expiresAt`，
   // 所以必须注册 auth 实例（漏注册 = 注册表与 registry 漂移，本用例点名变红）。
   ['baizhi', 'baizhiAuth'],
+  // ⚠️ QuWork（2026-12-08）：服务名由 `${product.id}Auth` 派生 ⇒ `qurworkAuth`。
+  //    它是网页登录型渠道（`llm_token` 无换发端点），但 `refreshAccountCredential`
+  //    仍要做有效期对账回写池内 `expiresAt`，所以必须注册 auth 实例。
+  ['qurwork', 'qurworkAuth'],
   // ⚠️ 腾讯 Marvis（2026-11-09）：服务名由 `${product.id}Auth` 派生 ⇒
   //    `marvisAuth`。它有**真实** refresh 端点（`POST /marvis_client_login/
   //    marvis_refresh_token`）⇒ 必须注册 auth 实例（漏注册 = 续期链路静默失效，
@@ -473,7 +477,7 @@ describe('★ index.ts 的能力注册表接线（行为断言，替代源码文
     // 2026-11-09: marvis 接入后 27 -> 28。
     // 2026-11-19: agnescode + agnescodeintl 接入后 28 -> 30（两站各一个 id）。
     // today + todayintl 接入后 30 -> 32（两站各一个 id）。
-    expect(shouldRegister, 'channel 集合变了，请复核 opencode 豁免是否仍成立').toHaveLength(32)
+    expect(shouldRegister, 'channel 集合变了，请复核 opencode 豁免是否仍成立').toHaveLength(33)
     expect(
       registeredRuntimeIds().sort(),
       'registry 里有账号的 provider 必须都注册进能力注册表（左侧多出 = 清单里多了僵尸项，' +
@@ -535,6 +539,10 @@ describe('★ index.ts 的 probe 域接线（Task 8 复审补齐：此前零守�
     //    （`qiniu-adapter.ts` 的 `qiniuRetryAfterMs`：429 指数退避 / 额度类对齐
     //    UTC+8 次日零点）⇒ 与 registry 里**省略 `rateLimit`（= true）**自洽。
     ['qiniu-adapter.ts', ['qiniu']],
+    // ⚠️ QuWork（2026-12-08，本 fork 独有）：`qurwork-adapter.ts` **会写**
+    //    `modelRateLimits`（429 指数退避 / 402 额度类对齐 UTC+8 次日零点），
+    //    走注入的 `markLimited` ⇒ 与 registry 里省略 `rateLimit`（= true）自洽。
+    ['qurwork-adapter.ts', ['qurwork']],
     // ⚠️ minimax **曾经**登记为空（不写标记）—— 2026-10-11 的 issue IKJW32 给它
     //    接上请求级换号 + 冷却后，它会写 `modelRateLimits`（额度 24h / 限流 1h）。
     //    下面那条「登记为不写标记的确实没有写点」用例就是靠这个变化**红**出来的。

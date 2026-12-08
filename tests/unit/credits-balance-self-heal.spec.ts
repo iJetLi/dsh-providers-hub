@@ -704,6 +704,8 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     //    不同形的那几家（MINIMAX_INTL / AUTOCLAW_INTL / CODERLY）正是这条
     //    纪律存在的理由。
     MARVIS: 'marvis',
+    // QuWork（2026-12-08）：常量名与 id 同形。
+    QURWORK: 'qurwork',
   }
 
   /**
@@ -770,6 +772,10 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     // 短寿命 API JWT 仅在请求期内存按需换取、不写池 ⇒ 自愈链无事可做。
     ['today', '浏览器 Cookie 凭据、上游无 refresh 端点（刷新失败只能重新导入 Cookie）'],
     ['todayintl', '浏览器 Cookie 凭据、上游无 refresh 端点（与国内站同型，无 refresh 端点）'],
+    // QuWork（2026-12-08）：模型令牌 `llm_token` 只在网页登录响应里下发一次，
+    // 没有换发端点；`access_token` 的 refresh 只影响积分查询、与模型材料无关
+    // ⇒ 自愈链（按凭据续期模型令牌）无事可做。
+    ['qurwork', '模型令牌 llm_token 只在网页登录时下发一次、无 refresh 端点；access_token 的续期只服务积分查询，不改变模型凭据 ⇒ 自愈链无事可做'],
   ])
 
   it('★ Set 里的字面量恰好是 codearts / buddy / workbuddy（多一个少一个都红）', () => {
@@ -870,6 +876,9 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
       // 短寿命 API JWT 仅在请求期内存按需换取、不写池 ⇒ 自愈链无事可做。
       ['today', '浏览器 Cookie 凭据、上游无 refresh 端点（刷新失败只能重新导入 Cookie）'],
       ['todayintl', '浏览器 Cookie 凭据、上游无 refresh 端点（与国内站同型，无 refresh 端点）'],
+      // QuWork（2026-12-08）：`llm_token` 只在网页登录时下发一次、无 refresh
+      // 端点；`access_token` 的续期只服务积分查询，不改变模型材料 ⇒ 自愈链无事可做。
+      ['qurwork', '模型令牌 llm_token 无 refresh 端点（只在网页登录时下发一次）；access_token 续期只服务积分查询 ⇒ 自愈链无事可做'],
     ])
     const { literals, constants } = selfHealSetParts()
     const inSet = new Set([...literals, ...constants.map((c) => ID_OF[c] ?? c)])

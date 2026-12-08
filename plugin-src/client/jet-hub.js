@@ -6999,6 +6999,43 @@ function ProviderPanel({
       setTodayModal({ provider: 'todayintl', error: '' });
       return;
     }
+    /**
+     * ⚠️ QuWork（2026-12-08）：新增账号 = 网页登录。
+     *
+     * 宿主 `account.create { mode: 'browser' }` 只开窗并登记占位条目，
+     * 立刻返回 `accountId`；等用户登完由既有的 `login.poll` 收口
+     * （与 magicrew / monkeycode / baizhi 完全同一条轮询）。
+     *
+     * ⚠️ 必须在通用 `account.create` 之前早退：通用载荷不带 `mode`，
+     * 宿主会落到「未识别 provider」分支（`unknown provider: qurwork`）。
+     */
+    if (provider === 'qurwork') {
+      setCreating(true);
+      setError(null);
+      try {
+        const created = await rpcCall('account.create', { provider: 'qurwork', mode: 'browser' });
+        const accountId = created && created.accountId ? created.accountId : '';
+        if (!accountId) {
+          setProbeNotice({ tone: 'error', text: '宿主未返回账号 id，请重试', details: [] });
+          return;
+        }
+        setProbeNotice({
+          tone: 'ok',
+          text: 'QuWork 登录窗口已打开，请在窗口里完成手机号/微信登录（完成后会自动读取模型令牌，可能需要 1–2 分钟）。',
+          details: [],
+        });
+        startLoginPoll({ accountId, provider: 'qurwork' });
+      } catch (caught) {
+        setProbeNotice({
+          tone: 'error',
+          text: caught && caught.message ? caught.message : '打开 QuWork 登录窗口失败',
+          details: [],
+        });
+      } finally {
+        setCreating(false);
+      }
+      return;
+    }
 
     setCreating(true);
     let accountId = '';

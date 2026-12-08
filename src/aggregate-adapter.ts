@@ -1376,6 +1376,14 @@ export class AggregateAdapter extends LlmAdapter {
     // 永远不可见（**静默**）。它是 `x-api-key: sk-…` 的按量付费网关，
     // 与 MonkeyCode 两站的 oma_ 凭据/每日额度完全无关，只是同源上游。
     'baizhi',
+    // QuWork（2026-12-08）：`channel: true` ⇒ 必须进本清单，否则它的模型
+    // **永不进聚合目录、静默不可见**。
+    //
+    // ⚠️ 本数组只是第一道门（模型层归并）。QuWork **未接入**
+    //    `WIRED_EXPIRY_PROVIDERS`（没有可用的到期/重置时刻端点）⇒ 候选层仍会
+    //    被那张表剔掉，与 qiniu 同格；它登记在 `expiry-runtime-parity.spec.ts`
+    //    的 `NOT_EXPIRY_WIRED` 豁免表里。
+    'qurwork',
     // ⚠️ AgnesCode（两站，2026-11-19）：`channel: true` ⇒ 必须进本清单，否则
     //    它的模型**永不进聚合、静默不可见**。
     //    ⚠️⚠️ 本数组只是**第一道门**；决定候选表可见性的是

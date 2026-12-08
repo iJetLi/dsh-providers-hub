@@ -264,6 +264,13 @@ import { TodayAuth } from './today-auth.js'
 import { TodayAdapter, registerTodayLlm, selectUsableTodaySlots, type TodaySlot } from './today-adapter.js'
 import { TODAY, TODAY_INTL, type TodayProduct } from './today-product.js'
 import { parseTodayCredential } from './today.js'
+// QuWork（`quwork`，2026-12-08）：基于 DSH 的 AI 工作台，模型网关是标准
+// OpenAI 兼容；账号入口是网页登录（`quwork.cn/chat/login`），登录后从
+// localStorage 读回 `llm_token`。
+import { QurworkAuth } from './qurwork-auth.js'
+import { QurworkAdapter, registerQurworkLlm } from './qurwork-adapter.js'
+import { QURWORK } from './qurwork-product.js'
+import { qurworkHeaders, qurworkModelsUrl, type QurworkCredential } from './qurwork.js'
 import type { ZcodeCredential } from './zcode.js'
 import { GEMINI_DEFAULT_PROJECT, GEMINI_SESSION_LANE_SMOKE } from './gemini.js'
 import { createProviderCredits, creditsOf } from './provider-credits.js'
@@ -1007,6 +1014,22 @@ export const probeById: Record<string, NonNullable<ProviderRuntime['probe']>> = 
         apiKey: (credential as BaizhiCredential).access_token,
       }],
       product: BAIZHI,
+    }),
+  },
+  // QuWork（2026-12-08）—— 标准 OpenAI 兼容 + Bearer，探测只喂**这一份**凭据。
+  //
+  // ⚠️ 必须**单独一条**：`probeById` 按 provider id 取工厂，漏了这一条
+  //    ⇒ 账号卡片上的「重测」按钮点了没反应（查不到就回「不支持探测」，全程静默）。
+  // ⚠️ 不传 `warn` / `accountPool`：`probeById` 是**模块级**常量（在 `apply()` 之前
+  //    求值），此处没有 `ctx`、也没有池。
+  qurwork: {
+    createProbeAdapter: (ref, credential) => new QurworkAdapter({
+      credentialRef: credentialRef(ref),
+      slots: async () => [{
+        id: QURWORK.id,
+        credential: credential as QurworkCredential,
+      }],
+      product: QURWORK,
     }),
   },
   // 腾讯 Marvis（2026-11-09）—— OAuth 凭据（QQ / 微信），探测只喂**这一份**。
@@ -5710,6 +5733,53 @@ export function apply(ctx: Context): void {
     readImage: makeReadImage(ctx),
   })
 
+  // ===== QuWork（`qurwork`）—— 基于 DSH 的 AI 工作台，标准 OpenAI 兼容 =====
+  //
+  // 与 qiniu / baizhi **同格**：模型网关是 OpenAI Chat Completions，Bearer 鉴权。
+  // 差异只在**账号入口**：没有可粘贴的 Key，必须网页登录
+  // （`quwork.cn/chat/login`）拿到 `llm_token`；登录成功后该值写在
+  // `localStorage['quwork-chat-auth'].session.llmToken`，由
+  // `qurwork-browser-login.ts` 通过 CDP 读回。
+  //
+  // 服务名由 QurworkAuth 依 product.id 派生，注册为 ctx.qurworkAuth。
+  const qurwork = new QurworkAuth(ctx)
+  const qurworkAdapter = registerQurworkLlm(ctx, {
+    credentialRef: credentialRef(QURWORK.defaultCredentialRef),
+    slots: async (modelId?: string) => {
+      const entries = await pool.listAccounts(QURWORK.id)
+      const usable = await Promise.all(entries.map(async (entry) => {
+        if (!entry.enabled) return undefined
+        if (modelId !== undefined && modelId.length > 0) {
+          const resetAt = entry.modelRateLimits?.[modelId]
+          if (typeof resetAt === 'number' && resetAt > Date.now()) return undefined
+        }
+        const resolved = await ctx.credentials.resolve(credentialRef(entry.credentialRef))
+        if (!resolved) return undefined
+        try {
+          const parsed = JSON.parse(resolved.value) as QurworkCredential
+          if (typeof parsed.llm_token !== 'string' || parsed.llm_token.length === 0) return undefined
+          return { id: entry.id, credential: parsed }
+        } catch {
+          return undefined
+        }
+      }))
+      return usable.filter((slot): slot is { id: string; credential: QurworkCredential } => slot !== undefined)
+    },
+    accountPool: pool,
+    product: QURWORK,
+    markLimited: async (slotId, modelId, resetAtMs) => {
+      await pool.updateModelRateLimit(slotId, modelId, resetAtMs)
+    },
+    // 远端目录：`GET https://llm.quwork.cn/v1/models`。失败回退内置兜底表
+    // （`loadQurworkCatalog` 内部兜底，不会抛）。⚠️ 必须带超时：桌面版到外部
+    // 域名的 fetch 可能永不 settle（opencode 2026-10-02 的真机事故）。
+    fetchRemoteCatalog: (llmToken: string, signal?: AbortSignal) => fetch(qurworkModelsUrl(QURWORK), {
+      headers: qurworkHeaders(llmToken),
+      signal: signal ?? AbortSignal.timeout(10_000),
+    }),
+    readImage: makeReadImage(ctx),
+  })
+
   // 一次性修复**老账号**的昵称与凭据字段（与上面 WorkBuddy 的启动清理同类）。
   //
   // 早期实现把服务端的 `name` 直接当昵称用，而实测它是**自动生成的默认名**
@@ -6294,6 +6364,8 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
     today.stop()
     todayIntl.stop()
     baizhi.stop()
+    // QuWork：网页登录同样可能仍在等用户；卸载后必须立刻停止轮询。
+    qurwork.stop()
   }, 'jet-hub: multi-account refresh scheduler')
 
   // 保留旧的 stop scheduler（兼容旧命令）
@@ -6322,6 +6394,7 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
     today.stop()
     todayIntl.stop()
     baizhi.stop()
+    qurwork.stop()
   }, 'codearts-auth.scheduler (legacy)')
 
   // ===== OfficeAce（华为 ModelArts MaaS，云端直连）=====
@@ -7234,6 +7307,10 @@ async function fetchBalanceReading(
     //    **不套黑名单**的全量目录，表里缺它 ⇒「关闭整个 provider」时漏写
     //    黑名单 ⇒「provider 显示已关闭、模型却仍可选用」的矛盾态。
     baizhi: pruned(BAIZHI.id, baizhiAdapter),
+    // ⚠️ QuWork（2026-12-08）：必须进本表 —— `provider.status` 的「已关闭」判据
+    //    读的是 `listAllModels()` 那份**不套黑名单**的全量目录，表里缺它
+    //    ⇒「关闭整个 provider」时漏写黑名单 ⇒「显示已关闭、模型仍可选用」。
+    qurwork: pruned(QURWORK.id, qurworkAdapter),
     magicrew: pruned(MAGICREW.id, magicrewAdapter),
     // MagiCrew 国际站（2026-11-01）：与国内版同款剪枝，目录/黑名单逻辑共用。
     magicrewintl: pruned(MAGICREW_INTL.id, magicrewIntlAdapter),
@@ -7743,6 +7820,9 @@ async function fetchBalanceReading(
       //    续期 / 积分 / 探测三条链路全部**静默失效**（`provider-runtime.ts`
       //    的注册表是按本数组逐个 `registerProviderRuntime` 建的）。
       ['baizhi', baizhi],
+      // ⚠️ QuWork（2026-12-08）：漏加这一行 = 它不进 runtime 注册表 ⇒
+      //    续期 / 积分 / 探测三条链路全部**静默失效**（面板 RPC 报 unknown provider）。
+      ['qurwork', qurwork],
       // ⚠️ 腾讯 Marvis（2026-11-09）：必须**单独一行**。漏加 = 它不进注册表
       //    ⇒ 续期 / 积分 / 探测三条链路全部**静默失效**。
       //    ⚠️ 位置：必须在 `['magicrew', …]` 之前（与 registry 声明序一致）。
@@ -7979,6 +8059,10 @@ async function fetchBalanceReading(
     //    实例**，否则 `provider-runtime-wiring.spec.ts` 布在该实例上的 spy
     //    收不到调用。漏加 ⇒ 客户端的 baizhi 面板所有 RPC 报 `unknown provider`。
     baizhi,
+    // ⚠️ QuWork（2026-12-08）：值必须与上面 registry 数组里 `['qurwork', qurwork]`
+    //    是**同一个实例**，否则 `provider-runtime-wiring.spec.ts` 布在该实例上的
+    //    spy 收不到调用；漏加 ⇒ 客户端 qurwork 面板所有 RPC 报 `unknown provider`。
+    qurwork,
     // ⚠️ 超级麦吉（Magicrew，2026-10-29）：值必须是 `registerProviderRuntime` 那个
     //    registry 数组里 `['magicrew', magicrewAuth]` 的**同一个实例**，否则
     //    `provider-runtime-wiring.spec.ts` 布在该实例上的 spy 收不到调用。

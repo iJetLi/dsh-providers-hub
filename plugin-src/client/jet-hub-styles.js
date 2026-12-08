@@ -91,6 +91,7 @@ const STYLES = `
 /* 腾讯 Marvis：占位图标自带蓝底 ⇒ 容器底色用白，避免与蓝底叠加偏色。 */
 .dim-jh-providerIcon.marvis { background: white; }
 .dim-jh-providerIcon.baizhi { background: white; }
+.dim-jh-providerIcon.qurwork { background: white; }
 .dim-jh-providerIcon.buddy { background: white; }
 .dim-jh-providerIcon.workbuddy { background: white; }
 .dim-jh-providerIcon.lobsterai { background: white; }

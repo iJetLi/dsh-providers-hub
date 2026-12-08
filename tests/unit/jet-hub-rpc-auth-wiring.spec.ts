@@ -136,6 +136,10 @@ const AUTH_SERVICE: Readonly<Record<string, string>> = {
   agnescodeintl: 'agnescodeintlAuth',
   today: 'todayAuth',
   todayintl: 'todayintlAuth',
+  // QuWork（2026-12-08）：服务名由 `${product.id}Auth` 派生 ⇒ `qurworkAuth`。
+  // 与 baizhi / qiniu 同型：没有 refresh 端点，但 `refreshAccountCredential`
+  // 要做有效期对账回写池内 `expiresAt`，故占一个真实 auth 键位。
+  qurwork: 'qurworkAuth',
 }
 
 /**
@@ -380,7 +384,7 @@ describe('★ registerJetHubRpc 的命名对象接线（真跑 apply + account.r
     //     下一个加 provider 的人以为“上次是 25”而把数字写回 25。）
     // ⚠️ 2026-11-19 加 agnescode + agnescodeintl（AgnesCode 两站）：28 → 30。
     // ⚠️ 加 today + todayintl（Today 两站）：30 → 32。
-    expect(EXPECTED_AUTH_PROVIDER_IDS).toHaveLength(32)
+    expect(EXPECTED_AUTH_PROVIDER_IDS).toHaveLength(33)
     // 另一方向（原断言的**全部**证明力都在这条上，单独留着免得它随上面那条一起消失）：
     // 表里的每个键都必须是 registry 里真实存在的 provider id（防拼写错误造成的僵尸项）。
     for (const id of Object.keys(AUTH_SERVICE)) {

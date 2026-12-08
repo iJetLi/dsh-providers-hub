@@ -685,6 +685,9 @@ const BALANCE_PATH_OF: Readonly<Record<string, string>> = {
   today: '/api/token',
   todayintl: '/api/token',
   doubao: '/alice/commerce/sale/subscription/overview/',
+  // QuWork（2026-12-08）：余额在账号域 `llm.rrzu.com` 的 `/api/user/self`，
+  // 与模型网关 `llm.quwork.cn/v1` 不同源。
+  qurwork: '/api/user/self',
 }
 
 /**
@@ -727,6 +730,9 @@ describe('★★ 逐家余额都走自己的上游端点（源码文本断言的
     openid: 'oid-spec',
     guid: '0123456789abcdef0123456789abcdef',
     login_type: '1',
+    // QuWork（2026-12-08）：余额查询需要 access_token；解析器还要求 llm_token
+    // 存在（缺它直接回「凭据不可用」，一个请求都不会发）。
+    llm_token: 'sk-spec',
   })
 
   it('手写端点清单与 registry 逐项对齐（漏一家即红并点名）', () => {
@@ -905,7 +911,7 @@ describe('★★ 生产积分表的内容（源码文本断言的行为替代）
     //    `credits.balance: true`、不在特例表）⇒ 25 → 27。余额走账号级
     //    `{apiRoot}/api/v2/subscription/credits-balance`（**不在 `/v1` 下**、
     //    信封 `code` 是字符串 `"000000"`），两站同一路径、不同 host。
-    expect(expected.length).toBe(29)
+    expect(expected.length).toBe(30)
     // ⚠️ **关键集合判据必须对「生产真正调用的那种形态」也成立**（2026-10-08 复审 C1）：
     //    上面那次是 `createProviderCredits()`（无 deps），而端点与 `index.ts` 调的
     //    都是 `createProviderCredits({ loomy, raccoon, zcode })`。deps 只应影响**实现**，

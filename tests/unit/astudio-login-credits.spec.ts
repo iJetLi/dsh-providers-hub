@@ -782,6 +782,7 @@ describe('AStudio Provider Credits & Jet Hub RPC 接线验证', () => {
       agnescodeintl: blank(),
       today: blank(),
       todayintl: blank(),
+      qurwork: blank(),
       astudio: astudioAuth,
     }
 
