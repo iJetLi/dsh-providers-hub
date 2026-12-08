@@ -75,6 +75,7 @@ import { withDeadModelPruning } from './dead-model-store.js'
 import { LlmError } from './llm-error-compat.js'
 import { withAnalyzeImageScoping } from './codearts-vision.js'
 import { withStrongestReasoningDefault } from './reasoning-default.js'
+import { withProviderRequestRateLimit } from './rate-limit.js'
 
 /** dsh-llm 对「configurable provider 已存在」抛的 code。**当前仅作防御**保留。 */
 const DUPLICATE_DIRECTORY = 'DUPLICATE_DIRECTORY'
@@ -477,6 +478,25 @@ export function registerAdapterIdempotent(
       target = withDeadModelPruning(providers, target, pruning)
     } catch (error) {
       warn?.(`[llm-register] 已失效模型剔除包装失败，使用原适配器: ${String(error)}`)
+    }
+  }
+  /**
+   * **渠道级 / 模型级主动请求间隔**（GitHub issue #230）。
+   *
+   * 放在**最外层**：它只关心「什么时候允许开始这一次请求」，与内层改
+   * `this` / 返回值 / options 的包装互不重叠；放最外层也保证无论内层怎么
+   * 重建 `prepareCall` 的返回对象，最终交给宿主的 `stream` 都被限速。
+   *
+   * ⚠️ 跳过两个**虚拟路由**：`aggregate` 与 `jet-hub-auto` 本身不持有渠道
+   * 配置，它们派发时经 `ctx.llm.stream(candidate)` 最终仍会命中**候选渠道
+   * 自己**的包装层 ⇒ 自然遵守该渠道的间隔。给它们再包一层只会拿一个永远
+   * 查不到的 provider id 做无意义检查。
+   */
+  if (!providers.includes('aggregate') && !providers.includes('jet-hub-auto')) {
+    try {
+      target = withProviderRequestRateLimit(providers, target)
+    } catch (error) {
+      warn?.(`[llm-register] 请求间隔包装失败，使用原适配器: ${String(error)}`)
     }
   }
   try {
