@@ -35,6 +35,7 @@ import { codeArtsBenefitModelIds } from './models.js'
 import { openIncognitoWindow, type ManualCallbackSubmitResult } from './login.js'
 import { type ManualTraeCallbackSubmitResult } from './trae-oauth.js'
 import { AccountPool, asProxyText, isPolicyBlockedAccount } from './account-pool.js'
+import { MAX_REQUEST_INTERVAL_MS } from './rate-limit.js'
 import { getChannelFetcher } from './channel-http-client.js'
 import { AUTO_PROVIDER as AUTO_PROVIDER_ID } from './auto-adapter.js'
 import { resolveAutoBadgeRewrite, type AutoBadgeState } from './auto-badge.js'
@@ -481,6 +482,9 @@ import type {
   RpcStrictManualOrderGetResponse,
   RpcStrictManualOrderSetRequest,
   RpcStrictManualOrderSetResponse,
+  RpcRequestIntervalGetRequest,
+  RpcRequestIntervalSetRequest,
+  RpcRequestIntervalResponse,
   RpcPanelEntryGetResponse,
   RpcPanelEntrySetRequest,
   RpcPanelEntrySetResponse,
@@ -13115,6 +13119,75 @@ function registerJetHubEndpoints(
           await pool.setQoderTrafficGuardEnabled(provider, req.enabled)
         }
         return { ok: true, value: { enabled: pool.qoderTrafficGuardEnabled(provider) } }
+      }
+
+      // ── 「请求间隔」：渠道级 / 模型级主动限速（GitHub issue #230）──
+      //
+      // 语义：**发出请求的最小间隔**（不是并发上限）。默认**全部关闭**，
+      // 本功能**不预置任何渠道的默认值**。
+      //
+      // ⚠️ 只保存**用户配置**（毫秒数）；运行时的 lastSentAt 在
+      // `src/rate-limit.ts` 的进程内存里，**不落 state.json**。
+      // ⚠️ 主动限速与 `modelRateLimits` 冷却**互不改写**：前者预防、后者兜底。
+      case 'requestInterval.get':
+      case 'requestInterval.set': {
+        const req = payload as (RpcRequestIntervalGetRequest & RpcRequestIntervalSetRequest) | undefined
+        if (typeof req?.provider !== 'string' || req.provider.trim().length === 0) {
+          return { ok: false, error: { code: 'bad-request', message: 'provider 必填' } }
+        }
+        const provider = req.provider.trim()
+        const descriptor = descriptorOf(provider)
+        if (descriptor === undefined || descriptor.channel !== true) {
+          return { ok: false, error: { code: 'bad-request', message: `未知渠道：${provider}` } }
+        }
+        if (method === 'requestInterval.set') {
+          const rawChannel = req.channelMs
+          if (rawChannel !== undefined) {
+            if (typeof rawChannel !== 'number' || !Number.isFinite(rawChannel)
+              || rawChannel < 0 || rawChannel > MAX_REQUEST_INTERVAL_MS) {
+              return {
+                ok: false,
+                error: {
+                  code: 'bad-request',
+                  message: `channelMs 必须是 0..${MAX_REQUEST_INTERVAL_MS} 的有限数字`,
+                },
+              }
+            }
+          }
+          const rawModels = req.models
+          if (rawModels !== undefined && (rawModels === null || typeof rawModels !== 'object' || Array.isArray(rawModels))) {
+            return { ok: false, error: { code: 'bad-request', message: 'models 必须是对象' } }
+          }
+          const models: Record<string, number> = {}
+          for (const [key, value] of Object.entries(rawModels ?? {})) {
+            const model = key.trim()
+            if (model.length === 0 || model === '__proto__' || model === 'constructor' || model === 'prototype') {
+              return { ok: false, error: { code: 'bad-request', message: `非法模型 id：${key}` } }
+            }
+            if (typeof value !== 'number' || !Number.isFinite(value)
+              || value < 0 || value > MAX_REQUEST_INTERVAL_MS) {
+              return {
+                ok: false,
+                error: {
+                  code: 'bad-request',
+                  message: `${model} 的间隔必须是 0..${MAX_REQUEST_INTERVAL_MS} 的有限数字`,
+                },
+              }
+            }
+            // 0 = 关闭该模型的额外间隔；不落噪音键。
+            if (value > 0) models[model] = Math.round(value)
+          }
+          await pool.setRequestInterval(provider, {
+            ...(rawChannel === undefined ? {} : { channelMs: Math.round(rawChannel) }),
+            ...(Object.keys(models).length === 0 ? {} : { models }),
+          })
+        }
+        const current = pool.requestInterval(provider)
+        const channelMs = current?.channelMs ?? 0
+        const models = current?.models ?? {}
+        const maxMs = Math.max(channelMs, ...Object.values(models))
+        const value: RpcRequestIntervalResponse = { channelMs, models, maxMs }
+        return { ok: true, value }
       }
 
       // ── 「严格手动顺序」（账号面板上每张渠道卡片一个开关）──

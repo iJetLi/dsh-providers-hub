@@ -16,6 +16,7 @@ import { maskProxyPassword } from './proxy-mask.js'
 import { sanitizeNetworkPanelSettings, type NetworkPanelSettings } from './network-config.js'
 import { qoderWebRefName } from './qoder-web-usage.js'
 import { qoderTrafficGuardEnabled, type QoderTrafficProvider } from './qoder-traffic-guard.js'
+import { sanitizeRequestIntervalConfig, sanitizeRequestIntervals, type RequestIntervalConfig, type RequestIntervalConfigMap } from './rate-limit.js'
 // ⚠️ `model-queue.ts` **零 import**（纯函数模块，见其模块头）⇒ 不引入环。
 import { nextUtc8DayStartMs } from './model-queue.js'
 import { readTokenLedgerDayMap, utc8DayKey } from './token-ledger.js'
@@ -399,6 +400,15 @@ export class AccountPool {
    */
   private providerClosedCache: ProviderClosedMap = {}
   /**
+   * 渠道级 / 模型级**主动最小请求间隔**配置的进程内副本（GitHub issue #230）。
+   *
+   * ⚠️ 这里只有**用户配置**（间隔毫秒数）。运行时的 `lastSentAt` 在
+   * `src/rate-limit.ts` 的进程内 Map 里，**绝不落盘**（见该模块头第 3 条）。
+   *
+   * 缺键 / 空表 = 全部渠道关闭（本功能默认关闭，不预置任何渠道默认值）。
+   */
+  private requestIntervalCache: RequestIntervalConfigMap = {}
+  /**
    * 聚合「拒绝轮换」表的**权威进程内副本**（与 {@link cache} / {@link modelCache} 同理）。
    *
    * ⚠️ 与 {@link modelCache} **语义不同、不可合并**：黑名单是「关闭这个模型」（它从
@@ -722,6 +732,9 @@ export class AccountPool {
       // 供应商关闭意图同理：老文档没有该键 → 空表（没有任何供应商被关闭，
       // 与升级前行为一致）。**过一遍 sanitize**：老文档里可能有脏值。
       this.providerClosedCache = sanitizeProviderClosed(state.providerClosed)
+      // 请求间隔配置同理：老文档没有该键 → 空表（全部关闭）。
+      // **过一遍 sanitize**：老文档 / 手工编辑的备份里可能有脏值。
+      this.requestIntervalCache = sanitizeRequestIntervals(state.requestIntervals)
       // 严格手动顺序同理：老文档没有该键 → 空表（= 全部走余额分档，与升级前一致）。
       // 过一遍 sanitize：老契约后端可能绕过 schema 直接给出原始文档。
       this.strictManualOrderCache = sanitizeStrictManualOrder(state.strictManualOrder)
@@ -888,6 +901,10 @@ export class AccountPool {
         //    漏键 ⇒ 关闭意图**永不落盘**，且任何账号/黑名单写入都会把它抹掉
         //    ⇒ 重启后供应商静默回到「已打开」（Gitee issue IKP8OF 原样复发）。
         providerClosed: this.providerClosedCache,
+        // ⚠️ 同一个 `replace` 整体替换陷阱：漏键 ⇒ 用户设的请求间隔在任何一次
+        //    其它写入时被抹掉，重启后静默回到「全部关闭」。
+        //    ⚠️ 只写**配置**；运行时 lastSentAt 只活在内存里（`src/rate-limit.ts`）。
+        requestIntervals: this.requestIntervalCache,
       })
       this.qoderTrafficGuard = qoderTrafficGuard
       if (networkUpdate !== undefined) {
@@ -1349,6 +1366,57 @@ export class AccountPool {
   setQoderTrafficGuardEnabled(provider: QoderTrafficProvider, enabled: boolean): Promise<void> {
     this.ensureLoaded()
     return this.queueStoreSave({ provider, enabled })
+  }
+
+  /**
+   * 全部渠道的**主动请求间隔**配置（GitHub issue #230）。
+   *
+   * ⚠️ 返回的是**进程内副本的浅拷贝**：调用方只读，不要改（改配置走
+   * {@link setRequestInterval}）。这里特意不做深拷贝 —— 它在**每次模型请求**
+   * 的限速检查里都会被读一次，配置本身很小，但热路径上仍不该有额外分配。
+   *
+   * ⚠️ 调用方必须**每次现读**：用户在面板里改完要对下一次请求立即生效。
+   */
+  requestIntervals(): RequestIntervalConfigMap {
+    this.ensureLoaded()
+    return { ...this.requestIntervalCache }
+  }
+
+  /** 读单个 provider 的请求间隔配置（`undefined` = 未配置 / 全部关闭）。 */
+  requestInterval(provider: string): RequestIntervalConfig | undefined {
+    this.ensureLoaded()
+    const entry = this.requestIntervalCache[provider.trim()]
+    if (entry === undefined) return undefined
+    return {
+      ...(entry.channelMs === undefined ? {} : { channelMs: entry.channelMs }),
+      ...(entry.models === undefined ? {} : { models: { ...entry.models } }),
+    }
+  }
+
+  /**
+   * 写某 provider 的请求间隔配置并落盘。
+   *
+   * - `undefined` / 归一化后为空 ⇒ **删键**（回到默认关闭，不留空对象噪音）；
+   * - 与 `setStrictManualOrder` 同款：走 `queueStoreSave()`，不自己 `store.save()`；
+   * - ⚠️ 只落**用户配置**；`lastSentAt` 只在 `src/rate-limit.ts` 的内存 Map 里，
+   *   这里刻意不接触它（等待/发出时刻都不是持久化状态）。
+   */
+  async setRequestInterval(provider: string, config: RequestIntervalConfig | undefined): Promise<void> {
+    this.ensureLoaded()
+    const id = provider.trim()
+    if (id.length === 0) return
+    const next: RequestIntervalConfigMap = { ...this.requestIntervalCache }
+    const clean = sanitizeRequestIntervalConfig(config)
+    if (clean === undefined) delete next[id]
+    else next[id] = clean
+    if (JSON.stringify(next) === JSON.stringify(this.requestIntervalCache)) return
+    this.requestIntervalCache = next
+    this.loaded = true
+    if (this.store.kind === 'memory') {
+      this.ctx.logger?.warn?.('[jet-hub] 无持久化后端，请求间隔配置仅本次会话有效')
+      return
+    }
+    await this.queueStoreSave()
   }
 
   /**

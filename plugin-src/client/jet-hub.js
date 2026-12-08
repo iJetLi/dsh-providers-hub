@@ -4899,6 +4899,218 @@ function QoderTrafficGuardToggle({ provider, rpcCall }) {
       : null);
 }
 
+/**
+ * 「请求间隔」：渠道级 / 模型级**主动最小请求间隔**（GitHub issue #230）。
+ *
+ * 入口位置与 Qoder 的「单账号限流」开关相同（渠道页工具栏）。两者的区别：
+ * - Qoder 的「单账号限流」键是 **per-credentialRef** ⇒ 换号可绕过；
+ * - 本开关按 **providerId** 计时（渠道级）/ `providerId + model`（模型级）
+ *   ⇒ 换号**绕不过**。两者可以同时存在，互不改写。
+ *
+ * ⚠️ 默认关闭（`channelMs = 0` + 空 `models`），不预置任何渠道默认值。
+ * ⚠️ 只把**配置**持久化到 state.json；运行时 lastSentAt 只在宿主进程内存里。
+ */
+function RequestIntervalSetting({ provider, rpcCall }) {
+  const [opened, setOpened] = React.useState(false)
+  const [phase, setPhase] = React.useState('idle')
+  const [channelMs, setChannelMs] = React.useState('0')
+  const [rows, setRows] = React.useState([])
+  const [error, setError] = React.useState('')
+  const [saved, setSaved] = React.useState('')
+
+  const load = React.useCallback(async () => {
+    setPhase('loading')
+    setError('')
+    setSaved('')
+    try {
+      const value = await rpcCall('requestInterval.get', { provider })
+      if (typeof value?.channelMs !== 'number') throw new Error('服务端未返回请求间隔配置')
+      const models = value.models && typeof value.models === 'object' ? value.models : {}
+      setChannelMs(String(value.channelMs))
+      setRows(Object.entries(models).map(([model, ms]) => ({ model, ms: String(ms) })))
+      setPhase('ready')
+    } catch (caught) {
+      setError('读取请求间隔失败：' + (caught?.message || '未知错误'))
+      setPhase('failed')
+    }
+  }, [provider, rpcCall])
+
+  React.useEffect(() => {
+    if (!opened) return
+    void load()
+  }, [opened, load])
+
+  const markDirty = () => { setSaved('') }
+
+  const updateRow = (index, patch) => {
+    markDirty()
+    setRows((current) => current.map((row, i) => (i === index ? { ...row, ...patch } : row)))
+  }
+
+  const save = async () => {
+    setError('')
+    setSaved('')
+    const channel = String(channelMs).trim()
+    const parsedChannel = channel === '' ? 0 : Number(channel)
+    if (!Number.isFinite(parsedChannel) || parsedChannel < 0) {
+      setError('渠道级间隔必须是 ≥ 0 的数字（0 = 关闭）')
+      return
+    }
+    const models = {}
+    for (const row of rows) {
+      const model = String(row.model ?? '').trim()
+      const raw = String(row.ms ?? '').trim()
+      // 完全空行直接忽略（用户点了「添加」又没填）
+      if (model === '' && raw === '') continue
+      if (model === '') {
+        setError('模型级间隔的模型 id 不能为空')
+        return
+      }
+      if (model === '__proto__' || model === 'constructor' || model === 'prototype') {
+        setError(`非法模型 id：${model}`)
+        return
+      }
+      const ms = raw === '' ? 0 : Number(raw)
+      if (!Number.isFinite(ms) || ms < 0) {
+        setError(`模型 ${model} 的间隔必须是 ≥ 0 的数字（0 = 不额外等待）`)
+        return
+      }
+      if (ms > 0) models[model] = Math.round(ms)
+    }
+    setPhase('saving')
+    try {
+      const value = await rpcCall('requestInterval.set', {
+        provider,
+        channelMs: Math.round(parsedChannel),
+        models,
+      })
+      if (typeof value?.channelMs !== 'number') throw new Error('服务端未返回保存后的配置')
+      setChannelMs(String(value.channelMs))
+      const nextModels = value.models && typeof value.models === 'object' ? value.models : {}
+      setRows(Object.entries(nextModels).map(([model, ms]) => ({ model, ms: String(ms) })))
+      setSaved('已保存')
+      setPhase('ready')
+    } catch (caught) {
+      setError('保存请求间隔失败：' + (caught?.message || '未知错误'))
+      setPhase('failed')
+    }
+  }
+
+  const trigger = React.createElement('button', {
+    className: 'dim-jh-btn',
+    title: '设置本渠道「主动最小请求间隔」：按渠道计时，换账号也绕不过；'
+      + '可再叠加模型级间隔（两者同时配置时取较大值）。默认关闭。',
+    onClick: () => setOpened(true),
+  }, '请求间隔')
+
+  if (!opened) return trigger
+
+  return React.createElement(React.Fragment, null,
+    trigger,
+    React.createElement('div', {
+      className: 'dim-jh-modalOverlay',
+      onClick: (event) => { if (event.target === event.currentTarget) setOpened(false) },
+    },
+      React.createElement('div', {
+        className: 'dim-jh-modal',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': `${provider} 请求间隔`,
+      },
+        React.createElement('div', { className: 'dim-jh-modalHead' },
+          React.createElement('div', { className: 'dim-jh-modalTitle' },
+            React.createElement('strong', null, '请求间隔'),
+            React.createElement('span', { className: 'dim-jh-modalSubtitle' }, provider)),
+          React.createElement('button', {
+            className: 'dim-jh-btn',
+            title: '关闭',
+            onClick: () => setOpened(false),
+          }, '×')),
+        React.createElement('p', { className: 'dim-jh-modalHint' },
+          '发出请求的最小间隔（不是并发上限）。请求一旦发出（成功、4xx、5xx 都算）就开始计时；'
+          + '「正在等待」绝不会被记成账号被限流，也不会改写既有的 modelRateLimits 冷却。'
+          + '默认关闭；渠道级与模型级同时配置时，等待取两者的较大值。'),
+        React.createElement('div', { className: 'dim-jh-modalBody' },
+          phase === 'loading'
+            ? React.createElement('p', { className: 'dim-jh-modalHint' }, '读取中…')
+            : React.createElement(React.Fragment, null,
+              React.createElement('div', { className: 'dim-jh-windowField' },
+                React.createElement('div', { className: 'dim-jh-windowLabel' },
+                  React.createElement('span', null, '渠道级最小间隔'),
+                  React.createElement('input', {
+                    type: 'number',
+                    className: 'dim-jh-windowInput',
+                    min: 0,
+                    step: 100,
+                    value: channelMs,
+                    'aria-label': '渠道级最小请求间隔（毫秒）',
+                    onChange: (event) => { markDirty(); setChannelMs(event.target.value) },
+                  }),
+                  React.createElement('span', { className: 'dim-jh-windowUnit' }, '毫秒（0 = 关闭）'))),
+              React.createElement('div', { className: 'dim-jh-settingsSectionTitle' }, '模型级（可选，叠加在渠道级之上）'),
+              rows.map((row, index) => React.createElement('div', {
+                className: 'dim-jh-windowField',
+                key: `request-interval-row-${index}`,
+              },
+                React.createElement('div', { className: 'dim-jh-windowLabel' },
+                  React.createElement('input', {
+                    type: 'text',
+                    className: 'dim-jh-input',
+                    placeholder: '模型 id',
+                    value: row.model,
+                    'aria-label': `模型 ${index + 1} 的 id`,
+                    onChange: (event) => updateRow(index, { model: event.target.value }),
+                  }),
+                  React.createElement('input', {
+                    type: 'number',
+                    className: 'dim-jh-windowInput',
+                    min: 0,
+                    step: 100,
+                    value: row.ms,
+                    'aria-label': `模型 ${index + 1} 的最小间隔（毫秒）`,
+                    onChange: (event) => updateRow(index, { ms: event.target.value }),
+                  }),
+                  React.createElement('span', { className: 'dim-jh-windowUnit' }, '毫秒'),
+                  React.createElement('button', {
+                    className: 'dim-jh-btn',
+                    type: 'button',
+                    title: '移除这一条模型级间隔',
+                    onClick: () => {
+                      markDirty()
+                      setRows((current) => current.filter((_, i) => i !== index))
+                    },
+                  }, '移除')))),
+              React.createElement('button', {
+                className: 'dim-jh-btn',
+                type: 'button',
+                onClick: () => {
+                  markDirty()
+                  setRows((current) => [...current, { model: '', ms: '' }])
+                },
+              }, '添加模型级间隔'),
+              React.createElement('p', { className: 'dim-jh-settingsNote' },
+                '⚠️ 计时状态只在本进程内存里，重启归零、不写 state.json。'
+                + 'dsh web 与 desktop 两个实例会各自计时 ⇒ 两边同时发请求时，实际间隔可能减半。'),
+              error === '' ? null : React.createElement('p', {
+                className: 'dim-jh-settingsInlineFail',
+                role: 'alert',
+              }, error),
+              saved === '' ? null : React.createElement('p', { className: 'dim-jh-settingsNote' }, saved))),
+        React.createElement('div', { className: 'dim-jh-modalActions' },
+          React.createElement('button', {
+            className: 'dim-jh-btn',
+            type: 'button',
+            onClick: () => setOpened(false),
+          }, '关闭'),
+          React.createElement('button', {
+            className: 'dim-jh-btn',
+            'data-kind': 'primary',
+            type: 'button',
+            disabled: phase === 'loading' || phase === 'saving',
+            onClick: () => void save(),
+          }, phase === 'saving' ? '保存中…' : '保存')))))
+}
+
 function ModelscopeAutoCheckinToggle({ rpcCall }) {
   const [enabled, setEnabled] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
@@ -8238,6 +8450,9 @@ function ProviderPanel({
         provider === 'qoder' || provider === 'qodercn'
           ? React.createElement(QoderTrafficGuardToggle, { key: provider, provider, rpcCall })
           : null,
+        // 主动请求间隔（GitHub issue #230）：所有渠道都可配置，默认关闭。
+        // 位置与 Qoder 的「单账号限流」相邻，但键按 providerId（换号绕不过）。
+        React.createElement(RequestIntervalSetting, { key: 'request-interval', provider, rpcCall }),
         /**
          * ★ **分档窗口按钮**（2026-11-19，用户指定位置：永久积分 与 模型 之间）。
          *

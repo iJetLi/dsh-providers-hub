@@ -49,6 +49,7 @@ import { ALL_PRODUCTS, CODEBUDDY, WORKBUDDY } from './product.js'
 import { mountOpenAiGateway } from './openai-gateway/index.js'
 import { installLoopResume } from './loop-recovery.js'
 import { installRateLimitResume } from './rate-limit-resume.js'
+import { setRequestIntervalConfigSource } from './rate-limit.js'
 import { installWebNative } from './web-native.js'
 import {
   attachTokenLedgerStore,
@@ -1307,6 +1308,20 @@ export function apply(ctx: Context): void {
 
   const service = new CodeArtsAuth(ctx)
   const pool = new AccountPool(ctx)
+  /**
+   * 渠道级 / 模型级主动请求间隔（GitHub issue #230）：配置来源接到
+   * `AccountPool` 的既有设置读取上（**不新开存储**）。
+   *
+   * ⚠️ 传的是**函数**不是快照：面板里改完必须对下一次请求立即生效。
+   * ⚠️ 计时状态（`lastSentAt`）只活在 `src/rate-limit.ts` 的进程内存里。
+   *
+   * ⚠️ **刻意不在 `ctx.effect` 的卸载钩子里重置配置来源**：本仓库有实测的
+   * fiber 重启竞态（新 fiber 的同步 `apply()` 与旧 fiber 的异步 `dispose()`
+   * 交错）—— 旧 fiber 的清理若晚于新 fiber 的 apply，会把新接好的来源清空，
+   * 症状是「重启插件后请求间隔全部静默失效」。内存里的计时保留几十毫秒也
+   * 无害（反而避免重启瞬间的请求突发）；进程退出自然释放。
+   */
+  setRequestIntervalConfigSource(() => pool.requestIntervals())
   try {
     // 启动认证、模型 bootstrap 与其它网络活动前，先清洗再恢复上次保存的渠道/全局路由（单条坏值不影响其余有效配置）。
     const rawPanel = pool.getNetworkPanelSnapshot().settings

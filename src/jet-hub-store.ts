@@ -42,6 +42,7 @@ import Schema from '@deepseek-ai/schemastery'
 import type { ProviderAccountEntry } from './types.js'
 import { sanitizeNetworkPanelSettings, type NetworkPanelSettings } from './network-config.js'
 import type { QoderTrafficProvider } from './qoder-traffic-guard.js'
+import { sanitizeRequestIntervals, type RequestIntervalConfigMap } from './rate-limit.js'
 import { hasLegacyNamespaceRegistration, readService, settingsOf } from './settings-compat.js'
 
 /** Jet Hub schema namespace（老契约的 settings 命名空间名）。 */
@@ -782,6 +783,19 @@ export interface JetHubState {
    * 缺键语义 = **没有任何供应商被关闭**，与升级前行为一致。
    */
   providerClosed?: ProviderClosedMap
+  /**
+   * 渠道级 / 模型级**主动最小请求间隔**配置（GitHub issue #230）。
+   *
+   * 形状与判据的唯一真源在 `src/rate-limit.ts`（`sanitizeRequestIntervals`）；
+   * 本字段只负责把它**持久化**到既有 `state.json`。
+   *
+   * ⚠️⚠️ 这里存的是**用户配置**（间隔毫秒数），**不是**运行时的 `lastSentAt`。
+   * 后者只活在进程内存里 —— 写进 state.json 既无意义（重启归零），又会重演
+   * 本仓库「每请求写一次 state.json」的教训。**别把运行状态搬进来。**
+   *
+   * ⚠️ 缺键 = 全部渠道关闭（本功能默认关闭，不预置任何渠道的默认值）。
+   */
+  requestIntervals?: RequestIntervalConfigMap
 }
 
 /**
@@ -887,6 +901,11 @@ export const jetHubSchema = Schema.object({
   // `sanitizeProviderClosed` 在**读写两侧**统一判（老契约后端不经过 schema）。
   // 缺键 = 没有任何供应商被关闭（与升级前行为一致）。
   providerClosed: Schema.dict(Schema.any()).default({}),
+  // 渠道级 / 模型级主动请求间隔（GitHub issue #230）：**默认空表** = 全部关闭。
+  // ⚠️ 与 `providerClosed` 同款：schema 只保证「是个 dict」，取值合法性由
+  // `sanitizeRequestIntervals`（`src/rate-limit.ts`）在读写两侧统一判。
+  // 这里**只存用户配置**，绝不存运行时 lastSentAt（见 JetHubState 字段注释）。
+  requestIntervals: Schema.dict(Schema.any()).default({}),
 })
 
 /**
@@ -1808,6 +1827,7 @@ class SettingsStore implements JetHubStore {
         providerOrder?: unknown
         minimaxXff?: unknown
         providerClosed?: unknown
+        requestIntervals?: unknown
       }
       | undefined
     if (value === undefined || value === null) return undefined
@@ -1846,6 +1866,8 @@ class SettingsStore implements JetHubStore {
       minimaxXff: sanitizeMinimaxXff(value.minimaxXff),
       // 老文档没这个键 → 空表（没有任何供应商被关闭），与升级前行为一致。
       providerClosed: sanitizeProviderClosed(value.providerClosed),
+      // 老文档没这个键 → 空表（全部渠道关闭，与升级前行为一致）。
+      requestIntervals: sanitizeRequestIntervals(value.requestIntervals),
     }
   }
 
@@ -1922,6 +1944,10 @@ class SettingsStore implements JetHubStore {
       //    （Gitee issue IKP8OF 原样复发，且用户无从察觉自己「又打开过」它）。
       //    缺键 / 脏值一律写 `{}`，不会写出 `undefined` 空洞。
       providerClosed: sanitizeProviderClosed(state.providerClosed),
+      // ⚠️ 必须带上本键（同一个 `replace` 整体替换陷阱）：漏键会让用户设的
+      //    请求间隔在**任何**一次其它写入时被抹掉，重启后静默回到「全部关闭」。
+      //    只写**配置**，不写运行时 lastSentAt（见 JetHubState 字段注释）。
+      requestIntervals: sanitizeRequestIntervals(state.requestIntervals),
     })
   }
 }
@@ -2302,6 +2328,7 @@ class FileStore implements JetHubStore {
         providerOrder?: unknown
         minimaxXff?: unknown
         providerClosed?: unknown
+        requestIntervals?: unknown
       }
       const droppedFields = new Set<string>()
       const networkPanel = sanitizeNetworkPanelSettings(value.networkPanel, {
@@ -2348,6 +2375,8 @@ class FileStore implements JetHubStore {
         minimaxXff: sanitizeMinimaxXff(value.minimaxXff),
         // 老文档没这个键 → 空表（没有任何供应商被关闭），与升级前行为一致。
         providerClosed: sanitizeProviderClosed(value.providerClosed),
+        // 老文档没这个键 → 空表（全部渠道关闭，与升级前行为一致）。
+        requestIntervals: sanitizeRequestIntervals(value.requestIntervals),
       }
     } catch (error) {
       // ⚠️⚠️ **不能吞成 `undefined`**（2026-11-05 三审 P0-1）：`undefined` 与
@@ -2461,6 +2490,8 @@ class FileStore implements JetHubStore {
         minimaxXff: undefined,
         // 凭据文件里也没有关闭意图 → 空表（与全新安装一致）。
         providerClosed: {},
+        // 凭据文件里没有任何请求间隔配置 → 空表（本功能默认关闭，与全新安装一致）。
+        requestIntervals: {},
       }
       try {
         this.write(state)
