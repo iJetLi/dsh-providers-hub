@@ -80,6 +80,21 @@ export function contentToText(content: unknown): string {
 export const TOOL_RESULT_IMAGE_TEXT = 'Attached image(s) from tool result:'
 
 /**
+ * 已折叠（`image/offload`）图片在模型请求里的占位文本。
+ *
+ * DSH 的 `dsh-compaction-image-offload` 折叠旧图片时只给 image 块打
+ * `offloaded: true`，块本身仍留在 messages 里；配套的截图清理会把这些截图的
+ * 字节从磁盘删掉（前提是「已折叠 = 不会再读字节」）。
+ *
+ * 因此适配器**必须**把这类块当文本下发，绝不能去读它的字节 ——
+ * 读已删对象会抛 `ATTACHMENT_NOT_FOUND` 让整轮对话失败。
+ *
+ * ⚠️ 只留一份实现：四份 `userContentParts` 各写一条文案必然漂移，
+ * 与 `TOOL_RESULT_IMAGE_TEXT` 同一条纪律。
+ */
+export const OFFLOADED_IMAGE_TEXT = '[image omitted to fit request image limits; ask the user to re-attach it if needed]'
+
+/**
  * 把 harness 内容块转成 OpenAI 多模态 parts。
  *
  * 图片必须转成 `{type:'image_url', image_url:{url}}` —— 这是服务端**唯一**接受的
@@ -111,6 +126,14 @@ export function userContentParts(
       continue
     }
     if (block.type === 'image') {
+      // ⚠️ 已折叠（image/offload）的图绝不能去查字节：它的字节可能已被截图清理
+      // 删除，读盘会抛 ATTACHMENT_NOT_FOUND 让整轮对话失败。改为占位文本下发，
+      // 与下方「字节解析不到」的 [image unavailable] 分支**同构**（同一形态已验证）。
+      if ((block as { offloaded?: unknown }).offloaded === true) {
+        hasImage = true
+        parts.push({ type: 'text', text: OFFLOADED_IMAGE_TEXT })
+        continue
+      }
       hasImage = true
       const url = block.attachment?.attachmentId === undefined
         ? undefined
@@ -159,6 +182,11 @@ export function collectImages(content: readonly unknown[], refs: Map<string, unk
     if (typeof raw !== 'object' || raw === null) continue
     const block = raw as { type?: unknown; attachment?: { attachmentId?: unknown }; content?: unknown }
     if (block.type === 'image' && typeof block.attachment?.attachmentId === 'string') {
+      // ⚠️ 已折叠（image/offload）的图只以占位文本下发，字节可能已被清理
+      //（computer-use 的截图清理会删除它们）。若仍收集：① 字节已删时读盘抛
+      // ATTACHMENT_NOT_FOUND 让整轮失败；② 字节尚存时也会被原样重传，折叠
+      // 等于没生效。DSH 官方适配器同此纪律（先 projectOffloadedImages 再读）。
+      if ((block as { offloaded?: unknown }).offloaded === true) continue
       refs.set(block.attachment.attachmentId, block.attachment)
       continue
     }
