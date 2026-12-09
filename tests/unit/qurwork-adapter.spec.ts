@@ -276,4 +276,23 @@ describe('QurworkAdapter 轮换：类别 → 动作（逐格）', () => {
     expect(tokens).toEqual(['sk-1', 'sk-2'])
     expect(limited).toEqual([])
   })
+
+  it('★★ 对话请求头：Content-Type 必须是 application/json，Accept 才是事件流', async () => {
+    let captured: Record<string, string> = {}
+    vi.stubGlobal('fetch', async (_input: string | URL | Request, init?: RequestInit) => {
+      captured = (init?.headers ?? {}) as Record<string, string>
+      return new Response('data: [DONE]\n\n', {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    })
+
+    await drain(twoSlotAdapter().stream(streamOptions()))
+
+    // HTTP 头名大小写不敏感，两个写法都接受。
+    const header = (name: string): string | undefined =>
+      captured[name] ?? captured[name.toLowerCase()] ?? captured[name.toUpperCase()]
+    expect(header('Content-Type')).toBe('application/json')
+    expect(header('Accept')).toBe('text/event-stream')
+  })
 })
