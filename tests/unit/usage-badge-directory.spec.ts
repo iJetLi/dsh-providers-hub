@@ -102,7 +102,9 @@ describe('⚠️⚠️ 根因二：ModelDirectory 的 store 与 load（真机事
     //   ② store 初值 { current: null, status: 'idle' }，只有 await load() 之后
     //      syncInputs() 才填入真实 current
     const at = indexJs.indexOf('resolveDirectory: () => {')
-    const body = indexJs.slice(at, at + 500)
+    // 窗口要够大：subagent 契约守卫的注释+代码夹在函数头与 return 之间
+    // （2026-12 加），+500 会把 return 对象挤出窗口（「断言在窗口外」的假失败）。
+    const body = indexJs.slice(at, at + 3000)
     expect(body).toMatch(/store:\s*directory\.store/)
     expect(body).toMatch(/load:\s*\(\)\s*=>\s*directory\.load\(\)/)
   })

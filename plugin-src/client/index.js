@@ -293,11 +293,39 @@ export function apply(ctx) {
       // 两者缺一不可：只给 store 不 load → current 为 null；
       // 只给实例不 load 也不 store → getSnapshot 不存在。
       resolveDirectory: () => {
-        const directory = ctx.modelDirectories.directoryFor(sessionId);
+      // ⚠️⚠️ **addressed subagent 会话必须交「不可用」占位**（真机事故 2026-12：
+      // 进入 subagent 会话即刷 `[jet-hub usage] 目录 load() 失败`）。
+      //
+      // 根因链：DSH 的 `ModelDirectory.assertAvailable()`（`directory.ts` 的
+      // `load()` / `select()` 第一行都会调它）在
+      // `sessions.subagentAddress(sessionId) !== undefined`（即 addressed subagent）
+      // 时**恒抛** `model selection is unavailable for addressed subagent sessions`。
+      // 官方在同位置（`conversation.input.model`）的写法是先算
+      // `available = subagentAddress(sessionId) === undefined`，只有 available 才
+      // 真正 `directory.load()`。本插件原先**无条件** `load: () => directory.load()`，
+      // 漏了这个守卫 ⇒ `usage-badge.js` 的 `tryResolve` 拿到 load 后调用必 reject
+      // ⇒ 每次渲染刷一条 warn。
+      //
+      // ⇒ subagent 会话下返回 `store: undefined` + no-op `load`：
+      //   `usage-badge.js` 的 `resolved.store !== undefined` 判据会自然走「不渲染」
+      //   分支（不改它的结构与 300/700/1500/2000ms 重试逻辑）。
+      //
+      // ⚠️ **防御式**：`ctx.sessions` 可能不存在（其它宿主版本 / 测试环境）。
+      //   `typeof ... === 'function'` 判不到时**按可用处理**（照旧走 directoryFor），
+      //   绝不因为拿不到 sessions 就把徽标全禁了。
+      const subagentUnavailable = typeof ctx.sessions?.subagentAddress === 'function'
+        && ctx.sessions.subagentAddress(sessionId) !== undefined;
+      if (subagentUnavailable) {
         return {
-          store: directory.store,
-          load: () => directory.load(),
+          store: undefined,
+          load: () => Promise.resolve(),
         };
+      }
+      const directory = ctx.modelDirectories.directoryFor(sessionId);
+      return {
+        store: directory.store,
+        load: () => directory.load(),
+      };
       },
       providerLabel,
       /**
