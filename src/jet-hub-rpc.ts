@@ -4040,6 +4040,29 @@ function registerJetHubEndpoints(
   const LOGIN_FAILURE_LIMIT = 256
 
   /**
+   * 失败收尾路径专用：dispose 后日志通道不可用时静默，绝不让收尾函数把进程带走。
+   *
+   * ## 为什么需要（issue #233 第 3 点）
+   *
+   * `ctx.credentials` 与 `ctx.logger` 都是 cordis 注入服务，走**同一套**
+   * inactive-context 机制：宿主 shutdown / fiber 失活之后，取用注入服务会**同步**
+   * 抛 `cannot get required service "..." in inactive context`。
+   * `ctx.credentials` 的取值已在 `loginCredentialLanded` 里罩进 try/catch（d4887314）；
+   * 而 `failLogin` 收尾路径上的 `ctx.logger.warn(...)` 仍在保护之外 —— `failLogin`
+   * 是十余处 `void failLogin(...)` / `.catch()` 的收尾目标，它一抛就**同步逃逸**成
+   * unhandled rejection，被宿主判成 fatal load failure ⇒ 整机退出。
+   * 收尾函数**不该**因为「记日志失败」而把进程带走。
+   *
+   * ⚠️ 用 `?.` 双保险：logger 本身缺席（单测桩）或没有 `warn` 方法时也静默，
+   *   与文件里其它 `ctx.logger?.warn?.(...)` 的取向一致。
+   * ⚠️ 只覆盖 `failLogin` 收尾路径，**不扩散**到模块内其它 logger 调用
+   *   （那些不在 dispose 竞态的收尾腿上，扩大改动面没有收益）。
+   */
+  function safeWarn(message: unknown): void {
+    try { ctx.logger?.warn?.(message) } catch { /* 忽略：dispose 后日志通道不可用 */ }
+  }
+
+  /**
    * 归一化异常为可读文案。
    *
    * ⚠️ **必须显式挡 `undefined` / `null`**：`String(undefined)` 不报错，会拼出
@@ -4309,14 +4332,15 @@ function registerJetHubEndpoints(
   async function failLogin(accountId: string, error: unknown): Promise<string | undefined> {
     const landed = await loginCredentialLanded(accountId)
     /**
-     * ⚠️ 已知未知（issue #233 第 3 点，未取证）：宿主 dispose 之后 `ctx.credentials`
-     *    已由 `loginCredentialLanded` 的 try/catch 挡住；但这里的 `ctx.logger.warn`
-     *    仍在保护之外。若 dispose 后 `ctx.logger` 也变成抛错的 getter，它同样会逃逸。
-     *    报障者提供的崩溃日志中**未观测到**这条路径（不构成「不存在」的结论）。
-     *    待真机复现取证后再决定是否补守卫。
+     * ⚠️ **失败收尾路径上的日志一律走 `safeWarn`**（issue #233 第 3 点，已保护）。
+     *    `ctx.credentials` 已由 `loginCredentialLanded` 的 try/catch 挡住；
+     *    `ctx.logger` 与它同走 cordis inactive-context 机制（dispose 后取用会**同步**抛），
+     *    若裸调 `ctx.logger.warn` 同样会从那十余处 `void failLogin(...)` 逃逸成
+     *    unhandled rejection ⇒ 宿主判 fatal load failure ⇒ 整机退出。收尾函数不该把
+     *    进程带走，故 `failLogin` 内**所有** logger 调用都经 `safeWarn`。
      */
     if (landed === 'yes') {
-      ctx.logger.warn(
+      safeWarn(
         `[jet-hub] ${accountId} 登录已拿到凭据、后续记账失败（按成功处理：不记失败、不删账号）：`
         + `${loginReasonText(error)}`,
       )
@@ -4325,7 +4349,7 @@ function registerJetHubEndpoints(
     const entry = poolEntryOf(accountId)
     if (entry === 'unknown' || landed === 'unknown') {
       // 读不到池 / 读不到凭据库（实现抛错 / 替身缺方法）：**不当成失败去删**（不可逆）。
-      ctx.logger.warn(
+      safeWarn(
         `[jet-hub] ${accountId} 登录收尾时读不到${entry === 'unknown' ? '账号池' : '凭据库'}，`
         + `已记终态但**不删账号**（宁可留卡片）：${loginReasonText(error)}`,
       )
