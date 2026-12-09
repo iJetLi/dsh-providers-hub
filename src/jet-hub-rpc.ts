@@ -4198,6 +4198,17 @@ function registerJetHubEndpoints(
    * ⚠️ 只有「一次都没读失败」才允许回 `'no'`：候选 ref 有多个（entry + pending），
    *    其中一个成功读到「没有」、另一个读失败时，仍是 `'unknown'`
    *   （"确证"必须是全部确证）。
+   *
+   * ## ⚠️ 调用面比「登录失败」宽得多（issue #233 真机日志）
+   *
+   * 本函数是 `failLogin` 的第一道判据，但**不要**把 `failLogin` 的调用面
+   * 理解成"网络失败重试耗尽"那种收窄场景：报障者提供的真机崩溃日志显示，
+   * **崩溃前 2 小时没有任何 `fetch failed`**（refresh-journal 最后一条
+   * minimax ENOTFOUND 距崩溃约 2 小时，且崩溃前后巡逻无新条目），
+   * 调用栈也只有 `failLogin → loginCredentialLanded`、**无第二层包装**。
+   * ⇒ `failLogin` 的真实调用面更宽：它也可能是超时 / 清理 / 上一轮延迟收尾
+   * 的路径。因此本函数在**任何** `failLogin` 分支下都不允许在 dispose 之后抛错
+   * —— 守卫必须在这里，而不是依赖调用方恰好是「网络失败」。
    */
   async function loginCredentialLanded(accountId: string): Promise<'yes' | 'no' | 'unknown'> {
     const refs = new Set<string>()
@@ -4297,6 +4308,13 @@ function registerJetHubEndpoints(
    */
   async function failLogin(accountId: string, error: unknown): Promise<string | undefined> {
     const landed = await loginCredentialLanded(accountId)
+    /**
+     * ⚠️ 已知未知（issue #233 第 3 点，未取证）：宿主 dispose 之后 `ctx.credentials`
+     *    已由 `loginCredentialLanded` 的 try/catch 挡住；但这里的 `ctx.logger.warn`
+     *    仍在保护之外。若 dispose 后 `ctx.logger` 也变成抛错的 getter，它同样会逃逸。
+     *    报障者提供的崩溃日志中**未观测到**这条路径（不构成「不存在」的结论）。
+     *    待真机复现取证后再决定是否补守卫。
+     */
     if (landed === 'yes') {
       ctx.logger.warn(
         `[jet-hub] ${accountId} 登录已拿到凭据、后续记账失败（按成功处理：不记失败、不删账号）：`
