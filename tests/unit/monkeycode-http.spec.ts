@@ -267,6 +267,44 @@ describe('monkeycodeDirectFetch', () => {
     const emptyPromptSignature = `v1=${createHmac('sha256', 'secret-1').update('', 'utf8').digest('hex')}`
     expect(receivedSignature).not.toBe(emptyPromptSignature)
   })
+
+  // ⚠️ 端到端锁「纯空白 system」：对抗审计发现判据若不 trim，`'   '` 会原样下发，
+  //    服务端 trim 判空 ⇒ 403 复发。这里只发 `system: '   '`，断言上游收到的 body
+  //    是 DEFAULT、签名 = HMAC(secret, DEFAULT)，且 ≠ HMAC(secret, '   ')。
+  it('★ 只有纯空白 system 时也补默认系统提示词并按它签名', async () => {
+    let receivedBody = ''
+    let receivedSignature = ''
+    const server = await listen((req, res) => {
+      receivedSignature = String(req.headers['x-ohmyagent-signature'] ?? '')
+      req.setEncoding('utf8')
+      req.on('data', (chunk: string) => { receivedBody += chunk })
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end(SSE_OK)
+      })
+    })
+
+    const adapter = new MonkeycodeAdapter({
+      product: { ...MONKEYCODE, gatewayBaseUrl: `${server.url}/v1` },
+      slots: async () => [{
+        accountId: 'monkeycode-test',
+        credential: { access_token: `oma_${'a'.repeat(32)}`, signing_secret: 'secret-1' },
+      }],
+    })
+    for await (const _chunk of adapter.stream({
+      provider: 'monkeycode',
+      model: 'deepseek-flash',
+      system: '   ',
+      messages: [{ role: 'user', content: [{ type: 'text', text: '只回答两个字：收到' }] }],
+      maxTokens: 16,
+    } as GenerateOptions)) { /* drain */ }
+
+    expect(receivedBody).toContain(`"system":"${MONKEYCODE_DEFAULT_SYSTEM_PROMPT}"`)
+    const expectedSignature = `v1=${createHmac('sha256', 'secret-1').update(MONKEYCODE_DEFAULT_SYSTEM_PROMPT, 'utf8').digest('hex')}`
+    expect(receivedSignature).toBe(expectedSignature)
+    const whitespaceSignature = `v1=${createHmac('sha256', 'secret-1').update('   ', 'utf8').digest('hex')}`
+    expect(receivedSignature).not.toBe(whitespaceSignature)
+  })
 })
 
 // ════════════════════════════════════════════════════════════════════════

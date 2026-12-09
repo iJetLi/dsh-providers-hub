@@ -188,7 +188,7 @@ function systemMessageText(messages: readonly RequestMessage[]): string | undefi
     if (message.role !== 'system') continue
     const content = message.content as unknown
     if (typeof content === 'string') {
-      if (content !== '') return content
+      if (content.trim() !== '') return content
       continue
     }
     if (!Array.isArray(content)) continue
@@ -200,7 +200,7 @@ function systemMessageText(messages: readonly RequestMessage[]): string | undefi
         return typeof candidate.text === 'string' ? candidate.text : ''
       })
       .join('')
-    if (text !== '') return text
+    if (text.trim() !== '') return text
   }
   return undefined
 }
@@ -217,13 +217,13 @@ export function buildMonkeycodeMessagesPayload(
     stream: true,
     messages: serializeMonkeycodeMessages(options.messages, options.images),
   }
-  const system = options.system !== undefined && options.system !== ''
+  const system = options.system !== undefined && options.system.trim() !== ''
     ? options.system
     : systemMessageText(options.messages)
   // ⚠️ 必须始终写一个非空 system：网关的签名对象就是它（服务端从实际
   //    请求体里取 system，签空串或缺少字段都会被拒绝）。取值优先级：
   //    options.system（DSH 原生）→ messages 里的 system（OpenAI 网关）→ 默认值。
-  payload.system = system !== undefined && system !== ''
+  payload.system = system !== undefined && system.trim() !== ''
     ? system
     : MONKEYCODE_DEFAULT_SYSTEM_PROMPT
   if (options.temperature !== undefined) payload.temperature = options.temperature
