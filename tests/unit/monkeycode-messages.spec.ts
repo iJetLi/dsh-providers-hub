@@ -19,6 +19,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   MONKEYCODE_DEFAULT_MAX_TOKENS,
+  MONKEYCODE_DEFAULT_SYSTEM_PROMPT,
   MONKEYCODE_MAX_OUTPUT_TOKENS,
   MONKEYCODE_MIN_THINKING_BUDGET,
   buildMonkeycodeMessagesPayload,
@@ -186,6 +187,25 @@ describe('buildMonkeycodeMessagesPayload · system 来源', () => {
       system: 'DSH 原生链路 system',
     })
     expect(payload.system).toBe('DSH 原生链路 system')
+  })
+
+  it('★ 完全没有 system 时注入默认系统提示词（网关签名不能为空）', () => {
+    const payload = buildMonkeycodeMessagesPayload({
+      model: 'deepseek-flash',
+      messages: MESSAGES,
+    })
+    expect(payload.system).toBe(MONKEYCODE_DEFAULT_SYSTEM_PROMPT)
+    // system 只能放在 Anthropic 顶层字段，不能重复塞回 messages。
+    expect((payload.messages as Array<{ role: string }>).some((message) => message.role === 'system')).toBe(false)
+  })
+
+  it('options.system 为空串时同样注入默认系统提示词', () => {
+    const payload = buildMonkeycodeMessagesPayload({
+      model: 'deepseek-flash',
+      messages: MESSAGES,
+      system: '',
+    })
+    expect(payload.system).toBe(MONKEYCODE_DEFAULT_SYSTEM_PROMPT)
   })
 })
 
