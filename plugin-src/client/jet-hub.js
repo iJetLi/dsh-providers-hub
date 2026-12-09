@@ -13905,7 +13905,8 @@ export function JetHubPage({ rpcCall }) {
    * 「已打开」组按 `providerOrder`（弹窗拖拽保存的自定义顺序）排序——与弹窗
    * 共用同一份顺序（宿主端持久化在 state.json 的 providerOrder 字段）；
    * `providerOrder === null`（未自定义/读取失败）时 `sortOpenProvidersByOrder`
-   * 返回原数组 = 声明序兜底。「已关闭」组恒按声明顺序沉底（与弹窗同口径）。
+   * 返回原数组 = 声明序兜底。「已关闭」组也复用同一份 `providerOrder`，
+   * 与「供应商开关」弹窗保存的手动顺序保持一致。
    */
   /**
    * 侧边栏底部操作行的图标（14×14 内联 SVG）。
@@ -14280,7 +14281,11 @@ export function JetHubPage({ rpcCall }) {
         sortOpenProvidersByOrder(sections.open, providerOrder, PROVIDERS.map(p => p.id)),
         'open',
       ),
-      group(`已关闭 (${sections.closed.length})`, sections.closed, 'closed'),
+      group(
+        `已关闭 (${sections.closed.length})`,
+        sortOpenProvidersByOrder(sections.closed, providerOrder, PROVIDERS.map(p => p.id)),
+        'closed',
+      ),
     ];
   };
 
