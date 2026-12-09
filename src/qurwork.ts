@@ -168,11 +168,24 @@ export function qurworkDisplayName(credential: Pick<QurworkCredential, 'nickname
   return `QuWork-${createHash('sha256').update(credential.llm_token).digest('hex').slice(0, 8)}`
 }
 
-/** 模型请求头（标准 Bearer，无厂商签名/自定义头）。 */
-export function qurworkHeaders(llmToken: string, contentType = 'application/json'): Record<string, string> {
+/**
+ * 模型请求头（标准 Bearer，无厂商签名/自定义头）。
+ *
+ * ⚠️ 第二个参数是 **Accept**，不是 Content-Type：
+ * 请求体永远是 JSON，`Content-Type` 必须恒为 `application/json`；
+ * 只有 `Accept` 才用来声明「我要接收 SSE 事件流」。
+ * 旧实现把 `'text/event-stream'` 写进了 `Content-Type`，上游按事件流
+ * 解析不了 JSON，`model` 字段被读成空串，对话全链路 400
+ * `Model name not specified`（2026-12-09 实测）。
+ */
+export function qurworkHeaders(
+  llmToken: string,
+  accept: 'application/json' | 'text/event-stream' = 'application/json',
+): Record<string, string> {
   return {
     Authorization: `Bearer ${llmToken}`,
-    'Content-Type': contentType,
+    'Content-Type': 'application/json',
+    Accept: accept,
   }
 }
 

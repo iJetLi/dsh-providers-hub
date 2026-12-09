@@ -14,9 +14,29 @@ import {
   parseQurworkModels,
   parseQurworkSelf,
   qurworkDisplayName,
+  qurworkHeaders,
   qurworkIdentityOf,
 } from '../../src/qurwork.js'
 import { buildQurworkBalance } from '../../src/qurwork-credits.js'
+
+/** 按大小写不敏感取请求头（HTTP 头名本来就不区分大小写）。 */
+function headerOf(headers: Record<string, string>, name: string): string | undefined {
+  return headers[name] ?? headers[name.toLowerCase()] ?? headers[name.toUpperCase()]
+}
+
+describe('QuWork 请求头', () => {
+  it('默认调用（模型目录 GET）：Content-Type 与 Accept 都是 application/json', () => {
+    const headers = qurworkHeaders('sk-test')
+    expect(headerOf(headers, 'Content-Type')).toBe('application/json')
+    expect(headerOf(headers, 'Accept')).toBe('application/json')
+  })
+
+  it('★ 对话调用：Content-Type 恒为 application/json，只有 Accept 是事件流', () => {
+    const headers = qurworkHeaders('sk-test', 'text/event-stream')
+    expect(headerOf(headers, 'Content-Type')).toBe('application/json')
+    expect(headerOf(headers, 'Accept')).toBe('text/event-stream')
+  })
+})
 
 describe('QuWork 凭据解析', () => {
   it('解析合法凭据并保留可选字段', () => {
