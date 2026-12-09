@@ -60,6 +60,20 @@ export interface RefreshSchedulerOptions {
    */
   isPoolEmpty: () => Promise<boolean>
   /**
+   * 判断当前插件 context 是否已失活（`false` = 仍可用）。
+   *
+   * ⚠️ 宿主 fiber 重启时，旧实例的 `ctx.effect` 未必能在下一轮 30 分钟定时器
+   * 触发前完成回收；若继续调用 refresh，会从旧 context 读取 `ctx.credentials`
+   * 并每 30 分钟重复报 `cannot get required service "credentials" in inactive
+   * context`。这里是**防御性停表**，不是替代 `ctx.effect` 的正确回收路径。
+   *
+   * ⚠️ 只允许回传「已确定失活」的布尔；探测异常按可用处理（见
+   * {@link MultiAccountRefreshScheduler.contextInactive}），不能因为一次探测
+   * 抖动就让正常续期停摆。缺省 = 不探测（保持直接 `apply(ctx)` / root fiber
+   * 的既有路径）。
+   */
+  isContextInactive?: () => boolean
+  /**
    * 首轮延迟（毫秒，默认 0 = 立即跑）。
    *
    * ⚠️ 为什么需要（issue #20）：宿主启动时插件与其它插件并发初始化，**立即**
@@ -98,6 +112,25 @@ export class MultiAccountRefreshScheduler {
   private running = false
 
   constructor(private readonly options: RefreshSchedulerOptions) {}
+
+  /**
+   * 读取 context 失活探测。
+   *
+   * ⚠️ 探测函数抛错按「仍可用」处理：一次探测异常不能成为正常续期停摆的理由；
+   * 若 context 真的已失活，下一轮 `refresh()` 会照常暴露原始错误，方便归因。
+   */
+  private contextInactive(): boolean {
+    if (this.options.isContextInactive === undefined) return false
+    try {
+      return this.options.isContextInactive() === true
+    } catch (error) {
+      this.options.warn?.(
+        `[jet-hub] 判断插件 context 是否失活失败（本轮按可用处理）：`
+        + `${error instanceof Error ? error.message : String(error)}`,
+      )
+      return false
+    }
+  }
 
   /**
    * 武装调度器：**立即跑一轮**，然后每 `intervalMs` 一轮。
@@ -172,6 +205,10 @@ export class MultiAccountRefreshScheduler {
    * 续期频率随登录次数翻倍。
    */
   notifyAccountAdded(): void {
+    if (this.contextInactive()) {
+      this.options.info?.('[jet-hub] 插件上下文已失活：忽略账号入库通知，不补武装旧实例调度器')
+      return
+    }
     if (this.timer !== undefined) return
     this.options.info?.('[jet-hub] 检测到账号入库而续期调度器未武装，正在补武装')
     // 不 await：调用方（`AccountPool.addAccount`）不该为「补一次调度」付出延迟，
@@ -188,6 +225,16 @@ export class MultiAccountRefreshScheduler {
    * 参数只为可读性存在（首轮与后续轮同一实现，避免两处漂移）。
    */
   private async onTick(context?: { initial: boolean }): Promise<void> {
+    if (this.contextInactive()) {
+      // ⚠️ 这是旧实例兜底，不是替代 `ctx.effect`：context 确定失活后立刻停表，
+      // 不让旧 fiber 每 30 分钟用失效的 `ctx.credentials` 报一轮错。
+      this.options.info?.(
+        '[jet-hub] 插件上下文已失活：停止旧实例续期调度器'
+        + `（${context?.initial === true ? '首轮' : '周期轮'}未执行）`,
+      )
+      this.stop()
+      return
+    }
     if (this.running) {
       this.options.warn?.('[jet-hub] 上一轮续期尚未结束，跳过本轮')
       return

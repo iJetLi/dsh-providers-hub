@@ -6288,6 +6288,17 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
      */
     initialDelayMs: 15_000,
     isPoolEmpty: async () => (await pool.listAllAccounts()).length === 0,
+    /**
+     * ⚠️ 旧实例兜底（`ctx.effect` 之外的防线）：
+     * Cordis `FiberState` 的已知失活态是 FAILED(3) / DISPOSED(4) / UNLOADING(5)。
+     * fiber 重启交错时若旧 effect 尚未回收，这里能让下一轮 30 分钟定时器
+     * 立即停表，而不是继续读失活 context 的 `ctx.credentials`。
+     * 用字面量避免依赖 cordis 的 const enum 运行时导出。
+     */
+    isContextInactive: () => {
+      const state = ctx.fiber.state
+      return state === 3 || state === 4 || state === 5
+    },
     // ⚠️ 可选链：`logger` 在极简 profile 下可能缺席，而日志不该成为续期的
     // 单点故障（与仓库既有的 `ctx.logger?.warn?.()` 一致）。
     info: (message) => ctx.logger?.info?.(message),
