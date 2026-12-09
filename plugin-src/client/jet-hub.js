@@ -10177,8 +10177,13 @@ function providerRowSummary(row) {
  *   与模型列表里「已关闭的模型」同一语义）+ `dim-jh-modelInfo` / `dim-jh-modelName`
  *   / `dim-jh-modelId`（这里放影响面摘要）+ `dim-jh-switch`；
  * - 排序：已打开在前、已关闭在后（`providerSwitchRows`，与左侧分组同一判据）；
- *   已打开组支持**拖拽自定义顺序**（`order` prop = 宿主持久化顺序，2026-10-06），
- *   关闭组恒按声明顺序沉底（用户明确要求「这个逻辑不变」）；
+ *   两组都支持**拖拽自定义顺序**（`order` prop = 宿主持久化顺序，2026-10-06）；
+ *   ⚠️ 2026-10-06 曾规定「关闭组恒按声明顺序沉底」，该口径已于 2026-10-26
+ *   （`47f2dfc7`）被「已关闭的供应商也应该支持调整顺序」覆盖 —— 弹窗两组都按
+ *   `order` 排，`order` 为空时才回落到声明顺序；
+ *   ⚠️ 左侧 rail 的已关闭组**默认仍是声明序**：那边受 opt-in 开关
+ *   `closedProviderFollowsOrder`（缺省 false，2026-12-09）控制，打开后才与
+ *   本弹窗同口径（见 `closedProviderGroupRows`）；
  * - ESC 与点遮罩关闭。
  *
  * ⚠️ 行容器是 `<label>` 且**内部只能有这 1 个 checkbox** —— 与 `ModelToggle` 同一条

@@ -214,8 +214,13 @@ export function summarizeProviderToggle(enabled, res) {
  *   `null` / 空数组 / 缺失 = 未自定义 → **完全保持传入顺序**，与不传一致；
  * - `order` 中出现过的排前（按数组序），未出现的按传入（声明）顺序稳定补后 ——
  *   数组里属于另一组的 id 与未知 id 天然被跳过；
- * - 已关闭组**不经过本函数**：它恒按声明顺序沉底（见 {@link providerSwitchRows}），
- *   自定义排序不覆盖关闭组。
+ * - ⚠️ 2026-10-06 的口径原是「已关闭组**不经过本函数**、恒按声明顺序沉底」，
+ *   2026-10-26（`47f2dfc7`）已被「已关闭的供应商也应该支持调整顺序」覆盖：
+ *   现在「供应商开关」弹窗的已打开、已关闭两组都调用本函数（见
+ *   {@link providerSwitchRows}），`order` 为空时才回落到声明顺序。
+ * - 左侧 rail 的已关闭组是**例外**：默认仍按声明序（2026-10-06 口径），只有
+ *   opt-in 开关 `closedProviderFollowsOrder`（缺省 false，2026-12-09）打开时
+ *   才经 {@link closedProviderGroupRows} 调用本函数。
  *
  * ⚠️ 排序必须**稳定**：`Array.prototype.sort` 自 ES2019 起规范保证稳定，
  * 两个都未定位的条目保持声明相对顺序 —— 依赖该保证，勿换成非稳定排序。
@@ -513,10 +518,12 @@ export function closedProviderGroupRows(closed, order, declaredOrder, followsOrd
  *
  * - **分组直接复用 {@link groupProviders}**：与左侧 rail 用的是同一份
  *   判据，两处不可能出现「左侧说它关了、弹窗里它还是开的」。
- *   ⚠️ 组内顺序有例外：传入 `order`（宿主持久化的自定义顺序）时，**已打开**
- *   组按 {@link sortOpenProvidersByOrder} 重排，**已关闭**组仍按声明顺序
- *   沉底 —— 这是 2026-10-06 用户明确的需求口径：「关闭的供应商仍按默认排序
- *   显示在最下面，这个逻辑不变」。
+ *   ⚠️ 组内顺序：传入 `order`（宿主持久化的自定义顺序）时，**两组都**按
+ *   {@link sortOpenProvidersByOrder} 重排；`order` 为空才回落到声明顺序。
+ *   2026-10-06 的口径原是「关闭的供应商仍按默认排序显示在最下面，这个逻辑
+ *   不变」，2026-10-26（`47f2dfc7`）已被「已关闭的供应商也应该支持调整顺序」
+ *   覆盖 —— 本弹窗**无条件**跟随，不受 rail 侧 opt-in 开关
+ *   `closedProviderFollowsOrder` 影响。
  * - **勾选态与禁用态直接复用 {@link providerSwitchState}**：包括「`closed === true`
  *   ⇒ 永远可点开」与「`models.total === 0` ⇒ 仍可点关闭」（2026-11-15
  *   「豆包无法关闭」：空目录渠道靠**关闭意图**腿成立，宿主不再拒绝）。
