@@ -1718,6 +1718,29 @@ describe('model.list / model.setDisabled 端点', () => {
     })
   })
 
+  describe('closedProviderCustomOrder 端点（opt-in）', () => {
+    it('getOrder 默认返回 false，set 写入后读回 true', async () => {
+      const { call } = registerEndpoints({ models: MODELS })
+      const before = await call('provider.getOrder', {})
+      expect(before.value).toMatchObject({ closedCustomOrder: false })
+
+      const setResult = await call('provider.setClosedOrder', { enabled: true })
+      expect(setResult.ok).toBe(true)
+      expect(setResult.value).toEqual({ enabled: true })
+      expect((await call('provider.getOrder', {})).value).toMatchObject({ closedCustomOrder: true })
+    })
+
+    it('非布尔 enabled 一律 bad-request，非法写入不改变现值', async () => {
+      const { call } = registerEndpoints({ models: MODELS })
+      for (const bad of [undefined, null, 'true', 1, [], {}]) {
+        const result = await call('provider.setClosedOrder', { enabled: bad })
+        expect(result.ok).toBe(false)
+        expect(result.error).toMatchObject({ code: 'bad-request' })
+      }
+      expect((await call('provider.getOrder', {})).value).toMatchObject({ closedCustomOrder: false })
+    })
+  })
+
   it('model.list 回传 llm 的模型目录，并把黑名单回填为 disabled', async () => {
     const { call } = registerEndpoints({
       models: MODELS,

@@ -485,10 +485,8 @@ export function nextProviderOrderAfterGroupDrop(
  *
  * - **分组直接复用 {@link groupProviders}**：与左侧 rail 用的是同一份
  *   判据，两处不可能出现「左侧说它关了、弹窗里它还是开的」。
- *   ⚠️ 组内顺序有例外：传入 `order`（宿主持久化的自定义顺序）时，**已打开**
- *   组按 {@link sortOpenProvidersByOrder} 重排，**已关闭**组仍按声明顺序
- *   沉底 —— 这是 2026-10-06 用户明确的需求口径：「关闭的供应商仍按默认排序
- *   显示在最下面，这个逻辑不变」。
+ *   ⚠️ 弹窗两组都按 {@link sortOpenProvidersByOrder} 重排；主页 rail 的已关闭组
+ *   则保留历史默认：仅当用户显式打开「关闭组跟随手动排序」后才复用同一份 `order`。
  * - **勾选态与禁用态直接复用 {@link providerSwitchState}**：包括「`closed === true`
  *   ⇒ 永远可点开」与「`models.total === 0` ⇒ 仍可点关闭」（2026-11-15
  *   「豆包无法关闭」：空目录渠道靠**关闭意图**腿成立，宿主不再拒绝）。

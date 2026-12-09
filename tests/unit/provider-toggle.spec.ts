@@ -718,7 +718,7 @@ describe('供应商开关的接线（源码级回归）', () => {
       'React.createElement(ModelCenterPanel, { providers, rpcCall, statuses, onStatusReload })',
     )
     // ③ 两个组件都解构出了这个 prop
-    expect(source).toContain('function ProviderSwitchPanel({ providers, statuses, statusFailed, busyIds, onToggle, onReload, onClose, order, onCommitOrder, reordering, notice, rpcCall, onStatusReload })')
+    expect(source).toContain('function ProviderSwitchPanel({ providers, statuses, statusFailed, busyIds, onToggle, onReload, onClose, order, onCommitOrder, reordering, notice, rpcCall, onStatusReload, closedCustomOrder, closedCustomOrderBusy, onToggleClosedCustomOrder })')
     expect(source).toContain('function ModelCenterPanel({ providers, rpcCall, statuses, onStatusReload })')
   })
 })
@@ -1826,7 +1826,7 @@ describe('供应商弹窗的自定义排序（2026-10-06 拖拽需求）', () =>
   describe('排序提交的互斥（防止连续拖拽互相覆盖）', () => {
     it('提交期间整体冻结拖拽（reordering 并入 dragEnabled）', () => {
       const body = panelBody()
-      expect(body).toMatch(/busyIds\.size === 0[\s\S]{0,80}!reordering;/)
+      expect(body).toMatch(/busyIds\.size === 0[\s\S]{0,80}!reordering\s*&& !closedCustomOrderBusy;/)
     })
 
     it('互斥用 ref 而非 state（两次 drop 可落在同一渲染周期内）', () => {
@@ -1876,7 +1876,7 @@ describe('供应商弹窗的自定义排序（2026-10-06 拖拽需求）', () =>
   // ⚠️ 2026-10-06 续作：主页 rail 跟随自定义排序 + 打开 Jet Hub 默认选中
   // 自定义序第一位的供应商（用户需求，本机已验收）。
   describe('自定义顺序的贯穿展示（主页 rail + 默认选中）', () => {
-    it('主页 rail 的已打开组按 providerOrder 排序（closed 组恒声明序沉底）', () => {
+    it('已关闭组默认不跟随 providerOrder；opt-in 打开后才排序', () => {
       // ⚠️ renderRail 在 JetHubPage 里（ProviderSwitchPanel 之后），panelBody()
       // 的结束锚切不到它 —— 用整份 source 断言。
       //
@@ -1885,8 +1885,9 @@ describe('供应商弹窗的自定义排序（2026-10-06 拖拽需求）', () =>
       //（否则 `minimaxintl` 会被缀到末尾）。故判据不能写死旧的两参形态 ——
       // 用正则在「已打开组」那段里找调用，允许任意实参列表。
       expect(source).toMatch(/sortOpenProvidersByOrder\(\s*sections\.open,\s*providerOrder\b/)
-      // 关闭组不参与自定义排序（用户口径：「这个逻辑不变」）。
-      expect(source).toContain("group(`已关闭 (${sections.closed.length})`, sections.closed, 'closed')")
+      expect(source).toMatch(/closedProviderCustomOrder\s*\?\s*sortOpenProvidersByOrder\(\s*sections\.closed,\s*providerOrder\b/)
+      // ⚠️ 默认路径必须保持 `sections.closed`，不能用任何「脏值当开启」的兜底。
+      expect(source).toMatch(/:\s*sections\.closed,\s*'closed'/)
       /**
        * ⚠️ **第三个实参必须真的传**（否则修复静默失效）：
        * `sortOpenProvidersByOrder` 在缺省第三参时会退化为「缺失项缀尾」的旧行为 ——
@@ -1895,6 +1896,15 @@ describe('供应商弹窗的自定义排序（2026-10-06 拖拽需求）', () =>
       expect(source).toMatch(
         /sortOpenProvidersByOrder\(\s*sections\.open,\s*providerOrder,\s*PROVIDERS\.map\(p => p\.id\)/,
       )
+      expect(source).toMatch(
+        /sortOpenProvidersByOrder\(\s*sections\.closed,\s*providerOrder,\s*PROVIDERS\.map\(p => p\.id\)/,
+      )
+    })
+
+    it('已关闭组排序开关走宿主持久化，不得回落 localStorage', () => {
+      expect(source).toContain("rpcCall('provider.setClosedOrder', { enabled })")
+      expect(source).toContain('setClosedProviderCustomOrder(res?.enabled === true)')
+      expect(source).not.toContain('localStorage')
     })
 
     it('默认选中卡片 = 自定义序第一位（providerTouchedRef 一次性纠偏）', () => {

@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import {
   clearRejectionLayer,
   createJetHubStore,
+  sanitizeClosedProviderCustomOrder,
   mergeLegacyLoomyLock,
   sanitizeAccounts,
   sanitizeAggregateAllowed,
@@ -230,6 +231,7 @@ describe('老契约后端（SettingsStore）', () => {
       // 单账号限流的两个渠道开关缺省空表（= 回退到环境变量，默认开启）。
       qoderTrafficGuard: {},
       providerOrder: [],
+      closedProviderCustomOrder: false,
       // 关闭意图缺省空表（没有任何供应商被关闭）：读回同值（Gitee IKP8OF）。
       providerClosed: {},
     })
@@ -407,6 +409,7 @@ describe('文件后端（FileStore）', () => {
       // 单账号限流的两个渠道开关缺省空表（= 回退到环境变量，默认开启）。
       qoderTrafficGuard: {},
       providerOrder: [],
+      closedProviderCustomOrder: false,
       // 关闭意图缺省空表（没有任何供应商被关闭）：读回同值（Gitee IKP8OF）。
       providerClosed: {},
     })
@@ -937,6 +940,7 @@ describe('文件后端（FileStore）', () => {
       // 单账号限流的两个渠道开关缺省空表（= 回退到环境变量，默认开启）。
       qoderTrafficGuard: {},
       providerOrder: [],
+      closedProviderCustomOrder: false,
       // 关闭意图缺省空表（没有任何供应商被关闭）：读回同值（Gitee IKP8OF）。
       providerClosed: {},
     })
@@ -1042,6 +1046,13 @@ describe('归一化', () => {
       .toEqual(['buddy', 'zcode', 'trae'])
     expect(sanitizeProviderOrder(['buddy', '', 42, null, { id: 'x' }, 'zcode']))
       .toEqual(['buddy', 'zcode'])
+  })
+
+  it('sanitizeClosedProviderCustomOrder：只有显式 true 开启，脏值保持历史默认', () => {
+    expect(sanitizeClosedProviderCustomOrder(true)).toBe(true)
+    for (const bad of [undefined, null, false, 1, 'true', [], {}]) {
+      expect(sanitizeClosedProviderCustomOrder(bad)).toBe(false)
+    }
   })
 
   it('sanitizeProviderOrder：非数组一律视为未自定义（空数组）', () => {

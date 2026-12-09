@@ -576,6 +576,13 @@ export class AccountPool {
    */
   private providerOrderCache: string[] = []
   /**
+   * 左侧「已关闭」组是否跟随自定义顺序（进程内副本，opt-in）。
+   *
+   * ⚠️ 与 {@link providerOrderCache} 同级：只影响主页 rail 的展示顺序，
+   * 缺键 / 脏值一律关闭（= 历史行为），不进模型路由与账号轮换。
+   */
+  private closedProviderCustomOrderCache = false
+  /**
    * MiniMax **国际站**绕过分流用的 `X-Forwarded-For` 值（进程内副本）。
    *
    * 语义与校验见 `jet-hub-store.ts` 的 `JetHubState.minimaxXff` 与
@@ -716,6 +723,8 @@ export class AccountPool {
       this.panelEntryCache = sanitizePanelEntry(state.panelEntry)
       // 供应商顺序同理：老文档没有该键 → 空数组（未自定义）。
       this.providerOrderCache = state.providerOrder ?? []
+      // 已关闭组排序偏好同理：老文档没有该键 → 关闭（= 历史行为）。
+      this.closedProviderCustomOrderCache = state.closedProviderCustomOrder === true
       // MiniMax 国际站 XFF 同理：老文档没有该键 → `undefined`（不附头，
       // 与修复前行为逐字节一致）。**过一遍 sanitize**：老文档里可能有脏值。
       this.minimaxXffCache = sanitizeMinimaxXff(state.minimaxXff)
@@ -879,6 +888,9 @@ export class AccountPool {
         //    被静默清掉，重启后入口又变回默认「仅侧栏」。
         panelEntry: this.panelEntryCache,
         providerOrder: this.providerOrderCache,
+        // ⚠️ **必须带上本键**（同为整体替换陷阱）：漏键会让 opt-in 开关在任何
+        //    其它写入时被静默清掉，重启后回到历史声明序。
+        closedProviderCustomOrder: this.closedProviderCustomOrderCache,
         // ⚠️ **必须带上本键**（同 `nativeWebSearchEnabled` 的坑）：
         //    `write` 是整体替换语义 ⇒ 漏键会让用户设的 XFF 在**任何**一次
         //    改账号 / 改黑名单 / 改网关 / 拖顺序时被静默清掉，
@@ -2121,6 +2133,26 @@ export class AccountPool {
     this.loaded = true
     if (this.store.kind === 'memory') {
       this.ctx.logger?.warn?.('[jet-hub] 无持久化后端，供应商顺序仅本次会话有效')
+      return
+    }
+    await this.queueStoreSave()
+  }
+
+  /** 读取左侧「已关闭」组是否跟随自定义顺序（opt-in）。 */
+  closedProviderCustomOrder(): boolean {
+    this.ensureLoaded()
+    return this.closedProviderCustomOrderCache
+  }
+
+  /** 写入左侧「已关闭」组排序开关并落盘。 */
+  async setClosedProviderCustomOrder(enabled: boolean): Promise<void> {
+    this.ensureLoaded()
+    const next = enabled === true
+    if (this.closedProviderCustomOrderCache === next) return
+    this.closedProviderCustomOrderCache = next
+    this.loaded = true
+    if (this.store.kind === 'memory') {
+      this.ctx.logger?.warn?.('[jet-hub] 无持久化后端，已关闭组排序偏好仅本次会话有效')
       return
     }
     await this.queueStoreSave()

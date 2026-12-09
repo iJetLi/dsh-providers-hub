@@ -3356,6 +3356,38 @@ describe('AccountPool · setAccountsEnabled（供应商级批量启停）', () =
       expect(raw.providerOrder).toEqual(['buddy', 'zcode'])
     })
   })
+
+  describe('已关闭组跟随自定义顺序（opt-in）', () => {
+    it('缺键默认关闭，写入后跨实例读回', async () => {
+      expect(new AccountPool(createMockContext() as never).closedProviderCustomOrder()).toBe(false)
+      const seeded = createMockContext()
+      const writer = new AccountPool(seeded as never)
+      await writer.setClosedProviderCustomOrder(true)
+      expect(writer.closedProviderCustomOrder()).toBe(true)
+      expect(new AccountPool(seeded as never).closedProviderCustomOrder()).toBe(true)
+    })
+
+    it('相同值不写盘；false 可显式关闭', async () => {
+      const seeded = createMockContext()
+      const pool = new AccountPool(seeded as never)
+      const initialWrites = seeded.replacePayloads.length
+      await pool.setClosedProviderCustomOrder(false)
+      expect(seeded.replacePayloads.length).toBe(initialWrites)
+      await pool.setClosedProviderCustomOrder(true)
+      expect(pool.closedProviderCustomOrder()).toBe(true)
+      await pool.setClosedProviderCustomOrder(false)
+      expect(pool.closedProviderCustomOrder()).toBe(false)
+    })
+
+    it('★★ 其它写入不得抹掉已开启的偏好', async () => {
+      const seeded = createMockContext()
+      const pool = new AccountPool(seeded as never)
+      await pool.setClosedProviderCustomOrder(true)
+      await pool.setProviderOrder(['buddy', 'zcode'])
+      const raw = seeded.replacePayloads.at(-1) as { closedProviderCustomOrder?: boolean }
+      expect(raw.closedProviderCustomOrder).toBe(true)
+    })
+  })
 })
 
 /**

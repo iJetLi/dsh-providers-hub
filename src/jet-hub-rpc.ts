@@ -400,6 +400,8 @@ import type {
   RpcReorderAccountsRequest,
   RpcGetProviderOrderResponse,
   RpcSetProviderOrderRequest,
+  RpcSetClosedProviderOrderRequest,
+  RpcSetClosedProviderOrderResponse,
   RpcRefreshAccountRequest,
   RpcRetestAccountRequest,
   RpcRetestAllRequest,
@@ -12618,7 +12620,10 @@ function registerJetHubEndpoints(
       // ── 供应商自定义显示顺序（「供应商开关」弹窗的拖拽排序）──
       case 'provider.getOrder': {
         // 与 provider.status 同级的轻量读取：池内进程内存副本，无任何 IO。
-        const value: RpcGetProviderOrderResponse = { order: pool.providerOrder() }
+        const value: RpcGetProviderOrderResponse = {
+          order: pool.providerOrder(),
+          closedCustomOrder: pool.closedProviderCustomOrder(),
+        }
         return { ok: true, value }
       }
       case 'provider.setOrder': {
@@ -12636,6 +12641,21 @@ function registerJetHubEndpoints(
         await pool.setProviderOrder(req.order)
         ctx.logger.info(`[jet-hub] 已更新供应商自定义显示顺序（${req.order.length} 项）`)
         return { ok: true, value: undefined }
+      }
+      case 'provider.setClosedOrder': {
+        const req = payload as RpcSetClosedProviderOrderRequest
+        if (typeof req?.enabled !== 'boolean') {
+          return {
+            ok: false,
+            error: { code: 'bad-request', message: 'enabled 必须是布尔值' },
+          }
+        }
+        await pool.setClosedProviderCustomOrder(req.enabled)
+        const value: RpcSetClosedProviderOrderResponse = {
+          enabled: pool.closedProviderCustomOrder(),
+        }
+        ctx.logger.info(`[jet-hub] 已${req.enabled ? '开启' : '关闭'}左侧已关闭组跟随自定义顺序`)
+        return { ok: true, value }
       }
 
       // ── 聚合 provider 的设置面板（`src/aggregate-adapter.ts`）──

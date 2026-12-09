@@ -2082,6 +2082,17 @@ export interface RpcProviderSetEnabledResponse {
  */
 export interface RpcGetProviderOrderResponse {
   order: string[]
+  /** 左侧已关闭组是否跟随自定义顺序；缺省（旧宿主）按 false 处理。 */
+  closedCustomOrder: boolean
+}
+
+/** RPC: 写入左侧已关闭组是否跟随自定义顺序（opt-in，默认 false）。 */
+export interface RpcSetClosedProviderOrderRequest {
+  enabled: boolean
+}
+
+export interface RpcSetClosedProviderOrderResponse {
+  enabled: boolean
 }
 
 /**

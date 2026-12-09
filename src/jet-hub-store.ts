@@ -703,6 +703,14 @@ export interface JetHubState {
    */
   providerOrder?: string[]
   /**
+   * 左侧导航「已关闭」组是否跟随 `providerOrder`（opt-in，2026-12-09）。
+   *
+   * ⚠️ 默认关闭是**历史约定**：早期用户明确要求关闭组按声明顺序沉底；上游
+   * PR #229 评审改为「不改默认行为、提供 opt-in」。缺键 / 非 `true` 一律关闭，
+   * 老版本代码重写丢键也只是回到声明顺序，可逆、重新打开即可。
+   */
+  closedProviderCustomOrder?: boolean
+  /**
    * MiniMax **国际站**请求要附带的 `X-Forwarded-For` 值（Gitee issue IKMEVG，2026-10-17）。
    *
    * ## 它解决什么
@@ -878,6 +886,8 @@ export const jetHubSchema = Schema.object({
   //    缺键时由 `sanitizePanelEntry` 自己兜底成 `DEFAULT_PANEL_ENTRY`，不需要这里再给。
   panelEntry: Schema.string(),
   providerOrder: Schema.array(Schema.string()).default([]),
+  // 「已关闭组跟随自定义顺序」：默认 false（历史约定 + PR #229 评审的 opt-in 形态）。
+  closedProviderCustomOrder: Schema.boolean().default(false),
   // ⚠️ 用 `Schema.string()` 而不是自定义 IP 校验：schema 只负责类型，
   // 取值合法性由 `sanitizeMinimaxXff` 在**读写两侧**统一判（老契约后端不经过
   // schema，只靠那个函数；两处用同一份判据才不会漂移）。
@@ -953,6 +963,16 @@ export function sanitizeNativeWebSearchEnabled(raw: unknown): boolean {
  */
 export function sanitizeSessionBalanceEnabled(raw: unknown): boolean {
   return raw !== false
+}
+
+/**
+ * 归一化「左侧已关闭组跟随自定义顺序」开关（{@link JetHubState.closedProviderCustomOrder}）。
+ *
+ * 只有显式 `true` 才算开启：这是**行为变更**的展示开关，不能让 `'true'`、`1`
+ * 等脏数据把它打开；缺键 / false / 脏值都回到历史声明序。
+ */
+export function sanitizeClosedProviderCustomOrder(raw: unknown): boolean {
+  return raw === true
 }
 
 /**
@@ -1806,6 +1826,7 @@ class SettingsStore implements JetHubStore {
         sidebarEntryEnabled?: unknown
         panelEntry?: unknown
         providerOrder?: unknown
+        closedProviderCustomOrder?: unknown
         minimaxXff?: unknown
         providerClosed?: unknown
       }
@@ -1842,6 +1863,8 @@ class SettingsStore implements JetHubStore {
       panelEntry: sanitizePanelEntry(value.panelEntry, value.sidebarEntryEnabled),
       // 老文档没这个键 → 空数组（未自定义），展示侧按声明顺序渲染。
       providerOrder: sanitizeProviderOrder(value.providerOrder),
+      // 老文档没这个键 → 关闭（保持历史「已关闭组按声明顺序」行为）。
+      closedProviderCustomOrder: sanitizeClosedProviderCustomOrder(value.closedProviderCustomOrder),
       // 老文档没这个键 ⇒ `undefined` ⇒ 不附 XFF（与修复前行为逐字节一致）。
       minimaxXff: sanitizeMinimaxXff(value.minimaxXff),
       // 老文档没这个键 → 空表（没有任何供应商被关闭），与升级前行为一致。
@@ -1911,6 +1934,8 @@ class SettingsStore implements JetHubStore {
       panelEntry: sanitizePanelEntry(state.panelEntry),
       // 顺序丢失只会回到声明顺序（可逆，重拖一次即恢复），同理接受丢失。
       providerOrder: state.providerOrder ?? [],
+      // 同为展示偏好；`replace` 是整体替换，必须带上，否则任何其它写入会把它抹掉。
+      closedProviderCustomOrder: sanitizeClosedProviderCustomOrder(state.closedProviderCustomOrder),
       // ⚠️ **必须带上本键**：`replace` 是整体替换语义 ⇒ 漏键会让用户设置的
       //    XFF 在**任何**一次账号/黑名单/网关/顺序写入时被抹掉，
       //    进而「国际站明明能用却突然又开始 307」—— 症状极难对应到本键。
@@ -2304,6 +2329,7 @@ class FileStore implements JetHubStore {
         sidebarEntryEnabled?: unknown
         panelEntry?: unknown
         providerOrder?: unknown
+        closedProviderCustomOrder?: unknown
         minimaxXff?: unknown
         providerClosed?: unknown
       }
@@ -2348,6 +2374,8 @@ class FileStore implements JetHubStore {
         panelEntry: sanitizePanelEntry(value.panelEntry, value.sidebarEntryEnabled),
         // 老文档没这个键 → 空数组（未自定义），展示侧按声明顺序渲染。
         providerOrder: sanitizeProviderOrder(value.providerOrder),
+        // 老文档没这个键 → 关闭（保持历史「已关闭组按声明顺序」行为）。
+        closedProviderCustomOrder: sanitizeClosedProviderCustomOrder(value.closedProviderCustomOrder),
         // 老文档没这个键 ⇒ `undefined` ⇒ 不附 XFF（与修复前行为逐字节一致）。
         minimaxXff: sanitizeMinimaxXff(value.minimaxXff),
         // 老文档没这个键 → 空表（没有任何供应商被关闭），与升级前行为一致。
@@ -2397,7 +2425,11 @@ class FileStore implements JetHubStore {
     //
     // ⚠️ 只归一**本键**：其余键的归一化各有自己的守卫与事故史（见
     // `SettingsStore.save` 的逐键注释），在这里顺手全做会越过那些判据。
-    this.write({ ...state, panelEntry: sanitizePanelEntry(state.panelEntry) })
+    this.write({
+      ...state,
+      panelEntry: sanitizePanelEntry(state.panelEntry),
+      closedProviderCustomOrder: sanitizeClosedProviderCustomOrder(state.closedProviderCustomOrder),
+    })
   }
 
   private write(state: JetHubState): void {

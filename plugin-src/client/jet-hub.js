@@ -10177,8 +10177,8 @@ function providerRowSummary(row) {
  *   与模型列表里「已关闭的模型」同一语义）+ `dim-jh-modelInfo` / `dim-jh-modelName`
  *   / `dim-jh-modelId`（这里放影响面摘要）+ `dim-jh-switch`；
  * - 排序：已打开在前、已关闭在后（`providerSwitchRows`，与左侧分组同一判据）；
- *   已打开组支持**拖拽自定义顺序**（`order` prop = 宿主持久化顺序，2026-10-06），
- *   关闭组恒按声明顺序沉底（用户明确要求「这个逻辑不变」）；
+ *   已打开组支持**拖拽自定义顺序**（`order` prop = 宿主持久化顺序，2026-10-06）；
+ *   已关闭组默认按声明顺序；显式打开「关闭组跟随手动排序」后才共享同一份 `order`。
  * - ESC 与点遮罩关闭。
  *
  * ⚠️ 行容器是 `<label>` 且**内部只能有这 1 个 checkbox** —— 与 `ModelToggle` 同一条
@@ -10190,7 +10190,7 @@ function providerRowSummary(row) {
  * 传入；拖拽的视觉状态（正在拖哪行 / 落点在哪）是本组件的局部 UI 状态，drop 时
  * 通过 `onCommitOrder` 把新顺序交给页面层持久化。
  */
-function ProviderSwitchPanel({ providers, statuses, statusFailed, busyIds, onToggle, onReload, onClose, order, onCommitOrder, reordering, notice, rpcCall, onStatusReload }) {
+function ProviderSwitchPanel({ providers, statuses, statusFailed, busyIds, onToggle, onReload, onClose, order, onCommitOrder, reordering, notice, rpcCall, onStatusReload, closedCustomOrder, closedCustomOrderBusy, onToggleClosedCustomOrder }) {
   // ESC 关闭：挂在 document 上而不是弹窗上 —— 焦点可能落在任意一个开关上，
   // 只监听弹窗自身的 keydown 会漏掉这些按键（与 ModelListPanel 同因）。
   React.useEffect(() => {
@@ -10233,7 +10233,8 @@ function ProviderSwitchPanel({ providers, statuses, statusFailed, busyIds, onTog
   const dragEnabled = (rows.filter(row => row.checked).length >= 2
     || rows.filter(row => !row.checked).length >= 2)
     && busyIds.size === 0
-    && !reordering;
+    && !reordering
+    && !closedCustomOrderBusy;
 
   /**
    * 构造某一行的拖拽属性（不允许拖时返回 enabled:false）。
@@ -10336,9 +10337,9 @@ function ProviderSwitchPanel({ providers, statuses, statusFailed, busyIds, onTog
       React.createElement('button', {
         className: 'dim-jh-btn',
         'data-kind': 'primary',
-        disabled: busyIds.size > 0 || reordering,
+        disabled: busyIds.size > 0 || reordering || closedCustomOrderBusy,
         onClick: onClose,
-      }, busyIds.size > 0 || reordering ? '保存中…' : '完成'))),
+      }, busyIds.size > 0 || reordering || closedCustomOrderBusy ? '保存中…' : '完成'))),
   view === 'models'
     // 模型列表屏有它自己的说明（在 ModelCenterPanel 里），这一条讲的是「关掉供应商」
     // 的语义 —— 放在模型屏会误导（用户会以为关模型等于关供应商）。
@@ -10347,6 +10348,20 @@ function ProviderSwitchPanel({ providers, statuses, statusFailed, busyIds, onTog
         '关闭一个供应商 = 关闭它的全部模型（从对话框的模型选择里移除）并停用它的全部账号；'
         + '打开则恢复。关闭前会再确认一次。没有可关闭模型的供应商会被禁用（服务端也会拒绝）。'
         + '拖动可自定义顺序（顺序只保存在本机）；已打开与已关闭各自排序，组间先后不变。'),
+  view === 'switches'
+    ? React.createElement('div', { className: 'dim-jh-checkinLabel' },
+      React.createElement('button', {
+        type: 'button',
+        className: 'dim-jh-btn',
+        'data-active': closedCustomOrder ? 'true' : 'false',
+        role: 'switch',
+        'aria-checked': closedCustomOrder ? 'true' : 'false',
+        disabled: closedCustomOrderBusy,
+        'aria-label': '关闭组跟随手动排序',
+        onClick: () => void onToggleClosedCustomOrder(!closedCustomOrder),
+      }, closedCustomOrder ? '已开启' : '已关闭'),
+      React.createElement('span', null, '关闭组跟随手动排序（默认关闭，仅影响左侧导航）'))
+    : null,
   // ⚠️ 供应商相关的提示必须在**这里**（弹窗内）显示，不能只挂在页面层：
   // 拖拽与开关切换都发生在弹窗打开期间，而弹窗遮罩是 fixed + z-index 3000，
   // 页面层的 notice 会被它整个盖住 —— 用户只会看到「操作没生效，却什么提示都没有」。
@@ -12818,6 +12833,17 @@ export function JetHubPage({ rpcCall }) {
    */
   const [providerOrder, setProviderOrder] = React.useState(null);
   /**
+   * 左侧「已关闭」组是否跟随自定义顺序（opt-in，宿主持久化）。
+   *
+   * ⚠️ 默认 false：历史用户约定「关闭组仍按声明顺序」。上游 PR #229 评审改为
+   * 显式开关，不替旧用户改行为。旧宿主 `provider.getOrder` 不回该字段时也按 false。
+   */
+  const [closedProviderCustomOrder, setClosedProviderCustomOrder] = React.useState(false);
+  const [closedProviderCustomOrderBusy, setClosedProviderCustomOrderBusy] = React.useState(false);
+  /** 同帧连点互斥 + 丢弃「写入前发起、写入后才回来」的旧读取。 */
+  const closedProviderCustomOrderBusyRef = React.useRef(false);
+  const closedProviderCustomOrderWriteRef = React.useRef(0);
+  /**
    * 排序提交进行中（与账号面板的 `reordering` 同款）。
    *
    * ⚠️ 不做乐观更新 ⇒ RPC 返回前 `providerOrder` 仍是旧值，`rows` 也仍基于
@@ -13200,20 +13226,57 @@ export function JetHubPage({ rpcCall }) {
    * 顺序读不到只是回到默认排列，用户毫无感知损失，弹提示反而是噪音。
    */
   const loadProviderOrder = React.useCallback(async () => {
+    const writeSeq = closedProviderCustomOrderWriteRef.current;
     try {
       const res = await rpcCall('provider.getOrder', {});
       if (!mounted.current) return;
       setProviderOrder(Array.isArray(res?.order) && res.order.length > 0 ? res.order : null);
+      if (writeSeq === closedProviderCustomOrderWriteRef.current) {
+        setClosedProviderCustomOrder(res?.closedCustomOrder === true);
+      }
     } catch (caught) {
       console.error('[jet-hub] load provider order failed:', caught);
       if (!mounted.current) return;
       setProviderOrder(null);
+      if (writeSeq === closedProviderCustomOrderWriteRef.current) {
+        setClosedProviderCustomOrder(false);
+      }
     }
   }, [rpcCall]);
 
   React.useEffect(() => {
     void loadProviderOrder();
   }, [loadProviderOrder]);
+
+  /**
+   * 写「已关闭组跟随手动排序」（opt-in）。
+   *
+   * ⚠️ **不做乐观更新**：以宿主回显为准；失败时弹窗内提示并保留旧开关态。
+   * ref 闸门负责同帧连点；writeRef 让初始化读取不得覆盖写入后的状态。
+   */
+  const setClosedProviderCustomOrderEnabled = React.useCallback(async (enabled) => {
+    if (closedProviderCustomOrderBusyRef.current) return;
+    closedProviderCustomOrderBusyRef.current = true;
+    closedProviderCustomOrderWriteRef.current += 1;
+    setClosedProviderCustomOrderBusy(true);
+    setProviderNotice(prev => (prev && prev.inModal ? null : prev));
+    try {
+      const res = await rpcCall('provider.setClosedOrder', { enabled });
+      if (!mounted.current) return;
+      setClosedProviderCustomOrder(res?.enabled === true);
+    } catch (caught) {
+      console.error('[jet-hub] set closed provider custom order failed:', caught);
+      if (!mounted.current) return;
+      setProviderNotice({
+        tone: 'error',
+        text: '保存关闭组排序设置失败：' + (caught?.message || '未知错误') + '。开关保持不变，可重试。',
+        inModal: true,
+      });
+    } finally {
+      closedProviderCustomOrderBusyRef.current = false;
+      if (mounted.current) setClosedProviderCustomOrderBusy(false);
+    }
+  }, [rpcCall]);
 
   /**
    * 打开 Jet Hub 时的默认选中卡片 = 自定义序第一位的供应商。
@@ -13905,7 +13968,9 @@ export function JetHubPage({ rpcCall }) {
    * 「已打开」组按 `providerOrder`（弹窗拖拽保存的自定义顺序）排序——与弹窗
    * 共用同一份顺序（宿主端持久化在 state.json 的 providerOrder 字段）；
    * `providerOrder === null`（未自定义/读取失败）时 `sortOpenProvidersByOrder`
-   * 返回原数组 = 声明序兜底。「已关闭」组恒按声明顺序沉底（与弹窗同口径）。
+   * 返回原数组 = 声明序兜底。「已关闭」组默认保持声明顺序（历史约定）；
+   * 用户显式打开 opt-in 开关后才复用同一份 `providerOrder`，开关状态由
+   * `provider.getOrder` / `provider.setClosedOrder` 持久化。
    */
   /**
    * 侧边栏底部操作行的图标（14×14 内联 SVG）。
@@ -14280,7 +14345,13 @@ export function JetHubPage({ rpcCall }) {
         sortOpenProvidersByOrder(sections.open, providerOrder, PROVIDERS.map(p => p.id)),
         'open',
       ),
-      group(`已关闭 (${sections.closed.length})`, sections.closed, 'closed'),
+      group(
+        `已关闭 (${sections.closed.length})`,
+        closedProviderCustomOrder
+          ? sortOpenProvidersByOrder(sections.closed, providerOrder, PROVIDERS.map(p => p.id))
+          : sections.closed,
+        'closed',
+      ),
     ];
   };
 
@@ -14709,6 +14780,9 @@ export function JetHubPage({ rpcCall }) {
           // ⚠️ 逐条 / 整家切换模型后必须重拉汇总状态（2026-11-07 十一审 P3）——
           // 否则「已关闭」的分组与开关要重挂载面板才更新。
           onStatusReload: loadProviderStatuses,
+          closedCustomOrder: closedProviderCustomOrder,
+          closedCustomOrderBusy: closedProviderCustomOrderBusy,
+          onToggleClosedCustomOrder: setClosedProviderCustomOrderEnabled,
         })
       : null,
     // 同款做法：网关开关也是覆盖层，且与「供应商开关」互斥 —— 两者都是
