@@ -70,7 +70,7 @@ import { reportLedgerAccount } from './token-ledger.js'
 import { planSessionTitleThinking } from './session-title.js'
 // ⚠️ `detail` 那条腿**只留一份实现**（`openai-compat.ts`）：本仓库 6 份同义的
 // `errorDetail` 各写一条判据必然漂移（IKLBSH A1）。
-import { detailFieldText, TOOL_RESULT_IMAGE_TEXT } from './openai-compat.js'
+import { detailFieldText, OFFLOADED_IMAGE_TEXT, TOOL_RESULT_IMAGE_TEXT } from './openai-compat.js'
 import { readCacheTokenCount } from './cache-token-count.js'
 
 /** 本适配器注册的 provider 路由名（历史常量，等价于 `LOBSTERAI.id`）。 */
@@ -584,6 +584,14 @@ function userContentParts(
       continue
     }
     if (block.type === 'image') {
+      // ⚠️ 已折叠（image/offload）的图绝不能去查字节：它的字节可能已被截图清理
+      // 删除，读盘会抛 ATTACHMENT_NOT_FOUND 让整轮对话失败。改为占位文本下发，
+      // 与下方「字节解析不到」的 [image unavailable] 分支**同构**（同一形态已验证）。
+      if ((block as { offloaded?: unknown }).offloaded === true) {
+        hasImage = true
+        parts.push({ type: 'text', text: OFFLOADED_IMAGE_TEXT })
+        continue
+      }
       hasImage = true
       const url = block.attachment?.attachmentId === undefined
         ? undefined
@@ -615,6 +623,11 @@ function collectImages(content: readonly unknown[], refs: Map<string, unknown>):
     if (typeof raw !== 'object' || raw === null) continue
     const block = raw as { type?: unknown; attachment?: { attachmentId?: unknown }; content?: unknown }
     if (block.type === 'image' && typeof block.attachment?.attachmentId === 'string') {
+      // ⚠️ 已折叠（image/offload）的图只以占位文本下发，字节可能已被清理
+      //（computer-use 的截图清理会删除它们）。若仍收集：① 字节已删时读盘抛
+      // ATTACHMENT_NOT_FOUND 让整轮失败；② 字节尚存时也会被原样重传，折叠
+      // 等于没生效。DSH 官方适配器同此纪律（先 projectOffloadedImages 再读）。
+      if ((block as { offloaded?: unknown }).offloaded === true) continue
       refs.set(block.attachment.attachmentId, block.attachment)
       continue
     }
