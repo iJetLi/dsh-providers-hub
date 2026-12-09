@@ -1876,7 +1876,7 @@ describe('供应商弹窗的自定义排序（2026-10-06 拖拽需求）', () =>
   // ⚠️ 2026-10-06 续作：主页 rail 跟随自定义排序 + 打开 Jet Hub 默认选中
   // 自定义序第一位的供应商（用户需求，本机已验收）。
   describe('自定义顺序的贯穿展示（主页 rail + 默认选中）', () => {
-    it('主页 rail 的已打开、已关闭组都按 providerOrder 排序', () => {
+    it('主页 rail 的已打开组恒按 providerOrder 排序；已关闭组由 opt-in 开关决定', () => {
       // ⚠️ renderRail 在 JetHubPage 里（ProviderSwitchPanel 之后），panelBody()
       // 的结束锚切不到它 —— 用整份 source 断言。
       //
@@ -1885,7 +1885,6 @@ describe('供应商弹窗的自定义排序（2026-10-06 拖拽需求）', () =>
       //（否则 `minimaxintl` 会被缀到末尾）。故判据不能写死旧的两参形态 ——
       // 用正则在「已打开组」那段里找调用，允许任意实参列表。
       expect(source).toMatch(/sortOpenProvidersByOrder\(\s*sections\.open,\s*providerOrder\b/)
-      expect(source).toMatch(/sortOpenProvidersByOrder\(\s*sections\.closed,\s*providerOrder\b/)
       /**
        * ⚠️ **第三个实参必须真的传**（否则修复静默失效）：
        * `sortOpenProvidersByOrder` 在缺省第三参时会退化为「缺失项缀尾」的旧行为 ——
@@ -1894,8 +1893,14 @@ describe('供应商弹窗的自定义排序（2026-10-06 拖拽需求）', () =>
       expect(source).toMatch(
         /sortOpenProvidersByOrder\(\s*sections\.open,\s*providerOrder,\s*PROVIDERS\.map\(p => p\.id\)/,
       )
+      /**
+       * 已关闭组走 `closedProviderGroupRows`（纯函数门控）：
+       * - 第 3 个实参仍是**声明顺序**（补位同上）；
+       * - 第 4 个实参必须是**开关值** `closedFollowsOrder` —— 漏传即静默退化成
+       *   「恒按声明顺序沉底」，正是 2026-10-06 的旧行为。
+       */
       expect(source).toMatch(
-        /sortOpenProvidersByOrder\(\s*sections\.closed,\s*providerOrder,\s*PROVIDERS\.map\(p => p\.id\)/,
+        /closedProviderGroupRows\(\s*sections\.closed,\s*providerOrder,\s*PROVIDERS\.map\(p => p\.id\),\s*closedFollowsOrder\b/,
       )
     })
 

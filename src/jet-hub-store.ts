@@ -689,6 +689,21 @@ export interface JetHubState {
    */
   panelEntry?: PanelEntry
   /**
+   * 「已关闭供应商跟随手动排序」开关（opt-in，缺省 `false`）。
+   *
+   * 语义：**开** = 左侧 rail 的「已关闭」组也按 `providerOrder` 排序（与「供应商
+   * 开关」弹窗、2026-10-26 需求同口径）；**关** = 已关闭组恒按注册表声明顺序
+   * 沉底（= 2026-10-06 的既有行为，与升级前逐字节一致）。
+   *
+   * ⚠️ **缺省必须是 `false`**：这是对既有展示顺序的**扩大**，默认打开会让所有
+   * 老用户下次打开面板时顺序凭空变化 —— 用户没有要求过就不该替他改。判据交给
+   * {@link sanitizeClosedProviderFollowsOrder}：只有显式 `true` 才算开。
+   *
+   * ⚠️ 与 `providerOrder` 同级、**可以**住在这里：老版本代码整体重写
+   * `state.json` 时丢掉本键，后果仅仅是**回到声明序**（可逆，再开一次即可）。
+   */
+  closedProviderFollowsOrder?: boolean
+  /**
    * 供应商自定义显示顺序（「供应商开关」弹窗的拖拽排序，2026-10-06）。
    *
    * ⚠️ 与 `gatewayEnabled` 同级、**可以**住在这里：老版本代码整体重写
@@ -878,6 +893,9 @@ export const jetHubSchema = Schema.object({
   //    缺键时由 `sanitizePanelEntry` 自己兜底成 `DEFAULT_PANEL_ENTRY`，不需要这里再给。
   panelEntry: Schema.string(),
   providerOrder: Schema.array(Schema.string()).default([]),
+  // 「已关闭供应商跟随手动排序」：**默认关闭**（= 升级前行为：已关闭组按声明序）。
+  // 取值合法性由 `sanitizeClosedProviderFollowsOrder` 在**读写两侧**统一判。
+  closedProviderFollowsOrder: Schema.boolean().default(false),
   // ⚠️ 用 `Schema.string()` 而不是自定义 IP 校验：schema 只负责类型，
   // 取值合法性由 `sanitizeMinimaxXff` 在**读写两侧**统一判（老契约后端不经过
   // schema，只靠那个函数；两处用同一份判据才不会漂移）。
@@ -922,6 +940,18 @@ export function sanitizeQoderTrafficGuard(raw: unknown): NonNullable<JetHubState
  * 毫无知觉。
  */
 export function sanitizeGatewayAllowLan(raw: unknown): boolean {
+  return raw === true
+}
+
+/**
+ * 归一化「已关闭供应商跟随手动排序」开关
+ * （{@link JetHubState.closedProviderFollowsOrder}）。
+ *
+ * ⚠️ 判据与 {@link sanitizeGatewayAllowLan} **逐字同构**：只有显式 `true` 才算
+ * 打开，其余（缺键 / `false` / 字符串 / 对象 / 数组）一律按**关闭**处理。
+ * 方向不能反 —— 缺键若算打开，等于替所有老用户改掉他们没要求过的展示顺序。
+ */
+export function sanitizeClosedProviderFollowsOrder(raw: unknown): boolean {
   return raw === true
 }
 
@@ -1806,6 +1836,7 @@ class SettingsStore implements JetHubStore {
         sidebarEntryEnabled?: unknown
         panelEntry?: unknown
         providerOrder?: unknown
+        closedProviderFollowsOrder?: unknown
         minimaxXff?: unknown
         providerClosed?: unknown
       }
@@ -1842,6 +1873,8 @@ class SettingsStore implements JetHubStore {
       panelEntry: sanitizePanelEntry(value.panelEntry, value.sidebarEntryEnabled),
       // 老文档没这个键 → 空数组（未自定义），展示侧按声明顺序渲染。
       providerOrder: sanitizeProviderOrder(value.providerOrder),
+      // 老文档没这个键 → 关闭（= 升级前行为：已关闭组仍按声明序沉底）。
+      closedProviderFollowsOrder: sanitizeClosedProviderFollowsOrder(value.closedProviderFollowsOrder),
       // 老文档没这个键 ⇒ `undefined` ⇒ 不附 XFF（与修复前行为逐字节一致）。
       minimaxXff: sanitizeMinimaxXff(value.minimaxXff),
       // 老文档没这个键 → 空表（没有任何供应商被关闭），与升级前行为一致。
@@ -1911,6 +1944,11 @@ class SettingsStore implements JetHubStore {
       panelEntry: sanitizePanelEntry(state.panelEntry),
       // 顺序丢失只会回到声明顺序（可逆，重拖一次即恢复），同理接受丢失。
       providerOrder: state.providerOrder ?? [],
+      // ⚠️ **必须带上本键**（与 `nativeWebSearchEnabled` 同因，是同一个 `replace`
+      //    整体替换陷阱）：漏键会让用户打开的「已关闭供应商跟随手动排序」在
+      //    **任何**一次账号 / 黑名单 / 网关 / 顺序写入时被抹掉，重启后**静默
+      //    回到声明序**（用户只会以为「开关自己关了」）。缺键 / 脏值一律写 false。
+      closedProviderFollowsOrder: state.closedProviderFollowsOrder === true,
       // ⚠️ **必须带上本键**：`replace` 是整体替换语义 ⇒ 漏键会让用户设置的
       //    XFF 在**任何**一次账号/黑名单/网关/顺序写入时被抹掉，
       //    进而「国际站明明能用却突然又开始 307」—— 症状极难对应到本键。
@@ -2304,6 +2342,7 @@ class FileStore implements JetHubStore {
         sidebarEntryEnabled?: unknown
         panelEntry?: unknown
         providerOrder?: unknown
+        closedProviderFollowsOrder?: unknown
         minimaxXff?: unknown
         providerClosed?: unknown
       }
@@ -2348,6 +2387,8 @@ class FileStore implements JetHubStore {
         panelEntry: sanitizePanelEntry(value.panelEntry, value.sidebarEntryEnabled),
         // 老文档没这个键 → 空数组（未自定义），展示侧按声明顺序渲染。
         providerOrder: sanitizeProviderOrder(value.providerOrder),
+        // 老文档没这个键 → 关闭（= 升级前行为：已关闭组仍按声明序沉底）。
+        closedProviderFollowsOrder: sanitizeClosedProviderFollowsOrder(value.closedProviderFollowsOrder),
         // 老文档没这个键 ⇒ `undefined` ⇒ 不附 XFF（与修复前行为逐字节一致）。
         minimaxXff: sanitizeMinimaxXff(value.minimaxXff),
         // 老文档没这个键 → 空表（没有任何供应商被关闭），与升级前行为一致。
@@ -2461,6 +2502,8 @@ class FileStore implements JetHubStore {
         panelEntry: DEFAULT_PANEL_ENTRY,
         // 凭据文件里也没有顺序信息 → 空数组（未自定义，与全新安装一致）。
         providerOrder: [],
+        // 凭据文件里也没有该开关信息 → 关闭（与全新安装一致）。
+        closedProviderFollowsOrder: false,
         // 凭据文件里没有 XFF 设置 → 不附头（与全新安装一致）。
         minimaxXff: undefined,
         // 凭据文件里也没有关闭意图 → 空表（与全新安装一致）。

@@ -2082,6 +2082,13 @@ export interface RpcProviderSetEnabledResponse {
  */
 export interface RpcGetProviderOrderResponse {
   order: string[]
+  /**
+   * 左侧 rail 的「已关闭」组是否跟随 `order`（opt-in，缺省关闭）。
+   *
+   * 与 `order` 同一次读取返回，避免第二个往返。「供应商开关」弹窗自
+   * 2026-10-26 起**无条件**跟随 `order`，不受本字段影响。
+   */
+  closedFollowsOrder: boolean
 }
 
 /**
@@ -2093,6 +2100,21 @@ export interface RpcGetProviderOrderResponse {
  */
 export interface RpcSetProviderOrderRequest {
   order: string[]
+}
+
+/**
+ * RPC: 打开/关闭「已关闭供应商跟随手动排序」（opt-in，缺省关闭）。
+ *
+ * 只影响左侧 rail 的「已关闭」组展示顺序；不改任何供应商的开关状态、
+ * 分组判据或持久化的 `providerOrder` 本身。
+ */
+export interface RpcSetClosedProviderFollowsOrderRequest {
+  enabled: boolean
+}
+
+/** RPC: 该开关的最新落盘值（客户端以它为准，不做乐观更新）。 */
+export interface RpcSetClosedProviderFollowsOrderResponse {
+  enabled: boolean
 }
 
 /**

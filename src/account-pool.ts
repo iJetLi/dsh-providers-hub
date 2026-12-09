@@ -576,6 +576,14 @@ export class AccountPool {
    */
   private providerOrderCache: string[] = []
   /**
+   * 「已关闭供应商跟随手动排序」开关的进程内副本（缺省 `false` = 声明序）。
+   *
+   * 纯展示偏好：丢失只会回到声明序（可逆，重开一次开关即恢复），与
+   * {@link providerOrderCache} 同级。缺键语义为**关闭** —— 打开它是对既有
+   * 展示顺序的扩大，不能替老用户默认做主。
+   */
+  private closedProviderFollowsOrderCache = false
+  /**
    * MiniMax **国际站**绕过分流用的 `X-Forwarded-For` 值（进程内副本）。
    *
    * 语义与校验见 `jet-hub-store.ts` 的 `JetHubState.minimaxXff` 与
@@ -716,6 +724,7 @@ export class AccountPool {
       this.panelEntryCache = sanitizePanelEntry(state.panelEntry)
       // 供应商顺序同理：老文档没有该键 → 空数组（未自定义）。
       this.providerOrderCache = state.providerOrder ?? []
+      this.closedProviderFollowsOrderCache = state.closedProviderFollowsOrder === true
       // MiniMax 国际站 XFF 同理：老文档没有该键 → `undefined`（不附头，
       // 与修复前行为逐字节一致）。**过一遍 sanitize**：老文档里可能有脏值。
       this.minimaxXffCache = sanitizeMinimaxXff(state.minimaxXff)
@@ -879,6 +888,11 @@ export class AccountPool {
         //    被静默清掉，重启后入口又变回默认「仅侧栏」。
         panelEntry: this.panelEntryCache,
         providerOrder: this.providerOrderCache,
+        // ⚠️ **必须带上本键**（与 `nativeWebSearchEnabled` 同因，是同一个
+        //    `replace` 整体替换陷阱）：`replace` 是整体替换语义 ⇒ 漏键会让用户
+        //    打开的「已关闭供应商跟随手动排序」在**任何**一次账号 / 黑名单 /
+        //    网关 / 顺序写入时被抹掉，重启后**静默回到声明序**。
+        closedProviderFollowsOrder: this.closedProviderFollowsOrderCache,
         // ⚠️ **必须带上本键**（同 `nativeWebSearchEnabled` 的坑）：
         //    `write` 是整体替换语义 ⇒ 漏键会让用户设的 XFF 在**任何**一次
         //    改账号 / 改黑名单 / 改网关 / 拖顺序时被静默清掉，
@@ -2121,6 +2135,35 @@ export class AccountPool {
     this.loaded = true
     if (this.store.kind === 'memory') {
       this.ctx.logger?.warn?.('[jet-hub] 无持久化后端，供应商顺序仅本次会话有效')
+      return
+    }
+    await this.queueStoreSave()
+  }
+
+  /**
+   * 「已关闭供应商跟随手动排序」当前是否打开（缺省 `false` = 声明序）。
+   *
+   * 只影响左侧 rail 的「已关闭」组；「供应商开关」弹窗自 2026-10-26 起
+   * **无条件**按 `providerOrder` 排列，不受本开关影响（见 `providerSwitchRows`）。
+   */
+  closedProviderFollowsOrder(): boolean {
+    this.ensureLoaded()
+    return this.closedProviderFollowsOrderCache
+  }
+
+  /**
+   * 打开/关闭「已关闭供应商跟随手动排序」并落盘。
+   *
+   * 与 {@link setProviderOrder} 同约定：只改状态，不通知客户端 —— 开关由用户
+   * 主动切换，切换后客户端以 RPC 回传值为准（不做乐观更新）。
+   */
+  async setClosedProviderFollowsOrder(enabled: boolean): Promise<void> {
+    this.ensureLoaded()
+    if (this.closedProviderFollowsOrderCache === enabled) return
+    this.closedProviderFollowsOrderCache = enabled === true
+    this.loaded = true
+    if (this.store.kind === 'memory') {
+      this.ctx.logger?.warn?.('[jet-hub] 无持久化后端，已关闭供应商排序开关仅本次会话有效')
       return
     }
     await this.queueStoreSave()

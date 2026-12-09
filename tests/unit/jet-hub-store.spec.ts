@@ -230,6 +230,8 @@ describe('老契约后端（SettingsStore）', () => {
       // 单账号限流的两个渠道开关缺省空表（= 回退到环境变量，默认开启）。
       qoderTrafficGuard: {},
       providerOrder: [],
+      // 已关闭供应商跟随手动排序：缺省关闭（= 升级前行为：已关闭组按声明序）。
+      closedProviderFollowsOrder: false,
       // 关闭意图缺省空表（没有任何供应商被关闭）：读回同值（Gitee IKP8OF）。
       providerClosed: {},
     })
@@ -407,6 +409,8 @@ describe('文件后端（FileStore）', () => {
       // 单账号限流的两个渠道开关缺省空表（= 回退到环境变量，默认开启）。
       qoderTrafficGuard: {},
       providerOrder: [],
+      // 已关闭供应商跟随手动排序：缺省关闭（= 升级前行为：已关闭组按声明序）。
+      closedProviderFollowsOrder: false,
       // 关闭意图缺省空表（没有任何供应商被关闭）：读回同值（Gitee IKP8OF）。
       providerClosed: {},
     })
@@ -520,6 +524,35 @@ describe('文件后端（FileStore）', () => {
       'utf-8',
     )
     expect(createJetHubStore(makeCtx(undefined)).load()?.sessionBalanceEnabled).toBe(true)
+  })
+
+  // ── 「已关闭供应商跟随手动排序」开关（与上面两组逐条同构，默认方向相反）──
+  it('⚠️ 已关闭供应商跟随手动排序 true 可跨实例读回（开了就是开了，含老契约后端）', async () => {
+    const writer = createJetHubStore(makeCtx(undefined))
+    await writer.save({ accounts: [], disabledModels: {}, closedProviderFollowsOrder: true })
+
+    const reader = createJetHubStore(makeCtx(undefined))
+    expect(reader.load()?.closedProviderFollowsOrder).toBe(true)
+  })
+
+  it('老文档没有该开关时缺省关闭（= 升级前行为：已关闭组仍按声明序）', () => {
+    mkdirSync(join(dir, 'jet-hub'), { recursive: true })
+    writeFileSync(
+      join(dir, 'jet-hub', 'state.json'),
+      JSON.stringify({ accounts: [], disabledModels: {} }),
+      'utf-8',
+    )
+    expect(createJetHubStore(makeCtx(undefined)).load()?.closedProviderFollowsOrder).toBe(false)
+  })
+
+  it('该开关落盘时脏值被归一化为关闭（不能把 "on" 当成打开）', () => {
+    mkdirSync(join(dir, 'jet-hub'), { recursive: true })
+    writeFileSync(
+      join(dir, 'jet-hub', 'state.json'),
+      JSON.stringify({ accounts: [], disabledModels: {}, closedProviderFollowsOrder: 'on' }),
+      'utf-8',
+    )
+    expect(createJetHubStore(makeCtx(undefined)).load()?.closedProviderFollowsOrder).toBe(false)
   })
 
   /**
@@ -937,6 +970,8 @@ describe('文件后端（FileStore）', () => {
       // 单账号限流的两个渠道开关缺省空表（= 回退到环境变量，默认开启）。
       qoderTrafficGuard: {},
       providerOrder: [],
+      // 已关闭供应商跟随手动排序：缺省关闭（= 升级前行为：已关闭组按声明序）。
+      closedProviderFollowsOrder: false,
       // 关闭意图缺省空表（没有任何供应商被关闭）：读回同值（Gitee IKP8OF）。
       providerClosed: {},
     })

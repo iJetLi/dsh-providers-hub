@@ -3140,6 +3140,66 @@ describe('AccountPool · setAccountsEnabled（供应商级批量启停）', () =
   })
 
   /**
+   * 「已关闭供应商跟随手动排序」开关（opt-in，缺省关闭；2026-12-09）。
+   *
+   * ⚠️ 与上面两组**判据同构**（默认值 / 跨实例落盘 / 重开可读回 / 改开关不抹
+   * 别的键 / 无关写入不抹本键），但**默认方向相反**：本开关打开会改变既有展示
+   * 顺序，缺键必须回到 `false`（= 升级前行为），不能替老用户默认做主。
+   */
+  describe('已关闭供应商跟随手动排序开关', () => {
+    it('默认关闭（老用户升级后展示顺序不变）', () => {
+      expect(new AccountPool(createMockContext() as never).closedProviderFollowsOrder()).toBe(false)
+    })
+
+    it('⚠️ 打开后可读回，且跨实例落盘（开了就是开了）', async () => {
+      const seeded = createMockContext([makeMockAccount()])
+      const writer = new AccountPool(seeded as never)
+      expect(writer.closedProviderFollowsOrder()).toBe(false)
+      await writer.setClosedProviderFollowsOrder(true)
+      expect(writer.closedProviderFollowsOrder()).toBe(true)
+
+      // 新实例从同一后端载入 —— 证明不是只改了内存副本。
+      expect(new AccountPool(seeded as never).closedProviderFollowsOrder()).toBe(true)
+    })
+
+    it('重新关闭后可读回 false', async () => {
+      const seeded = createMockContext()
+      const pool = new AccountPool(seeded as never)
+      await pool.setClosedProviderFollowsOrder(true)
+      await pool.setClosedProviderFollowsOrder(false)
+      expect(pool.closedProviderFollowsOrder()).toBe(false)
+    })
+
+    it('⚠️ 改开关不得抹掉同一文档里的账号与黑名单', async () => {
+      const seeded = createMockContext([makeMockAccount()])
+      const pool = new AccountPool(seeded as never)
+      await pool.setClosedProviderFollowsOrder(true)
+
+      const raw = seeded.replacePayloads.at(-1) as
+        {
+          accounts?: ProviderAccountEntry[]
+          disabledModels?: Record<string, unknown>
+          closedProviderFollowsOrder?: boolean
+        }
+      expect(raw.accounts).toHaveLength(1)
+      expect(raw.disabledModels).toBeDefined()
+      expect(raw.closedProviderFollowsOrder).toBe(true)
+    })
+
+    it('⚠️ 另一次无关写入不得把已打开的开关抹回关闭', async () => {
+      // `SettingsStore.save` 是整体替换白名单 —— 漏键时任何一次顺序写入都会
+      // 把本开关从文档里删掉，重启后静默回到声明序。
+      const seeded = createMockContext([makeMockAccount()])
+      const writer = new AccountPool(seeded as never)
+      await writer.setClosedProviderFollowsOrder(true)
+      const other = new AccountPool(seeded as never)
+      await other.setProviderOrder(['buddy'])
+
+      expect(new AccountPool(seeded as never).closedProviderFollowsOrder()).toBe(true)
+    })
+  })
+
+  /**
    * 「面板入口」（与上面「渠道原生搜索」那组逐条同构）。
    *
    * ⚠️ 本组存在的理由与那组相同：这类偏好最常见的缺陷形态**不是**下拉点不动，

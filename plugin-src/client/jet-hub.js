@@ -17,7 +17,7 @@ import {
 import { orderAfterDrop, dropPositionFromPointer } from './account-order.js';
 import { checkinCommitPlan, formatNextRunAt, needsHostRestartNotice } from './checkin-panel-logic.js';
 import { accountLimitActionState, policyBlockedHint, policyBlockedInfo } from './account-status.js';
-import { providerSwitchState } from './provider-toggle.js';
+import { closedProviderGroupRows, providerSwitchState } from './provider-toggle.js';
 // ⚠️ 冲突解法（PR !144 × origin/master × 本 fork 的 qoder 代理）：
 //    - HEAD（PR !144）：删掉了旧侧栏入口 store（那个 `sidebar-entry` 前缀的
 //      老 store 模块，上游已整块删除）的四个符号 —— 侧栏入口改由
@@ -12818,6 +12818,17 @@ export function JetHubPage({ rpcCall }) {
    */
   const [providerOrder, setProviderOrder] = React.useState(null);
   /**
+   * 「已关闭供应商跟随手动排序」开关（opt-in，缺省关闭；2026-12-09）。
+   *
+   * 与 `providerOrder` 同一次 `provider.getOrder` 读回。缺省 `false` = 与升级前
+   * 逐字节一致（已关闭组仍按声明序沉底）—— **不能默认打开**：那等于替所有
+   * 老用户改掉他们没要求过的展示顺序。
+   *
+   * ⚠️ 只管左侧 rail；「供应商开关」弹窗自 2026-10-26 起**无条件**跟随
+   * `providerOrder`，不受本开关影响（见 `providerSwitchRows`）。
+   */
+  const [closedFollowsOrder, setClosedFollowsOrder] = React.useState(false);
+  /**
    * 排序提交进行中（与账号面板的 `reordering` 同款）。
    *
    * ⚠️ 不做乐观更新 ⇒ RPC 返回前 `providerOrder` 仍是旧值，`rows` 也仍基于
@@ -13204,12 +13215,34 @@ export function JetHubPage({ rpcCall }) {
       const res = await rpcCall('provider.getOrder', {});
       if (!mounted.current) return;
       setProviderOrder(Array.isArray(res?.order) && res.order.length > 0 ? res.order : null);
+      // 同一往返带回的开关值；旧宿主没有该字段 ⇒ `undefined` ⇒ 按关闭处理
+      // （= 升级前行为，不渲染假开关、也不改顺序）。
+      setClosedFollowsOrder(res?.closedFollowsOrder === true);
     } catch (caught) {
       console.error('[jet-hub] load provider order failed:', caught);
       if (!mounted.current) return;
       setProviderOrder(null);
+      setClosedFollowsOrder(false);
     }
   }, [rpcCall]);
+
+  /**
+   * 切换「已关闭供应商跟随手动排序」。
+   *
+   * ⚠️ 与 `toggleNativeSearch` 同取向：**不做乐观更新** —— 以 RPC 回传的落盘值
+   * 为准。失败时回读一次，避免「界面显示已打开、宿主其实还是关的」这种分叉。
+   */
+  const toggleClosedFollowsOrder = React.useCallback(async (nextEnabled) => {
+    try {
+      const res = await rpcCall('provider.setClosedFollowsOrder', { enabled: nextEnabled });
+      if (!mounted.current) return;
+      setClosedFollowsOrder(res?.enabled === true);
+    } catch (caught) {
+      console.error('[jet-hub] toggle closed provider order failed:', caught);
+      if (!mounted.current) return;
+      await loadProviderOrder();
+    }
+  }, [rpcCall, loadProviderOrder]);
 
   React.useEffect(() => {
     void loadProviderOrder();
@@ -13905,8 +13938,16 @@ export function JetHubPage({ rpcCall }) {
    * 「已打开」组按 `providerOrder`（弹窗拖拽保存的自定义顺序）排序——与弹窗
    * 共用同一份顺序（宿主端持久化在 state.json 的 providerOrder 字段）；
    * `providerOrder === null`（未自定义/读取失败）时 `sortOpenProvidersByOrder`
-   * 返回原数组 = 声明序兜底。「已关闭」组也复用同一份 `providerOrder`，
-   * 与「供应商开关」弹窗保存的手动顺序保持一致。
+   * 返回原数组 = 声明序兜底。
+   *
+   * 「已关闭」组**默认仍按声明顺序沉底**（2026-10-06 用户口径，与升级前逐字节
+   * 一致）；只有用户显式打开 `closedProviderFollowsOrder`（缺省关闭，2026-12-09
+   * opt-in）时才同样跟随 `providerOrder`。判据收在纯函数
+   * `closedProviderGroupRows` 里 —— 开关关闭时它返回**同一个数组引用**。
+   *
+   * ⚠️ 「供应商开关」弹窗的已关闭组**不受本开关影响**：那边自 2026-10-26 起
+   * 就无条件跟随 `providerOrder`（见 `providerToggle` 的 `providerSwitchRows`），
+   * 本开关只决定左侧 rail 要不要跟上同一个顺序。
    */
   /**
    * 侧边栏底部操作行的图标（14×14 内联 SVG）。
@@ -14046,12 +14087,13 @@ export function JetHubPage({ rpcCall }) {
   /**
    * 「设置」弹窗（2026-11-06 新增）。
    *
-   * 承载四类**低频配置**（用户要求「将备份/恢复/渠道原生搜索归到设置里」，
+   * 承载五类**低频配置**（用户要求「将备份/恢复/渠道原生搜索归到设置里」，
    * 随后追加「将供应商也放入设置」）：
    * ① 供应商开关（批量破坏性操作）
    * ② 定时签到（配置一次就不动）
    * ③ 备份与恢复
    * ④ 渠道原生搜索
+   * ⑤ 已关闭供应商排序（opt-in，缺省关闭；2026-12-09）
    *
    * ⚠️⚠️ **关闭必须走 `closeSettings()`** —— 它负责「关闭即保存」定时签到。
    *    裸写 `setShowSettings(false)` 会把用户改的时刻静默丢弃
@@ -14200,8 +14242,30 @@ export function JetHubPage({ rpcCall }) {
               }),
               React.createElement('span', { className: 'dim-jh-settingsToggleText' },
                 '为支持原生搜索的渠道（CodeBuddy / WorkBuddy）启用其自带搜索'))),
+          // ⑤ 已关闭供应商排序（opt-in，2026-12-09）
+          //
+          // ⚠️ 默认**关闭**：这是对既有展示顺序的扩大，默认打开会替所有老用户
+          //    改掉他们没要求过的顺序。文案必须把「开了是什么、关了是什么」
+          //    都写出来（与「思考强度」同一条理由）。
+          // ⚠️ 只管左侧 rail；「供应商开关」弹窗自 2026-10-26 起无条件跟随。
+          React.createElement('div', { className: 'dim-jh-settingsSection' },
+            React.createElement('div', { className: 'dim-jh-settingsSectionTitle' }, '供应商排序'),
+            React.createElement('label', {
+              className: 'dim-jh-settingsToggleLine',
+              title: '左侧「已关闭」分组是否跟随「供应商开关」弹窗里保存的自定义顺序。'
+                + '关闭（默认）时已关闭供应商仍按默认顺序显示在最下面，与旧版一致；'
+                + '打开后它们和「已打开」分组一样按你拖拽的顺序排列。',
+            },
+              React.createElement('input', {
+                type: 'checkbox',
+                className: 'dim-jh-switch',
+                checked: closedFollowsOrder,
+                onChange: (event) => void toggleClosedFollowsOrder(event.target.checked),
+              }),
+              React.createElement('span', { className: 'dim-jh-settingsToggleText' },
+                '左侧「已关闭」分组也跟随自定义排序（默认关闭：仍按默认顺序沉底）'))),
           /**
-           * ⑤ 思考强度（2026-11-11 用户要求「加一个开关，开了就是现在的效果，
+           * ⑥ 思考强度（2026-11-11 用户要求「加一个开关，开了就是现在的效果，
            * 关了就是原来的默认效果」）。
            *
            * ⚠️ **默认开**：本功能先于开关上线，默认开才与用户当时看到的、已经
@@ -14281,9 +14345,17 @@ export function JetHubPage({ rpcCall }) {
         sortOpenProvidersByOrder(sections.open, providerOrder, PROVIDERS.map(p => p.id)),
         'open',
       ),
+      // 「已关闭」组默认**不参与**自定义排序（2026-10-06 口径，与升级前逐字节
+      // 一致）；只有用户显式打开 `closedProviderFollowsOrder` 才跟随
+      // `providerOrder`（2026-12-09 opt-in）。判据在纯函数里，缺省返回同一引用。
       group(
         `已关闭 (${sections.closed.length})`,
-        sortOpenProvidersByOrder(sections.closed, providerOrder, PROVIDERS.map(p => p.id)),
+        closedProviderGroupRows(
+          sections.closed,
+          providerOrder,
+          PROVIDERS.map(p => p.id),
+          closedFollowsOrder,
+        ),
         'closed',
       ),
     ];

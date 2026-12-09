@@ -206,21 +206,21 @@ export function summarizeProviderToggle(enabled, res) {
 }
 
 /**
- * 把「已打开」组按用户拖拽得到的自定义顺序排（纯函数）。
+ * 把一组供应商按用户拖拽得到的自定义顺序排（纯函数）。
  *
  * ## 口径（2026-10-06，用户需求「供应商开关支持拖动排序」）
  *
  * - `order` = 宿主持久化的最近一次拖拽提交顺序（数组含全部供应商 id）；
  *   `null` / 空数组 / 缺失 = 未自定义 → **完全保持传入顺序**，与不传一致；
- * - 已打开组：`order` 中出现且已打开的排前（按数组序），未出现的按传入
- *   （声明）顺序稳定补后 —— 数组里残留的已关闭 id 与未知 id 天然被跳过；
+ * - `order` 中出现过的排前（按数组序），未出现的按传入（声明）顺序稳定补后 ——
+ *   数组里属于另一组的 id 与未知 id 天然被跳过；
  * - 已关闭组**不经过本函数**：它恒按声明顺序沉底（见 {@link providerSwitchRows}），
  *   自定义排序不覆盖关闭组。
  *
  * ⚠️ 排序必须**稳定**：`Array.prototype.sort` 自 ES2019 起规范保证稳定，
  * 两个都未定位的条目保持声明相对顺序 —— 依赖该保证，勿换成非稳定排序。
  *
- * @param {Array<{ id: string }>} openProviders 已打开组的供应商（传入顺序即声明顺序）
+ * @param {Array<{ id: string }>} openProviders 待排的供应商（传入顺序即声明顺序）
  * @param {string[] | null | undefined} order 宿主持久化的自定义顺序
  * @returns {Array<object>} 排序后的新数组（不修改入参）
  */
@@ -470,6 +470,34 @@ export function nextProviderOrderAfterGroupDrop(
   }
   // 跨组（或 id 不在任一组里）：组间顺序不可改，视为无变更。
   return null;
+}
+
+/**
+ * 左侧 rail 的「已关闭」组按开关决定是否跟随自定义顺序（纯函数）。
+ *
+ * ## 双态（2026-12-09，opt-in）
+ *
+ * - 开关关闭（缺省）：**原样返回**入参数组（同一引用）—— 与 2026-10-06 的
+ *   「已关闭组恒按声明顺序沉底」逐字节一致，自定义顺序完全不参与；
+ * - 开关打开：按 {@link sortOpenProvidersByOrder} 排（`order` 为空时自动回落
+ *   声明顺序），与「供应商开关」弹窗的口径一致。
+ *
+ * ⚠️ 返回**同一引用**而非拷贝是刻意的：缺省态必须与升级前逐字节相同，
+ * 连数组身份都不该变 —— 渲染只读不写，拷贝不会更安全，只会掩盖
+ * 「开关其实没生效」这类接线错误。
+ *
+ * ⚠️ 「供应商开关」弹窗**不经过本函数**：弹窗侧自 2026-10-26 起无条件跟随
+ * `order`（见 {@link providerSwitchRows}），本开关只管 rail。
+ *
+ * @param {Array<{ id: string }>} closed 已关闭组的供应商（传入顺序即声明顺序）
+ * @param {string[] | null | undefined} order 宿主持久化的自定义顺序
+ * @param {string[] | null | undefined} [declaredOrder] 注册表声明顺序（补位用）
+ * @param {boolean} followsOrder 开关是否打开（缺省 / 脏值一律按关闭处理）
+ * @returns {Array<object>} 关闭时**就是** `closed` 本身
+ */
+export function closedProviderGroupRows(closed, order, declaredOrder, followsOrder) {
+  if (followsOrder !== true) return closed;
+  return sortOpenProvidersByOrder(closed, order, declaredOrder);
 }
 
 /**
