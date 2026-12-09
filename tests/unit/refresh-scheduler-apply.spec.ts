@@ -208,4 +208,32 @@ describe('★ issue IKJOZB 真 apply() 端到端', () => {
 
     expect(ticks.length, '空池下定时器停了（= 旧缺陷形态）').toBeGreaterThanOrEqual(before + 2)
   })
+
+  it('④ context 确定失活后，30 分钟轮不再调用 refresh（fiber 重启旧实例兜底）', async () => {
+    const { ctx, infos } = makeCtxWithLogs()
+    apply(ctx)
+    await settle()
+    // 生产首轮延迟 15s；先让首轮完成，再触发宿主 fiber 重启交错里的失活态。
+    await vi.advanceTimersByTimeAsync(15_000)
+    await settle()
+    const afterInitial = ticks.length
+    expect(afterInitial).toBeGreaterThanOrEqual(1)
+
+    // Cordis FiberState：3=FAILED、4=DISPOSED、5=UNLOADING。
+    // 这里直接驱动 index.ts 挂进调度器的同一个判据，而不是只测类本身。
+    const fiber = ctx.fiber as unknown as { state: number }
+    const originalState = fiber.state
+    fiber.state = 4
+    try {
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000)
+      await settle()
+      expect(ticks.length, 'context 失活后旧调度器仍在续期').toBe(afterInitial)
+      expect(
+        infos.some((s) => s.includes('插件上下文已失活')),
+        '失活停表必须留痕（否则表现为续期突然不跑且无线索）',
+      ).toBe(true)
+    } finally {
+      fiber.state = originalState
+    }
+  })
 })

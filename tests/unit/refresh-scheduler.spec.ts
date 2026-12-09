@@ -223,6 +223,77 @@ describe('MultiAccountRefreshScheduler：武装判据不依赖池内布尔（iss
   })
 })
 
+describe('MultiAccountRefreshScheduler：上下文失活后不得继续续期（fiber 重启竞态）', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('★ 失活后的下一轮直接停表：不再调用 refresh，也不留 interval', async () => {
+    const log = makeRefreshLog()
+    const infos: string[] = []
+    const warns: string[] = []
+    let inactive = false
+    const scheduler = new MultiAccountRefreshScheduler({
+      refresh: log.refresh,
+      intervalMs: 1000,
+      isPoolEmpty: async () => false,
+      isContextInactive: () => inactive,
+      info: (message) => infos.push(message),
+      warn: (message) => warns.push(message),
+    })
+    await scheduler.start()
+    await vi.advanceTimersByTimeAsync(1)
+    const before = log.calls
+    expect(before).toBeGreaterThanOrEqual(1)
+
+    // 模拟宿主 fiber 重启交错时旧 context 进入 UNLOADING/DISPOSED。
+    inactive = true
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(
+      log.calls,
+      'context 已失活但仍调用 refresh ⇒ 旧调度器没有停表',
+    ).toBe(before)
+    expect(scheduler.isArmed()).toBe(false)
+    // ⚠️ 必须留痕：否则只会表现为“续期突然不跑”，日志无痕。
+    expect(infos.some((m) => m.includes('插件上下文已失活'))).toBe(true)
+    scheduler.stop()
+  })
+
+  it('★ 失活时 notifyAccountAdded 不得补武装（否则热重载后旧实例复活）', async () => {
+    const log = makeRefreshLog()
+    let inactive = true
+    const scheduler = new MultiAccountRefreshScheduler({
+      refresh: log.refresh,
+      intervalMs: 1000,
+      isPoolEmpty: async () => false,
+      isContextInactive: () => inactive,
+    })
+    scheduler.notifyAccountAdded()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(scheduler.isArmed()).toBe(false)
+    expect(log.calls).toBe(0)
+    inactive = false
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(log.calls).toBe(0)
+  })
+
+  it('缺省不传探测时保持既有行为（旧的直接 apply / root fiber 路径不回归）', async () => {
+    const log = makeRefreshLog()
+    const scheduler = new MultiAccountRefreshScheduler({
+      refresh: log.refresh,
+      intervalMs: 1000,
+      isPoolEmpty: async () => false,
+    })
+    await scheduler.start()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(log.calls).toBe(1)
+    scheduler.stop()
+  })
+})
+
 /**
  * issue #20：首轮延迟（生产 15s）。
  *
