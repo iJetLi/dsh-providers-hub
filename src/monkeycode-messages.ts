@@ -69,6 +69,19 @@ export type MonkeycodeInlineImage = MinimaxInlineImage
 export const MONKEYCODE_DEFAULT_MAX_TOKENS = 4096
 
 /**
+ * 未提供 system 时注入的默认系统提示词。
+ *
+ * ⚠️ **不能省略**：MonkeyCode 网关的签名对象是请求体里的 system 提示词，
+ * 且服务端要求它非空。OpenAI 兼容客户端（包括本插件的本机网关）可能只发
+ * user 消息，这时如果 payload 没有 system，网关会回
+ * `403 invalid ohmyagent request` —— 看起来像账号失效，实际只是签名对象为空。
+ *
+ * 固定用这句与社区实现保持一致；它只在**完全没有 system** 时使用，
+ * DSH 原生链路或客户端自带的 system 永不被覆盖。
+ */
+export const MONKEYCODE_DEFAULT_SYSTEM_PROMPT = 'You are a helpful assistant.'
+
+/**
  * 思考配置。
  *
  * ⚠️ 与 MiniMax 的 `adaptive` 不同 —— MonkeyCode（白泽）实测接受的是
@@ -207,7 +220,12 @@ export function buildMonkeycodeMessagesPayload(
   const system = options.system !== undefined && options.system !== ''
     ? options.system
     : systemMessageText(options.messages)
-  if (system !== undefined && system !== '') payload.system = system
+  // ⚠️ 必须始终写一个非空 system：网关的签名对象就是它（服务端从实际
+  //    请求体里取 system，签空串或缺少字段都会被拒绝）。取值优先级：
+  //    options.system（DSH 原生）→ messages 里的 system（OpenAI 网关）→ 默认值。
+  payload.system = system !== undefined && system !== ''
+    ? system
+    : MONKEYCODE_DEFAULT_SYSTEM_PROMPT
   if (options.temperature !== undefined) payload.temperature = options.temperature
   if (options.stop !== undefined && options.stop.length > 0) payload.stop_sequences = [...options.stop]
   if (options.tools !== undefined && options.tools.length > 0) {

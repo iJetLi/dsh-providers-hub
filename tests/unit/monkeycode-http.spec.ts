@@ -14,6 +14,7 @@ import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 
 import { MonkeycodeAdapter } from '../../src/monkeycode-adapter.js'
 import { monkeycodeDirectFetch } from '../../src/monkeycode-http.js'
+import { MONKEYCODE_DEFAULT_SYSTEM_PROMPT } from '../../src/monkeycode-messages.js'
 import { MONKEYCODE } from '../../src/monkeycode-product.js'
 
 const SSE_OK = [
@@ -227,6 +228,42 @@ describe('monkeycodeDirectFetch', () => {
     expect(receivedBody).toContain('"system":"来自 OpenAI 网关的 system"')
     // 空 prompt 的 HMAC 是合法值，但会与真实 system 的 HMAC 不同——这里断言
     // 签名不是空 prompt 的固定值，防止兜底再次静默失效。
+    const emptyPromptSignature = `v1=${createHmac('sha256', 'secret-1').update('', 'utf8').digest('hex')}`
+    expect(receivedSignature).not.toBe(emptyPromptSignature)
+  })
+
+  it('★ 完全没有 system 时自动补默认系统提示词，并按它签名', async () => {
+    let receivedBody = ''
+    let receivedSignature = ''
+    const server = await listen((req, res) => {
+      receivedSignature = String(req.headers['x-ohmyagent-signature'] ?? '')
+      req.setEncoding('utf8')
+      req.on('data', (chunk: string) => { receivedBody += chunk })
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end(SSE_OK)
+      })
+    })
+
+    const adapter = new MonkeycodeAdapter({
+      product: { ...MONKEYCODE, gatewayBaseUrl: `${server.url}/v1` },
+      slots: async () => [{
+        accountId: 'monkeycode-test',
+        credential: { access_token: `oma_${'a'.repeat(32)}`, signing_secret: 'secret-1' },
+      }],
+    })
+    for await (const _chunk of adapter.stream({
+      provider: 'monkeycode',
+      model: 'deepseek-flash',
+      // 模拟外部 OpenAI 客户端：只有 user 消息，没有任何 system。
+      messages: [{ role: 'user', content: [{ type: 'text', text: '只回答两个字：收到' }] }],
+      maxTokens: 16,
+    } as GenerateOptions)) { /* drain */ }
+
+    expect(receivedBody).toContain(`"system":"${MONKEYCODE_DEFAULT_SYSTEM_PROMPT}"`)
+    const expectedSignature = `v1=${createHmac('sha256', 'secret-1').update(MONKEYCODE_DEFAULT_SYSTEM_PROMPT, 'utf8').digest('hex')}`
+    expect(receivedSignature).toBe(expectedSignature)
+    // 空 prompt 的 HMAC 是合法值，但绝不能是这次请求的签名。
     const emptyPromptSignature = `v1=${createHmac('sha256', 'secret-1').update('', 'utf8').digest('hex')}`
     expect(receivedSignature).not.toBe(emptyPromptSignature)
   })
