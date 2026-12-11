@@ -158,7 +158,7 @@ import { MINIMAX, MINIMAX_INTL } from './minimax-product.js'
 //    brief 原稿称「Task 1 已加过 `descriptorOf`，合并进同一行」，实测**没有** ——
 //    故 Task 2 才把它并进本行。
 import { PROVIDER_REGISTRY, descriptorOf } from './provider-registry.js'
-import { registerProviderRuntime, registerBalanceCache, expiryOf, runtimeOf, wiredRefreshTargets, type ProviderRuntime } from './provider-runtime.js'
+import { registerProviderRuntime, registerBalanceCache, releaseProviderRuntimes, expiryOf, runtimeOf, wiredRefreshTargets, type ProviderRuntime } from './provider-runtime.js'
 // ⚠️ Task 8：探测适配器的**构造**从 `account-probe.ts` 搬到本文件（注册处）——
 //    那里已改为查注册表，未登记则抛错（不再有 `else` 兜底交给 CodeArtsAdapter）。
 //    ⇒ 这里需要**全部**会写 `modelRateLimits` 的适配器类（含 loomy / raccoon，
@@ -1468,7 +1468,7 @@ export function apply(ctx: Context): void {
   //   （`registerJetHubRpc` 的 4 形参不变式不许加第 5 个），故走与
   //   `ProviderRuntime.credits` 同一张表（见 `provider-runtime.ts` 的说明）。
   //   ⚠️ 未注册 ⇒ 端点回退到自己的原路径（行为与升级前一致）—— 那是刻意的降级。
-  registerBalanceCache(balanceCache)
+  registerBalanceCache(balanceCache, ctx.fiber)
 
   /**
    * ★★ **余额缓存的后台刷新器**（2026-10-18，Task 2）。
@@ -7918,7 +7918,7 @@ async function fetchBalanceReading(
         //    **样例**被留在了原地（2026-10-08 独立复审发现）；完整名单与缺项
         //    见 `probeById` 自己的头注释（别在这里再抄一份易腐的清单）。
         ...Object.hasOwn(probeById, id) ? { probe: probeById[id] } : {},
-      })
+      }, ctx.fiber)
       if (!registered) {
         ctx.logger?.info?.(
           `[jet-hub] provider runtime "${id}" 已注册（插件 fiber 重启竞态），跳过本次`,
@@ -7985,7 +7985,7 @@ async function fetchBalanceReading(
       //    这与 `expiry-runtime-parity.spec.ts` 的显式豁免表一致。
       expiry: expiryOf(expiryTable, CODELY_PROVIDER_ID),
       probe: probeById[CODELY_PROVIDER_ID],
-    })
+    }, ctx.fiber)
   }
 
   // 豆包（doubao）：无 XxxAuth 服务与续期端点，但有真实余额与临期折算 ⇒ 单独挂上
@@ -7996,8 +7996,35 @@ async function fetchBalanceReading(
       descriptor: doubaoRuntimeDescriptor,
       credits: creditsOf(creditsTable, 'doubao'),
       expiry: expiryOf(expiryTable, 'doubao'),
-    })
+    }, ctx.fiber)
   }
+
+  /**
+   * ★★ **按 fiber 归属回收 runtime 表**（独立对抗审计 P1-a）。
+   *
+   * ## 为什么必须有这一条
+   *
+   * `src/provider-runtime.ts` 的 `runtimes` 是**模块级** Map（跨 fiber 共享）。
+   * 修前生产路径**没有任何清理**（`clearProviderRuntimes()` 只在单测里被调用）
+   * ⇒ 真 fiber `dispose A → 同进程加载 B` 之后，表里仍是 A 那批实例。B 自己的
+   * 注册被「先注册者胜」挡掉，于是 **B 的续期轮读 A 的死 ctx**：每轮一句
+   * `cannot get required service "credentials" in inactive context`，
+   * 而「B 失活停表」判的是 B 自己的 ctx ⇒ 完全察觉不到（探针实测三轮后
+   * inactive 行数 3→4、B 失活停表行数 = 0）。
+   *
+   * ## 为什么传 `ctx.fiber` 而不是「清空整表」
+   *
+   * `releaseProviderRuntimes` **只删归属完全等于本 fiber 的条目**。fiber 重启
+   * 竞态里新 fiber 可能已经**接管**了这些 id ⇒ 无条件按 id 删会把**新 fiber 的**
+   * 条目一起删掉，于是新 fiber 不再出现在续期表里（**所有 provider 静默停止自动
+   * 续期，日志零字** —— 本仓库记录过的那类失效）。
+   *
+   * ⚠️ 与 `clearProviderRuntimes()` 的分工：后者是**单测隔离**用的整表清空，
+   * 生产**不得**调用（它会把别的活 fiber 的条目也清掉）。
+   */
+  ctx.effect(() => () => {
+    releaseProviderRuntimes(ctx.fiber)
+  }, 'jet-hub: provider runtime registry (fiber-owned)')
 
   }
 
