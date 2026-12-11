@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { MultiAccountRefreshScheduler } from '../../src/refresh-scheduler.js'
+import {
+  FIBER_STATE_DISPOSED,
+  FIBER_STATE_FAILED,
+  FIBER_STATE_UNLOADING,
+  isInactiveFiberState,
+  MultiAccountRefreshScheduler,
+} from '../../src/refresh-scheduler.js'
 
 /**
  * 多账号续期调度的**武装时机**回归（Gitee issue IKJOZB）。
@@ -262,22 +268,79 @@ describe('MultiAccountRefreshScheduler：上下文失活后不得继续续期（
     scheduler.stop()
   })
 
-  it('★ 失活时 notifyAccountAdded 不得补武装（否则热重载后旧实例复活）', async () => {
+  /**
+   * ★★ **失活时 `notifyAccountAdded` 不得走「补武装」那条腿**（P2-2，独立对抗审计）。
+   *
+   * ## 旧用例为什么没有区分力（变异实测）
+   *
+   * 原用例只断言**终态**：`isArmed() === false` + `refresh` 一次都没调。
+   * 而终态由**两道**守卫共同决定：
+   *
+   * | 变异 | 结果 |
+   * |---|---|
+   * | 删掉 `notifyAccountAdded` 的守卫 | **0 红**（`start()` 起来后 `onTick` 的守卫又把它停掉 ⇒ 终态一模一样） |
+   * | 只关 `onTick` 的守卫 | 原用例**仍绿**（`notify` 的守卫先返回了） |
+   *
+   * ⇒ 两个守卫**任删其一**都能满足它。那条用例对这条守卫零区分力。
+   *
+   * ## 修法：断言**行为路径**（这条腿有没有被走过），而不是终态
+   *
+   * 失活时的正确行为是**根本不进补武装分支**：`start()` 不被调用、也不打
+   * 「正在补武装」那条 info。删掉守卫 ⇒ `start()` 立刻被调用 + info 立刻打印
+   * ⇒ **本条用例红**（而 `onTick` 的守卫照旧会兜住终态，所以只有路径断言能红）。
+   */
+  it('★ 失活时通知必须**不进补武装分支**（断言 start() 未被调用 + 无补武装日志）', async () => {
     const log = makeRefreshLog()
+    const infos: string[] = []
     let inactive = true
     const scheduler = new MultiAccountRefreshScheduler({
       refresh: log.refresh,
       intervalMs: 1000,
       isPoolEmpty: async () => false,
       isContextInactive: () => inactive,
+      info: (message) => infos.push(message),
     })
+    // ⚠️ spy 必须在 `notifyAccountAdded()` **之前**装上：它断言的就是「这条腿
+    //    有没有被走过」，而走没走过由这一次调用决定。
+    const startSpy = vi.spyOn(scheduler, 'start')
+
     scheduler.notifyAccountAdded()
     await vi.advanceTimersByTimeAsync(0)
+    expect(
+      startSpy.mock.calls.length,
+      '★ 失活实例被「补武装」了 ⇒ 热重载后旧实例会带着死 ctx 复活，'
+      + '与新实例并发轮换同一批一次性 RT',
+    ).toBe(0)
+    expect(
+      infos.some((m) => m.includes('正在补武装')),
+      '★ 补武装分支被走进去了（日志已打出）—— 即使 onTick 的守卫随后把它停掉，'
+      + '这条路径本身就是缺陷',
+    ).toBe(false)
+    // 终态照旧（这一半是旧用例的原文，保留但**不再是**唯一判据）。
     expect(scheduler.isArmed()).toBe(false)
     expect(log.calls).toBe(0)
     inactive = false
     await vi.advanceTimersByTimeAsync(1000)
     expect(log.calls).toBe(0)
+    startSpy.mockRestore()
+  })
+
+  it('对照：未失活时该通知**必须**补武装（守卫不得把正常路径一起关掉）', async () => {
+    const log = makeRefreshLog()
+    const infos: string[] = []
+    const scheduler = new MultiAccountRefreshScheduler({
+      refresh: log.refresh,
+      intervalMs: 1000,
+      isPoolEmpty: async () => false,
+      isContextInactive: () => false,
+      info: (message) => infos.push(message),
+    })
+    scheduler.notifyAccountAdded()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(scheduler.isArmed(), '未失活却没补武装 ⇒ issue IKJOZB 那条路径又断了').toBe(true)
+    expect(infos.some((m) => m.includes('正在补武装'))).toBe(true)
+    expect(log.calls).toBe(1)
+    scheduler.stop()
   })
 
   it('缺省不传探测时保持既有行为（旧的直接 apply / root fiber 路径不回归）', async () => {
@@ -389,5 +452,163 @@ describe('空池留痕（issue IKJOZB 的另一半）', () => {
     await scheduler.start()
     expect(infos.some((m) => m.includes('账号池为空'))).toBe(true)
     scheduler.stop()
+  })
+})
+
+/**
+ * ★★ **在飞的那一轮必须能被叫停**（AGENTS.md §4.6 的显式要求）。
+ *
+ * ## 缺陷（真 fiber 探针实测）
+ *
+ * `stop()` 原先只清定时器。可一轮 `refreshAllCredentials()` 是**逐 provider 串行
+ * 发网络请求**（真实可达数十秒），`stop()` 往往落在「某一家还在飞」的时候。
+ * 探针：首轮卡在 `codearts.refreshAll` 上 → `fiber.dispose()` → 放行 ⇒
+ * 仍然跑完了 `["codearts:end","buddy","buddy","trae"]` —— **四个条目全部在卸载
+ * 之后**才被调用，每一个都在拿已失活的 ctx 读 `ctx.credentials`。
+ *
+ * ## 判据为什么是「后续条目一个都没被调」
+ *
+ * 只断言「当前这一项收尾了」是**同义反复**（它本来就卡在 `await` 里）。
+ * 有区分力的是**后面那些条目**：叫停生效 ⇒ 循环在**下一个条目之前** `break`；
+ * 没生效 ⇒ 它们会照旧被逐个调用（正是探针里那串 `buddy` / `trae`）。
+ */
+describe('★★ §4.6：在飞的那一轮必须能在条目之间被叫停', () => {
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  /** 与生产同构的一轮：**每个条目之前**查一次 `shouldContinue()`。 */
+  function makeGatedRound(
+    scheduler: { shouldContinue(): boolean },
+    log: string[],
+    gate: Promise<void>,
+  ): () => Promise<void> {
+    return async () => {
+      for (const tag of ['a', 'b', 'c']) {
+        if (!scheduler.shouldContinue()) {
+          log.push(`切在:${tag}`)
+          break
+        }
+        log.push(tag)
+        // 第一个条目卡住：`stop()` 就落在这个窗口里（与探针的 codearts 同构）。
+        if (tag === 'a') await gate
+      }
+    }
+  }
+
+  it('★★ 卡在第一个条目时 stop() ⇒ 放行后**后续条目一个都不许被调**', async () => {
+    const log: string[] = []
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let scheduler!: MultiAccountRefreshScheduler
+    scheduler = new MultiAccountRefreshScheduler({
+      // ⚠️ 转发而非直接引用（`scheduler` 在构造参数里还没赋值）。
+      refresh: () => makeGatedRound(scheduler, log, gate)(),
+      intervalMs: 1000,
+      isPoolEmpty: async () => false,
+    })
+    // ⚠️ **不能 `await start()`**：首轮会卡在 gate 上，await 会挂到用例超时。
+    void scheduler.start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(log, '首轮没跑到第一个条目（用例前提不成立）').toEqual(['a'])
+
+    // 卸载：`ctx.effect` 的回收函数会调它（此时 `a` 仍在飞）。
+    scheduler.stop()
+    release()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(
+      log,
+      '★ stop() 只清定时器是不够的 —— 在飞的那一轮继续把 b/c 做完，'
+      + '真机上就是拿已失活的 ctx 打满 inactive context',
+    ).toEqual(['a', '切在:b'])
+    expect(scheduler.isArmed()).toBe(false)
+  })
+
+  it('★★ stop() 之后**重新武装**，新一轮必须完整跑完（防「一次 stop 永久停」）', async () => {
+    const log: string[] = []
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let scheduler!: MultiAccountRefreshScheduler
+    scheduler = new MultiAccountRefreshScheduler({
+      refresh: () => makeGatedRound(scheduler, log, gate)(),
+      intervalMs: 1000,
+      isPoolEmpty: async () => false,
+    })
+    void scheduler.start()
+    await vi.advanceTimersByTimeAsync(0)
+    scheduler.stop()
+    release()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(log, '叫停未生效（前提不成立）').toEqual(['a', '切在:b'])
+
+    // 再次武装：`stopped` 必须已在上一轮的 `finally` 里复位。
+    void scheduler.start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(
+      log,
+      '★ 一次 stop() 把之后的每一轮都停死了（标志没在 finally 复位）⇒ '
+      + '调度器「已武装」却什么都不刷，日志里只有常规输出',
+    ).toEqual(['a', '切在:b', 'a', 'b', 'c'])
+    scheduler.stop()
+  })
+
+  it('对照：不 stop() 时一轮必须**完整跑完**（既有语义不得被本次修复改变）', async () => {
+    const log: string[] = []
+    let scheduler!: MultiAccountRefreshScheduler
+    scheduler = new MultiAccountRefreshScheduler({
+      refresh: () => makeGatedRound(scheduler, log, Promise.resolve())(),
+      intervalMs: 1000,
+      isPoolEmpty: async () => false,
+    })
+    await scheduler.start()
+    expect(log).toEqual(['a', 'b', 'c'])
+    scheduler.stop()
+  })
+})
+
+/**
+ * ★★ **`FiberState` 的编译期对账**（P2-3，独立对抗审计）。
+ *
+ * ## 缺陷形态（变异实测：全量 **60 条全绿**）
+ *
+ * 接线层原先把失活态写成裸字面量 `state === 3 || state === 4 || state === 5`：
+ *
+ * | 变异 | 后果 | 全量 |
+ * |---|---|---|
+ * | `state !== 2`（把 ACTIVE 当失活的反面） | 启动首轮就停表、整会话不续期 | 绿 60 |
+ * | `3` 写成 `0`（判据落到 `PENDING`） | 同上 | 绿 60 |
+ *
+ * ⇒ **用例看不见「判据与上游枚举对不对得上」**，只有编译器能看见，
+ * 故真正的守卫是 `refresh-scheduler.ts` 里 `const X: FiberState = 3` 那几个
+ * **赋值断言**（把 `3` 改成 `2` ⇒ `tsc` 当场 TS2322）。
+ *
+ * 本段的真值表是**行为侧**的补充：它锁住「哪些状态算失活」这个**语义**，
+ * 防止有人为了「让编译过」把常量改成别的合法成员（那是编译期查不出来的）。
+ */
+describe('★★ FiberState 对账：失活态只认 FAILED / DISPOSED / UNLOADING', () => {
+  /** 上游枚举（`@deepseek-ai/cordis` 的 `FiberState`，const enum ⇒ 运行时无值，故写死）。 */
+  const STATES: ReadonlyArray<readonly [string, number, boolean]> = [
+    ['PENDING', 0, false],
+    ['LOADING', 1, false],
+    ['ACTIVE', 2, false],
+    ['FAILED', 3, true],
+    ['DISPOSED', 4, true],
+    ['UNLOADING', 5, true],
+  ]
+
+  it.each(STATES)('★ %s(%i) ⇒ 失活 = %s', (_name, state, inactive) => {
+    expect(
+      isInactiveFiberState(state as Parameters<typeof isInactiveFiberState>[0]),
+      'ACTIVE/PENDING/LOADING 被判成失活 ⇒ **启动首轮**永远不跑（issue !IKIRTT 的主修法失效）；'
+      + '反过来漏认失活态 ⇒ 旧 fiber 每 30 分钟拿死 ctx 打一轮 inactive context',
+    ).toBe(inactive)
+  })
+
+  it('★ 三个常量必须与上游枚举逐位对齐（这是 tsc 报错之外的最后一道显式旁证）', () => {
+    // 这四条断言**故意**用裸数字：它们记录的是「上游此刻的真值」。
+    // 上游漂移时 tsc 会先报错（常量标注成 FiberState），本断言是第二道旁证。
+    expect(FIBER_STATE_FAILED).toBe(3)
+    expect(FIBER_STATE_DISPOSED).toBe(4)
+    expect(FIBER_STATE_UNLOADING).toBe(5)
   })
 })

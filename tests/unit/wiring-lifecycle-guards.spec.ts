@@ -25,6 +25,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { apply } from '../../src/index.js'
+import { registeredRuntimeIds, runtimeOf } from '../../src/provider-runtime.js'
 
 const dirs: string[] = []
 
@@ -309,5 +310,88 @@ describe('★★ 401 后拿不到可续期账号时必须留痕（不得「一�
       '★ 401 后找不到可续期账号却完全静默 ⇒ 用户只看到「API 密钥无效」，日志里查不到原因',
     ).toBe(true)
     loggerWarn.mockRestore()
+  })
+})
+
+/**
+ * ★★ **§4.6 的「在飞那一轮」接线守卫**（P2-1，独立对抗审计）。
+ *
+ * ## 缺陷（真 fiber 探针 H 实测）
+ *
+ * 首轮卡在 `codearts.refreshAll` 时 `fiber.dispose()`，放行后仍然跑完了
+ * `["codearts:end","buddy","buddy","trae"]` —— **四个条目全部在卸载之后**才被
+ * 调用。真机上这一轮就是拿**已失活**的 ctx 打满 ≤12 条 `inactive context`。
+ *
+ * ## 为什么必须在这一层（真 `apply()` + 真 fiber）测
+ *
+ * `refresh-scheduler.spec.ts` 只锁**类**的语义（`stop()` ⇒ `shouldContinue()`
+ * 为 false）。而本缺陷的另一半在 `index.ts` 的**循环里有没有查那个谓词** ——
+ * 类写得再对，接线处不查就等于没修。故这里真跑 `apply()`：把 `runtime` 里
+ * 每个 provider 的 `refreshAll` 换成「记录 + 第一个卡在 gate 上」，真 dispose，
+ * 再看**后续条目**有没有被调用。
+ *
+ * ⚠️ 判据是「**后续条目**一个都没被调」：断言「当前这一项收尾了」是同义反复
+ * （它本来就卡在 `await` 里），没有任何区分力。
+ */
+describe('★★ §4.6：fiber 卸载后，在飞的那一轮不得跑完剩余 provider', () => {
+  it('★★ 首轮卡在第 1 家时 dispose ⇒ 放行后**后续 provider 一个都不许被调**', async () => {
+    // 兜底：万一哪家的 `refreshAll` 没被本用例替换（例如只注册了别的域），
+    // 也不要真的打上游。
+    vi.stubGlobal('fetch', async () => new Response('{}', { status: 200 }))
+    /**
+     * ⚠️ 假时钟必须在 `boot()` 之前（生产接线把首轮延后 15s，真时钟推不动它）。
+     */
+    vi.useFakeTimers()
+    const { fiber } = await boot()
+
+    /**
+     * 从**运行时注册表**取实例：`wiredRefreshTargets()` 是 `refreshAll.call(rt.auth, …)`，
+     * 方法在**每轮开始时**才从实例上读 ⇒ 现在替换实例属性，本轮就会用替换后的函数。
+     */
+    const auths: Array<{ id: string; auth: { refreshAll?: (pool: unknown) => Promise<void> } }> = []
+    for (const id of registeredRuntimeIds()) {
+      const auth = runtimeOf(id)?.auth as { refreshAll?: (pool: unknown) => Promise<void> } | undefined
+      if (typeof auth?.refreshAll === 'function') auths.push({ id, auth })
+    }
+    expect(
+      auths.length,
+      '续期表里没有多个 provider ⇒ 用例前提不成立（应至少 codearts + buddy 系）',
+    ).toBeGreaterThan(1)
+
+    const calls: string[] = []
+    const restore: Array<() => void> = []
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const first = auths[0]!.id
+    for (const { id, auth } of auths) {
+      const original = auth.refreshAll
+      auth.refreshAll = async () => {
+        calls.push(id)
+        if (id === first) {
+          await gate
+          calls.push(`${id}:end`)
+        }
+      }
+      restore.push(() => { auth.refreshAll = original })
+    }
+
+    try {
+      // 首轮（生产接线的 15s 延迟）⇒ 卡在 `first` 上。
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(calls, '首轮没跑到第一家（用例前提不成立）').toEqual([first])
+
+      // 宿主卸载插件（`ctx.effect` 的回收函数里会调 `refreshScheduler.stop()`）。
+      await fiber.dispose()
+      release()
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(
+        calls,
+        '★ `stop()` 只让「下一轮」不来，**这一轮**照样把剩余 provider 跑完了 —— '
+        + '每一个都在拿已失活的 ctx 读 ctx.credentials（真机 ≤12 条 inactive context）',
+      ).toEqual([first, `${first}:end`])
+    } finally {
+      for (const fn of restore) fn()
+    }
   })
 })

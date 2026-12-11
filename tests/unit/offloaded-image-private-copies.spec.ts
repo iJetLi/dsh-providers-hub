@@ -100,3 +100,58 @@ describe.each(COPIES)('P2-5：%s 私有副本的折叠图守卫', (_name, serial
     expect(text).not.toContain(OFFLOADED_IMAGE_TEXT)
   })
 })
+
+/**
+ * ★★ **工具结果内层**的折叠图必须留占位（2026-12-11 独立对抗审计的残余缺口）。
+ *
+ * 上一轮只修了**顶层**的折叠图（本文件上面那四条）。工具结果内层仍走
+ * `if (imageUrls !== undefined && …)` ⇒ 全折叠时 `collectImages` 关掉所有 ref、
+ * 调用方传 `undefined` ⇒ 内层「折叠 ⇒ 占位」分支**永远执行不到** ⇒ 模型收到
+ * `(no output)`，真相是「工具结果的输出里有一张图被省略」。
+ *
+ * ⚠️ 三份私有副本的形状**不一致**：`buddy` / `lobsterai` 是「join 内层文本」，
+ * `trae` 是「挂起 image_url + 文本另取」。故判据只锁**行为结果**
+ * （tool 消息的 `content` 就是占位文案），不锁实现路径。
+ */
+describe.each(COPIES)('P2：%s 私有副本的**工具结果内层**折叠图', (_name, serialize) => {
+  /** 一条「工具结果内嵌折叠图」的会话（与 `read_image` 的真实形状一致）。 */
+  function toolResultFolded(options: { offloaded?: unknown } = { offloaded: true }): unknown[] {
+    return [
+      { role: 'user', content: [{ type: 'text', text: '读这张截图' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 't1', name: 'read_image', arguments: '{}' }] },
+      {
+        role: 'user',
+        content: [{
+          type: 'tool-result',
+          toolCallId: 't1',
+          content: [{
+            type: 'image',
+            attachment: { attachmentId: 'shot-1', mediaType: 'image/png', width: 8, height: 8, bytes: 10 },
+            ...(options.offloaded === undefined ? {} : { offloaded: options.offloaded }),
+          }],
+        }],
+      },
+      { role: 'user', content: [{ type: 'text', text: '这张图是什么' }] },
+    ]
+  }
+
+  it('★★ 内层折叠图 ⇒ tool 消息的 content 就是占位文案（不是 `(no output)`）', () => {
+    // ⚠️ 不传映射表：全折叠时调用方拿到的就是 `undefined`（这才是修前失败的那一格）。
+    const wire = serialize(toolResultFolded())
+    const toolMessage = wire.find((message) => message.role === 'tool')
+    expect(toolMessage, '工具结果消息不见了（占位不得把整段工具结果吞掉）').toBeDefined()
+    expect(
+      toolMessage?.content,
+      '★ 工具结果里的折叠图被静默跳过 ⇒ 模型连「有图被省略」都不知道',
+    ).toBe(OFFLOADED_IMAGE_TEXT)
+  })
+
+  it('对照：内层**活图**仍照常提升为图片位（守卫不得顺手丢活图）', () => {
+    const text = dump(serialize(
+      toolResultFolded({}),
+      new Map([['shot-1', 'data:image/png;base64,AQID']]),
+    ))
+    expect(text).toContain('data:image/png;base64,AQID')
+    expect(text).not.toContain(OFFLOADED_IMAGE_TEXT)
+  })
+})

@@ -580,8 +580,22 @@ export function serializeMessages(
       // 图片挂起到其后的 user 消息 —— 与原实现相比，这里补上了递归分支，
       // 否则图片会被 contentToText 静默丢弃（只留元数据文本）。
       let resultText = '(no output)'
-      if (regularImageUrls !== undefined && Array.isArray(result.content)) {
-        const resultParts = userContentParts(result.content, regularImageUrls)
+      if (
+        (regularImageUrls !== undefined
+          || (Array.isArray(result.content) && carriesOffloadedImage(result.content)))
+        && Array.isArray(result.content)
+      ) {
+        /**
+         * ★★ 内层「全折叠」也要留占位（2026-12-11 独立对抗审计的残余缺口）。
+         *
+         * `regularImageUrls` 就是 `imageUrls`（见上方赋值处），而 `collectImages`
+         * 刻意跳过折叠图 ⇒ 工具结果里的图**全部**折叠时它是 `undefined`
+         * ⇒ 内层「折叠 ⇒ 占位文本」的分支（`userContentParts` 的递归）永远执行不到
+         * ⇒ 模型收到 `(no output)`，真相是「输出里有一张图被省略」。
+         *
+         * 与共享实现（`openai-compat.ts`）及 `lobsterai` / `trae` 三处**同口径**。
+         */
+        const resultParts = userContentParts(result.content, regularImageUrls ?? new Map())
         if (resultParts !== undefined) {
           pendingToolImages.push(...resultParts.filter((part) => part.type !== 'text'))
           const joined = resultParts

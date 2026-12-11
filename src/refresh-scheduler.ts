@@ -1,3 +1,5 @@
+import type { FiberState } from '@deepseek-ai/cordis'
+
 /**
  * 多账号**静默续期调度**的武装时机（Gitee issue IKJOZB 的真实缺陷）。
  *
@@ -41,6 +43,85 @@
  * 故本类**刻意不接收账号条目**，只接收一个 `isPoolEmpty` 布尔。
  */
 
+/**
+ * Cordis `FiberState` 的**已知失活态**（**编译期**与上游枚举对账的落点）。
+ *
+ * ## 为什么需要这三行（2026-12-11 独立对抗审计的 P2-3）
+ *
+ * 接线层原先直接写裸字面量 `state === 3 || state === 4 || state === 5`（注释里
+ * 手抄了「FAILED(3) / DISPOSED(4) / UNLOADING(5)」）。上游把枚举改一位、
+ * 或有人手滑把 `3` 打成 `0`，**编译器一句话都不说**，后果是：
+ *
+ * - 判据落在 `PENDING(0)` 上 ⇒ **启动首轮就停表** ⇒ 整会话不续期；
+ * - 判据偏一位 ⇒ 失活态认不出来 ⇒ 旧 fiber 每 30 分钟拿死 ctx 打一轮
+ *   `inactive context`（正是本文件要防的那一格）。
+ *
+ * 两者都**只在日志里留一条 info / warn**，是本仓库最典型的静默失效。
+ * 变异实测：把 `state !== 2` 当失活 ⇒ 全量 **60 条全绿**；把 `3` 写成 `0`
+ * ⇒ 同样 **60 条全绿**（用例只能看见行为，看不见「判据和枚举对不对得上」）。
+ *
+ * ## 修法：**成员字面量断言** + 消费点只用常量
+ *
+ * ### ⚠️ 先说两个反直觉的实测（都别照抄）
+ *
+ * `FiberState` 是数值枚举（`PENDING=0 / LOADING=1 / ACTIVE=2 / FAILED=3 /
+ * DISPOSED=4 / UNLOADING=5`）。
+ *
+ * 1. **「标成枚举类型 + 写数字」挡不住漂移**：数值枚举的成员字面量互相可赋值 ⇒
+ *    `const FAILED: FiberState = 2` 是**合法 TS**（它只是指向 `ACTIVE`），
+ *    `tsc` 退出码 **0**（本机实测）。即断言与名字的对应关系**没有被检查**。
+ * 2. **const enum 的成员不能出现在 `typeof` 里**：`typeof FiberState.FAILED`
+ *    报 **TS2475**（「const enum 只能用于属性/下标访问、import/export 右侧或
+ *    type query」——而 type query 只认枚举命名空间本身）。实测。
+ *
+ * 也不能改成**值**导入再写 `FiberState.FAILED`：`tsc` 会把成员内联、把导入整条
+ * 消除（构建产物里 `cordis` 零命中），但 **vitest/esbuild 直接吃 `src/`**、不做
+ * const enum 内联 ⇒ 运行时 `FiberState` 是 `undefined` ⇒ 整份 spec 在
+ * `Cannot read properties of undefined (reading 'FAILED')` 上**直接失败**（实测）。
+ * cordis 的运行时**确实没有**这个导出（`'FiberState' in module === false`）。
+ *
+ * ### 真正能挡住漂移、且零运行时的形态：**成员类型标注**
+ *
+ * ```ts
+ * const ASSERT_FAILED_IS_3: FiberState.FAILED = 3
+ * ```
+ *
+ * 左边是**成员类型**（`FiberState.FAILED`，在**类型位置**对 const enum 合法 ⇒
+ * 只需 `import type`，运行时零依赖），它的成员字面量是 `3` ⇒
+ *
+ * - 上游 `FAILED` 仍是 3 ⇒ 通过；
+ * - 我们把 `3` 打成 `2`（或上游把 `FAILED` 改成 2）⇒ **TS2322
+ *   「Type '2' is not assignable to type 'FiberState.FAILED'」**，`tsc` 退出码 2。
+ *
+ * 而下面导出的三个常量**就是从断言值派生**的 ⇒ 断言是**承重**的，不是一组
+ * 没人用的装饰（否则断言与使用脱钩，那正是这条守卫最容易做废的形态）。
+ *
+ * ⚠️ **断言与消费必须同源**：`index.ts` 的 `isContextInactive` 只能调
+ * {@link isInactiveFiberState}，不能再写裸字面量。
+ * `tests/unit/refresh-scheduler.spec.ts` 的「FiberState 对账」段另有行为级
+ * 真值表（`ACTIVE(2)` **不是**失活、`PENDING(0)` 也不是）。
+ */
+const ASSERT_FAILED_IS_3: FiberState.FAILED = 3
+const ASSERT_DISPOSED_IS_4: FiberState.DISPOSED = 4
+const ASSERT_UNLOADING_IS_5: FiberState.UNLOADING = 5
+
+export const FIBER_STATE_FAILED: FiberState = ASSERT_FAILED_IS_3
+export const FIBER_STATE_DISPOSED: FiberState = ASSERT_DISPOSED_IS_4
+export const FIBER_STATE_UNLOADING: FiberState = ASSERT_UNLOADING_IS_5
+
+/**
+ * 该 fiber 状态是否**确定不可再用**（`true` = 已失活）。
+ *
+ * 只认 FAILED / DISPOSED / UNLOADING 三态：`PENDING` / `LOADING` 只是「还没起来」，
+ * 此时 `ctx.credentials` 仍在，把它当失活会让**启动首轮**（issue !IKIRTT 的主修法）
+ * 永远不跑。
+ */
+export function isInactiveFiberState(state: FiberState): boolean {
+  return state === FIBER_STATE_FAILED
+    || state === FIBER_STATE_DISPOSED
+    || state === FIBER_STATE_UNLOADING
+}
+
 /** 续期调度器的依赖（全部可注入，便于用假定时器做行为测试）。 */
 export interface RefreshSchedulerOptions {
   /**
@@ -48,6 +129,10 @@ export interface RefreshSchedulerOptions {
    *
    * ⚠️ 它**不得抛错**才算合规（调用方内部逐 provider try）；若它抛了，
    * 本类只记一条 warn 并继续下一轮 —— 一次异常绝不能让调度器停摆。
+   *
+   * ⚠️ 它应当**在每个条目之前**调用 {@link MultiAccountRefreshScheduler.shouldContinue}
+   * 并在 `false` 时立刻 `break`：否则 `stop()` 只能让「下一轮」不来，
+   * **在飞的这一轮**会继续把剩余 provider 全部做完（§4.6 的「在飞那一轮」）。
    */
   refresh: () => Promise<void>
   /** 续期周期（毫秒）。 */
@@ -110,6 +195,32 @@ export class MultiAccountRefreshScheduler {
    * 的旧 token」的风险。宁可晚一轮，也不并发。
    */
   private running = false
+  /**
+   * 已在飞的那一轮**是否被叫停**（`true` = 不许再开始下一个条目）。
+   *
+   * ## 为什么只 `clearInterval` 不够（§4.6 的「在飞那一轮」）
+   *
+   * `stop()` 原先只清两个定时器。而一轮 `refreshAllCredentials()` 要**逐个 provider**
+   * 串行发网络请求（真实可达数十秒），`stop()` 极可能落在**这一轮还卡在
+   * 某一个 provider 的 `refreshAll()` 上**的时候。
+   *
+   * 真 fiber 探针实测（`fiber.dispose()` 卡在首轮的 `codearts.refreshAll` 上，
+   * 放行后继续跑）：`["codearts:end","buddy","buddy","trae"]` —— **四个条目
+   * 全部在卸载之后**才被调用，每一个都在拿**已失活**的 ctx 去读
+   * `ctx.credentials` ⇒ 真机上就是一串 `inactive context`（≤12 条/轮）。
+   *
+   * ⇒ 定时器只是「下一次不再来」；**在飞的那一轮**必须能在**条目之间**被叫停。
+   *
+   * ## 语义（两条，缺一不可）
+   *
+   * 1. `stop()` 置位（**幂等**，多次调用安全）；
+   * 2. {@link onTick} 的 `finally` **复位** —— 否则一次 `stop()` 会把它之后的
+   *    **所有**轮都停掉（「一次 stop 永久停」）。⚠️ **只在 `finally` 复位**，
+   *    `start()` 刻意**不**复位：复位点必须挂在「一轮真的跑完了」这个事实上，
+   *    否则会掩盖「这一轮被叫停过」这条信息，也让「重新 start 后第一轮是否
+   *    完整」变成无法区分的一格（变异 M2 就是靠这一格红的）。
+   */
+  private stopped = false
 
   constructor(private readonly options: RefreshSchedulerOptions) {}
 
@@ -176,8 +287,16 @@ export class MultiAccountRefreshScheduler {
     this.options.info?.(`[jet-hub] 首轮续期延后 ${initialDelayMs}ms（等宿主启动完成）`)
   }
 
-  /** 停表。可再次 `start()` 重新武装。 */
+  /**
+   * 停表。可再次 `start()` 重新武装；**幂等**（重复调用安全）。
+   *
+   * ⚠️ 除了清定时器，还必须置 {@link stopped}：一轮若正卡在某个 provider 的
+   * `refreshAll()` 上，`clearInterval` 对它没有任何作用 —— 详见该字段的说明。
+   */
   stop(): void {
+    // ⚠️ 先置位、再清定时器：反过来的话，清完之后、置位之前若恰好有一轮
+    // 从 `await` 里醒来，它会继续把剩余条目做完（正是本字段要防的窗口）。
+    this.stopped = true
     if (this.startupTimer !== undefined) {
       clearTimeout(this.startupTimer)
       this.startupTimer = undefined
@@ -186,6 +305,20 @@ export class MultiAccountRefreshScheduler {
       clearInterval(this.timer)
       this.timer = undefined
     }
+  }
+
+  /**
+   * 本轮**是否还允许继续**（`false` = 已 `stop()`，请立刻收手）。
+   *
+   * 给 `refresh()` 实现用：它通常是一个 `for` 循环（`wiredRefreshTargets()`），
+   * 必须在**每个条目之前**查一次 —— 只查一次（循环外）等价于没查：`stop()` 落在
+   * 「第一个 provider 还在飞」的时候，后面 12 个照样会被叫起来。
+   *
+   * ⚠️ 返回 `true`（继续）是**默认**：没有 `stop()` 时一轮必须跑完 —— 这条既有
+   * 语义**不得**被本次修复改变（正常路径用例与全量用例都依赖它）。
+   */
+  shouldContinue(): boolean {
+    return !this.stopped
   }
 
   /** 是否已武装（供接线断言与日志使用）。 */
@@ -260,6 +393,16 @@ export class MultiAccountRefreshScheduler {
       )
     } finally {
       this.running = false
+      /**
+       * ⚠️ **必须复位** {@link stopped}：`stop()` 置位是为了叫停**在飞**的这一轮，
+       * 而一轮已经收尾了 ⇒ 这个「叫停」的使命结束。不复位的后果是**一次 stop 永久
+       * 停**：之后即使明确 `start()` 重新武装，`refresh()` 的循环判据仍然是
+       * `false` ⇒ 每一轮都在第一个条目之前 `break` ⇒ **静默地什么都不刷**
+       * （日志里只有一条「调度器已武装」的常规输出）。
+       *
+       * ⚠️ 复位点**只能**在这里（不要搬进 `start()`）：见 `stopped` 字段的说明。
+       */
+      this.stopped = false
     }
   }
 

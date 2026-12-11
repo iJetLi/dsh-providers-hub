@@ -401,6 +401,25 @@ function serializeToolResultContent(
   const out: Array<Record<string, unknown>> = []
   for (const block of blocks) {
     if (block.type === 'image') {
+      /**
+       * ★★ 已折叠（`image/offload`）的图 ⇒ 占位文本（2026-12-11 独立对抗审计的残余缺口）。
+       *
+       * 上一轮只修了**顶层**（`serializeMinimaxMessages` 的 image 分支），工具结果
+       * 内层仍走「查 `images` ⇒ 查不到就 `continue`」⇒ **无痕跳过**：模型连
+       * 「工具结果里有一张图被省略」都不知道，只看到工具结果的文字部分。
+       *
+       * ⚠️ 这里**不能**照抄顶层那条（顶层缺字节是**抛错**，内层缺字节是**跳过**）：
+       * 工具结果本身（文本）仍有价值，为一个附件让整轮失败不划算 —— 那条既有纪律
+       * 不动。折叠图也不必走到判断据：它**本来就不该**有字节（字节可能已被截图清理
+       * 删除），故先判 `offloaded` 直接落占位文本，既不查表也不抛错。
+       *
+       * 占位文案统一 import（`openai-compat.ts` 的 `OFFLOADED_IMAGE_TEXT`），
+       * 同义文案只留一份实现。
+       */
+      if ((block as { offloaded?: unknown }).offloaded === true) {
+        out.push({ type: 'text', text: OFFLOADED_IMAGE_TEXT })
+        continue
+      }
       const ref = block.attachment as { attachmentId?: unknown } | undefined
       const attachmentId = typeof ref?.attachmentId === 'string' ? ref.attachmentId : undefined
       const inline = attachmentId === undefined ? undefined : images?.get(attachmentId)

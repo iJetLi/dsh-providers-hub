@@ -41,7 +41,7 @@ import { geminiFetchForAccount, geminiLoginFetchForAccount, setGeminiProxyPool }
 import { qoderFetchForAccount, setQoderProxyPool } from './qoder-proxy.js'
 import { qoderTrafficGuardEnabled } from './qoder-traffic-guard.js'
 import { foldReasonErrors } from './locked-error-text.js'
-import { MultiAccountRefreshScheduler } from './refresh-scheduler.js'
+import { isInactiveFiberState, MultiAccountRefreshScheduler } from './refresh-scheduler.js'
 import { hasLegacyNamespaceRegistration, settingsOf, suppressAutoSettingsPage } from './settings-compat.js'
 import { DEFAULT_BODY_LIMITED_IMAGE_MAX_BYTES, type ImageRequestTarget } from './image-budget.js'
 import { buildRaccoonNickname, registerJetHubRpc, type JetHubAuthLike, type ModelCatalogSource } from './jet-hub-rpc.js'
@@ -6195,6 +6195,18 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
   const REFRESH_INTERVAL_MS = 30 * 60 * 1000  // 每 30 分钟检查一次
 
   /**
+   * 调度器实例的**可变引用**（供 `refreshAllCredentials` 查「本轮是否已被叫停」）。
+   *
+   * ⚠️ 必须声明在它下面那个函数**之前**：`refreshAllCredentials` 定义在调度器
+   * 构造之前，但它在 `start()` 的首轮里就会被调用 ⇒ 闭包必须引用一个**先存在**
+   * 的槽位（否则会命 TDZ，形如本文件既有教训里的 `sharedExpiryProbeRef`）。
+   * ⚠️ 也刻意**不**把 `scheduler` 直接传进 `refreshAllCredentials`：那会改它的
+   * 签名，而仓库里有一批逐字断言 `refreshAll(pool)` 形态的接线用例。
+   * 调度器尚未构造时（`current === undefined`）按「继续」处理。
+   */
+  const refreshSchedulerRef: { current?: MultiAccountRefreshScheduler } = {}
+
+  /**
    * 十三个 provider 实例的续期入口（`buddy` 与 `workbuddy` 是两个实例、同一个类；
    * `qoder` 与 `qodercn` 同理）。
    *
@@ -6235,6 +6247,29 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
     //    所有 provider 都不再自动续期，而日志里只有 isPoolEmpty 的常规输出
     //    （⚠️ 注意 WIRED_EXPIRY_PROVIDERS **不属**这一类：它是刻意保留的纯数据清单，理由见 `aggregate-expiry.ts` 自己的注释。）
     for (const [tag, refreshAll] of wiredRefreshTargets()) {
+      /**
+       * ★★ **在飞的那一轮必须能被叫停**（AGENTS.md §4.6 的显式要求）。
+       *
+       * 判据只能放在**每个条目之前**：`stop()` 通常落在「某一家的 `refreshAll()`
+       * 还在等网络」的时候，此时 `clearInterval` 只保证「下一轮不来」，
+       * **这一轮**会继续把剩余 provider 逐个做完。
+       *
+       * 真 fiber 探针实测（首轮卡在 `codearts.refreshAll` 上，`fiber.dispose()`
+       * 之后放行）：`["codearts:end","buddy","buddy","trae"]` —— **四个条目全部
+       * 是在卸载之后**才被调用的，每一个都在拿**已失活**的 ctx 读
+       * `ctx.credentials` ⇒ 真机上就是那一串 `inactive context`。
+       *
+       * ⚠️ 不 `stop()` 时 `shouldContinue()` 恒 `true` ⇒ 正常路径**逐字节不变**
+       * （一轮必须跑完，这是既有语义，不得被这条修复改变）。
+       * `refreshSchedulerRef.current` 在 `start()` 之前就已赋值（见下），
+       * 故首轮也受判据覆盖；调度器不存在时按「继续」处理。
+       */
+      if (refreshSchedulerRef.current?.shouldContinue() === false) {
+        ctx.logger?.info?.(
+          `[jet-hub] 续期调度器已停止：本轮跳过剩余 provider（已处理到 ${tag}）`,
+        )
+        break
+      }
       try {
         await refreshAll(pool)
       } catch (error) {
@@ -6290,20 +6325,27 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
     isPoolEmpty: async () => (await pool.listAllAccounts()).length === 0,
     /**
      * ⚠️ 旧实例兜底（`ctx.effect` 之外的防线）：
-     * Cordis `FiberState` 的已知失活态是 FAILED(3) / DISPOSED(4) / UNLOADING(5)。
+     * Cordis `FiberState` 的已知失活态是 `FAILED` / `DISPOSED` / `UNLOADING`。
      * fiber 重启交错时若旧 effect 尚未回收，这里能让下一轮 30 分钟定时器
      * 立即停表，而不是继续读失活 context 的 `ctx.credentials`。
-     * 用字面量避免依赖 cordis 的 const enum 运行时导出。
+     *
+     * ⚠️⚠️ **判据只能走 `isInactiveFiberState`，不得在这里写裸字面量**
+     * （P2-3，独立对抗审计）：那三个数字由 `refresh-scheduler.ts` 里的
+     * `FIBER_STATE_*` 常量 + `import type { FiberState }` 的**赋值断言**在
+     * 编译期与上游枚举对账；把 `3` 写成 `2` 会当场 `TS2322`。
+     * 若这里自己写裸字面量，断言与实际使用就**脱钩**了 —— 锁的是一组没人用的
+     * 常量，上游一改枚举照样静默失效（变异实测：`state !== 2` 当失活、
+     * 把 `3` 写成 `0`，全量均 **60 条全绿**）。
      */
-    isContextInactive: () => {
-      const state = ctx.fiber.state
-      return state === 3 || state === 4 || state === 5
-    },
+    isContextInactive: () => isInactiveFiberState(ctx.fiber.state),
     // ⚠️ 可选链：`logger` 在极简 profile 下可能缺席，而日志不该成为续期的
     // 单点故障（与仓库既有的 `ctx.logger?.warn?.()` 一致）。
     info: (message) => ctx.logger?.info?.(message),
     warn: (message) => ctx.logger?.warn?.(message),
   })
+  // ★ 把实例交给 `refreshAllCredentials` 的「是否已被叫停」判据。
+  // ⚠️ 必须在 `start()` **之前**赋值：首轮就是 `start()` 里跑的，而判据要覆盖它。
+  refreshSchedulerRef.current = refreshScheduler
   // ⚠️ 不 await：`apply()` 是同步函数，而 `start()` 内含首轮续期（会发网络请求，
   // 可达数十秒）。阻塞在这里会让插件启动卡住（与 opencode 能力预热同款约定）。
   void refreshScheduler.start().catch((error: unknown) => {

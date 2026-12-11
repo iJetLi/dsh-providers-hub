@@ -808,8 +808,23 @@ export function serializeMessages(
       if (!keepResultIds.has(String(result.toolCallId))) continue
       // 内嵌图片挂起到其后的 user 消息；文本留在 tool 消息里。
       let resultText = '(no output)'
-      if (imageUrls !== undefined && Array.isArray(result.content)) {
-        const resultParts = userContentParts(result.content, imageUrls)
+      if (
+        (imageUrls !== undefined
+          || (Array.isArray(result.content) && carriesOffloadedImage(result.content)))
+        && Array.isArray(result.content)
+      ) {
+        /**
+         * ★★ 内层「全折叠」也要留占位（2026-12-11 独立对抗审计的残余缺口）。
+         *
+         * 修前判据只有 `imageUrls !== undefined`；而 `collectImages` 刻意跳过折叠图
+         * ⇒ 工具结果里的图**全部**折叠时 `imageUrls` 是 `undefined` ⇒ 内层那条
+         * 「折叠 ⇒ 占位文本」的分支（`userContentParts` 的递归）永远执行不到
+         * ⇒ 模型收到 `(no output)`（「工具没有输出」），真相是「输出里有一张图被省略」。
+         *
+         * 与共享实现（`openai-compat.ts` 的 `serializeMessages`）**同口径**：
+         * 判据补「内层出现折叠图」，映射表缺省时传空 Map（只有折叠图会用到它）。
+         */
+        const resultParts = userContentParts(result.content, imageUrls ?? new Map())
         if (resultParts !== undefined) {
           pendingToolImages.push(...resultParts.filter((part) => part.type !== 'text'))
           const joined = resultParts

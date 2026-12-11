@@ -203,6 +203,95 @@ describe('P2-2：openai-compat 系（cline / agnescode / autoclaw … 全走这�
   })
 })
 
+describe('P2：**工具结果内层**折叠图也必须留占位（上轮只修了顶层）', () => {
+  /**
+   * 一条**工具结果内嵌折叠图**的会话（与 `documents` 里 `read_image` 的真实形状一致）。
+   *
+   * ⚠️ 折叠标记是**持久**的（写进了会话历史）⇒ 这条用例代表的是「折叠过的老会话」：
+   * 修前这些路由上模型只看到工具结果的文字，**完全不知道有一张图被省略**。
+   */
+  function toolResultFolded(options: { folded: boolean } = { folded: true }): readonly Message[] {
+    return [
+      { role: 'user', content: [{ type: 'text', text: '读这张截图' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 't1', name: 'read_image', arguments: '{}' }] },
+      {
+        role: 'user',
+        content: [{
+          type: 'tool-result',
+          toolCallId: 't1',
+          content: [{
+            type: 'image',
+            attachment: { attachmentId: 'shot-1', mediaType: 'image/png', width: 8, height: 8, bytes: 10 },
+            ...(options.folded ? { offloaded: true } : {}),
+          }],
+        }],
+      },
+      { role: 'user', content: [{ type: 'text', text: '这张图是什么' }] },
+    ] as unknown as readonly Message[]
+  }
+
+  it('★★ minimax：工具结果内层折叠图 ⇒ 占位文本（修前静默跳过、模型只知道「有输出」）', () => {
+    const wire = dump(serializeMinimaxMessages(
+      toolResultFolded() as unknown as Parameters<typeof serializeMinimaxMessages>[0],
+      new Map(),
+    ))
+    expect(wire, '内层折叠图被无痕跳过 —— 模型不知道工具结果里有图被省略').toContain(OFFLOADED_IMAGE_TEXT)
+    expect(wire).not.toContain('"type":"image"')
+    // 工具结果本身必须仍在（占位不得把整段工具结果吞掉）
+    expect(wire).toContain('tool_result')
+  })
+
+  it('★★ baizhi（转发 minimax）工具结果内层折叠图 ⇒ 同样有占位', () => {
+    const wire = dump(serializeBaizhiMessages(
+      toolResultFolded() as unknown as Parameters<typeof serializeBaizhiMessages>[0],
+      new Map(),
+    ))
+    expect(wire).toContain(OFFLOADED_IMAGE_TEXT)
+    expect(wire).not.toContain('"type":"image"')
+  })
+
+  it('★★ monkeycode 两站（转发 minimax）工具结果内层折叠图 ⇒ 同样有占位', () => {
+    const wire = dump(serializeMonkeycodeMessages(
+      toolResultFolded() as unknown as Parameters<typeof serializeMonkeycodeMessages>[0],
+      new Map(),
+    ))
+    expect(wire).toContain(OFFLOADED_IMAGE_TEXT)
+    expect(wire).not.toContain('"type":"image"')
+  })
+
+  it('★★ openai-compat 系：工具结果内层折叠图 ⇒ tool 消息里是占位文本，不是 `(no output)`', () => {
+    // ⚠️ **不传** imageUrls：全折叠时 `collectImages` 一个 ref 都收不到，调用方就是
+    //    传 undefined —— 修前这里落到 `(no output)`，模型会答「工具没有输出」。
+    const wire = serializeMessages(toolResultFolded() as never)
+    const toolMessage = wire.find((message) => message.role === 'tool')
+    expect(toolMessage, '工具结果消息不见了').toBeDefined()
+    expect(
+      toolMessage?.content,
+      '★ 内层折叠图被静默跳过 ⇒ 模型收到「工具没有任何输出」（真相是有张图被省略）',
+    ).toBe(OFFLOADED_IMAGE_TEXT)
+    expect(dump(wire)).not.toContain('image_url')
+  })
+
+  it('对照：minimax 内层**活图**缺字节仍按既有口径跳过（不得因此抛错/改口径）', () => {
+    const wire = dump(serializeMinimaxMessages(
+      toolResultFolded({ folded: false }) as unknown as Parameters<typeof serializeMinimaxMessages>[0],
+      new Map(),
+    ))
+    expect(wire, '活图缺字节是「跳过」而非「抛错」——那条既有纪律不得被本次修复放宽')
+      .not.toContain(OFFLOADED_IMAGE_TEXT)
+  })
+
+  it('对照：openai-compat 内层**活图**仍照常提升为 image_url（守卫不得顺手丢活图）', () => {
+    const wire = serializeMessages(
+      toolResultFolded({ folded: false }) as never,
+      new Map([['shot-1', 'data:image/png;base64,AQID']]),
+    )
+    const text = dump(wire)
+    expect(text).toContain('data:image/png;base64,AQID')
+    expect(text).not.toContain(OFFLOADED_IMAGE_TEXT)
+  })
+})
+
 describe('P2-4：codely 的收集器必须跳过折叠图（全仓唯一漏守卫的收集器）', () => {
   const CREDENTIAL = { access_token: 'at', refresh_token: 'rt', obtained_at: Date.now() }
 

@@ -607,18 +607,39 @@ export function serializeTraeMessages(
     for (const result of toolResults) {
       // 丢弃孤儿工具结果：没有对应 tool_call 同样会被上游拒绝。
       if (!keepResultIds.has(String(result.toolCallId))) continue
-      const innerParts = imageUrls === undefined
+      /**
+       * ★★ 内层「全折叠」也要留占位（2026-12-11 独立对抗审计的残余缺口）。
+       *
+       * 修前判据只有 `imageUrls === undefined ? undefined : …`，而 `collectImages`
+       * 刻意跳过折叠图 ⇒ 工具结果里的图**全部**折叠时 `imageUrls` 是 `undefined`
+       * ⇒ `innerParts` 恒 `undefined` ⇒ 内层那条「折叠 ⇒ 占位文本」的分支
+       * （`userContentParts` 的递归）永远执行不到 ⇒ 模型收到 `(no output)`。
+       *
+       * ⚠️ trae 的**形态与另三家不同**（这里走 SOLO 转换、图片只取 `image_url`
+       * 进挂起表、文本另由 `contentToText` 取），所以不能照抄「join 所有 text」
+       * —— 那样会把**正常的**内层文本重复一遍。这里只在 `contentToText` 取不到
+       * 文本时，才用内层 parts 里的文本（折叠图的占位文本恰好只存在于内层 parts）。
+       */
+      const innerContent = Array.isArray(result.content) ? result.content : undefined
+      const innerCarriesOffloaded = innerContent !== undefined && carriesOffloadedImage(innerContent)
+      const innerParts = innerContent === undefined || (imageUrls === undefined && !innerCarriesOffloaded)
         ? undefined
-        : (Array.isArray(result.content) ? userContentParts(result.content, imageUrls) : undefined)
+        : userContentParts(innerContent, imageUrls ?? new Map())
       if (innerParts !== undefined) {
         // 工具结果内嵌图片：该消息的 content 只能是字符串，图片挂到后续独立
         // user 消息里（不能就地展开，否则违反 role:'tool' 的协议约束）。
         pendingToolImages.push(...innerParts.filter((part) => part.type === 'image_url'))
       }
+      const innerText = (innerParts ?? [])
+        .filter((part) => part.type === 'text')
+        .map((part) => String(part.text))
+        .join('')
       wire.push({
         role: 'tool',
         tool_call_id: String(result.toolCallId),
-        content: contentToText(result.content) || (innerParts !== undefined ? TOOL_RESULT_IMAGE_TEXT : '(no output)'),
+        content: contentToText(result.content)
+          || innerText
+          || (innerParts !== undefined ? TOOL_RESULT_IMAGE_TEXT : '(no output)'),
       })
     }
     // 延后的正文/图片：排在 `role:'tool'` 之后（成因见上方 `deferred` 的注释）。

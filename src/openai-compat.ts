@@ -385,8 +385,21 @@ export function serializeMessages(
       if (!keepResultIds.has(String(result.toolCallId))) continue
       // 内嵌图片挂起到其后的 user 消息；文本留在 tool 消息里。
       let resultText = '(no output)'
-      if (imageUrls !== undefined && Array.isArray(result.content)) {
-        const resultParts = userContentParts(result.content, imageUrls)
+      /**
+       * ★★ **工具结果内层也要覆盖「全折叠」**（2026-12-11 独立对抗审计的残余缺口）。
+       *
+       * 修前判据只有 `imageUrls !== undefined`。而 `collectImages` 刻意**跳过**折叠图
+       * ⇒ 工具结果里的图**全部**被 `image/offload` 折叠时 `imageUrls` 是 `undefined`
+       * ⇒ 走的是下面那个 `contentToText` 分支 ⇒ 内层那条「折叠 ⇒ `OFFLOADED_IMAGE_TEXT`」
+       * 的分支（`userContentParts` 的递归）**永远执行不到** ⇒ 模型收到的是
+       * `(no output)`：它会回答「工具没有任何输出」，而真相是「输出里有一张图被省略了」。
+       *
+       * ⇒ 判据补上「内层出现折叠图」（与顶层的 `carriesOffloadedImage(regular)` 同口径）。
+       */
+      const resultCarriesOffloaded = Array.isArray(result.content)
+        && carriesOffloadedImage(result.content)
+      if ((imageUrls !== undefined || resultCarriesOffloaded) && Array.isArray(result.content)) {
+        const resultParts = userContentParts(result.content, imageUrls ?? new Map())
         if (resultParts !== undefined) {
           pendingToolImages.push(...resultParts.filter((part) => part.type !== 'text'))
           const joined = resultParts
