@@ -210,6 +210,49 @@ export function isTraeRefreshable(credential: TraeCredential): boolean {
 
 // ── 请求头构造 ──
 
+/** `uid` 是否为「可用作设备号派生种子」的纯数字账号 ID（实测本机账号为 14~16 位）。 */
+const TRAE_NUMERIC_UID = /^\d{6,}$/
+
+/**
+ * SOLO 出站点（对话 / 模型目录）实际应发出的 `X-Device-Id`。
+ *
+ * ## 为什么不再直接用凭据里的 `device_id`
+ *
+ * 现象（GitHub issue #239）：对话恒定回
+ * `event:error {"code":4011,"message":"We're sorry, your requests have exceeded the rate limit…"}`，
+ * 与账号额度、模型、时段都无关。
+ *
+ * 根因是**设备号的形态**，不是身份本身：上游按 `X-Device-Id` 归因设备级限流，
+ * 而凭据里的 `device_id` 是 `openssl rand -hex 16` 的产物（**32 位 hex**）。
+ * 本机 2026-12-11 真机 ABAB（同账号、同模型 `deepseek-v4.1-flash`、
+ * 只换这一个头、同一分钟内交错）实测：
+ *
+ * | 形态 | 结果 |
+ * |---|---|
+ * | 32 hex（凭据原值，另测随机 32hex、16 hex） | **4011**（16/16） |
+ * | 15 位字母 | 4011（2/2） |
+ * | 20 / 17 位纯数字 | 4011（6/6） |
+ * | 12 / 14 / 15 位纯数字 | 通过（8/8、4/4、16/16 SSE `metadata`+`output`） |
+ * | 16 位纯数字 | 通过（3/4，1 次瞬时失败，疑似突发节流） |
+ *
+ * ⇒ 上游接受的是「**纯数字、长度 ≤ 16**」的设备号形态；32 hex 必然被拒。
+ * 这与签到链路早已采用的 15 位数字形态一致（`traeCheckinHeaders`），
+ * 因此这里**复用同一份派生实现**（{@link deriveDeviceId15}，salt `devid`），
+ * 让对话与签到对同一账号拿到**逐字相同**的设备身份 —— 同源也是社区方案的
+ * 核心论据，由 `tests/unit/trae-device-id.spec.ts` 锁死。
+ *
+ * ## 回退
+ *
+ * `uid` 缺失或非纯数字时回退凭据里的 `device_id`（原行为逐字不变），
+ * 绝不派生 `undefined` / 空串。返回值可能为空串，调用方据此**不发**该头。
+ */
+export function resolveSoloDeviceId(
+  credential: Pick<TraeCredential, 'uid' | 'device_id'>,
+): string {
+  const uid = typeof credential.uid === 'string' ? credential.uid : ''
+  return TRAE_NUMERIC_UID.test(uid) ? deriveDeviceId15(uid) : credential.device_id
+}
+
 /**
  * 构造 SOLO 对话/模型列表请求头。
  *
@@ -249,8 +292,11 @@ export function traeSOLOHeaders(
   if (credential.machine_id.length > 0) {
     headers['X-Machine-Id'] = deriveRotatingMachineId(credential.machine_id, machineIdGeneration)
   }
-  if (credential.device_id.length > 0) {
-    headers['X-Device-Id'] = credential.device_id
+  // 设备号形态见 {@link resolveSoloDeviceId}：凭据里的 32 hex 会被上游按
+  // 设备级限流拒成 4011，故优先用 uid 派生的 15 位数字（与签到同源）。
+  const deviceId = resolveSoloDeviceId(credential)
+  if (deviceId.length > 0) {
+    headers['X-Device-Id'] = deviceId
   }
   return headers
 }
@@ -340,6 +386,11 @@ export function traeCheckinHeaders(
  *
  * 每个账号基于其 user_id 永远得到同一套设备标识，使多账号签到各自携带独立
  * 设备身份，规避服务端"每设备每天一次"配额。
+ *
+ * ⚠️ 现在是**两个链路共用**的同一份实现：签到（{@link traeCheckinHeaders}）与
+ * SOLO 对话/模型目录（{@link resolveSoloDeviceId}）都用它，salt 固定为 `devid`。
+ * 改动 salt 或位数前先读 {@link resolveSoloDeviceId}：那边有真机 ABAB 证据说明
+ * 为什么必须是**纯数字**形态，以及为什么两条链路必须逐字同源。
  */
 function deriveDeviceId15(userId: string): string {
   return seededDigits(15, userId, 'devid')
