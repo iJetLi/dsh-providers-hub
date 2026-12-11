@@ -336,6 +336,134 @@ describe('createBalanceCache：peek 与 clear', () => {
   })
 })
 
+describe('createBalanceCache.waitForPending：领取后的查询屏障', () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (error: unknown) => void
+    const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
+    return { promise, resolve, reject }
+  }
+
+  it('空列表与未知账号零请求，已有读数及时间保留', async () => {
+    const { cache, calls } = makeWorld()
+    await cache.waitForPending('buddy', [])
+    await cache.waitForPending('buddy', ['barrier-missing'])
+    expect(calls).toEqual([])
+    expect(cache.peek('buddy', 'barrier-missing')).toBeUndefined()
+    await cache.read('buddy', [acct('barrier-existing')])
+    const reading = cache.peek('buddy', 'barrier-existing')
+    await cache.waitForPending('buddy', ['barrier-existing', 'barrier-missing'])
+    expect(cache.peek('buddy', 'barrier-existing')).toBe(reading)
+    expect((await cache.read('buddy', [acct('barrier-existing')])).get('barrier-existing')).toEqual(reading)
+    expect(calls).toEqual(['buddy:barrier-existing'])
+  })
+
+  it('只等指定账号和渠道，随后 force 不复用领取前旧值', async () => {
+    const selected = deferred<unknown>()
+    const otherAccount = deferred<unknown>()
+    const otherProvider = deferred<unknown>()
+    const calls: string[] = []
+    let selectedCalls = 0
+    const cache = createBalanceCache({ ttlMs: 120_000, fetch: async (provider, entry) => {
+      calls.push(provider + ':' + entry.id)
+      if (provider === 'workbuddy') return await otherProvider.promise
+      if (entry.id === 'barrier-other') return await otherAccount.promise
+      return ++selectedCalls === 1 ? await selected.promise : { balance: 20 }
+    } })
+    const first = cache.readStale('buddy', 'barrier-selected', {}, { force: true })
+    const unrelatedA = cache.readOne('buddy', 'barrier-other', {}, { force: true })
+    const unrelatedB = cache.readOne('workbuddy', 'barrier-selected', {}, { force: true })
+    let released = false
+    const barrier = cache.waitForPending('buddy', ['barrier-selected']).then(() => { released = true })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(released).toBe(false)
+    expect(calls).toHaveLength(3)
+    selected.resolve({ balance: 10 })
+    await barrier
+    expect((await first).value).toEqual({ balance: 10 })
+    expect((await cache.readStale('buddy', 'barrier-selected', {}, { force: true })).value).toEqual({ balance: 20 })
+    expect(calls).toEqual(['buddy:barrier-selected', 'buddy:barrier-other', 'workbuddy:barrier-selected', 'buddy:barrier-selected'])
+    otherAccount.resolve({ balance: 30 })
+    otherProvider.resolve({ balance: 40 })
+    await Promise.all([unrelatedA, unrelatedB])
+  })
+
+  it('同时捕获所有目标的在途任务，不等待屏障之后才开始的任务', async () => {
+    const firstA = deferred<unknown>()
+    const firstB = deferred<unknown>()
+    const later = deferred<unknown>()
+    let callsA = 0
+    const cache = createBalanceCache({ ttlMs: 120_000, fetch: async (_provider, entry) => {
+      if (entry.id === 'barrier-a') return ++callsA === 1 ? await firstA.promise : await later.promise
+      if (entry.id === 'barrier-b') return await firstB.promise
+      return await later.promise
+    } })
+    const queryA = cache.readOne('buddy', 'barrier-a', {}, { force: true })
+    const queryB = cache.readOne('buddy', 'barrier-b', {}, { force: true })
+    let released = false
+    const barrier = cache.waitForPending('buddy', ['barrier-a', 'barrier-b', 'barrier-late']).then(() => { released = true })
+    firstA.resolve({ balance: 10 })
+    await queryA
+    const newA = cache.readOne('buddy', 'barrier-a', {}, { force: true })
+    const newAccount = cache.readOne('buddy', 'barrier-late', {}, { force: true })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(released).toBe(false)
+    firstB.resolve({ balance: 20 })
+    await barrier
+    await queryB
+    expect(released).toBe(true)
+    later.resolve({ balance: 30 })
+    await Promise.all([newA, newAccount])
+  })
+
+  it.each(['Error', 'AbortError'])('旧查询 %s 结束不使屏障失败，随后 force 可重试', async (name) => {
+    const old = deferred<unknown>()
+    let calls = 0
+    const cache = createBalanceCache({ ttlMs: 120_000, fetch: async () => ++calls === 1 ? await old.promise : { balance: 20 } })
+    const first = cache.readOne('buddy', 'barrier-error', {}, { force: true })
+    const observed = name === 'AbortError'
+      ? expect(first).rejects.toThrow('旧查询失败')
+      : expect(first).resolves.toMatchObject({ error: '旧查询失败' })
+    const barrier = cache.waitForPending('buddy', ['barrier-error'])
+    old.reject(Object.assign(new Error('旧查询失败'), { name }))
+    await expect(barrier).resolves.toBeUndefined()
+    await observed
+    expect((await cache.readOne('buddy', 'barrier-error', {}, { force: true })).value).toEqual({ balance: 20 })
+    expect(calls).toBe(2)
+  })
+
+  it('并发屏障之后的 force 共用一次新查询', async () => {
+    const old = deferred<unknown>()
+    const fresh = deferred<unknown>()
+    let calls = 0
+    const cache = createBalanceCache({ ttlMs: 120_000, fetch: () => ++calls === 1 ? old.promise : fresh.promise })
+    const first = cache.refreshOne('buddy', 'barrier-concurrent', {})
+    const query = () => cache.waitForPending('buddy', ['barrier-concurrent'])
+      .then(() => cache.readStale('buddy', 'barrier-concurrent', {}, { force: true }))
+    const forcedA = query()
+    const forcedB = query()
+    old.resolve({ balance: 10 })
+    await first
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(calls).toBe(2)
+    fresh.resolve({ balance: 20 })
+    expect((await Promise.all([forcedA, forcedB])).map((reading) => reading.value)).toEqual([{ balance: 20 }, { balance: 20 }])
+    expect(calls).toBe(2)
+  })
+
+  it('普通 force 并发读取仍复用旧在途查询', async () => {
+    const old = deferred<unknown>()
+    let calls = 0
+    const cache = createBalanceCache({ ttlMs: 120_000, fetch: () => { calls += 1; return old.promise } })
+    const first = cache.readOne('buddy', 'barrier-force', {}, { force: true })
+    const forced = cache.readStale('buddy', 'barrier-force', {}, { force: true })
+    expect(calls).toBe(1)
+    old.resolve({ balance: 10 })
+    expect((await Promise.all([first, forced])).map((reading) => reading.value)).toEqual([{ balance: 10 }, { balance: 10 }])
+    expect(calls).toBe(1)
+  })
+})
+
 describe('createBalanceCache：在飞去重（并发读取同一账号只回源一次）', () => {
   it('★ 两个并发 read 对同一账号共用同一次取数', async () => {
     let resolveFetch: ((value: unknown) => void) | undefined

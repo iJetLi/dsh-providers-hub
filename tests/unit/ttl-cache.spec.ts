@@ -143,3 +143,100 @@ describe('TtlCache', () => {
     expect(calls).toBe(2)
   })
 })
+
+
+describe('TtlCache.waitForPending：只等待调用时在途的加载', () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (error: unknown) => void
+    const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
+    return { promise, resolve, reject }
+  }
+
+  it('空闲屏障不加载、不清除缓存或更新条目时间', async () => {
+    let calls = 0
+    const cache = new TtlCache({ ttlMs: 1_000, now: () => 100, load: async () => ++calls })
+    await expect(cache.waitForPending()).resolves.toBeUndefined()
+    expect(calls).toBe(0)
+    cache.set(7)
+    const entry = cache.peek()
+    await cache.waitForPending()
+    expect(cache.peek()).toBe(entry)
+    expect(await cache.get()).toBe(7)
+    expect(calls).toBe(0)
+  })
+
+  it('旧查询完成后屏障才放行，随后 force 取得新值', async () => {
+    const old = deferred<number>()
+    let calls = 0
+    const cache = new TtlCache({ ttlMs: 1_000, load: async () => ++calls === 1 ? await old.promise : 20 })
+    cache.set(5)
+    const first = cache.get({ force: true })
+    let released = false
+    const barrier = cache.waitForPending().then(() => { released = true })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(released).toBe(false)
+    expect(cache.peek()?.value).toBe(5)
+    expect(calls).toBe(1)
+    old.resolve(10)
+    await barrier
+    expect(await first).toBe(10)
+    expect(await cache.get({ force: true })).toBe(20)
+    expect(calls).toBe(2)
+  })
+
+  it('旧查询失败时屏障不回抛，缓存保留且下一次查询可成功', async () => {
+    const old = deferred<number>()
+    let calls = 0
+    const cache = new TtlCache({ ttlMs: 1_000, load: async () => ++calls === 1 ? await old.promise : 20 })
+    cache.set(5)
+    const first = expect(cache.get({ force: true })).rejects.toThrow('旧查询失败')
+    const barrier = cache.waitForPending()
+    old.reject(new Error('旧查询失败'))
+    await expect(barrier).resolves.toBeUndefined()
+    await first
+    expect(cache.peek()?.value).toBe(5)
+    expect(await cache.get({ force: true })).toBe(20)
+    expect(calls).toBe(2)
+  })
+
+  it('无在途时调用的屏障不等待随后才开始的查询', async () => {
+    const next = deferred<number>()
+    const cache = new TtlCache({ ttlMs: 1_000, load: () => next.promise })
+    const barrier = cache.waitForPending()
+    const first = cache.get()
+    await barrier
+    expect(cache.peek()).toBeUndefined()
+    next.resolve(7)
+    expect(await first).toBe(7)
+  })
+
+  it('并发屏障放行后的 force 共享同一次新查询', async () => {
+    const old = deferred<number>()
+    const fresh = deferred<number>()
+    let calls = 0
+    const cache = new TtlCache({ ttlMs: 1_000, load: () => ++calls === 1 ? old.promise : fresh.promise })
+    const first = cache.get()
+    const forcedA = cache.waitForPending().then(() => cache.get({ force: true }))
+    const forcedB = cache.waitForPending().then(() => cache.get({ force: true }))
+    old.resolve(10)
+    expect(await first).toBe(10)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(calls).toBe(2)
+    fresh.resolve(20)
+    expect(await Promise.all([forcedA, forcedB])).toEqual([20, 20])
+    expect(calls).toBe(2)
+  })
+
+  it('普通并发 force 仍复用旧在途查询', async () => {
+    const old = deferred<number>()
+    let calls = 0
+    const cache = new TtlCache({ ttlMs: 1_000, load: () => { calls += 1; return old.promise } })
+    const first = cache.get()
+    const forced = cache.get({ force: true })
+    expect(calls).toBe(1)
+    old.resolve(10)
+    expect(await Promise.all([first, forced])).toEqual([10, 10])
+    expect(calls).toBe(1)
+  })
+})

@@ -115,6 +115,12 @@ export class TtlCache<T> {
     }
   }
 
+  /** 等待调用时已有的加载结束；不发请求、不清缓存，也不回抛旧查询的失败。 */
+  async waitForPending(): Promise<void> {
+    const pending = this.inflight
+    await pending?.catch(() => undefined)
+  }
+
   /**
    * 只看缓存（**不触发加载**）。过期返回 `undefined` 并顺手丢弃。
    *

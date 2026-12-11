@@ -25,7 +25,7 @@
  * hooks 按调用序槽位化、`useEffect(fn, deps)` 与**上一次提交的 deps** 逐项比较，
  * 变了才重跑。于是「闭包停在注册那一拍」这件事被如实还原。
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 /** hooks 槽位（跨渲染保留，顺序即调用顺序）。 */
 let slots: Array<{ v?: unknown; cur?: unknown }> = []
@@ -1438,5 +1438,209 @@ describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审�
       providerNoticeText(),
       '★ 恢复成功后那条 warn 必须消失（否则界面永久自相矛盾）',
     ).toBe('')
+  })
+})
+
+describe('页头签到：领取后刷新余额（真实页面与余额 RPC）', { timeout: 30_000 }, () => {
+  afterEach(async () => {
+    (await import('../../src/provider-runtime.js')).clearProviderRuntimes()
+  })
+
+  beforeEach(async () => {
+    slots = []
+    committed = []
+    cursor = 0
+    pendingEffects = []
+    root = undefined
+    page = (await import('../../plugin-src/client/jet-hub.js') as unknown as { JetHubPage: (p: unknown) => unknown }).JetHubPage
+  })
+
+  async function world(options: {
+    providers?: string[]
+    alreadyClaimed?: boolean
+    claimError?: boolean
+    balanceError?: 'rpc' | 'account'
+    claimGate?: Promise<void>
+    partialFailure?: boolean
+  } = {}) {
+    const { createBalanceCache } = await import('../../src/balance-cache.js')
+    const { registerBalanceCache } = await import('../../src/provider-runtime.js')
+    const { registerJetHubRpc, JET_HUB_API_PATH } = await import('../../src/jet-hub-rpc.js')
+    const amounts: Record<string, number> = { codearts: 10, buddy: 20 }
+    const trace: string[] = []
+    let release: (() => void) | undefined
+    let holdNextRead = false
+    const cache = createBalanceCache({
+      ttlMs: 120_000,
+      fetch: async (provider) => {
+        const total = amounts[provider]!
+        trace.push('fetch:' + provider + ':' + total)
+        if (holdNextRead) {
+          holdNextRead = false
+          await new Promise<void>((resolve) => { release = resolve })
+        }
+        return { total, packages: [], expiredTotal: 0 }
+      },
+    })
+    registerBalanceCache(cache)
+    const accounts = (provider: string) => ['codearts', 'buddy'].includes(provider)
+      ? [{ id: provider + '-a1', provider, nickname: '测试账号', enabled: false,
+          credentialRef: 'TEST_ACCOUNT', createdAt: 1, refreshable: false }]
+      : []
+    let handler: ((request: Request) => Promise<Response>) | undefined
+    const ctx = {
+      get: (name: string) => name === 'connection'
+        ? { fetch: { register: (config: { path: string; fetch: (r: Request) => Promise<Response> }) => {
+            if (config.path === JET_HUB_API_PATH) handler = config.fetch
+          } } }
+        : undefined,
+      inject: (_deps: string[], callback: (context: unknown) => void) => callback(ctx),
+      logger: { warn: () => {}, info: () => {} },
+      credentials: { resolve: async () => ({ value: '{"access_token":"test"}' }), set: async () => {}, unset: async () => {} },
+    }
+    registerJetHubRpc(ctx as never, {
+      listAccounts: async (provider: string) => accounts(provider),
+      listAccountsByProvider: async (provider: string) => accounts(provider),
+    } as never, {} as never)
+    const reads: Array<Record<string, unknown>> = []
+    const rpcCall = async (method: string, payload?: unknown): Promise<any> => {
+      const req = payload as Record<string, unknown> | undefined
+      if (method === 'credits.claimTargets') return { providers: options.providers ?? ['codearts', 'buddy'] }
+      if (method === 'credits.claimAll') {
+        const provider = req!.provider as string
+        trace.push('claim:' + provider)
+        await options.claimGate
+        if (!options.alreadyClaimed) amounts[provider] = (amounts[provider] ?? 0) + 100
+        // 模拟上游已经写入，但响应途中失败：仍需补读，不能只在 claim 的成功分支刷新。
+        if (options.claimError) throw new Error('领取响应丢失')
+        return { results: options.partialFailure ? [{ outcome: { kind: 'failed', message: '部分账号领取失败' } }] : [],
+          summary: { claimed: options.alreadyClaimed ? 0 : 1,
+          alreadyClaimed: options.alreadyClaimed ? 1 : 0, inactive: 0, failed: options.partialFailure ? 1 : 0,
+          totalCredit: options.alreadyClaimed ? 0 : 100 } }
+      }
+      if (method !== 'credits.balances') return {}
+      reads.push(req!)
+      if (req!.force === true && options.balanceError === 'rpc') throw new Error('余额接口超时')
+      if (req!.force === true && options.balanceError === 'account') {
+        return { accounts: [{ accountId: 'codearts-a1', balance: null, error: '单账号余额超时' }] }
+      }
+      const response = await handler!(new Request('http://localhost/api/jet-hub', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'client-request', rpcId: 'checkin-test', method: 'jet-hub',
+          payload: { method, payload } }),
+      }))
+      const { result } = await response.json() as { result: { ok: boolean; value?: unknown; error?: { message: string } } }
+      if (!result.ok) throw new Error(result.error?.message)
+      return result.value
+    }
+    const readTotal = async (provider: string) => (await rpcCall('credits.balances', { provider })).accounts[0].balance.total
+    return { rpcCall, readTotal, cache, reads, trace,
+      hold: () => { holdNextRead = true }, release: () => release!(),
+      setAmount: (provider: string, total: number) => { amounts[provider] = total } }
+  }
+
+  async function clickCheckin(rpcCall: (method: string, payload?: unknown) => Promise<unknown>) {
+    await render({ rpcCall })
+    ;(railAction('签到').props.onClick as () => void)()
+    await flush(12)
+    await render({ rpcCall })
+  }
+
+  it('预热旧余额后点页头签到，当前及随后切入的渠道都读到新余额，普通读取仍命中缓存', async () => {
+    const w = await world()
+    expect(await w.readTotal('codearts')).toBe(10)
+    expect(await w.readTotal('buddy')).toBe(20)
+    await clickCheckin(w.rpcCall)
+    expect(await w.readTotal('codearts')).toBe(110)
+    expect(await w.readTotal('buddy')).toBe(120)
+    expect(w.reads.filter((r) => r.force === true)).toEqual([
+      { provider: 'codearts', force: true, afterMutation: true },
+      { provider: 'buddy', force: true, afterMutation: true },
+    ])
+    expect(w.trace).toEqual(['fetch:codearts:10', 'fetch:buddy:20', 'claim:codearts',
+      'fetch:codearts:110', 'claim:buddy', 'fetch:buddy:120'])
+    expect(textsIn([root]).join('')).toContain('一键签到')
+    expect(railAction('签到').props.disabled).toBe(false)
+  })
+
+  it('今日已领也补读，并刷新停用账号的余额', async () => {
+    const w = await world({ providers: ['buddy'], alreadyClaimed: true })
+    expect(await w.readTotal('buddy')).toBe(20)
+    w.setAmount('buddy', 120)
+    await clickCheckin(w.rpcCall)
+    expect(await w.readTotal('buddy')).toBe(120)
+    expect(textsIn([root]).join('')).toContain('今日已领')
+  })
+
+  it('领取响应异常仍补读余额，保留领取失败提示', async () => {
+    const w = await world({ providers: ['buddy'], claimError: true })
+    await w.readTotal('buddy')
+    await clickCheckin(w.rpcCall)
+    expect(await w.readTotal('buddy')).toBe(120)
+    expect(textsIn([root]).join('')).toContain('领取响应丢失')
+  })
+
+  it.each(['rpc', 'account'] as const)('余额补读 %s 失败独立提示，不能覆盖已经成功的签到结果', async (balanceError) => {
+    const w = await world({ providers: ['codearts'], balanceError })
+    await clickCheckin(w.rpcCall)
+    const text = textsIn([root]).join('')
+    expect(text).toContain('+100')
+    expect(text).toContain('余额刷新失败')
+    expect(text).toContain(balanceError === 'rpc' ? '余额接口超时' : '单账号余额超时')
+    expect(railAction('签到').props.disabled).toBe(false)
+  })
+
+  it.each([{ providers: [] }, { providers: ['unknown'] }])('无目标或不支持余额的渠道 $providers 不会额外强刷余额', async ({ providers }) => {
+    const w = await world({ providers })
+    await clickCheckin(w.rpcCall)
+    // 页面本来会读取全局统计；这里只排除本次签到产生的强刷。
+    expect(w.reads.filter((r) => r.force === true)).toEqual([])
+  })
+
+  it('部分账号领取失败仍补读成功到账的余额，汇总同时保留成功与失败', async () => {
+    const w = await world({ providers: ['buddy'], partialFailure: true })
+    await w.readTotal('buddy')
+    await clickCheckin(w.rpcCall)
+    expect(await w.readTotal('buddy')).toBe(120)
+    expect(textsIn([root]).join('')).toContain('+100')
+    expect(textsIn([root]).join('')).toContain('部分账号领取失败')
+  })
+
+  it('签到期间切换渠道，完成后仍刷新全部已处理渠道', async () => {
+    let release!: () => void
+    const claimGate = new Promise<void>((resolve) => { release = resolve })
+    const w = await world({ claimGate })
+    await w.readTotal('codearts')
+    await w.readTotal('buddy')
+    await clickCheckin(w.rpcCall)
+    const buddyTab = byText('button', 'CodeBuddy (腾讯)')
+    expect(buddyTab).toBeDefined()
+    ;(buddyTab!.props.onClick as () => void)()
+    await render({ rpcCall: w.rpcCall })
+    expect(find((node) => node.props.provider === 'buddy')).toBeDefined()
+    release()
+    await flush(12)
+    await render({ rpcCall: w.rpcCall })
+    expect(await w.readTotal('codearts')).toBe(110)
+    expect(await w.readTotal('buddy')).toBe(120)
+    expect(railAction('签到').props.disabled).toBe(false)
+  })
+
+  it('领取后的强刷等待领取前在途查询，再读到新余额', async () => {
+    const w = await world({ providers: ['buddy'] })
+    w.hold()
+    const old = w.readTotal('buddy')
+    await flush(3)
+    await clickCheckin(w.rpcCall)
+    expect(w.trace).toContain('claim:buddy')
+    expect(railAction('签到').props.disabled).toBe(true)
+    w.release()
+    expect(await old).toBe(20)
+    await flush(12)
+    await render({ rpcCall: w.rpcCall })
+    expect(await w.readTotal('buddy')).toBe(120)
+    // 页面全局统计也会查询其它渠道；只核对本次签到渠道的查询次序。
+    expect(w.trace.filter((event) => event.includes(':buddy'))).toEqual(['fetch:buddy:20', 'claim:buddy', 'fetch:buddy:120'])
+    expect(railAction('签到').props.disabled).toBe(false)
   })
 })

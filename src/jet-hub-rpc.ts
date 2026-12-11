@@ -10898,6 +10898,11 @@ function registerJetHubEndpoints(
         if (impl === undefined) {
           return { ok: false, error: { code: 'bad-request', message: `unsupported provider: ${req.provider}` } }
         }
+        // 写操作后的强刷不能复用领取前已在飞的旧查询；等待时保留缓存与成功值兜底。
+        // 只等待本次余额目标，停用账号仍按原列表参与；普通读取不经过此屏障。
+        if (req.force === true && req.afterMutation === true) {
+          await balanceCacheOf()?.waitForPending(req.provider, accounts.map((account) => account.id))
+        }
         // ⚠️ 包一层适配：runtime 的签名是 `(credential, call)`，
         //    `collectCreditBalances` 的入参签名是 `(credential, product)`。
         // ⚠️ `accountId` 经**逐账号**包装传入（Gitee issue IKLTZ2）：Gemini 要按
