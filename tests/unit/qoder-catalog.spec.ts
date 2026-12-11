@@ -491,7 +491,7 @@ describe('fetchQoderRemoteModels', () => {
     const headers = new Headers(init.headers)
     expect(headers.get('authorization')).toMatch(/^Bearer COSY\./)
     expect(headers.get('cosy-clienttype')).toBe('5')
-    expect(headers.get('cosy-version')).toBe('1.1.79')
+    expect(headers.get('cosy-version')).toBe('1.1.107')
   })
 
   it('app-only 目录探测使用 numeric desktop tuple 与真实 HungerG 响应字段', async () => {
@@ -507,7 +507,7 @@ describe('fetchQoderRemoteModels', () => {
     const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit]
     const headers = new Headers(init.headers)
     expect(headers.get('cosy-clienttype')).toBe('10')
-    expect(headers.get('cosy-version')).toBe('1.1.79')
+    expect(headers.get('cosy-version')).toBe('1.1.107')
   })
 
   it('app-only 目录合法返回空集合时不当作主目录故障', async () => {

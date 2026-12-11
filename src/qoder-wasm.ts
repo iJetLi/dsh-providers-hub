@@ -112,13 +112,17 @@ declare const WebAssembly: {
  * 取 `1.1.79` 而**不带** `-hotfix.18` 后缀：预发布版本按 semver **低于**同位
  * 正式版，若上游把闸门抬到 `1.1.79` 本身，带后缀会静默判不过。
  *
- * ⚠️ **该值同时进推理签名**（`QoderContext` 的 `Cosy-Version` 与签名载荷），
- * 抬版本后必须实测推理仍 200：`scripts/probe-qoder-duck-call.mts` 在 1.1.79 下
- * 对 `lmodel` / `dfmodel` 各发一次，均 HTTP 200 + 正文正常（2026-11-07）。
+ * ⚠️ **2026-12-11 再抬到 `1.1.107`**（用户要求，与官方 `1.1.107-hotfix.5` 对齐；
+ * 同样取正式版本号、不带 `-hotfix.5` 后缀）。**只改常量，签名算法一字未动**
+ * —— 但该值进签名载荷与 `Cosy-Version` 头，改动会改变 `Cosy-Key` 的计算结果。
+ * ⚠️ **未做真机验证**（本会话无可用凭据）：抬版本后必须用真实账号实测推理仍
+ * HTTP 200，脚本 `scripts/probe-qoder-duck-call.mts`。若上游对版本号有闸门，
+ * 症状会是 403 `Signature invalid (101)` 或模型目录版本校验失败 —— 届时按
+ * 实际回执把本常量回调到被接受的档位，**不要**动签名实现。
  * 目录侧的版本闸门（`minimal_version`）在 1.1.70 处**封顶**，1.1.79 与
  * 1.1.80 / 1.2.0 / 9.9.9 逐条相同（见 `qoder-catalog.ts` 模块头）。
  */
-const COSY_VERSION = '1.1.79'
+export const COSY_VERSION = '1.1.107'
 
 /**
  * wasm-bindgen 生成的 import 对象名。WASM 里 embed 了这个模块路径，

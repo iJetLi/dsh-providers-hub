@@ -355,7 +355,7 @@ describe('QoderAuth.fetchModels（远端模型目录）', () => {
     expect(calls[0]?.[0]).toContain('/api/v2/model/list?Encode=1')
     expect(new Headers(calls[0]?.[1].headers).get('cosy-clienttype')).toBe('5')
     expect(new Headers(calls[1]?.[1].headers).get('cosy-clienttype')).toBe('10')
-    expect(new Headers(calls[0]?.[1].headers).get('cosy-version')).toBe('1.1.79')
+    expect(new Headers(calls[0]?.[1].headers).get('cosy-version')).toBe('1.1.107')
     // ⚠️ 池必须**只读**：这条路径不得写任何账号字段（否则会污染额度/限流账）。
     expect(writes).not.toHaveBeenCalled()
   })

@@ -18,6 +18,7 @@ import {
   shouldFallbackQoderAppIdentity,
 } from '../../src/qoder-adapter.js'
 import { acquireQoderRequest } from '../../src/qoder-traffic-guard.js'
+import { COSY_VERSION, QoderEncryptedInfer } from '../../src/qoder-wasm.js'
 import { QODER, QODER_CN } from '../../src/qoder-product.js'
 import type { QoderFallbackModel } from '../../src/qoder-product.js'
 import { qoderMachineOs } from '../../src/qoder-align.js'
@@ -1374,7 +1375,7 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
 
   it.each([
     ['DSH_QODER_QUEUE_MAX_ATTEMPTS', '0', /重试超过上限/],
-    ['DSH_QODER_QUEUE_TIMEOUT_MS', '250', /排队等待超时/],
+    ['DSH_QODER_QUEUE_TIMEOUT_MS', '250', /排队超过 250 毫秒/],
   ])('%s 的预算不足时只发送首次请求', async (name, value, message) => {
     vi.stubEnv(name, value)
     try {
@@ -1560,7 +1561,7 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
       })).rejects.toThrow()
     })
 
-    it('排队首次必定写一条 warn（否则「排队」与「挂死」在日志上无法区分）', async () => {
+    it('排队 warn：一次排队一条（每次进入等待都记，见下方策略用例）', async () => {
       const warn = vi.fn()
       let call = 0
       const fetchImpl = vi.fn(async () => {
@@ -1572,9 +1573,12 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
 
       await collectWith(makeAdapter({
         fetchImpl, warn, sleep: async () => {},
-      }), { model: 'qfmodel', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })
+      }), { model: 'qfmodel', messages: [{ type: 'user', content: [{ type: 'text', text: 'hi' }] }] })
 
-      // 只记首次：wait 档最多重试 180 次，逐次记录会把日志刷满
+      // 本用例只有**一次**排队 ⇒ 恰好一条 warn。
+      // ⚠️ 2026-12-11 起 warn 改为「每次进入等待都记」（原先只记首次）：
+      // 用户要求日志必须能看出「在排队」而不是「卡死」。多条排队的密度见
+      // 下方「排队策略」用例①（3 次排队 ⇒ 3 条）。
       expect(warn).toHaveBeenCalledTimes(1)
       expect(String(warn.mock.calls[0]![0])).toMatch(/排队/)
       expect(String(warn.mock.calls[0]![0])).toMatch(/10605|等待/)
@@ -1866,7 +1870,7 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
     })
 
     it('排队总时长上限可用 DSH_QODER_QUEUE_TIMEOUT_MS 覆盖', async () => {
-      // ⚠️ 上限判定是**时间**驱动（默认 30 分钟），单测不能真等 —— 这里设 0，
+      // ⚠️ 上限判定是**时间**驱动（默认 120 秒），单测不能真等 —— 这里设 0，
       // 语义是「立即判超时」，从而在毫秒级验证该开关确实生效且**不被 180 次
       // 次数上限抢先命中**（两者的判定顺序是实现细节，此用例锁住它）。
       process.env.DSH_QODER_QUEUE_TIMEOUT_MS = '0'
@@ -1876,7 +1880,7 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
         await expect(collectWith(makeAdapter({
           fetchImpl, sleep: async (ms) => { sleeps.push(ms) },
         }), { model: 'qfmodel', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }))
-          .rejects.toThrow(/排队等待超时/)
+          .rejects.toThrow(/排队超过 0 毫秒/)
 
         // 上限为 0 → 第一次排队即判超时，**一次都不等**（而不是把 180 次耗完）。
         expect(sleeps).toEqual([])
@@ -1884,7 +1888,315 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
         delete process.env.DSH_QODER_QUEUE_TIMEOUT_MS
       }
     })
+
+    /**
+     * ## 2026-12-11 用户要求的五条排队策略（用户已批准）
+     *
+     * 1. **可观测**：每次进入等待都写一条 warn（原实现只写第 1 次），必须能看出
+     *    「在排队」而不是「卡死」；
+     * 2. **默认预算 120 秒**（原 30 分钟），超时文案带原因（modelKey / 第 N 次 /
+     *    queueCount），不再是裸「排队等待超时」；
+     * 3. 渠道名取 `product.id`（中国版不得自称 `qoder`）；
+     * 4. `COSY_VERSION` 抬到 `1.1.107`（进签名，未真机验证）；
+     * 5. **排队预算耗尽后换号重试同一模型一次** —— 用户原话：
+     *    「可以换号重试同一模型一次，不能换不同模型」。
+     *
+     * 本组用例全部是**行为级**：走真实 `stream()`、真实 WASM 签名、真实池换号，
+     * 只 mock 网络与时钟。判据刻意选中「修复前后取值不同」的那一格。
+     */
+    describe('排队策略：可观测 / 120s 预算 / 超时换号重试同一模型', () => {
+      const credB: QoderCredential = buildQoderCredential(
+        parseQoderTokenPayload({ token: 'tok-b', refresh_token: 'ref-b', user_id: 'uid-B' }),
+        { machineId: 'm-B' })
+      const credC: QoderCredential = buildQoderCredential(
+        parseQoderTokenPayload({ token: 'tok-c', refresh_token: 'ref-c', user_id: 'uid-C' }),
+        { machineId: 'm-C' })
+      const messages = [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]
+
+      /**
+       * 用可控时钟跑真实预算逻辑。
+       *
+       * ⚠️ 不推进 `Date.now` 时 `sleep` 假实现会让「时间预算」永远到不了 ——
+       * 那样测出来的只是次数上限，**不是**本条要求的时间语义（写第一版时踩到）。
+       */
+      function withClock(): { advance: (ms: number) => void; restore: () => void } {
+        let now = 1_700_000_000_000
+        const spy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+        return { advance: (ms) => { now += ms }, restore: () => spy.mockRestore() }
+      }
+
+      /** 默认预算用例需要「不设置该环境变量」—— `stubEnv(name, undefined)` 不可靠，手动保存恢复。 */
+      function withoutQueueTimeoutEnv<T>(run: () => Promise<T>): Promise<T> {
+        const previous = process.env.DSH_QODER_QUEUE_TIMEOUT_MS
+        delete process.env.DSH_QODER_QUEUE_TIMEOUT_MS
+        return run().finally(() => {
+          if (previous === undefined) delete process.env.DSH_QODER_QUEUE_TIMEOUT_MS
+          else process.env.DSH_QODER_QUEUE_TIMEOUT_MS = previous
+        })
+      }
+
+      it('① 每次进入等待都写 warn（含 modelKey / 剩余预算 / 第 N 次）', async () => {
+        vi.stubEnv('DSH_QODER_QUEUE_TIMEOUT_MS', '60000')
+        const clock = withClock()
+        try {
+          const warn = vi.fn()
+          let call = 0
+          const fetchImpl = vi.fn(async () => {
+            call += 1
+            // 前三次排队 ⇒ 三次「进入等待」；第四次成功。
+            return call <= 3 ? queueResponse(REAL_QUEUED) : envelopeResponse([textFrame('排到了'), finishFrame])
+          }) as unknown as typeof fetch
+
+          await collectWith(makeAdapter({
+            fetchImpl, warn, sleep: async (ms) => { clock.advance(ms) },
+          }), { model: 'qfmodel', messages })
+
+          // 修复前只记第 1 次 ⇒ 这里会是 1。现在每次进入等待都记。
+          expect(warn.mock.calls.length, '3 次排队必须产生 3 条 warn').toBe(3)
+          for (const [message] of warn.mock.calls) {
+            const text = String(message)
+            expect(text, '必须能看出是排队而不是卡死').toContain('上游排队（10605）')
+            expect(text, '必须带 modelKey').toContain('modelKey="qfmodel"')
+            expect(text, '必须带剩余预算秒数').toContain('剩余预算')
+            expect(text, '必须带第 N 次').toMatch(/第 \d+ 次/)
+            expect(text, '账号 id 可以打，token 绝不可以').not.toMatch(/Bearer|COSY\./)
+          }
+        } finally {
+          clock.restore()
+          vi.unstubAllEnvs()
+        }
+      })
+
+      it('② 预算生效：DSH_QODER_QUEUE_TIMEOUT_MS=50 ⇒ 立即抛错，文案带毫秒数与 modelKey', async () => {
+        vi.stubEnv('DSH_QODER_QUEUE_TIMEOUT_MS', '50')
+        try {
+          const fetchImpl = vi.fn(async () => queueResponse(REAL_QUEUED)) as unknown as typeof fetch
+          const sleep = vi.fn(async () => {})
+          let message = ''
+          try {
+            await collectWith(makeAdapter({ fetchImpl, sleep }), { model: 'qfmodel', messages })
+          } catch (error) {
+            message = (error as Error).message
+          }
+          expect(message, '必须是带原因的超时文案，不再是裸「排队等待超时」').toContain('排队超过 50 毫秒')
+          expect(message).toContain('modelKey="qfmodel"')
+          expect(message).toContain('第 1 次')
+          // 预算 50ms << 单次 10s ⇒ 一次都不该等、一次都不该重发。
+          expect(sleep).not.toHaveBeenCalled()
+          expect(fetchImpl).toHaveBeenCalledTimes(1)
+        } finally {
+          vi.unstubAllEnvs()
+        }
+      })
+
+      it('②b 默认预算是 120 秒（不是旧的 30 分钟）', async () => {
+        const clock = withClock()
+        try {
+          const fetchImpl = vi.fn(async () => queueResponse(REAL_QUEUED)) as unknown as typeof fetch
+          let message = ''
+          await withoutQueueTimeoutEnv(async () => {
+            try {
+              await collectWith(makeAdapter({
+                fetchImpl, sleep: async (ms) => { clock.advance(ms) },
+              }), { model: 'qfmodel', messages })
+            } catch (error) {
+              message = (error as Error).message
+            }
+          })
+          expect(message, '默认预算必须是 120 秒（旧默认 30 分钟会等到 1800 秒）').toContain('排队超过 120 秒')
+          expect(message).toContain('modelKey="qfmodel"')
+          // 单次等待封顶 10s ⇒ 第 12 次进入等待时 110s + 10s ≥ 120s。
+          expect(fetchImpl, '单次 10s，120s 预算 ⇒ 第 12 次排队时超时').toHaveBeenCalledTimes(12)
+        } finally {
+          clock.restore()
+        }
+      })
+
+      it('③ 排队超时 ⇒ 换号重试同一模型一次：B 成功即整轮成功', async () => {
+        vi.stubEnv('DSH_QODER_QUEUE_TIMEOUT_MS', '50')
+        try {
+          let call = 0
+          const fetchImpl = vi.fn(async () => {
+            call += 1
+            return call === 1 ? queueResponse(REAL_QUEUED) : envelopeResponse([textFrame('B 成功'), finishFrame])
+          }) as unknown as typeof fetch
+          const getAvailableAccount = vi.fn(async () => ({ entry: { id: 'acct-B' }, credential: credB }))
+          const updateModelRateLimit = vi.fn(async () => {})
+          const warn = vi.fn()
+
+          const chunks = await collectWith(makeAdapter({
+            fetchImpl,
+            warn,
+            sleep: async () => {},
+            currentAccountId: () => 'acct-A',
+            accountPool: { getAvailableAccount, updateModelRateLimit } as never,
+          }), { model: 'qfmodel', messages })
+
+          // 两次请求 = A 排队超时 + B 重试；B 的成功正文必须透传出来。
+          expect(fetchImpl).toHaveBeenCalledTimes(2)
+          expect(chunks).toContainEqual(expect.objectContaining({ type: 'text-delta', text: 'B 成功' }))
+          // 必须走池的「排除已试账号」通路（不是绕过去随便取一个号）。
+          expect(getAvailableAccount).toHaveBeenCalledTimes(1)
+          const excluded = (getAvailableAccount.mock.calls[0] as unknown[]).at(-1) as Set<string>
+          expect([...excluded], '刚超时的 A 必须被排除').toContain('acct-A')
+          // 排队不是账号故障 ⇒ 绝不能写冷却（否则第二天才会自愈）。
+          expect(updateModelRateLimit, '排队换号不得写冷却').not.toHaveBeenCalled()
+          expect(
+            warn.mock.calls.some(([message]) => String(message).includes('排队超时，换号重试同一模型')),
+            '换号必须留一条可读的 warn',
+          ).toBe(true)
+        } finally {
+          vi.unstubAllEnvs()
+        }
+      })
+
+      it('③b 换号后重新计时：B 也排队时仍能等满新预算（不重置会让重试空转）', async () => {
+        // 预算 15s、单次等待 10s：A 的第二轮等待撞满旧预算 ⇒ 换号；B 的第一轮
+        // 等待 10s 必须落在**新**预算里。若换号后不重置 deadline，B 一进等待就
+        // 判超时 —— 「换号重试」等于空转（第一版缺陷，靠这条用例才发现）。
+        vi.stubEnv('DSH_QODER_QUEUE_TIMEOUT_MS', '15000')
+        const clock = withClock()
+        try {
+          let call = 0
+          const fetchImpl = vi.fn(async () => {
+            call += 1
+            return call <= 3
+              ? queueResponse(REAL_QUEUED)
+              : envelopeResponse([textFrame('B 最终成功'), finishFrame])
+          }) as unknown as typeof fetch
+          const getAvailableAccount = vi.fn(async () => ({ entry: { id: 'acct-B' }, credential: credB }))
+
+          const chunks = await collectWith(makeAdapter({
+            fetchImpl,
+            sleep: async (ms) => { clock.advance(ms) },
+            currentAccountId: () => 'acct-A',
+            accountPool: { getAvailableAccount, updateModelRateLimit: vi.fn(async () => {}) } as never,
+          }), { model: 'qfmodel', messages })
+
+          expect(fetchImpl, 'A 两发 + B 两发').toHaveBeenCalledTimes(4)
+          expect(chunks).toContainEqual(expect.objectContaining({ type: 'text-delta', text: 'B 最终成功' }))
+        } finally {
+          clock.restore()
+          vi.unstubAllEnvs()
+        }
+      })
+
+      it('④ 换号重试时 modelKey 逐字不变（绝不换模型）', async () => {
+        vi.stubEnv('DSH_QODER_QUEUE_TIMEOUT_MS', '50')
+        // 请求体是加密的，外层读不到 modelKey ⇒ 在**生成请求的那一层**记录
+        // 两次真实入参。这是行为级证据（不是源码文本断言）。
+        const spy = vi.spyOn(QoderEncryptedInfer.prototype, 'prepareInfer')
+        try {
+          let call = 0
+          const fetchImpl = vi.fn(async () => {
+            call += 1
+            return call === 1 ? queueResponse(REAL_QUEUED) : envelopeResponse([textFrame('B 成功'), finishFrame])
+          }) as unknown as typeof fetch
+          const getAvailableAccount = vi.fn(async () => ({ entry: { id: 'acct-B' }, credential: credB }))
+
+          await collectWith(makeAdapter({
+            fetchImpl,
+            sleep: async () => {},
+            currentAccountId: () => 'acct-A',
+            accountPool: { getAvailableAccount, updateModelRateLimit: vi.fn(async () => {}) } as never,
+          }), { model: 'qfmodel', messages })
+
+          const requestedModels = spy.mock.calls.map(
+            ([request]) => (request as { modelKey?: string }).modelKey,
+          )
+          expect(requestedModels, '必须真的发了两次请求（否则这条用例无判别力）').toHaveLength(2)
+          expect(requestedModels[0]).toBe('qfmodel')
+          expect(
+            requestedModels[1],
+            '用户硬约束：可以换号重试同一模型一次，不能换不同模型',
+          ).toBe(requestedModels[0])
+        } finally {
+          spy.mockRestore()
+          vi.unstubAllEnvs()
+        }
+      })
+
+      it('⑤ 两个号都排队超时 ⇒ 只发生 2 次账号尝试，报错含两次排队信息，不尝试 C', async () => {
+        vi.stubEnv('DSH_QODER_QUEUE_TIMEOUT_MS', '50')
+        try {
+          const fetchImpl = vi.fn(async () => queueResponse(REAL_QUEUED)) as unknown as typeof fetch
+          // 池里其实还有 C，但「最多重试一次」不允许它被尝试。
+          const getAvailableAccount = vi.fn()
+            .mockResolvedValueOnce({ entry: { id: 'acct-B' }, credential: credB })
+            .mockResolvedValueOnce({ entry: { id: 'acct-C' }, credential: credC })
+          let message = ''
+          try {
+            await collectWith(makeAdapter({
+              fetchImpl,
+              sleep: async () => {},
+              currentAccountId: () => 'acct-A',
+              accountPool: { getAvailableAccount, updateModelRateLimit: vi.fn(async () => {}) } as never,
+            }), { model: 'qfmodel', messages })
+          } catch (error) {
+            message = (error as Error).message
+          }
+
+          expect(fetchImpl, '只允许 2 次账号尝试（A、B）').toHaveBeenCalledTimes(2)
+          expect(getAvailableAccount, '第二次超时不得再向池要 C').toHaveBeenCalledTimes(1)
+          expect(message).toContain('换号重试后仍超时')
+          expect(message, '第一次排队信息（账号 A）必须带上').toContain('acct-A')
+          expect(message, '第二次排队信息（账号 B）必须带上').toContain('acct-B')
+          expect(message, '绝不尝试 C').not.toContain('acct-C')
+        } finally {
+          vi.unstubAllEnvs()
+        }
+      })
+
+      it('⑥ 池里没有其它账号 ⇒ 直接报原错误，不空转', async () => {
+        vi.stubEnv('DSH_QODER_QUEUE_TIMEOUT_MS', '50')
+        try {
+          const fetchImpl = vi.fn(async () => queueResponse(REAL_QUEUED)) as unknown as typeof fetch
+          const getAvailableAccount = vi.fn(async () => null)
+          let message = ''
+          try {
+            await collectWith(makeAdapter({
+              fetchImpl,
+              sleep: async () => {},
+              currentAccountId: () => 'acct-A',
+              accountPool: { getAvailableAccount, updateModelRateLimit: vi.fn(async () => {}) } as never,
+            }), { model: 'qfmodel', messages })
+          } catch (error) {
+            message = (error as Error).message
+          }
+
+          expect(fetchImpl, '没有其它账号 ⇒ 不得重发').toHaveBeenCalledTimes(1)
+          expect(message).toContain('排队超过 50 毫秒')
+          expect(message, '不得假装试过第二次').not.toContain('换号重试后仍超时')
+        } finally {
+          vi.unstubAllEnvs()
+        }
+      })
+
+      it('⑦ 中国版（qodercn）的排队超时文案自称 qodercn', async () => {
+        vi.stubEnv('DSH_QODER_QUEUE_TIMEOUT_MS', '50')
+        try {
+          const fetchImpl = vi.fn(async () => queueResponse(REAL_QUEUED)) as unknown as typeof fetch
+          let message = ''
+          try {
+            await collectWith(makeAdapter({
+              product: QODER_CN, fetchImpl, sleep: async () => {},
+            }), { model: 'dfmodel', messages })
+          } catch (error) {
+            message = (error as Error).message
+          }
+          expect(message, '中国版必须自称 qodercn').toContain('qodercn: 上游该模型排队超过')
+          expect(message, '不得出现 qoder: 前缀（那会指向国际版）').not.toMatch(/(?:^|\s)qoder: /)
+        } finally {
+          vi.unstubAllEnvs()
+        }
+      })
+
+      it('⑧ COSY_VERSION 锁定为 1.1.107（该值进签名，改动必须显式）', () => {
+        expect(COSY_VERSION).toBe('1.1.107')
+      })
+    })
   })
+
 
   /**
    * ## 真实缺陷（用户报障 2026-09-27 的**第二次**回归）：排队走 SSE 通道
