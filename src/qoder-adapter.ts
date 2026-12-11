@@ -537,6 +537,14 @@ export interface QoderQueueAttempt {
   readonly queueCount?: number
   readonly serviceAvailable?: boolean
   readonly queueType?: string
+  /**
+   * 上游建议的等待秒数（逐字取自 `10605` 报文）。
+   *
+   * 只用于**文案**（「上游要求等待 N 秒」），不参与计时：单次等待的封顶仍是
+   * {@link QUEUE_MAX_DELAY_MS}。探针实测该值恒为 60 且**不随重试递减**，故
+   * 它不代表「排队位置」，只代表服务端建议的退避。
+   */
+  readonly retryAfterSeconds?: number
 }
 
 /**
@@ -601,6 +609,86 @@ function queueTimeoutAfterRotationMessage(
   return `${label}: 上游该模型排队超过 ${formatQueueBudget(budgetMs)}，换号重试后仍超时（`
     + `modelKey=${JSON.stringify(second.modelKey)}；第一次：${queueAttemptDetail(first)}；`
     + `第二次：${queueAttemptDetail(second)}）`
+}
+
+/**
+ * 重复排队的处置计划（情况 B：**等待无效**）。
+ *
+ * ## 真机探针依据（2026-12-11，本机 `qfmodel`，国际版 5 账号）
+ *
+ * | 时刻 | 结果 |
+ * |---|---|
+ * | T0 首次 | HTTP 200 + SSE 内 `10605`，`queueType="p4"`、`queueCount=1`、`retryAfterSeconds=60` |
+ * | +60s 重发 | 仍 `10605`，`retryAfterSeconds` 仍是 **60**（不递减） |
+ * | +120s 重发 | 仍 `10605` |
+ * | +30s×3 | 仍 `10605`（同一账号累计 270s / 6 发） |
+ * | 换第 2 个账号 | 仍 `10605` ⇒ **全池一起排** |
+ *
+ * ⇒ 等待对国际版 `p4` 队列**无效**：它既不是「排到位置就放行」的短队列，
+ * 也不随重试衰减。旧策略「等满 120s 预算后换号」的代价是**每个请求阻塞 2 分钟**
+ * 才失败，而结果与立刻失败相同。
+ *
+ * ## 三档计划（`attempts` = **已进入等待**的次数，`rotated` = 已因排队换过号）
+ *
+ * | 状态 | 计划 | 行为 |
+ * |---|---|---|
+ * | `attempts === 0` | `wait` | 按 `retryAfterSeconds` 短等（封顶 10s）后重发一次 |
+ * | `attempts >= 1` 且未换号 | `rotate` | **换号一次，不再等待** |
+ * | 已换过号 | `exhausted` | **立即失败**（文案带切 `qodercn` 指引） |
+ *
+ * 保留首轮短等而不是「一收到就抛」，是为了不误伤**瞬时排队**
+ * （中国版实测 `isQueued:false, retryAfterSeconds:2`，一次重试即成功）。
+ */
+export type QoderQueueRepeatPlan = 'wait' | 'rotate' | 'exhausted'
+
+export function decideQueueRepeatPlan(input: {
+  /** 已进入等待的次数（不含本次）。 */
+  attempts: number
+  /** 是否已因排队换过号。 */
+  rotated: boolean
+  /**
+   * **是否真的有号可换**（账号池 + 当前账号 id）。
+   *
+   * ⚠️ 这个参数不是可选项（2026-12-11）：没有退路时「换号」根本做不到，
+   * 而**聚合单候选**（虚拟模型只有一个渠道）正是这种形态 —— 它靠 wait 档
+   * 「等到成功」才能工作（2026-11-14 的真实缺陷：挂 fast 标记把可恢复的排队
+   * 翻成硬失败）。故：
+   * - 有号可换 ⇒ 第 2 次排队就换号（探针：等 60s/120s 都不放行）；
+   * - 无号可换 ⇒ **保留短等到预算**（唯一退路，且受 120s 预算封顶）。
+   */
+  canRotate: boolean
+}): QoderQueueRepeatPlan {
+  if (input.rotated) return 'exhausted'
+  if (input.attempts < 1) return 'wait'
+  return input.canRotate ? 'rotate' : 'wait'
+}
+
+/**
+ * 排队**无法靠等待 / 换号解决**时的用户可见文案（情况 B 的终态）。
+ *
+ * 硬要求（用户 2026-12-11）：**必须给出切哪个渠道的指引** —— 国际版排队时
+ * 唯一可执行的出路是改用中国版（`qodercn`），只写「排队中」等于让用户干等。
+ *
+ * ⚠️ 渠道名一律取自 `label`（`this.product.id`）：中国版不得自称 `qoder`
+ *（既有缺陷的同类，见 `stream()` 里 `label` 的注释）。
+ */
+function queueBlockedMessage(
+  label: string,
+  attempt: QoderQueueAttempt,
+  rotation: { readonly first: QoderQueueAttempt } | undefined,
+): string {
+  const details = [
+    '10605',
+    attempt.queueType === undefined ? '' : `queueType=${attempt.queueType}`,
+    attempt.retryAfterSeconds === undefined ? '' : `上游建议等 ${attempt.retryAfterSeconds}s`,
+    rotation === undefined
+      ? '无其它账号可换'
+      : `已换号 1 次仍排队（${rotation.first.accountId ?? '?'} → ${attempt.accountId ?? '?'}）`,
+  ].filter((part) => part.length > 0)
+  const advice = label === 'qodercn'
+    ? '建议：稍后再试（中国版同样受限时只能等上游恢复）。'
+    : '建议：改用「Qoder 中国版（qodercn）」渠道，或稍后再试。'
+  return `${label}: 上游该模型排队中（${details.join('，')}）。${advice}`
 }
 
 /**
@@ -2160,6 +2248,7 @@ export class QoderAdapter extends LlmAdapter {
       ...(info?.queueCount === undefined ? {} : { queueCount: info.queueCount }),
       ...(info?.serviceAvailable === undefined ? {} : { serviceAvailable: info.serviceAvailable }),
       ...(info?.queueType === undefined ? {} : { queueType: info.queueType }),
+      ...(info?.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: info.retryAfterSeconds }),
     })
     /**
      * 排队预算耗尽后：**换一个未尝试过的账号，重试同一模型一次**。
@@ -2180,6 +2269,72 @@ export class QoderAdapter extends LlmAdapter {
      * @returns 新凭据；**没有其它可用账号**时返回 `undefined`（调用方抛原错误，
      *   不空转、不重试）。第二次超时会直接抛出合并两次信息的错误。
      */
+    /**
+     * 当前是否有号可换（排队策略分流的判据）。
+     *
+     * 与 {@link rotateQueueAccount} 的前置条件保持一致：没有账号池、或拿不到
+     * 当前账号 id（探测适配器）都算「没有退路」。
+     */
+    const canRotateQueueAccount = (): boolean =>
+      this.options.accountPool !== undefined
+      && activeAccountId !== undefined
+      && activeAccountId.trim().length > 0
+    /**
+     * 因**排队**换一个未尝试过的账号（重试同一模型），最多一次。
+     *
+     * 两条路径共用：
+     * - 新策略的 `rotate`（第 2 次排队就换号，见 {@link decideQueueRepeatPlan}）；
+     * - 旧路径的「预算耗尽」（`DSH_QODER_QUEUE_TIMEOUT_MS` 小于单次等待时的兜底）。
+     *
+     * @returns 新凭据；**已换过 / 没有其它可用账号**时返回 `undefined`
+     *   （调用方决定抛原错误还是终态文案）。
+     */
+    const rotateQueueAccount = async (
+      attempt: QoderQueueAttempt,
+    ): Promise<{ credential: QoderCredential; accountId: string } | undefined> => {
+      // 已换过号 ⇒ 不再取号（避免 A→B→C… 无限换号）。
+      if (queueRotation !== undefined) return undefined
+      // 没有账号身份就无法把它记进 `tried` ⇒ 池可能把同一个号再给回来。
+      // 这条路径（探测适配器 `currentAccountId` 为空）直接报「没号可换」。
+      if (activeAccountId === undefined || activeAccountId.trim().length === 0) return undefined
+      const previous = activeAccountId
+      let switched: { credential: QoderCredential; accountId: string } | undefined
+      try {
+        switched = await this.switchAccountOnQuota(options, triedAccounts, activeAccountId, 'queue')
+      } catch (switchError) {
+        /**
+         * 与 `transport` / `slot-busy` 两条换号路径同款纪律：**池读盘失败**这类
+         * 无码错误折成「没号可换」，但带码的 `LlmError`（如新账号缺 uid）必须
+         * 透传 —— 否则用户看到的是「排队」，真因却是某个账号凭据不完整。
+         */
+        if (switchError instanceof LlmError) throw switchError
+        return undefined
+      }
+      if (switched === undefined) return undefined
+      queueRotation = { first: attempt }
+      /**
+       * ⚠️ **换号成功后必须重置排队预算**：不重置的话新账号一进入等待就
+       * `Date.now() + waitMs >= deadline` 立即判超时 ⇒「换号重试」等于空转
+       *（第一版就是这样，直到写用例时用「B 也排队」的场景才暴露）。
+       * 次数计数**不**重置：它是整轮的上限，不该因换号而翻倍。
+       */
+      queueDeadline = Date.now() + queueBudgetMs
+      this.options.warn?.(
+        `[${this.product.id}] 排队未放行，换号重试同一模型（第 1/1 次）：`
+        + `${previous} → ${switched.accountId}，modelKey=${JSON.stringify(attempt.modelKey)}，`
+        + `上游要求等待 ${attempt.retryAfterSeconds === undefined ? '未知' : `${attempt.retryAfterSeconds}`}s，`
+        + `已等待 ${attempt.attempt - 1} 轮`,
+      )
+      return switched
+    }
+    /**
+     * 排队**预算耗尽**后的处置（兜底路径）。
+     *
+     * ⚠️ 新策略（情况 B）下常规请求走不到这里：第 2 次排队就 `rotate`，
+     * 换号后仍排队直接 `exhausted` 失败。本路径只在
+     * `DSH_QODER_QUEUE_TIMEOUT_MS` **小于单次等待**（例如 50ms）时触发 ——
+     * 那是用户显式要求「不等」的配置，语义仍是「换一次号再说」。
+     */
     const retryQueueAfterTimeout = async (
       error: QoderQueueTimeoutError,
     ): Promise<{ credential: QoderCredential; accountId: string } | undefined> => {
@@ -2193,37 +2348,7 @@ export class QoderAdapter extends LlmAdapter {
           error.queueAttempt,
         )
       }
-      // 没有账号身份就无法把它记进 `tried` ⇒ 池可能把同一个号再给回来。
-      // 这条路径（探测适配器 `currentAccountId` 为空）直接报原错误。
-      if (activeAccountId === undefined || activeAccountId.trim().length === 0) return undefined
-      const previous = activeAccountId
-      let switched: { credential: QoderCredential; accountId: string } | undefined
-      try {
-        switched = await this.switchAccountOnQuota(options, triedAccounts, activeAccountId, 'queue')
-      } catch (switchError) {
-        /**
-         * 与 `transport` / `slot-busy` 两条换号路径同款纪律：**池读盘失败**这类
-         * 无码错误折成「没号可换」，但带码的 `LlmError`（如新账号缺 uid）必须
-         * 透传 —— 否则用户看到的是「排队超时」，真因却是某个账号凭据不完整。
-         */
-        if (switchError instanceof LlmError) throw switchError
-        return undefined
-      }
-      if (switched === undefined) return undefined
-      queueRotation = { first: error.queueAttempt }
-      /**
-       * ⚠️ **换号成功后必须重置排队预算**：不重置的话新账号一进入等待就
-       * `Date.now() + waitMs >= deadline` 立即判超时 ⇒「换号重试」等于空转
-       *（第一版就是这样，直到写用例时用「B 也排队」的场景才暴露）。
-       * 次数计数**不**重置：它是整轮的上限，不该因换号而翻倍。
-       */
-      queueDeadline = Date.now() + queueBudgetMs
-      this.options.warn?.(
-        `[${this.product.id}] 排队超时，换号重试同一模型（第 1/1 次）：`
-        + `${previous} → ${switched.accountId}，modelKey=${JSON.stringify(error.queueAttempt.modelKey)}，`
-        + `预算 ${formatQueueBudget(queueBudgetMs)}`,
-      )
-      return switched
+      return rotateQueueAccount(error.queueAttempt)
     }
     /**
      * 取**当前生效账号**该走的 fetcher（真实报障 2026-10-21）。
@@ -2507,6 +2632,29 @@ export class QoderAdapter extends LlmAdapter {
           // `visible` 档的心跳帧要靠这里转交给上层（见该方法的注释）。
           const attempt = queueAttemptFor(queueInfo, queueAttempts + 1)
           lastQueueAttempt = attempt
+          /**
+           * **情况 B 的策略判定**（探针依据见 {@link decideQueueRepeatPlan}）：
+           * 等待对国际版 `p4` 队列无效 ⇒ 第 2 次排队就换号，换过号仍排队立即失败。
+           * `wait` 档（首次）保持原样：短等 + 预算兜底。
+           */
+          const plan = decideQueueRepeatPlan({
+            attempts: queueAttempts,
+            rotated: queueRotation !== undefined,
+            canRotate: canRotateQueueAccount(),
+          })
+          if (plan === 'exhausted') {
+            throw new LlmError(queueBlockedMessage(this.product.id, attempt, queueRotation), 'QUEUE')
+          }
+          if (plan === 'rotate') {
+            const switched = await rotateQueueAccount(attempt)
+            if (switched === undefined) {
+              throw new LlmError(queueBlockedMessage(this.product.id, attempt, undefined), 'QUEUE')
+            }
+            credential = switched.credential
+            activeAccountId = switched.accountId
+            authRefreshed = false
+            continue
+          }
           try {
             for await (const frame of this.waitForQueueFrames(
               queueInfo,
@@ -2641,6 +2789,30 @@ export class QoderAdapter extends LlmAdapter {
               const streamQueueInfo = queueInfoOf(error)
               const attempt = queueAttemptFor(streamQueueInfo, queueAttempts + 1)
               lastQueueAttempt = attempt
+              /**
+               * 与 HTTP 层**同一套**策略判定（情况 B）：第 2 次排队就换号、
+               * 换过号仍排队立即失败。两处必须同形 —— 只加一处会让另一半
+               * 继续等满预算（真实缺陷的经典形态，见下方「两个入口」注释）。
+               */
+              const plan = decideQueueRepeatPlan({
+                attempts: queueAttempts,
+                rotated: queueRotation !== undefined,
+                canRotate: canRotateQueueAccount(),
+              })
+              if (plan === 'exhausted') {
+                throw new LlmError(queueBlockedMessage(label, attempt, queueRotation), 'QUEUE')
+              }
+              if (plan === 'rotate') {
+                const switched = await rotateQueueAccount(attempt)
+                if (switched === undefined) {
+                  throw new LlmError(queueBlockedMessage(label, attempt, undefined), 'QUEUE')
+                }
+                credential = switched.credential
+                activeAccountId = switched.accountId
+                authRefreshed = false
+                queued = true
+                break
+              }
               /**
                * 与 HTTP 层逐字同形：**只有预算耗尽**才换号重试同一模型一次；
                * 换号成功同样用 `queued = true; break` 回到外层循环顶部重发
@@ -2982,7 +3154,7 @@ export class QoderAdapter extends LlmAdapter {
       const remainingSec = Math.max(0, Math.ceil((deadline - Date.now()) / 1_000))
       this.options.warn?.(
         `[${this.product.id}] 上游排队（10605）：`
-        + `${mode === 'fast' ? '未等待' : `等待 ${waitMsForLog}ms`}`
+        + `${mode === 'fast' ? '未等待' : `等待 ${formatQueueBudget(waitMsForLog)}`}`
         + `（模式 ${mode}${viaAggregate ? '（聚合调用，交由聚合切换下一个候选）' : ''}，第 ${attempts} 次`
         + `，剩余预算 ${remainingSec}s`
         + `，modelKey=${JSON.stringify(modelKey)}`
@@ -2990,7 +3162,7 @@ export class QoderAdapter extends LlmAdapter {
         + `${queueCount === undefined ? '' : `，queueCount=${queueCount}`}`
         + `${serviceAvailable === undefined ? '' : `，serviceAvailable=${serviceAvailable}`}`
         + `${accountId === undefined ? '' : `，account=${accountId}`}`
-        + `${retryAfterSeconds === undefined ? '' : `，retryAfterSeconds=${retryAfterSeconds}`}）`,
+        + `${retryAfterSeconds === undefined ? '' : `，上游要求等待 ${retryAfterSeconds} 秒`}）`,
       )
     }
     // `fast`：不问「等多久」，立刻把排队作为结论抛回去（见 resolveQueueWaitMode）。

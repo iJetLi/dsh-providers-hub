@@ -13,6 +13,8 @@ import {
   nextUtc8DayStartMs,
   parseQoderQueueError,
   qoderQueueDelayMs,
+  resolveQueueTimeoutMs,
+  decideQueueRepeatPlan,
   recordsQoderRateLimit,
   shouldRotateQoderAccount,
   shouldFallbackQoderAppIdentity,
@@ -1509,7 +1511,10 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
       expect(chunks.some((c) => c.type === 'text-delta')).toBe(true)
     })
 
-    it('真排队（30s）按 10s 封顶等待，多次重试直到成功', async () => {
+    it('真排队（30s）按 10s 封顶等待，多次重试直到成功（**无号可换**时保留等）', async () => {
+      // ⚠️ 这条守的是「聚合单候选 / 探测适配器」：没有退路时等是唯一选择，
+      // 策略分流见 `decideQueueRepeatPlan` 的 `canRotate`。有号可换的路径
+      // 由「★ 换号后仍排队 ⇒ 立即失败」与 ⑤ 覆盖。
       const refresh = vi.fn(async () => {})
       let call = 0
       const fetchImpl = vi.fn(async () => {
@@ -1529,7 +1534,7 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
       expect(chunks.some((c) => c.type === 'text-delta')).toBe(true)
     })
 
-    it('排队次数超过上限后抛错（不无限阻塞）', async () => {
+    it('排队次数超过上限后抛错（无号可换时不无限阻塞）', async () => {
       const fetchImpl = vi.fn(async () => queueResponse(REAL_QUEUED)) as unknown as typeof fetch
       const sleeps: number[] = []
       const adapter = makeAdapter({
@@ -1541,7 +1546,7 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
         model: 'qfmodel', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
       })).rejects.toThrow(/排队|queue/i)
 
-      // 精确上限：不多不少
+      // 无号可换 ⇒ 只能按次数上限兜底（时间预算由 ②b 单测覆盖）。
       expect(sleeps.length).toBe(QODER_QUEUE_MAX_ATTEMPTS)
       expect(QODER_QUEUE_MAX_ATTEMPTS).toBe(180)
     })
@@ -1935,36 +1940,28 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
         })
       }
 
-      it('① 每次进入等待都写 warn（含 modelKey / 剩余预算 / 第 N 次）', async () => {
-        vi.stubEnv('DSH_QODER_QUEUE_TIMEOUT_MS', '60000')
-        const clock = withClock()
-        try {
-          const warn = vi.fn()
-          let call = 0
-          const fetchImpl = vi.fn(async () => {
-            call += 1
-            // 前三次排队 ⇒ 三次「进入等待」；第四次成功。
-            return call <= 3 ? queueResponse(REAL_QUEUED) : envelopeResponse([textFrame('排到了'), finishFrame])
-          }) as unknown as typeof fetch
+      it('① 首次排队写一条可读 warn（含 modelKey / 上游要求等待 N 秒 / 剩余预算）', async () => {
+        const warn = vi.fn()
+        let call = 0
+        const fetchImpl = vi.fn(async () => {
+          call += 1
+          // 第 1 次排队 ⇒ 一次「进入等待」；第 2 次成功。
+          return call === 1 ? queueResponse(REAL_QUEUED) : envelopeResponse([textFrame('排到了'), finishFrame])
+        }) as unknown as typeof fetch
 
-          await collectWith(makeAdapter({
-            fetchImpl, warn, sleep: async (ms) => { clock.advance(ms) },
-          }), { model: 'qfmodel', messages })
+        await collectWith(makeAdapter({
+          fetchImpl, warn, sleep: async () => {},
+        }), { model: 'qfmodel', messages })
 
-          // 修复前只记第 1 次 ⇒ 这里会是 1。现在每次进入等待都记。
-          expect(warn.mock.calls.length, '3 次排队必须产生 3 条 warn').toBe(3)
-          for (const [message] of warn.mock.calls) {
-            const text = String(message)
-            expect(text, '必须能看出是排队而不是卡死').toContain('上游排队（10605）')
-            expect(text, '必须带 modelKey').toContain('modelKey="qfmodel"')
-            expect(text, '必须带剩余预算秒数').toContain('剩余预算')
-            expect(text, '必须带第 N 次').toMatch(/第 \d+ 次/)
-            expect(text, '账号 id 可以打，token 绝不可以').not.toMatch(/Bearer|COSY\./)
-          }
-        } finally {
-          clock.restore()
-          vi.unstubAllEnvs()
-        }
+        expect(warn.mock.calls.length, '首次排队只写一条 warn').toBe(1)
+        const text = String(warn.mock.calls[0]![0])
+        expect(text, '必须能看出是排队而不是卡死').toContain('上游排队（10605）')
+        expect(text, '必须带 modelKey').toContain('modelKey="qfmodel"')
+        expect(text, '必须带剩余预算秒数').toContain('剩余预算')
+        expect(text, '必须带第 N 次').toMatch(/第 \d+ 次/)
+        // 用户要求（2026-12-11）：排队时必须明写「上游要求等待 N 秒」。
+        expect(text, '必须写明上游要求的等待秒数').toContain('上游要求等待 30 秒')
+        expect(text, '账号 id 可以打，token 绝不可以').not.toMatch(/Bearer|COSY\./)
       })
 
       it('② 预算生效：DSH_QODER_QUEUE_TIMEOUT_MS=50 ⇒ 立即抛错，文案带毫秒数与 modelKey', async () => {
@@ -1990,26 +1987,11 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
       })
 
       it('②b 默认预算是 120 秒（不是旧的 30 分钟）', async () => {
-        const clock = withClock()
-        try {
-          const fetchImpl = vi.fn(async () => queueResponse(REAL_QUEUED)) as unknown as typeof fetch
-          let message = ''
-          await withoutQueueTimeoutEnv(async () => {
-            try {
-              await collectWith(makeAdapter({
-                fetchImpl, sleep: async (ms) => { clock.advance(ms) },
-              }), { model: 'qfmodel', messages })
-            } catch (error) {
-              message = (error as Error).message
-            }
-          })
-          expect(message, '默认预算必须是 120 秒（旧默认 30 分钟会等到 1800 秒）').toContain('排队超过 120 秒')
-          expect(message).toContain('modelKey="qfmodel"')
-          // 单次等待封顶 10s ⇒ 第 12 次进入等待时 110s + 10s ≥ 120s。
-          expect(fetchImpl, '单次 10s，120s 预算 ⇒ 第 12 次排队时超时').toHaveBeenCalledTimes(12)
-        } finally {
-          clock.restore()
-        }
+        await withoutQueueTimeoutEnv(async () => {
+          // ⚠️ 情况 B 下常规路径不再「等满预算」（第 2 次排队就换号 / 失败），
+          // 故预算只能作为**配置默认值**直接断言，靠行为侧测不出 120 这个数。
+          expect(resolveQueueTimeoutMs(), '默认预算必须是 120 秒（旧默认 30 分钟）').toBe(120_000)
+        })
       })
 
       it('③ 排队超时 ⇒ 换号重试同一模型一次：B 成功即整轮成功', async () => {
@@ -2042,7 +2024,7 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
           // 排队不是账号故障 ⇒ 绝不能写冷却（否则第二天才会自愈）。
           expect(updateModelRateLimit, '排队换号不得写冷却').not.toHaveBeenCalled()
           expect(
-            warn.mock.calls.some(([message]) => String(message).includes('排队超时，换号重试同一模型')),
+            warn.mock.calls.some(([message]) => String(message).includes('排队未放行，换号重试同一模型')),
             '换号必须留一条可读的 warn',
           ).toBe(true)
         } finally {
@@ -2050,34 +2032,32 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
         }
       })
 
-      it('③b 换号后重新计时：B 也排队时仍能等满新预算（不重置会让重试空转）', async () => {
-        // 预算 15s、单次等待 10s：A 的第二轮等待撞满旧预算 ⇒ 换号；B 的第一轮
-        // 等待 10s 必须落在**新**预算里。若换号后不重置 deadline，B 一进等待就
-        // 判超时 —— 「换号重试」等于空转（第一版缺陷，靠这条用例才发现）。
-        vi.stubEnv('DSH_QODER_QUEUE_TIMEOUT_MS', '15000')
+      it('③b 换号必须留痕：warn 写清「旧号 → 新号 / 上游要求等待 N 秒」', async () => {
+        // 情况 B 下 B 首发排队即终态失败（用户要求「新号也 10605 ⇒ 立即报错」），
+        // 故这条只守**可观测性**：不给用户任何线索的换号与卡死同形。
         const clock = withClock()
         try {
-          let call = 0
-          const fetchImpl = vi.fn(async () => {
-            call += 1
-            return call <= 3
-              ? queueResponse(REAL_QUEUED)
-              : envelopeResponse([textFrame('B 最终成功'), finishFrame])
-          }) as unknown as typeof fetch
+          const warn = vi.fn()
+          const fetchImpl = vi.fn(async () => queueResponse(REAL_QUEUED)) as unknown as typeof fetch
           const getAvailableAccount = vi.fn(async () => ({ entry: { id: 'acct-B' }, credential: credB }))
 
-          const chunks = await collectWith(makeAdapter({
+          await expect(collectWith(makeAdapter({
+            warn,
             fetchImpl,
             sleep: async (ms) => { clock.advance(ms) },
             currentAccountId: () => 'acct-A',
             accountPool: { getAvailableAccount, updateModelRateLimit: vi.fn(async () => {}) } as never,
-          }), { model: 'qfmodel', messages })
+          }), { model: 'qfmodel', messages })).rejects.toMatchObject({ code: 'QUEUE' })
 
-          expect(fetchImpl, 'A 两发 + B 两发').toHaveBeenCalledTimes(4)
-          expect(chunks).toContainEqual(expect.objectContaining({ type: 'text-delta', text: 'B 最终成功' }))
+          const switchWarn = warn.mock.calls
+            .map(([message]) => String(message))
+            .find((text) => text.includes('换号重试同一模型'))
+          expect(switchWarn, '换号必须留一条可读的 warn').toBeDefined()
+          expect(switchWarn).toContain('acct-A → acct-B')
+          expect(switchWarn, '必须写明上游要求的等待秒数').toContain('上游要求等待 30s')
+          expect(switchWarn, 'token 绝不可以进日志').not.toMatch(/Bearer|COSY\./)
         } finally {
           clock.restore()
-          vi.unstubAllEnvs()
         }
       })
 
@@ -2116,11 +2096,11 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
         }
       })
 
-      it('⑤ 两个号都排队超时 ⇒ 只发生 2 次账号尝试，报错含两次排队信息，不尝试 C', async () => {
+      it('⑤ 换号后仍排队 ⇒ 立即终态失败：报错含 A→B 与切 qodercn 指引，不尝试 C', async () => {
         vi.stubEnv('DSH_QODER_QUEUE_TIMEOUT_MS', '50')
         try {
           const fetchImpl = vi.fn(async () => queueResponse(REAL_QUEUED)) as unknown as typeof fetch
-          // 池里其实还有 C，但「最多重试一次」不允许它被尝试。
+          // 池里其实还有 C，但「最多换一次号」不允许它被尝试。
           const getAvailableAccount = vi.fn()
             .mockResolvedValueOnce({ entry: { id: 'acct-B' }, credential: credB })
             .mockResolvedValueOnce({ entry: { id: 'acct-C' }, credential: credC })
@@ -2137,14 +2117,78 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
           }
 
           expect(fetchImpl, '只允许 2 次账号尝试（A、B）').toHaveBeenCalledTimes(2)
-          expect(getAvailableAccount, '第二次超时不得再向池要 C').toHaveBeenCalledTimes(1)
-          expect(message).toContain('换号重试后仍超时')
+          expect(getAvailableAccount, '已换过一次号，不得再向池要 C').toHaveBeenCalledTimes(1)
+          expect(message, '必须是排队终态文案').toContain('上游该模型排队中（10605')
           expect(message, '第一次排队信息（账号 A）必须带上').toContain('acct-A')
           expect(message, '第二次排队信息（账号 B）必须带上').toContain('acct-B')
           expect(message, '绝不尝试 C').not.toContain('acct-C')
+          expect(message).toContain('已换号 1 次仍排队')
+          // 用户硬要求：任何终态排队文案都必须让用户知道该切哪个渠道。
+          expect(message, '终态文案必须给出切 qodercn 的指引').toContain('qodercn')
         } finally {
           vi.unstubAllEnvs()
         }
+      })
+
+      /**
+       * ★ 情况 B 的**核心守卫**（2026-12-11 真机探针结论）。
+       *
+       * 探针：同一账号 6 发跨 270s 全是 `10605`，`retryAfterSeconds` 恒 60 不递减；
+       * 换第 2 个账号同样 `10605` ⇒ 「等」与「换号」都救不回来。
+       * 故第 2 次排队**换号一次**，换过号仍排队**立即失败**，绝不回落到「等满预算」。
+       */
+      it('★ 换号后仍排队 ⇒ **立即失败**，不再等满预算（默认 120s 预算也不例外）', async () => {
+        const clock = withClock()
+        try {
+          const fetchImpl = vi.fn(async () => queueResponse(REAL_QUEUED)) as unknown as typeof fetch
+          const sleeps: number[] = []
+          const getAvailableAccount = vi.fn(async () => ({ entry: { id: 'acct-B' }, credential: credB }))
+          let message = ''
+          await withoutQueueTimeoutEnv(async () => {
+            try {
+              await collectWith(makeAdapter({
+                fetchImpl,
+                sleep: async (ms) => { sleeps.push(ms); clock.advance(ms) },
+                currentAccountId: () => 'acct-A',
+                accountPool: { getAvailableAccount, updateModelRateLimit: vi.fn(async () => {}) } as never,
+              }), { model: 'qfmodel', messages })
+            } catch (error) {
+              message = (error as Error).message
+            }
+          })
+
+          // A 首发（短等 10s）→ A 第 2 次排队（换号）→ B 首发（B 也排队）。
+          // 旧策略这里会继续等满 120s（12 轮），新策略必须在这里停。
+          expect(fetchImpl, 'A 两发 + B 一发，之后立即失败').toHaveBeenCalledTimes(3)
+          expect(sleeps, '只有 A 的一轮短等；换号后收到 10605 立即失败，不得再等').toEqual([10_000])
+          expect(message).toContain('已换号 1 次仍排队')
+          // 用户硬要求：文案必须让用户知道该切哪个渠道。
+          expect(message, '必须给出切 qodercn 的指引').toContain('qodercn')
+          expect(message).toContain('中国版')
+        } finally {
+          clock.restore()
+        }
+      })
+
+      it('★ 首次等待取上游 retryAfterSeconds=60（封顶 10s），不是固定 120s', async () => {
+        // 探针实测的真实报文：queueType="p4"、queueCount=1、retryAfterSeconds=60。
+        const PROBED = {
+          isQueued: true, modelKey: 'qfmodel', queueCount: 1, queueType: 'p4',
+          retryAfterSeconds: 60, serviceAvailable: true, waitTime: 60,
+        }
+        let call = 0
+        const fetchImpl = vi.fn(async () => {
+          call += 1
+          return call === 1 ? queueResponse(PROBED) : envelopeResponse([textFrame('放行了'), finishFrame])
+        }) as unknown as typeof fetch
+        const sleeps: number[] = []
+        const chunks = await collectWith(makeAdapter({
+          fetchImpl, sleep: async (ms) => { sleeps.push(ms) },
+        }), { model: 'qfmodel', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })
+
+        // 上游说 60s，但单次等待封顶 10s（用户要求：>10s 按 10s 排）。
+        expect(sleeps, '60s 被单次封顶压到 10s').toEqual([10_000])
+        expect(chunks).toContainEqual(expect.objectContaining({ type: 'text-delta', text: '放行了' }))
       })
 
       it('⑥ 池里没有其它账号 ⇒ 直接报原错误，不空转', async () => {
@@ -2189,6 +2233,29 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
         } finally {
           vi.unstubAllEnvs()
         }
+      })
+
+      it('⑦b 中国版（qodercn）的**终态**排队文案自称 qodercn，且不指引「改用 qodercn」', async () => {
+        // 终态走 `queueBlockedMessage` —— 它也必须用 `this.product.id` 做前缀，
+        // 而不是硬编码 `qoder`（历史缺陷的同类，见 `label` 的注释）。
+        const fetchImpl = vi.fn(async () => queueResponse(REAL_QUEUED)) as unknown as typeof fetch
+        const getAvailableAccount = vi.fn(async () => ({ entry: { id: 'acct-B' }, credential: credB }))
+        let message = ''
+        try {
+          await collectWith(makeAdapter({
+            product: QODER_CN,
+            fetchImpl,
+            sleep: async () => {},
+            currentAccountId: () => 'acct-A',
+            accountPool: { getAvailableAccount, updateModelRateLimit: vi.fn(async () => {}) } as never,
+          }), { model: 'dfmodel', messages })
+        } catch (error) {
+          message = (error as Error).message
+        }
+        expect(message, '中国版终态文案必须自称 qodercn').toMatch(/^qodercn: /)
+        expect(message, '不得出现 qoder: 前缀（那会指向国际版）').not.toMatch(/(?:^|\s)qoder: /)
+        expect(message, '自己就是中国版，不该再指引「改用 qodercn」').not.toContain('改用「Qoder 中国版')
+        expect(message).toContain('已换号 1 次仍排队')
       })
 
       it('⑧ COSY_VERSION 锁定为 1.1.107（该值进签名，改动必须显式）', () => {
@@ -2261,21 +2328,22 @@ describe('QoderAdapter 排队错误（10605 model_queued）', () => {
       expect(text, '不应降级成无 code 的 error 包装').not.toContain('"error"')
     })
 
-    it('SSE 排队同样受次数上限约束（不无限阻塞）', async () => {
-      const fetchImpl = vi.fn(async () => sseQueueResponse(INNER_ERROR)) as unknown as typeof fetch
+    it('SSE 排队按 10s 封顶短等一轮，重发即成功（与 HTTP 层同形）', async () => {
+      let call = 0
+      const fetchImpl = vi.fn(async () => {
+        call += 1
+        return call === 1
+          ? sseQueueResponse(INNER_ERROR)
+          : envelopeResponse([textFrame('放行了'), finishFrame])
+      }) as unknown as typeof fetch
       const sleeps: number[] = []
-      const adapter = makeAdapter({
-        fetchImpl,
-        sleep: async (ms) => {
-          sleeps.push(ms)
-          if (sleeps.length > QODER_QUEUE_MAX_ATTEMPTS + 5) throw new Error('sleep 未收敛')
-        },
-      })
+      const chunks = await collectWith(makeAdapter({
+        fetchImpl, sleep: async (ms) => { sleeps.push(ms) },
+      }), { model: 'qfmodel', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })
 
-      await expect(collectWith(adapter, {
-        model: 'qfmodel', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-      })).rejects.toThrow(/排队|queue/i)
-      expect(sleeps.length).toBe(QODER_QUEUE_MAX_ATTEMPTS)
+      // `REAL_QUEUED` 的 retryAfterSeconds=30 ⇒ 单次封顶 10s。
+      expect(sleeps).toEqual([10_000])
+      expect(chunks).toContainEqual(expect.objectContaining({ type: 'text-delta', text: '放行了' }))
     })
 
     it('SSE 里的**瞬时**排队（2s）按 2s 等待，不是 10s', async () => {
