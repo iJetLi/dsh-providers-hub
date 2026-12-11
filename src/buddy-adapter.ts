@@ -64,7 +64,12 @@ import { planSessionTitleThinking } from './session-title.js'
 import { rewriteTencentContentFingerprints } from './openai-gateway/tencent-fingerprint.js'
 // ⚠️ `detail` 那条腿**只留一份实现**（`openai-compat.ts`）：本仓库 6 份同义的
 // `errorDetail` 各写一条判据必然漂移（IKLBSH A1）。
-import { detailFieldText, OFFLOADED_IMAGE_TEXT, TOOL_RESULT_IMAGE_TEXT } from './openai-compat.js'
+import {
+  carriesOffloadedImage,
+  detailFieldText,
+  OFFLOADED_IMAGE_TEXT,
+  TOOL_RESULT_IMAGE_TEXT,
+} from './openai-compat.js'
 import { getChannelFetcher } from './channel-http-client.js'
 import { readCacheTokenCount } from './cache-token-count.js'
 // ⚠️ 原生搜索的错误码与错误类型从**契约文件**取（`native-search-contract.ts`）：
@@ -351,7 +356,7 @@ function contentToText(content: unknown): string {
  */
 const LEADING_SYSTEM_PLACEHOLDER = 'You are a helpful assistant.'
 
-function serializeMessages(
+export function serializeMessages(
   messages: readonly { role: string; content: unknown }[],
   imageUrls: ReadonlyMap<string, string> | undefined,
   provider: string,
@@ -494,9 +499,18 @@ function serializeMessages(
     // 图片静默消失；只有部分失败时（map 非空）才会出现占位符 —— 同一故障两种
     // 表现。保留空 Map 可让 `userContentParts` 统一产出占位符。
     const regularImageUrls = imageUrls
-    const parts = regularImageUrls === undefined
+    /**
+     * ⚠️⚠️ **第二个条件 `carriesOffloadedImage` 不是等效冗余**（P2-2，独立对抗审计）。
+     *
+     * 整段历史的图**全部**被 `image/offload` 折叠时，`collectImages` 一个 ref 都
+     * 收不到（它刻意跳过折叠图）⇒ `imageUrls === undefined` ⇒ 只看第一个条件就会
+     * 走纯文本路径，而 `userContentParts` 里「折叠图 ⇒ 占位文本」的分支
+     * **永远执行不到** ⇒ 图被**无痕丢弃**（模型连「有张图被省略」都不知道）。
+     * 判据与说明见 `openai-compat.ts` 的 `carriesOffloadedImage`。
+     */
+    const parts = regularImageUrls === undefined && !carriesOffloadedImage(regular)
       ? undefined
-      : userContentParts(regular, regularImageUrls)
+      : userContentParts(regular, regularImageUrls ?? new Map())
     // ⚠️⚠️ **两条互斥分支**（Issue IKLIFH 的落点）：
     //
     // | 本条形态                | 处置                                                  |

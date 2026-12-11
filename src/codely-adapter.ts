@@ -1874,6 +1874,15 @@ function collectCodelyImages(content: readonly unknown[], refs: Map<string, unkn
     if (typeof raw !== 'object' || raw === null) continue
     const block = raw as { type?: unknown; attachment?: { attachmentId?: unknown }; content?: unknown }
     if (block.type === 'image' && typeof block.attachment?.attachmentId === 'string') {
+      // ⚠️⚠️ **已折叠（`image/offload`）的图不得收集**（P2-4，独立对抗审计）。
+      // 本函数是全仓**唯一**没有这道守卫的收集器（其余四份早已如此：`openai-compat`
+      // 的 `collectImages`、`buddy-adapter`、`lobsterai-adapter`、`trae-adapter`）。
+      // 后果：每请求**每张折叠图白读一次原图字节**（`.catch` 是逐 ref 的，不会让
+      // 整轮失败）⇒ 折叠完全没省下任何 IO/内存，且调用方据此把 `imageRefs.size > 0`
+      // ⇒ 走多模态路径，把折叠图当成「字节读取失败」的 `[image unavailable]` 占位。
+      // ⚠️ 判据必须 `=== true`（严格）：truthy 的 `'true'` 不是折叠标记，按 truthy
+      // 判会把**活图**当折叠图丢掉（方向更糟）。
+      if ((block as { offloaded?: unknown }).offloaded === true) continue
       refs.set(block.attachment.attachmentId, block.attachment)
       continue
     }

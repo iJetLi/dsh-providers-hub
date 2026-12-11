@@ -69,7 +69,7 @@ import { reportLedgerAccount } from './token-ledger.js'
 import { planSessionTitleThinking } from './session-title.js'
 // ⚠️ `detail` 那条腿**只留一份实现**（`openai-compat.ts`）：本仓库 6 份同义的
 // `errorDetail` 各写一条判据必然漂移（IKLBSH A1）。
-import { detailFieldText, OFFLOADED_IMAGE_TEXT } from './openai-compat.js'
+import { carriesOffloadedImage, detailFieldText, OFFLOADED_IMAGE_TEXT } from './openai-compat.js'
 
 /** 本适配器注册的 provider 路由名。 */
 export const PROVIDER = 'trae'
@@ -495,7 +495,7 @@ function collectImages(content: readonly unknown[], refs: Map<string, unknown>):
  * 空 Map **不能**降级为 undefined —— 那会让「图片存在但字节读取失败」的
  * `[image unavailable]` 占位符也被跳过，图片静默消失。
  */
-function serializeTraeMessages(
+export function serializeTraeMessages(
   messages: readonly { role: string; content: unknown }[],
   imageUrls?: ReadonlyMap<string, string>,
 ): Array<Record<string, unknown>> {
@@ -577,7 +577,13 @@ function serializeTraeMessages(
     const outerContent = content.filter(
       (block) => !(typeof block === 'object' && block !== null && (block as { type?: unknown }).type === 'tool-result'),
     )
-    const parts = imageUrls === undefined ? undefined : userContentParts(outerContent, imageUrls)
+    // ⚠️⚠️ **`carriesOffloadedImage` 这个条件不是等效冗余**（P2-2，独立对抗审计）：
+    // 「全部图都被折叠」时 `collectImages` 收不到任何 ref ⇒ `imageUrls` 是
+    // `undefined` ⇒ 只看前一个条件就会发纯文本，而「折叠图 ⇒ 占位文本」的分支
+    // 永远执行不到 ⇒ 图被**无痕丢弃**。判据见 `openai-compat.ts`。
+    const parts = imageUrls === undefined && !carriesOffloadedImage(outerContent)
+      ? undefined
+      : userContentParts(outerContent, imageUrls ?? new Map())
     // ⚠️⚠️ **带工具结果时这条 user 消息必须延后到 `role:'tool'` 之后**：上游要求
     // tool 消息是「紧跟其 assistant `tool_calls` 的应答」，两者之间插任何消息
     // （哪怕只是本消息的正文或图片）都会被拒。

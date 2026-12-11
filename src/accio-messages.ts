@@ -35,6 +35,9 @@
  */
 
 import { consumeGeminiSse } from './gemini-messages.js'
+// ⚠️ 已折叠图片的占位文本**只留一份实现**（`openai-compat.ts`）：
+// 同义文案各写一份必然漂移（`TOOL_RESULT_IMAGE_TEXT` 同一纪律）。
+import { carriesOffloadedImage, OFFLOADED_IMAGE_TEXT } from './openai-compat.js'
 import { LlmError } from './llm-error-compat.js'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 
@@ -408,6 +411,16 @@ export function accioUserParts(
       continue
     }
     if (block.type === 'image') {
+      // ⚠️⚠️ **已折叠（`image/offload`）的图必须先判、且只发占位文本**
+      // （P1-b，独立对抗审计的「accio 混合」格）。修前**混合**历史里那条折叠图
+      // 查不到字节 ⇒ 抛 `UNSUPPORTED_CONTENT` ⇒ **整轮请求失败**；而
+      // `image/offload` 是**持久**决定 ⇒ 该会话在这条路由上每次请求都整轮失败。
+      // 判据与文案同其余六家（`OFFLOADED_IMAGE_TEXT` 只有一份实现）。
+      if ((block as { offloaded?: unknown }).offloaded === true) {
+        hasImage = true
+        parts.push({ text: OFFLOADED_IMAGE_TEXT })
+        continue
+      }
       hasImage = true
       const attachmentId = block.attachment?.attachmentId
       const inline = typeof attachmentId === 'string' ? images?.get(attachmentId) : undefined
@@ -515,9 +528,18 @@ export function serializeAccioMessages(
     const outer = Array.isArray(message?.content)
       ? (message.content as readonly unknown[])
       : undefined
-    const parts = outer === undefined || images === undefined
+    /**
+     * ⚠️⚠️ **`carriesOffloadedImage` 这个条件不是等效冗余**（P2-2，独立对抗审计的
+     * 「accio 全折叠」格：修前 `{"parts":[{"text":"继续"}]}` —— **图被静默丢弃**）。
+     *
+     * 全部图都被 `image/offload` 折叠时，调用方的 `collectImages` 一个 ref 都收不到
+     * ⇒ `images === undefined` ⇒ 只看前一个条件就会走下面的纯文本路径，而
+     * `accioUserParts` 里「折叠图 ⇒ 占位文本」的分支**永远执行不到**。
+     * 判据与说明见 `openai-compat.ts` 的 `carriesOffloadedImage`。
+     */
+    const parts = outer === undefined || (images === undefined && !carriesOffloadedImage(outer))
       ? undefined
-      : accioUserParts(outer, images)
+      : accioUserParts(outer, images ?? new Map())
     if (parts !== undefined) {
       contents.push({ role: 'user', parts })
       continue

@@ -43,7 +43,7 @@ import { normalizeHarnessMessages } from './message-shape.js'
 import { createDsmlMarkerNormalizer, fixDsmlMarkers, readWithIdleTimeout, resolveToolPairing } from './sse.js'
 // ⚠️ 工具结果「有图无文」时的载体文本**只留一份实现**（`openai-compat.ts`）：
 // 本仓库已有 IKLBSH A1 的教训 —— 同义常量各写一份必然漂移。
-import { TOOL_RESULT_IMAGE_TEXT } from './openai-compat.js'
+import { OFFLOADED_IMAGE_TEXT, TOOL_RESULT_IMAGE_TEXT } from './openai-compat.js'
 import type { GeminiInlineImage, GeminiModelSpec } from './gemini.js'
 import {
   deriveGeminiSessionId,
@@ -308,6 +308,17 @@ export function translateGeminiRequest(options: TranslateGeminiRequestOptions): 
       }
 
       if (block.type === 'image') {
+        // ⚠️⚠️ **已折叠（`image/offload`）的图必须先判、且只发占位文本**
+        // （P1-b，独立对抗审计）。修前这条分支直接去查 `options.images`：
+        // 折叠图的字节可能已被截图清理删除，且调用方刻意**不收集**折叠图
+        // ⇒ 查不到 ⇒ 抛「图片未能内联…拒绝发出缺少图片的请求」⇒
+        // **整轮请求失败**。而 `image/offload` 是**持久**决定（折叠标记写进了
+        // 会话历史）⇒ 该会话在这条路由上**每次请求都整轮失败**，直到新建会话。
+        // 修法与其余六家同形：发 `OFFLOADED_IMAGE_TEXT` 占位、`continue`，不抛错。
+        if ((block as { offloaded?: unknown }).offloaded === true) {
+          parts.push({ text: OFFLOADED_IMAGE_TEXT })
+          continue
+        }
         const ref = block.attachment as { attachmentId?: unknown } | undefined
         const attachmentId = typeof ref?.attachmentId === 'string' ? ref.attachmentId : undefined
         const inline = attachmentId === undefined ? undefined : options.images?.get(attachmentId)
@@ -543,6 +554,15 @@ function toolResultInlineImages(
   const out: GeminiPart[] = []
   for (const block of blocks) {
     if (block.type === 'image') {
+      // ⚠️⚠️ **已折叠的图同样必须先判**（P1-b 的第二处：工具结果内层）。
+      // 修前这里对折叠图查不到字节就抛错 ⇒ 「read_image 的截图后来被折叠」
+      // 这类历史在 gemini 路由上**每次请求都整轮失败**（`image/offload` 是持久
+      // 决定，不会自愈）。改为占位文本：它是 `text` part，可以安全挂在
+      // `functionResponse` 之后被提升的用户 content 里。
+      if ((block as { offloaded?: unknown }).offloaded === true) {
+        out.push({ text: OFFLOADED_IMAGE_TEXT })
+        continue
+      }
       const ref = block.attachment as { attachmentId?: unknown } | undefined
       const attachmentId = typeof ref?.attachmentId === 'string' ? ref.attachmentId : undefined
       const inline = attachmentId === undefined ? undefined : images?.get(attachmentId)

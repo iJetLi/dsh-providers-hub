@@ -67,6 +67,9 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { readCacheTokenCount } from './cache-token-count.js'
 import { normalizeHarnessMessages } from './message-shape.js'
 import { createDsmlMarkerNormalizer, fixDsmlMarkers, hasUsableToolName, resolveToolPairing } from './sse.js'
+// ⚠️ 已折叠图片的占位文本**只留一份实现**（`openai-compat.ts`）：本仓库反复记录
+// 「同义文案各写一份必然漂移」（`TOOL_RESULT_IMAGE_TEXT` 同一纪律）。
+import { OFFLOADED_IMAGE_TEXT } from './openai-compat.js'
 
 /**
  * 构造 Anthropic Messages 请求体。
@@ -308,6 +311,21 @@ export function serializeMinimaxMessages(
         continue
       }
       if (block.type === 'image') {
+        // ⚠️⚠️ **已折叠（`image/offload`）的图必须先判、且只发占位文本**
+        // （P1-b，独立对抗审计）。修前这条分支直接查 `images`：折叠图的字节可能
+        // 已被截图清理删除、且调用方刻意**不收集**折叠图 ⇒ 查不到 ⇒ 抛
+        // 「图片未能内联…拒绝发出缺少图片的请求」⇒ **整轮请求失败**。而
+        // `image/offload` 是**持久**决定（折叠标记写进会话历史）⇒ 该会话在这条
+        // 路由上每次请求都整轮失败，直到新建会话。
+        // ⚠️ 本改动**同时覆盖 `baizhi` / `monkeycode` / `monkeycodeintl`** ——
+        // 它们逐字转发本函数（已核实：`baizhi-messages.ts` 的
+        // `serializeBaizhiMessages` 与 `monkeycode-messages.ts` 的
+        // `serializeMonkeycodeMessages` 都是 try/catch 包一层
+        // `serializeMinimaxMessages`，只改写错误前缀）。
+        if ((block as { offloaded?: unknown }).offloaded === true) {
+          content.push({ type: 'text', text: OFFLOADED_IMAGE_TEXT })
+          continue
+        }
         const ref = block.attachment as { attachmentId?: unknown } | undefined
         const attachmentId = typeof ref?.attachmentId === 'string' ? ref.attachmentId : undefined
         const inline = attachmentId === undefined ? undefined : images?.get(attachmentId)
