@@ -659,6 +659,71 @@ describe('CodeArtsAdapter', () => {
   })
 
   /**
+   * `prompt_cache_key` 必须**按会话**取值 —— issue #234（与 buddy 同款缺陷）。
+   *
+   * 改前取值 `this.sessionId`：它在构造器里赋值、每个 provider 只造一个 adapter
+   * ⇒ 实为「每产品一个常量」，所有会话共用一个缓存桶。这与本仓自己写下的
+   * `llm-adapter.ts` 长注释「**会话级亲和**让同一会话的多轮/并发请求落同一
+   * 后端实例 ⇒ 命中率稳定」**正相反**：常量 key 提供不了会话级亲和。
+   *
+   * ⚠️ 锁的是「语义回到设计意图」，**不是**实测收益（上游把该字段当分区键还是
+   *    命中开关，本仓无 A/B 证据）。
+   * ⚠️ 必须**同一个 adapter**，否则分不出「每会话」与「每 adapter」。
+   *
+   * 变异验证：改回 `this.sessionId` ⇒ 变红（两次相同且不等于传入值）。
+   */
+  it('prompt_cache_key 按会话取值：不同 sessionId ⇒ 不同 key 且等于传入值', async () => {
+    const seen: Array<Record<string, unknown>> = []
+    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seen.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    })
+    const adapter = makeAdapter({ fetchImpl })
+    const run = async (sessionId: string) => {
+      for await (const _ of adapter.stream({
+        provider: 'codearts',
+        model: 'deepseek-v4.1-flash-1017',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        signal: new AbortController().signal,
+        sessionId,
+      } as never)) { /* drain */ }
+    }
+    await run('session-alpha')
+    await run('session-beta')
+    expect(seen.map(body => body.prompt_cache_key)).toEqual(['session-alpha', 'session-beta'])
+  })
+
+  /**
+   * 兜底：不传 `sessionId`（本地 OpenAI 网关路径）⇒ 回落 `this.sessionId`
+   * 且**两次同值**。只锁上一条时，把兜底写成 `?? crypto.randomUUID()` 仍全绿，
+   * 而那会让无名请求每次落进新桶（比改前更差）。
+   *
+   * 变异验证：兜底改 `?? crypto.randomUUID()` ⇒ 变红（两次不同）。
+   */
+  it('不传 sessionId ⇒ 回落 this.sessionId，两次调用同值（兜底不退化）', async () => {
+    const seen: Array<Record<string, unknown>> = []
+    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seen.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    })
+    const adapter = makeAdapter({ fetchImpl })
+    for (let i = 0; i < 2; i++) {
+      for await (const _ of adapter.stream(streamOptions)) { /* drain */ }
+    }
+    const keys = seen.map(body => body.prompt_cache_key)
+    expect(keys).toHaveLength(2)
+    expect(typeof keys[0]).toBe('string')
+    expect(String(keys[0]).length).toBeGreaterThan(0)
+    expect(keys[0]).toBe(keys[1])
+  })
+
+  /**
    * ⚠️ DSML 分支的**有意差异**：该分支刻意不发 `tools`（工具 schema 改注入 system 提示），
    * ⇒ `tool_choice` 也随之省略（没有 `tools` 时它无意义）。本用例把这条差异
    * **钉死**，防止有人为了「对齐 IDE」在 DSML 分支上强行补发 `tools`。

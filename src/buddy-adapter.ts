@@ -3199,7 +3199,7 @@ export class BuddyAdapter extends LlmAdapter {
       //   不带该字段 → prompt_tokens=8027, prompt_cache_hit_tokens=0,    credit=0.34
       //   带该字段   → prompt_tokens=8027, prompt_cache_hit_tokens=7808, credit=0.02
       // 仅此一个字段的差异，费用差约 17 倍。同 key 重复请求稳定命中同一前缀。
-      prompt_cache_key: this.sessionId,
+      prompt_cache_key: options.sessionId ?? this.sessionId,
     }
     if (tools !== undefined && tools.length > 0) bodyObj.tools = tools
     if (options.temperature !== undefined) bodyObj.temperature = options.temperature

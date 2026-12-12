@@ -2143,9 +2143,10 @@ describe('BuddyAdapter credential handling', () => {
   /**
    * 三头**同值**，且**不得**复用 `prompt_cache_key` 的 `sessionId`。
    *
-   * 理由（防「顺手复用」型改动）：`sessionId` 是前缀缓存的分桶键，其真实生命周期
-   * 是**插件进程 / fiber 级**（`registerBuddyLlm` 每次 `apply()` 造一个 adapter，
-   * 它服务所有会话、所有账号）—— 与三头这种**逐请求一次性 id** 是两件事。
+   * 理由（防「顺手复用」型改动）：`sessionId` 是前缀缓存的分桶键，其作用域是
+   * **每会话**（`prompt_cache_key` 取 `options.sessionId`，缺省回落 `this.sessionId`
+   * 这个 fiber 级值）—— 与三头这种**逐请求一次性 id** 是两件事：
+   * 一个是「整段会话共用一个桶」，一个是「每次调用换一个新值」。
    * 本仓库登记过多次「两处语义不同的东西共用一个值」导致的漂移缺陷。
    *
    * ⚠️ 本用例**锁不住「三头是准入必需」那条外部事实** —— 该结论已被 2026-10-16
@@ -2175,6 +2176,82 @@ describe('BuddyAdapter credential handling', () => {
     expect(typeof body!.prompt_cache_key).toBe('string')
     expect(String(body!.prompt_cache_key).length).toBeGreaterThan(0)
     expect(id).not.toBe(body!.prompt_cache_key)
+  })
+
+  /**
+   * `prompt_cache_key`（前缀缓存分桶键）必须**按会话**取值 —— issue #234。
+   *
+   * ## 改前为何是缺陷（三处自证，非风格问题）
+   * 改前取值是 `this.sessionId`，而后者在**构造器**里赋值、`registerBuddyLlm`
+   * 每个产品只造一个 adapter（`index.ts` 的 `apply()` 内）⇒ 实际是
+   * **每产品一个常量**，该产品的**所有会话、所有账号**共用一个桶。
+   * 这与三处既有文档**全部相反**：
+   *   ① 本字段自己的注释「同一会话内所有请求复用同一 key」（`buddy-adapter.ts`）；
+   *   ② `llm-adapter.ts` 的「会话级亲和让同一会话的多轮/并发请求落同一后端实例」；
+   *   ③ `tests/e2e/buddy-cache-probe.e2e.spec.ts` 的「跨会话复用与**缓存分区/隔离**」
+   *      —— 常量 key 恰恰把「隔离」这一半取消了。
+   *
+   * ⚠️ 本用例锁的是「**语义回到仓库自己写下的设计意图**」，**不是**实测收益：
+   *    上游把该字段当「分区键」还是「命中开关」，本仓**没有 A/B 证据**。
+   *    报障者（issue #234）也把自己的解释标为「不是已定案」。
+   *
+   * ⚠️ 必须**同一个 adapter**：两个 adapter 时本用例只能证明「非全局单例」，
+   *    分不出「每会话」与「每 adapter」—— 与上一条三头用例的教训同款。
+   *
+   * 变异验证：把取值改回 `this.sessionId` ⇒ 本用例变红（两次相同，且都不等于
+   * 传入的会话 id）。
+   */
+  it('prompt_cache_key 按会话取值：不同 sessionId ⇒ 不同 key 且等于传入值', async () => {
+    const seenKeys: unknown[] = []
+    const adapter = makeAdapter({
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        seenKeys.push(body.prompt_cache_key)
+        return sseResponse('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+      },
+    })
+    await collectChunks(adapter, {
+      model: DEFAULT_MODEL,
+      messages: [],
+      signal: new AbortController().signal,
+      sessionId: 'session-alpha',
+    } as never)
+    await collectChunks(adapter, {
+      model: DEFAULT_MODEL,
+      messages: [],
+      signal: new AbortController().signal,
+      sessionId: 'session-beta',
+    } as never)
+    expect(seenKeys).toEqual(['session-alpha', 'session-beta'])
+  })
+
+  /**
+   * 兜底：调用方**没给** `options.sessionId` 时必须回落到 `this.sessionId`，
+   * 且**两次调用同值** —— 本地 OpenAI 网关路径不设 `sessionId`
+   * （见 `src/openai-gateway/messages.ts` 的 `toGenerateOptions`）。
+   *
+   * 为什么这条必须独立：只锁「按会话取值」时，把兜底写成
+   * `options.sessionId ?? crypto.randomUUID()` 仍然全绿（没有 sessionId 的调用
+   * 照样每次换一个新 key），而那会把「同一进程内的无名请求」变成**每次一个新桶**
+   * —— 比改前更差，且症状与「命中率下滑」完全同形。
+   *
+   * 变异验证：把兜底改成 `?? crypto.randomUUID()` ⇒ 本用例变红（两次不同）。
+   */
+  it('不传 sessionId ⇒ 回落 this.sessionId，两次调用同值（兜底不退化）', async () => {
+    const seenKeys: unknown[] = []
+    const adapter = makeAdapter({
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        seenKeys.push(body.prompt_cache_key)
+        return sseResponse('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+      },
+    })
+    await collectChunks(adapter, streamOptions)
+    await collectChunks(adapter, streamOptions)
+    expect(seenKeys).toHaveLength(2)
+    expect(typeof seenKeys[0]).toBe('string')
+    expect(String(seenKeys[0]).length).toBeGreaterThan(0)
+    expect(seenKeys[0]).toBe(seenKeys[1])
   })
 
   /**

@@ -2812,7 +2812,7 @@ export class CodeArtsAdapter extends LlmAdapter {
       // ⚠️ 删 `include` / `reasoning_summary` 的依据：IDE 从不下发它们，
       // 而本仓也没有任何消费者读「加密 reasoning」⇒ 纯冗余出站字段。
       // ⚠️ `prompt_cache_key` **保留**（唯一有意偏离 IDE 的字段，理由见上方长注释）。
-      prompt_cache_key: this.sessionId,
+      prompt_cache_key: options.sessionId ?? this.sessionId,
       /**
        * ★★★ **思考控制：发 `reasoning_effort`，不再发 `enable_thinking: true`**
        * （issue #145，2026-11-23）。
