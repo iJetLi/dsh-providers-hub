@@ -62,6 +62,10 @@ scripts/*
 # 豆包 bdms SDK 的**升级**脚本：运行时不再下载（见 `src/doubao-bdms.ts`），所以「上游换版」
 # 唯一入口就是它 —— 不入库 ⇒ 下一个人只能手抓，钉扎的 sha256 就成了没人敢动的常量。
 !scripts/fetch-doubao-bdms-sdk.mjs
+# ⚠️ 由 package.json 的 check:dsh-versions 调用，且是「DSH 版本准入」的**联网侧**闸门：
+#    不入库 ⇒ 别人 clone 后无从得知上游发了新 DSH，只能等插件在 profile 里消失才发现。
+#    （`scripts/*` 只挡新增文件，故必须显式加进来。）
+!scripts/check-dsh-versions.mjs
 !scripts/templates/
 !scripts/templates/install-bootstrap.ps1
 .minimax-forensics/
@@ -186,3 +190,12 @@ docs/audit/
 
 # watcher 的隔离工作区（每个只能存在一份，是独立 git worktree，绝不能进版本库）
 .dsh-zhuli/
+
+# ⚠️ 工作区规范的日志/探针目录（AGENTS.md「构建与日志」一节要求日志统一落这里：
+#    `.dsh-logs/<名字>.log`）。它是**本机临时产物**，绝不能进版本库。
+#    ⚠️ 2026-12-12 补：此前没写这一行 —— 按规范写日志的人会静默往工作区里堆
+#    未跟踪文件，而这个缺口只在「非 git 工作树」的降级扫描下才暴露出来
+#    （降级扫描无法区分「本机私有」与「入库」，因此把 `.dsh-logs/**.png` 当成
+#    真邮箱报了出来 —— 那次告警本身是对的，缺的是这一行）。
+.dsh-logs/
+.dsh-logs-*/
