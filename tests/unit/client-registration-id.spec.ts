@@ -149,7 +149,21 @@ function loadBundleIntoHost(bundleText: string): { system: ClientModuleSystem; e
     { id: '@deepseek-ai/dsh-client-modules/client', exports: {} },
     {
       boot,
-      staticModules: {},
+      /**
+       * ⚠️⚠️ 宿主的 staticModules 形状变过（2026-12-12 定位）：
+       *
+       * | 宿主 | 形状 |
+       * |---|---|
+       * | ≤ 0.2.2-rc.5 | Record<string, exports>（this.seed = new Map(Object.entries(...))） |
+       * | ≥ 0.2.3-alpha.4 | 可迭代的 registration 数组（for (const r of options.staticModules)） |
+       *
+       * 原实现传 {} —— 在新宿主上 for (const r of {}) 直接抛
+       * TypeError: options.staticModules is not iterable，两条端到端用例一起红，
+       * 而**与插件产物无关**（还没轮到装载产物就炸了）。
+       *
+       * ⇒ 传空数组：两个世代的宿主都能接受「没有静态模块」这一事实。
+       */
+      staticModules: [],
       loadBundle: async () => {
         executed += 1
         new Function('window', bundleText)({ __ModuleLoader__: target })
@@ -333,7 +347,25 @@ describeHost('客户端注册 id 必须等于包名（IKLUME，宿主真身端�
     const source = readFileSync(HOST_CLIENT!, 'utf8')
     // ⚠️ 本缺陷的全部机制就建立在这条链上：加载行名 → 包名 → entry id。
     // 宿主若改了它，IKLUME 的前提就变了，本文件必须跟着重新评估，而不是继续假装有效。
-    expect(source, '宿主必须按 registration.id 求 ownerId').toContain('const ownerId = stripClientSuffix(registration.id)')
+    /**
+     * ⚠️⚠️ 宿主的 ownerId 求法变过（2026-12-12 定位）：
+     *
+     * | 宿主 | 写法 |
+     * |---|---|
+     * | ≤ 0.2.2-rc.5 | const ownerId = stripClientSuffix(registration.id) |
+     * | ≥ 0.2.3-alpha.4 | const ownerId = registration.id |
+     *
+     * 原断言逐字锚定前一种 ⇒ 在 0.2.3 / 0.3.0 上**必然变红**，而 IKLUME 的前提
+     * （「宿主拿**加载行的包名**当 ownerId，产物必须按包名注册」）**完全没变**。
+     *
+     * ⇒ 判据改成**语义**：ownerId 必须**直接来自 registration.id**
+     *   （允许外面套 stripClientSuffix，那是同一来源的规范化）。
+     *   两种写法都过，而「ownerId 改成取自别处」仍会被抓住。
+     */
+    expect(
+      source,
+      '宿主必须按 registration.id 求 ownerId（允许套 stripClientSuffix，也允许压缩/非压缩两种书写）',
+    ).toMatch(/ownerId\s*=\s*(?:stripClientSuffix\()?\s*registration\.id/)
     expect(source, '宿主必须按「bundle 未按该 id 注册」报错')
       .toMatch(/loaded without registering "\$\{id\}" via __ModuleLoader__\.load/)
   })

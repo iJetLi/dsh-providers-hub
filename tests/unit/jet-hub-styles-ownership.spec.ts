@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { locateHostClient } from './dsh-host-client.js'
+import { locateHostClient, locateHostRenderer } from './dsh-host-client.js'
 
 /**
  * Jet Hub 样式表**归属与自愈**的回归测试（Gitee issue IKK764）。
@@ -117,7 +117,39 @@ function extractHostBehavior(): StyleHost | null {
   }
 }
 
+/**
+ * 宿主**样式归属世代**（2026-12-12 定位）。
+ *
+ * 见 `dsh-host-client.ts` 的 `locateHostRenderer` 注释：归属实现换过世代。
+ *
+ * | 世代 | 归属实现 | 认领 / 回收语义 |
+ * |---|---|---|
+ * | `legacy-claim` | client-modules 的 `claimStyles` / `removeOwnedStyles` | **通配**：认领「所有无主 style」、按 `data-plugin` 删「所有该 id 的 style」 |
+ * | `renderer-owned` | renderer 的 `DocumentStyles` | **自持**：只删自己 records 里创建的元素，从不认领别人的 |
+ *
+ * ⇒ IKK764 的故障面（无署名标签被别的插件认领走、那个插件回收时连根删掉）
+ *   **只在 legacy-claim 世代成立**。在 renderer-owned 世代，宿主结构上就不会
+ *   动别人的标签 ⇒ 那条用例必须按世代断言，而不是继续拿旧世代的判据当真理。
+ */
+type StyleOwnershipGeneration =
+  | { kind: 'legacy-claim' }
+  | { kind: 'renderer-owned'; path: string; source: string }
+
+function detectStyleOwnershipGeneration(): StyleOwnershipGeneration | { kind: 'unknown' } {
+  if (hostBehavior !== null) return { kind: 'legacy-claim' }
+  const path = locateHostRenderer()
+  if (path === null) return { kind: 'unknown' }
+  const source = readFileSync(path, 'utf8')
+  // renderer-owned 世代的两个必备判据（缺任一 ⇒ 我们对新宿主行为的理解已过时）。
+  const selfOwned = /for\(const\[key,record\]of this\.records\)\{if\(requested\.has\(key\)\)continue;record\.element\.remove\(\)/
+  if (!selfOwned.test(source)) return { kind: 'unknown' }
+  return { kind: 'renderer-owned', path, source }
+}
+
 const hostBehavior = extractHostBehavior()
+
+// ⚠️ 必须在 `hostBehavior` 之后求值：detect 里要读它（否则 TDZ 直接抛）。
+const styleGeneration = detectStyleOwnershipGeneration()
 
 /**
  * 内联的**同语义**实现 —— 逐条对应宿主 `lib/client.js`：
@@ -410,29 +442,69 @@ describe('Jet Hub 样式表归属（IKK764）', () => {
     }
     expect(existsSync(path)).toBe(true)
     const source = readFileSync(path, 'utf8')
-    // ⚠️ 硬断言宿主的**判据语义**本身，而不只是「函数名还在」——
-    // 本缺陷的全部机制就建立在这两个选择器上。若宿主改了它们，
-    // IKK764 的前提就变了，本文件必须跟着重新评估（而不是继续假装有效）。
-    expect(source, '宿主认领的判据必须仍是「无主」').toContain('style:not([data-plugin])')
-    expect(source, '宿主必须按 data-plugin 精确匹配来删除')
-      .toMatch(/querySelectorAll\("style\[data-plugin\]"\)[\s\S]{0,80}?getAttribute\("data-plugin"\) === id/)
-    // ⚠️⚠️ **判据改成「顺序」而非「字符距离」**（2026-10-21 定位并修）：
-    // 旧正则 `/factory\([\s\S]{0,120}?claimStyles\(ownerId\)/` 锚的是**两个调用
-    // 之间隔了多少字符** ⇒ 宿主把 `claimStyles(ownerId)` 改成
-    // `claimStyles(ownerId, before)`（多 8 个字符、且中间多了 `styles:` 一段）后，
-    // 那 120 字符的窗口**装不下了** ⇒ 断言变红 —— 而宿主的**语义没变**
-    // （仍是「factory 执行完之后才认领」）。
-    //
-    // ⇒ 锚点改为「`factory(...)` 的调用结果出现在 `claimStyles(...)` **之前**」，
-    //   不再关心中间隔了多少字符 ⇒ 宿主加参数不会误伤，而**顺序颠倒仍会被抓住**。
-    const factoryAt = source.indexOf('registered.factory(')
-    const claimAt = source.indexOf('claimStyles(ownerId')
+    /**
+     * ⚠️⚠️ 判据**按世代分叉**（2026-12-12 定位并修）。
+     *
+     * 原实现无条件断言 client-modules 里含 style:not([data-plugin]) 等四个串。
+     * 但宿主从 **0.2.3-alpha.4** 起把 claimStyles / removeOwnedStyles /
+     * untaggedStyles **整套删掉了**，归属改由 dsh-client-ui-renderer 的
+     * DocumentStyles 自持（只删自己 records 里的元素）。
+     * 实测三版 client-modules 的 lib/client.js：
+     *
+     * | 版本 | claimStyles | style:not([data-plugin]) | ownerId 写法 |
+     * |---|---|---|---|
+     * | 0.2.2-rc.5 | 有 | 有 | stripClientSuffix(registration.id) |
+     * | 0.2.3-alpha.4 | **无** | **无** | registration.id |
+     * | 0.3.0-alpha.1 | **无** | **无** | registration.id |
+     *
+     * ⇒ 继续要求「那个串必须在」= 要求宿主退回旧世代，是**不可能满足**的断言。
+     *   正确的判据是「**某一世代**的归属语义成立」，而不是「旧世代仍在」。
+     */
+    if (styleGeneration.kind === 'legacy-claim') {
+      // 旧世代：通配认领 + 按 data-plugin 精确删除。本缺陷的全部机制建立在这两个选择器上。
+      expect(source, '宿主认领的判据必须仍是「无主」').toContain('style:not([data-plugin])')
+      expect(source, '宿主必须按 data-plugin 精确匹配来删除')
+        .toMatch(/querySelectorAll\("style\[data-plugin\]"\)[\s\S]{0,80}?getAttribute\("data-plugin"\) === id/)
+      // ⚠️⚠️ **判据改成「顺序」而非「字符距离」**（2026-10-21 定位并修）：
+      // 旧正则锚的是两个调用之间隔了多少字符 ⇒ 宿主给 claimStyles 加参数后窗口装不下 ⇒ 假红。
+      // ⇒ 锚点改为「factory(...) 的结果出现在 claimStyles(...) 之前」。
+      const factoryAt = source.indexOf('registered.factory(')
+      const claimAt = source.indexOf('claimStyles(ownerId')
+      expect(
+        factoryAt >= 0 && claimAt > factoryAt,
+        '宿主必须在 factory 之后认领样式（factory 的调用结果先于 claimStyles 出现）',
+      ).toBe(true)
+      // 两个函数都能被抽取出来（抽取失败时对拍会静默降级，这里挡住）
+      expect(hostBehavior, `已定位 ${path} 却未能抽出归属函数`).not.toBeNull()
+      return
+    }
+    /**
+     * 新世代（renderer-owned）：归属实现搬到了渲染器。
+     * 这里断言的语义**更强**：宿主只删自己创建的元素 —— 那正是本插件
+     * 「样式不会被别的插件连根删掉」这条不变式的**上游前提**。
+     * 若宿主哪天退回「通配删所有 style[data-plugin]」，这条会红。
+     */
     expect(
-      factoryAt >= 0 && claimAt > factoryAt,
-      '宿主必须在 factory 之后认领样式（factory 的调用结果先于 claimStyles 出现）',
-    ).toBe(true)
-    // 两个函数都能被抽取出来（抽取失败时对拍会静默降级，这里挡住）
-    expect(hostBehavior, `已定位 ${path} 却未能抽出归属函数`).not.toBeNull()
+      styleGeneration.kind,
+      `宿主 style 归属世代无法判定（已定位 ${path} 但两种判据都不成立）—— 本文件需要重新评估`,
+    ).toBe('renderer-owned')
+    if (styleGeneration.kind === 'renderer-owned') {
+      const rendererSource = styleGeneration.source
+      expect(
+        rendererSource,
+        '新世代宿主必须「只删自己 records 里的元素」（否则别的插件的样式会被连带删除）',
+      ).toMatch(/for\(const\[key,record\]of this\.records\)\{if\(requested\.has\(key\)\)continue;record\.element\.remove\(\)/)
+      expect(
+        rendererSource,
+        '新世代宿主注入 style 时必须署名 data-plugin（按 owner 打标）',
+      ).toMatch(/setAttribute\(`data-plugin`,owner\)/)
+      // ⚠️ 反向保护：新世代**不得**重新出现「通配删别人的 style」这种旧语义，
+      // 否则 IKK764 的故障面会在新宿主上重新打开。
+      expect(
+        /querySelectorAll\(`?style\[data-plugin\]`?\)/.test(rendererSource),
+        '新世代宿主不得按 data-plugin 通配扫描并删除 style（那会重新打开 IKK764 故障面）',
+      ).toBe(false)
+    }
   })
 
   // 找不到宿主真身时干净跳过（不静默降级成「只测内联实现」）

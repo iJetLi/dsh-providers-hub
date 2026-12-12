@@ -245,8 +245,20 @@ describe('jwtTimes', () => {
 })
 
 describe('magicrewBrowserRoots / leveldbTextFor', () => {
+  /**
+   * ⚠️⚠️ **本组用例一律传空的 `registeredExecutables`**（2026-12-12 修）。
+   *
+   * 原先直接调 `magicrewBrowserRoots()` ⇒ 走真实注册表 ⇒ **8 次 `reg.exe`
+   * spawnSync**，本机实测 **7525ms**，而单条用例上限 5000ms ⇒ 必然超时。
+   * 这与文件头「绝不读用户真实浏览器数据」是同一条纪律：**枚举**那一步也不能真跑。
+   *
+   * 传空数组只去掉「已登记浏览器（含便携版）」那一档 —— 它自己的行为由下面
+   * `registeredBrowserUserDataRoots([exe])` 的用例用真实临时目录覆盖，覆盖度不降。
+   */
+  const NO_REGISTERED: readonly string[] = []
+
   it('根目录列表非空，且**不含** magpie 自己的目录', () => {
-    const roots = magicrewBrowserRoots()
+    const roots = magicrewBrowserRoots(NO_REGISTERED)
     expect(roots.length).toBeGreaterThan(0)
     expect(roots.every((entry) => entry.root.length > 0 && entry.browser.length > 0)).toBe(true)
     // ⚠️ 参考实现与 magpie 同仓，但本插件**不读** `~/.config/magpie`（那是另一个产品的目录）。
@@ -260,7 +272,7 @@ describe('magicrewBrowserRoots / leveldbTextFor', () => {
     const root = join(tmpdir(), 'portable-chrome-user-data')
     vi.stubEnv('MAGICREW_CHROME_USER_DATA', root)
     try {
-      expect(magicrewBrowserRoots()).toContainEqual({ browser: 'Chrome 便携版', root })
+      expect(magicrewBrowserRoots(NO_REGISTERED)).toContainEqual({ browser: 'Chrome 便携版', root })
     } finally {
       vi.unstubAllEnvs()
     }
@@ -272,7 +284,7 @@ describe('magicrewBrowserRoots / leveldbTextFor', () => {
     const root = join(tmpdir(), 'portable-chrome-user-data-trim')
     vi.stubEnv('MAGICREW_CHROME_USER_DATA', `  ${root}  `)
     try {
-      const roots = magicrewBrowserRoots()
+      const roots = magicrewBrowserRoots(NO_REGISTERED)
       expect(roots).toContainEqual({ browser: 'Chrome 便携版', root })
       // ⚠️ 反向对照：**不得**出现带空格的形态
       expect(roots.map((entry) => entry.root)).not.toContain(`  ${root}  `)
@@ -285,7 +297,7 @@ describe('magicrewBrowserRoots / leveldbTextFor', () => {
     for (const value of ['', '   ']) {
       vi.stubEnv('MAGICREW_CHROME_USER_DATA', value)
       try {
-        expect(magicrewBrowserRoots().map((e) => e.browser))
+        expect(magicrewBrowserRoots(NO_REGISTERED).map((e) => e.browser))
           .not.toContain('Chrome 便携版')
       } finally {
         vi.unstubAllEnvs()

@@ -30,6 +30,38 @@ import { dirname, resolve } from 'node:path'
  */
 export const NESTED_HOST_CLIENT = 'node_modules/@deepseek-ai/dsh-client-modules/lib/client.js'
 
+/**
+ * 样式归属在**新版宿主**里搬到了渲染器：定位 `@deepseek-ai/dsh-client-ui-renderer/lib/client.js`。
+ *
+ * ⚠️ 为什么需要它（2026-12-12 定位）：宿主的 style 归属机制换过世代 ——
+ *
+ * | 宿主 | 归属实现 |
+ * |---|---|
+ * | ≤ 0.2.2-rc.5 | `dsh-client-modules` 的 `claimStyles` / `removeOwnedStyles`（按 `data-plugin` 通配扫全文档） |
+ * | ≥ 0.2.3-alpha.4 | `dsh-client-ui-renderer` 的 `DocumentStyles`（**只删自己 records 里的元素**） |
+ *
+ * 新版宿主里 `claimStyles` / `removeOwnedStyles` / `style:not([data-plugin])`
+ * **整套不存在**（实测三个版本逐字节比对：0.2.3-alpha.4 与 0.3.0-alpha.1 的
+ * `dsh-client-modules/lib/client.js` 哈希相同，且都不含这三个串）。
+ * ⇒ 「宿主认领判据」的断言必须**按世代**取不同真身，不能一律读 client-modules。
+ *
+ * 派生规则：与 client-modules 同一个 `node_modules` 树下的邻居目录。
+ */
+export function locateHostRenderer(): string | null {
+  const explicit = process.env.DSH_HOST_RENDERER
+  if (explicit !== undefined && explicit.trim() !== '') {
+    const candidate = resolve(explicit.trim())
+    if (!existsSync(candidate)) {
+      throw new Error(`DSH_HOST_RENDERER 指向的文件不存在：${candidate}`)
+    }
+    return candidate
+  }
+  const client = locateHostClient()
+  if (client === null) return null
+  const candidate = resolve(dirname(client), '..', '..', 'dsh-client-ui-renderer', 'lib', 'client.js')
+  return existsSync(candidate) ? candidate : null
+}
+
 export function locateHostClient(): string | null {
   // ⓿ 显式指定（CI 用）：不给回退，找不到就直接失败 —— 这是「必须验真身」的承诺。
   const explicit = process.env.DSH_HOST_CLIENT
