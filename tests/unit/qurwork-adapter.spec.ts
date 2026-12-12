@@ -10,7 +10,7 @@ import {
   qurworkRetryAfterMs,
   type QurworkAdapterOptions,
 } from '../../src/qurwork-adapter.js'
-import { QURWORK } from '../../src/qurwork-product.js'
+import { QURWORK, QURWORK_FALLBACK_MODELS } from '../../src/qurwork-product.js'
 import {
   QURWORK_SESSION_EXPRESSION,
   createChromiumQurworkLogin,
@@ -52,6 +52,68 @@ describe('QurworkAdapter 目录', () => {
     expect(resolved.context).toBeUndefined()
     expect(resolved.reasoning).toBeUndefined()
     expect(resolved.inputModalities).toEqual(['text'])
+  })
+
+  /**
+   * ★★ GitHub issue #240：`qurwork/qwen4-max` 切换失败 ——
+   * `compaction-basic: no context capacity for qurwork/qwen4-max`。
+   *
+   * ⚠️ 这里断言的是**宿主预检的那个输入**：`dsh-compaction-basic` 的判据逐字是
+   *    `if (info.context === undefined) throw new TargetPressureConfigError(...)`
+   *    ⇒ `resolveModel().context` 缺失 = 切换失败；给出正整数 = 通过预检。
+   *    所以本条**不是**间接行为断言（不依赖把宿主包装进 devDependencies）。
+   */
+  it('★★ qwen4-max 切得动了：resolveModel 给出正整数窗口（issue #240）', async () => {
+    const resolved = await adapter().resolveModel('qurwork', 'qwen4-max')
+    expect(resolved.context).toEqual({ contextWindow: 1_000_000 })
+    expect(resolved.inputModalities).toEqual(['text'])
+    const listed = await adapter().listModels('qurwork')
+    const info = listed.find((m) => m.id === 'qwen4-max') as { contextWindow?: number } | undefined
+    expect(info?.contextWindow).toBe(1_000_000)
+  })
+
+  /**
+   * ★★ 结构性守卫（防同类复发）：兜底表**每一条**都必须有正整数窗口。
+   *
+   * 上游上新模型时只登记 id/name、忘了写 `contextWindow`，就会精确复现 #240：
+   * 远端目录能选到、`resolveModel` 没有 context、切换被拦。用真实常量遍历，
+   * 新增条目自动纳入（不手抄 id 列表 ⇒ 不会腐坏）。
+   */
+  it('★★ 兜底表每一条都必须声明正整数窗口（漏一条 ⇒ 该模型切换即 no context capacity）', () => {
+    for (const model of QURWORK_FALLBACK_MODELS) {
+      const window = model.contextWindow ?? 0
+      expect(
+        Number.isInteger(window) && window > 0,
+        `${model.id} 未声明正整数 contextWindow —— 该模型在 DSH 里切换会被 `
+        + '`compaction-basic: no context capacity` 拦下（issue #240）',
+      ).toBe(true)
+    }
+  })
+
+  /**
+   * ★★ 远端目录路径（生产路径）：表里**有**的模型补齐窗口；表里**没有**的模型
+   * 仍然不给窗口 —— 那是 #206 的红线，不能用「给个保守数字」绕过。
+   * 两者一起断言，防止修 #240 时把 #206 修回去。
+   */
+  it('★★ 远端目录下发的新模型：表内补齐、表外仍不给窗口（#240 与 #206 的边界）', async () => {
+    const remote = new QurworkAdapter({
+      // ⚠️ token 唯一：`loadQurworkCatalog` 有按 token 的模块级 TTL 缓存，
+      //    复用别的用例的 token 会读到那份目录，本条的远端夹具就形同虚设。
+      // ⚠️ 也**不得**用 `sk-` 开头的字面量：`repo-pii-guard.spec.ts` 会把入库文件里的
+      //    sk- 风格串判成泄漏密钥（qiniu 那条用例踩过同一个坑）。
+      slots: async () => [{ id: 'qurwork-remote', credential: { llm_token: 'qurwork-remote-catalog-token-1' } }],
+      product: QURWORK,
+      fetchRemoteCatalog: async () => new Response(JSON.stringify({
+        data: [
+          // 官方 v11 已收录、但网关只回 id/ability_tags。
+          { id: 'qwen4-max', ability_tags: ['text'] },
+          // 表里没有的（模拟上游再上新模型）。
+          { id: 'unlisted-model-xyz', ability_tags: ['text'] },
+        ],
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    })
+    expect((await remote.resolveModel('qurwork', 'qwen4-max')).context).toEqual({ contextWindow: 1_000_000 })
+    expect((await remote.resolveModel('qurwork', 'unlisted-model-xyz')).context).toBeUndefined()
   })
 })
 

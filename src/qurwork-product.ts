@@ -61,11 +61,38 @@ export interface QurworkModelEntry {
 }
 
 /**
- * 已知模型兜底表。
+ * 官方远程模型配置的**取数地**（公开静态 CDN，无需凭据）。
  *
- * 数据来自 QuWork 桌面端远程模型配置（`qurvis-desktop-model-config` v9，2026-12-02）
- * 与本机实测。**未知模型不得虚构窗口/输出上限**（本仓库硬约定）：
- * 远端 `/v1/models` 不下发这些字段时，这里查不到就留空。
+ * ⚠️ 这是本表**唯一**的权威来源，别改成「凭记忆填」——`contextWindow` 是自动压缩
+ * 阈值的分母：编大了会让压缩在 99 万 token 才触发，编小了会在还剩一半上下文时
+ * 就强行压缩（本仓库有过 `128000` 事故，见 `model-catalog-parity.spec.ts` 第 7 节）。
+ *
+ * 取数方式（只读）：
+ * `curl -sS https://img1.rrzuji.cn/qurvis-package/latest/qurvis-desktop-model-config.json`
+ * （桌面端 `config/app.config.js` 的 `remoteConfig.modelConfigUrl.prod` 就是这个地址；
+ * 测试环境是 `qurvis-package-test/lastest/…-dev.json`，注意上游把 `latest` 拼成了 `lastest`）。
+ */
+export const QURWORK_MODEL_CONFIG_URL = 'https://img1.rrzuji.cn/qurvis-package/latest/qurvis-desktop-model-config.json'
+
+/**
+ * 本表对齐的官方配置版本（v11 / `updatedAt: 2026-12-11T00:00:00Z`）。
+ *
+ * ⚠️ **远端 `/v1/models` 不下发任何上下文字段**（实测只有 `id` / `ability_tags`），
+ * 所以「窗口 / 输出上限 / 是否支持识图」在这里是**唯一来源**：远端目录里出现、
+ * 而本表没有的模型，`contextWindow` 必然缺失 ⇒ DSH 的 `compaction-basic` 在模型
+ * 切换预检时直接抛 `no context capacity`（**切换失败**，不是降级）。
+ * ⇒ 上游上新模型时必须同步本表，见 `.spec` 的「兜底表每条都必须声明正整数窗口」。
+ */
+export const QURWORK_MODEL_CONFIG_VERSION = 11
+
+/**
+ * 已知模型兜底表（= 官方 `qurvis-desktop-model-config` v11 的 qurwork 投影）。
+ *
+ * **未知模型不得虚构窗口/输出上限**（本仓库硬约定，见上面 `QURWORK_MODEL_CONFIG_URL`
+ * 的注释）。v11 里 `kimi-k2.7-code` / `glm-5.3` / `MiniMax-M2.5` / `kimi-k2.6` 标了
+ * `enabled: false`、`glm-5.2` 已从官方配置移除 —— 本表**刻意保留**它们：本表只服务
+ * 「远端目录不可用时的兜底」，删掉只会让离线用户少几个可选项，而远端目录（正常态）
+ * 永远优先，不会因此放出已下线的模型。
  */
 export const QURWORK_FALLBACK_MODELS: readonly QurworkModelEntry[] = Object.freeze([
   { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', contextWindow: 1_000_000, maxTokens: 384_000, supportsImage: true, efforts: ['off', 'low', 'high', 'max'] },
@@ -73,11 +100,21 @@ export const QURWORK_FALLBACK_MODELS: readonly QurworkModelEntry[] = Object.free
   { id: 'kimi-k2.7-code', name: 'Kimi-K2.7-Code', contextWindow: 1_000_000, maxTokens: 128_000, supportsImage: false },
   { id: 'kimi-k2.6', name: 'Kimi-K2.6', contextWindow: 1_000_000, maxTokens: 262_144, supportsImage: true },
   { id: 'glm-5.2', name: 'GLM-5.2', contextWindow: 1_000_000, maxTokens: 128_000, supportsImage: false },
+  { id: 'glm-5.4', name: 'GLM-5.4', contextWindow: 1_000_000, maxTokens: 128_000, supportsImage: true },
   { id: 'glm-5.3-flash', name: 'GLM-5.3 Flash', contextWindow: 1_000_000, maxTokens: 128_000, supportsImage: true },
   { id: 'qwen3.7-plus', name: 'Qwen3.7-Plus', contextWindow: 1_000_000, maxTokens: 128_000, supportsImage: true },
   { id: 'qwen3.8-flash', name: 'Qwen3.8-Flash', contextWindow: 1_000_000, maxTokens: 128_000, supportsImage: true },
   { id: 'qwen3.8-max', name: 'Qwen3.8-Max', contextWindow: 1_000_000, maxTokens: 128_000, supportsImage: false },
+  /**
+   * ⚠️ `qwen4-max` 是 GitHub issue #240 的直接对象：官方配置 v11（2026-12-11）新增
+   * 该模型并声明 `contextWindow: 1000000 / maxTokens: 128000 / supportsImage: false`
+   * （无 `reasoningEfforts` ⇒ 不给 `efforts`），而本表停在 v9 快照 ⇒ 远端目录里能选到
+   * 它、本地却没有窗口 ⇒ 切换被 `no context capacity` 拦下。
+   */
+  { id: 'qwen4-max', name: 'Qwen4-Max', contextWindow: 1_000_000, maxTokens: 128_000, supportsImage: false },
   { id: 'MiniMax-M2.5', name: 'MiniMax-M2.5', contextWindow: 1_000_000, maxTokens: 32_768, supportsImage: false },
+  /** v11 新增（与 `qwen4-max` 同批，同为「远端有、本表曾缺」的同类隐患）。 */
+  { id: 'MiniMax-M4', name: 'MiniMax-M4', contextWindow: 1_000_000, maxTokens: 32_768, supportsImage: true },
 ])
 
 /** 按 id 查兜底模型元数据（大小写不敏感）。 */

@@ -17,6 +17,11 @@ import {
   qurworkHeaders,
   qurworkIdentityOf,
 } from '../../src/qurwork.js'
+import {
+  QURWORK_FALLBACK_MODELS,
+  QURWORK_MODEL_CONFIG_VERSION,
+  qurworkFallbackModelOf,
+} from '../../src/qurwork-product.js'
 import { buildQurworkBalance } from '../../src/qurwork-credits.js'
 
 /** 按大小写不敏感取请求头（HTTP 头名本来就不区分大小写）。 */
@@ -154,6 +159,61 @@ describe('QuWork 模型目录过滤', () => {
     expect(parseQurworkModels({})).toEqual([])
     expect(parseQurworkModels(null)).toEqual([])
     expect(parseQurworkModels({ data: 'x' })).toEqual([])
+  })
+
+  it('★★ 远端真的下发 context_length / context_window 时必须采用远端值（本地表不得盖过权威值）', () => {
+    // ⚠️ 远端值刻意**与兜底表不同**（262_144 ≠ 表里的 1_000_000）：若取一个和表相等的
+    //    数字，把映射整段删掉用例也照样绿 —— 那就成了同义反复（本条要当变异的靶子）。
+    const models = parseQurworkModels({
+      data: [
+        { id: 'qwen4-max', ability_tags: ['text'], context_length: 262_144, max_tokens: 65_536 },
+        // 表里**没有**的 id：远端给了值也必须采纳（不是「查不到就整块丢掉」）。
+        { id: 'brand-new-model-xyz', ability_tags: ['text'], context_window: 131_072 },
+        // 两个字段同时出现时 `context_length` 优先（同一套网关的旧/新字段名）。
+        { id: 'both-fields-model', context_length: 200_000, context_window: 400_000 },
+      ],
+    })
+    const qwen = models.find((m) => m.id === 'qwen4-max')
+    expect(qwen?.contextWindow).toBe(262_144)
+    expect(qwen?.maxTokens).toBe(65_536)
+    expect(models.find((m) => m.id === 'brand-new-model-xyz')?.contextWindow).toBe(131_072)
+    expect(models.find((m) => m.id === 'both-fields-model')?.contextWindow).toBe(200_000)
+  })
+
+  it('★★ 未收录模型不得凭空得到窗口（#206 的事故形态：静默填一个 128000）', () => {
+    const [novel] = parseQurworkModels({ data: [{ id: 'unlisted-model-xyz', ability_tags: ['text'] }] })
+    expect(novel?.contextWindow).toBeUndefined()
+    expect(novel?.maxTokens).toBeUndefined()
+    // ⚠️ 不只断「undefined」：把 #206 那几个常见魔数显式排除，防止有人用
+    //    「反正有个数就行」把它改回来（那时本条与 parity 都应变红）。
+    expect([128_000, 131_072, 200_000, 1_000_000]).not.toContain(novel?.contextWindow)
+    // 兜底表里也**必须**查不到它（证明上面是「真的没来源」，不是映射漏了）。
+    expect(qurworkFallbackModelOf('unlisted-model-xyz')).toBeUndefined()
+  })
+
+  it('★★ qwen4-max（issue #240）的窗口来自官方远程配置 v11，不是随手编的数', () => {
+    // 来源：`QURWORK_MODEL_CONFIG_URL`（官方 `qurvis-desktop-model-config` v11，
+    // `updatedAt: 2026-12-11`）。**版本号一起断言**：表与来源必须同步前进 ——
+    // 否则下次上游上新模型，这里还是旧快照，同类切换失败必然复发。
+    expect(QURWORK_MODEL_CONFIG_VERSION).toBeGreaterThanOrEqual(11)
+    expect(qurworkFallbackModelOf('qwen4-max')).toEqual({
+      id: 'qwen4-max',
+      name: 'Qwen4-Max',
+      contextWindow: 1_000_000,
+      maxTokens: 128_000,
+      supportsImage: false,
+    })
+    // 远端目录只给 id / ability_tags（网关不下发窗口）时，必须由兜底表补齐 ——
+    // 「解析后仍然没有 contextWindow」正是 #240 的失败面。
+    const [fromRemote] = parseQurworkModels({ data: [{ id: 'qwen4-max', ability_tags: ['text'] }] })
+    expect(fromRemote?.contextWindow).toBe(1_000_000)
+    expect(fromRemote?.maxTokens).toBe(128_000)
+    expect(fromRemote?.supportsImage).toBe(false)
+    // 同批（v11 新增）的另外两条也必须在表里：只修 issue 点名的那个，
+    // 下一个用户切 `glm-5.4` / `MiniMax-M4` 会撞同一面墙。
+    expect(qurworkFallbackModelOf('glm-5.4')?.contextWindow).toBe(1_000_000)
+    expect(qurworkFallbackModelOf('MiniMax-M4')?.contextWindow).toBe(1_000_000)
+    expect(QURWORK_FALLBACK_MODELS.some((m) => m.id === 'MiniMax-M2.5')).toBe(true)
   })
 })
 

@@ -253,9 +253,20 @@ function readPositiveInt(value: unknown): number | undefined {
 /**
  * 解析 `GET /v1/models` 的响应体。
  *
- * ⚠️ 网关**不下发** `context_length` / `max_tokens`（实测只有 id / ability_tags），
- * 故窗口与输出上限一律从兜底表按 id 查；查不到就**留空**，绝不编造数字
- * （`contextWindow` 是自动压缩阈值的输入，编大了会让压缩在 99 万 token 才触发）。
+ * ⚠️ 网关**不下发** `context_length` / `max_tokens`（2026-12-08 实测只有 `id` /
+ * `ability_tags` / `name`），故窗口与输出上限一律从兜底表按 id 查；查不到就**留空**，
+ * 绝不编造数字（`contextWindow` 是自动压缩阈值的输入，编大了会让压缩在 99 万 token
+ * 才触发）。
+ *
+ * ⚠️⚠️ **「留空」在宿主侧是硬失败，不是降级**（GitHub issue #240）：DSH 的
+ * `compaction-basic` 在模型切换预检里 `if (info.context === undefined) throw
+ * TargetPressureConfigError('… no context capacity …')` ⇒ 远端目录里出现、而
+ * 兜底表没收录的模型**一选就切不过去**。所以：
+ * - 远端若**真的**下发了 `context_length` / `context_window`（另一套网关版本可能有），
+ *   一律**优先采用远端值**（下面的 `remoteContext`），避免本地表过期压过权威值；
+ * - 远端没下发时，唯一把握来源是 `QURWORK_FALLBACK_MODELS`（= 官方
+ *   `qurvis-desktop-model-config` 的投影，见 `qurwork-product.ts` 的版本常量）。
+ *   **上游上新模型必须同步那张表**，否则同类失败必然复发。
  */
 export function parseQurworkModels(body: unknown): QurworkModelEntry[] {
   const data = (body as { data?: unknown } | null)?.data

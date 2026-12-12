@@ -19,8 +19,25 @@
 - `/v1/models` 实测返回 61 条，含出图 / 视频 / TTS / embedding；本插件按
   `ability_tags`（`image` / `video` / `audio` / `embedding`）与 id 关键词剔除，
   只保留对话模型。网关**不下发** `context_length` / `max_tokens`，窗口与输出上限
-  来自 `QURWORK_FALLBACK_MODELS`（QuWork 桌面端远程配置 v9 的实测快照），
-  查不到就留空，**绝不编造**。
+  来自 `QURWORK_FALLBACK_MODELS`，查不到就留空，**绝不编造**。
+- **兜底表的来源是官方远程配置**（公开静态 CDN，无需凭据）：
+
+  ```
+  https://img1.rrzuji.cn/qurvis-package/latest/qurvis-desktop-model-config.json
+  ```
+
+  它对应桌面端 `config/app.config.js` 的 `remoteConfig.modelConfigUrl.prod`
+  （测试环境是 `qurvis-package-test/lastest/…-dev.json`，上游把 `latest` 拼成 `lastest`）。
+  当前对齐 **v11 / `updatedAt: 2026-12-11`**（`QURWORK_MODEL_CONFIG_VERSION`）。
+  ⚠️ **远端 `/v1/models` 不给窗口，这张表就是唯一来源**：远端目录里能选到、表里
+  没有的模型 ⇒ `contextWindow` 缺失 ⇒ DSH `compaction-basic` 在切换预检抛
+  `no context capacity`（**切换失败**，不是降级）。GitHub issue #240 的
+  `qurwork/qwen4-max` 正是这个形态（v11 才收录），修法是把 v11 的
+  `qwen4-max / glm-5.4 / MiniMax-M4` 同步进表；**上游再上新模型必须同步本表**，
+  守卫见 `qurwork-adapter.spec.ts` 的「兜底表每一条都必须声明正整数窗口」。
+- v11 里 `kimi-k2.7-code` / `glm-5.3` / `MiniMax-M2.5` / `kimi-k2.6` 标了
+  `enabled: false`、`glm-5.2` 已从官方配置移除；本表**刻意保留**它们 —— 本表只服务
+  「远端目录不可用时的兜底」，正常态远端目录优先。
 - `deepseek-flash` / `deepseek-v4-pro` 的 `reasoning_effort` 支持
   `off | low | high | max`（桌面端 `compat.thinkingFormat = deepseek`）。
 
