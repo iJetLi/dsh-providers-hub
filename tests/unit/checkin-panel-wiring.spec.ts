@@ -1460,6 +1460,18 @@ describe('页头签到：领取后刷新余额（真实页面与余额 RPC）', 
     alreadyClaimed?: boolean
     claimError?: boolean
     balanceError?: 'rpc' | 'account'
+    /** ★ 强刷请求**永不返回**（模拟宿主/网络卡死；2026-12-12 对抗审计 P1-2 的守卫用）。 */
+    balanceHang?: boolean
+    /**
+     * ★ 强刷请求**挂住直到 `releaseForce()`**（同上 P1-2）。
+     *
+     * ⚠️ 与 `hold()` 的区别是**挂在哪一层**：`hold()` 挂在共享缓存的取数原语上，
+     *    而页面挂载时自己也会读一次「当前选中渠道」的余额 ⇒ 那一枪会把 `hold()`
+     *    吃掉，于是「补读在飞」这个前提**根本没成立**（实测：守卫因此假绿，
+     *    把实现改回「补读在 busy 内」也照绿）。⇒ 要判「补读在飞」必须挂在
+     *    **强刷那一发 `rpcCall`** 上，与页面自身读取无关。
+     */
+    holdForce?: boolean
     claimGate?: Promise<void>
     partialFailure?: boolean
   } = {}) {
@@ -1469,6 +1481,7 @@ describe('页头签到：领取后刷新余额（真实页面与余额 RPC）', 
     const amounts: Record<string, number> = { codearts: 10, buddy: 20 }
     const trace: string[] = []
     let release: (() => void) | undefined
+    let releaseForce: (() => void) | undefined
     let holdNextRead = false
     const cache = createBalanceCache({
       ttlMs: 120_000,
@@ -1520,6 +1533,14 @@ describe('页头签到：领取后刷新余额（真实页面与余额 RPC）', 
       }
       if (method !== 'credits.balances') return {}
       reads.push(req!)
+      // ★ 强刷永不返回：模拟「余额端点卡住」（链路半开 / 服务端阻塞）。
+      //   `rpcCall` 这一层没有任何超时 ⇒ 客户端的 15 秒兜底必须自己收尾。
+      if (req!.force === true && options.balanceHang) return new Promise<never>(() => {})
+      // ★ 强刷挂在 **rpcCall 这一层**（与页面自身的余额读取无关）⇒ 可以精确断言
+      //   「补读在飞时按钮的状态」。
+      if (req!.force === true && options.holdForce === true) {
+        await new Promise<void>((resolve) => { releaseForce = resolve })
+      }
       if (req!.force === true && options.balanceError === 'rpc') throw new Error('余额接口超时')
       if (req!.force === true && options.balanceError === 'account') {
         return { accounts: [{ accountId: 'codearts-a1', balance: null, error: '单账号余额超时' }] }
@@ -1536,6 +1557,7 @@ describe('页头签到：领取后刷新余额（真实页面与余额 RPC）', 
     const readTotal = async (provider: string) => (await rpcCall('credits.balances', { provider })).accounts[0].balance.total
     return { rpcCall, readTotal, cache, reads, trace,
       hold: () => { holdNextRead = true }, release: () => release!(),
+      releaseForce: () => releaseForce?.(),
       setAmount: (provider: string, total: number) => { amounts[provider] = total } }
   }
 
@@ -1557,27 +1579,64 @@ describe('页头签到：领取后刷新余额（真实页面与余额 RPC）', 
       { provider: 'codearts', force: true, afterMutation: true },
       { provider: 'buddy', force: true, afterMutation: true },
     ])
+    // ⚠️ 顺序是 2026-12-12 对抗审计 P1-2 之后的形状：**先全部领取、再补读余额**
+    //    （补读移出了 `checkinBusy` 覆盖范围，不再夹在逐渠道循环里）。
     expect(w.trace).toEqual(['fetch:codearts:10', 'fetch:buddy:20', 'claim:codearts',
-      'fetch:codearts:110', 'claim:buddy', 'fetch:buddy:120'])
+      'claim:buddy', 'fetch:codearts:110', 'fetch:buddy:120'])
     expect(textsIn([root]).join('')).toContain('一键签到')
     expect(railAction('签到').props.disabled).toBe(false)
   })
 
-  it('今日已领也补读，并刷新停用账号的余额', async () => {
+  /**
+   * ★★ **只在本次真领到时强刷**（2026-12-12 独立对抗审计 P1-1）。
+   *
+   * 原实现只要 `supportsCreditBalance(provider)` 就无条件强刷 ⇒ 探针实测
+   * 「连点 2 次签到、1 渠道 3 账号 = 9 次上游请求」（TTL 完全不参与），
+   * qoder 系 `Promise.all` 并发时一次签到打 14 路。
+   */
+  it('★ 今日已领（claimed === 0）⇒ 一次强刷都不发，余额交给 TTL 兜底', async () => {
     const w = await world({ providers: ['buddy'], alreadyClaimed: true })
     expect(await w.readTotal('buddy')).toBe(20)
+    // 上游「其实变了」也不该回源：本次没有新增领取，余额就不会因为签到而变。
     w.setAmount('buddy', 120)
     await clickCheckin(w.rpcCall)
-    expect(await w.readTotal('buddy')).toBe(120)
+    expect(w.reads.filter((r) => r.force === true), '★ claimed === 0 不得强刷').toEqual([])
+    // ⚠️ 只数**本渠道**的取数：页面自身还会为「当前选中渠道」读一次（与本条无关）。
+    expect(w.trace.filter((e) => e.startsWith('fetch:buddy'))).toEqual(['fetch:buddy:20'])
+    expect(await w.readTotal('buddy'), 'TTL 内仍是缓存值（这正是要保留的兜底）').toBe(20)
     expect(textsIn([root]).join('')).toContain('今日已领')
   })
 
-  it('领取响应异常仍补读余额，保留领取失败提示', async () => {
-    const w = await world({ providers: ['buddy'], claimError: true })
-    await w.readTotal('buddy')
+  it('★ 连点两次（都今日已领）⇒ 上游余额请求数不增加（放大探针）', async () => {
+    const w = await world({ providers: ['buddy'], alreadyClaimed: true })
+    expect(await w.readTotal('buddy')).toBe(20)
+    // ⚠️ 只数**本渠道**的取数（页面自身会为当前选中渠道读一次，与本条无关）。
+    const fetches = () => w.trace.filter((e) => e.startsWith('fetch:buddy'))
+    expect(fetches().length).toBe(1)
     await clickCheckin(w.rpcCall)
-    expect(await w.readTotal('buddy')).toBe(120)
+    await clickCheckin(w.rpcCall)
+    expect(w.reads.filter((r) => r.force === true)).toEqual([])
+    expect(fetches().length, '★ 反复点不得放大上游请求').toBe(1)
+  })
+
+  it('★ 领取响应异常（拿不到 claimed）⇒ 不猜、不刷；失败提示仍保留', async () => {
+    const w = await world({ providers: ['buddy'], claimError: true })
+    expect(await w.readTotal('buddy')).toBe(20)
+    await clickCheckin(w.rpcCall)
+    // 异常路径没有 `summary` ⇒ 「未证明有新领取」⇒ 不回源（TTL / 手动刷新兜底）。
+    expect(w.reads.filter((r) => r.force === true)).toEqual([])
+    expect(w.trace.filter((e) => e.startsWith('fetch:buddy'))).toEqual(['fetch:buddy:20'])
     expect(textsIn([root]).join('')).toContain('领取响应丢失')
+  })
+
+  it('★ 同一渠道一分钟内只强刷一次（连点两次都真领到 ⇒ 只有一次回源）', async () => {
+    const w = await world({ providers: ['buddy'] })
+    expect(await w.readTotal('buddy')).toBe(20)
+    await clickCheckin(w.rpcCall)
+    expect(w.reads.filter((r) => r.force === true).length).toBe(1)
+    // 第二次点也「真领到」（金额再涨），但 60 秒最小间隔内不得再回源。
+    await clickCheckin(w.rpcCall)
+    expect(w.reads.filter((r) => r.force === true).length, '★ 最小间隔内不得再强刷').toBe(1)
   })
 
   it.each(['rpc', 'account'] as const)('余额补读 %s 失败独立提示，不能覆盖已经成功的签到结果', async (balanceError) => {
@@ -1633,7 +1692,11 @@ describe('页头签到：领取后刷新余额（真实页面与余额 RPC）', 
     await flush(3)
     await clickCheckin(w.rpcCall)
     expect(w.trace).toContain('claim:buddy')
-    expect(railAction('签到').props.disabled).toBe(true)
+    // ⚠️⚠️ 2026-12-12 独立对抗审计 P1-2：**这里原先是 `toBe(true)`**，
+    //    而它锁的正是要修的缺陷 —— 补读排在 `setCheckinBusy(false)` 之前 ⇒
+    //    余额查询卡住时签到按钮全程 disabled、后续渠道串行累加、无法取消。
+    //    ⇒ 现在补读移出 busy 覆盖范围：补读在飞时按钮必须**已经可用**。
+    expect(railAction('签到').props.disabled, '★ 补读在飞时按钮必须已恢复可用').toBe(false)
     w.release()
     expect(await old).toBe(20)
     await flush(12)
@@ -1642,5 +1705,55 @@ describe('页头签到：领取后刷新余额（真实页面与余额 RPC）', 
     // 页面全局统计也会查询其它渠道；只核对本次签到渠道的查询次序。
     expect(w.trace.filter((event) => event.includes(':buddy'))).toEqual(['fetch:buddy:20', 'claim:buddy', 'fetch:buddy:120'])
     expect(railAction('签到').props.disabled).toBe(false)
+  })
+
+  /**
+   * ★★ **补读不得卡住签到按钮**（2026-12-12 独立对抗审计 P1-2）。
+   *
+   * 判据刻意是**状态位的先后**而不是「耗时」：只要补读仍在飞，按钮就必须已经
+   * 回到可用态 —— 修前这条恒红（补读排在 `setCheckinBusy(false)` 之前）。
+   */
+  it('★★ 补读在飞时签到按钮已可用（不被余额查询卡住）', async () => {
+    // ⚠️ 必须用 `holdForce`（挂在强刷那一发 rpcCall 上），**不能用 `hold()`**：
+    //    后者挂在共享缓存的取数原语上，会被页面挂载时那次「当前选中渠道」的读取
+    //    吃掉 ⇒ 「补读在飞」的前提不成立，本条守卫会假绿（实测：把实现改回
+    //    「补读在 busy 内」也照绿）。
+    const w = await world({ providers: ['buddy'], holdForce: true })
+    expect(await w.readTotal('buddy')).toBe(20)
+    await clickCheckin(w.rpcCall)
+    // 此刻强刷仍在飞（rpcCall 未 settle）——修前补读排在 busy 之内，这里恒为 true。
+    expect(railAction('签到').props.disabled, '★ 补读在飞时按钮必须已恢复可用').toBe(false)
+    w.releaseForce()
+    await flush(12)
+    await render({ rpcCall: w.rpcCall })
+    expect(await w.readTotal('buddy')).toBe(120)
+  })
+
+  /**
+   * ★★ **补读自己必须会超时**（同一次审计 P1-2 的第二半）。
+   *
+   * `rpcCall` 直通宿主 `connection.rpc.call`，**那一层没有超时** ⇒ 余额端点卡住时
+   * 若不自己兜底，签到收尾（提示 / 重挂载）会永远等下去。
+   */
+  it('★★ 补读永不返回 ⇒ 15 秒后按失败收尾，按钮不会永久 disabled', { timeout: 60_000 }, async () => {
+    // ⚠️ 与「保存时刻超时」那条同款：`shouldAdvanceTime: true` 让 `flush()` 的
+    //    `setTimeout(resolve, 0)` 仍能推进，而 `advanceTimersByTimeAsync` 一次跨过 15 秒。
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const w = await world({ providers: ['buddy'], balanceHang: true })
+      const baselineTimers = vi.getTimerCount()
+      await clickCheckin(w.rpcCall)
+      expect(railAction('签到').props.disabled, '★ 补读在飞时按钮必须已可用').toBe(false)
+      await vi.advanceTimersByTimeAsync(15_000)
+      await flush(6)
+      await render({ rpcCall: w.rpcCall })
+      expect(railAction('签到').props.disabled, '★ 超时后按钮不得变成永久 disabled').toBe(false)
+      expect(textsIn([root]).join(''), '补读超时要如实提示，不能静默').toContain('补读超时')
+      // ⚠️ 兜底定时器必须已 `clearTimeout`：`Promise.race` 不会清另一侧，
+      //    每点一次就留一个 15 秒孤儿定时器（保存时刻那条兜底踩过同款）。
+      expect(vi.getTimerCount(), '超时兜底的定时器必须已清理').toBe(baselineTimers)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

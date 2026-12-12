@@ -10,11 +10,26 @@
 
 ## 实现
 
-- 页头每个渠道领取结束后，按 supportsCreditBalance 门控串行调用 credits.balances，载荷为 provider、force:true、afterMutation:true。已领过、部分失败和领取响应异常也补读。
-- 余额刷新单独处理异常及逐账号 error，附加警告说明；已成功的签到汇总保持原结果。所有补读完成后再重挂载当前面板。
+- 页头**只有本次真有新领取**（`credits.claimAll` 的 `summary.claimed > 0`）的渠道才串行强刷 `credits.balances`，载荷为 provider、force:true、afterMutation:true。今日已领（claimed === 0）一次上游请求都不发，交给 TTL 兜底；同一渠道两次签到触发的强刷之间另有 60 秒最小间隔（2026-12-12 对抗审计 P1-1 修正，见下节）。
+- 余额刷新单独处理异常及逐账号 error，附加警告说明；已成功的签到汇总保持原结果。补读**排在 `setCheckinBusy(false)` 之后**（按钮不被余额查询卡住），且每次补读自带 15 秒上限（`AbortController` + 可 `clearTimeout` 的定时器，见对抗审计 P1-2）。
 - 通用余额 RPC 在 force 与 afterMutation 同为 true 时，先等待本次目标账号的共享缓存在途查询结束，再执行原强刷链路。特殊渠道原有余额协议及缓存实现保持原分派。
 - BalanceCache.waitForPending 同步捕获目标账号的在途任务，未知键不建立缓存。TtlCache.waitForPending 等待调用时已有任务成功或失败结束；不发请求、不清缓存、不回抛旧查询异常。并发等待只观察已有任务，不引入并发上游取数。
 - 普通挂载不强刷，普通 force 的在途去重保持原语义，停用账号仍按原账号列表参与余额查询。
+- `credits.balances` 的失败读数在 `force` 下**原样交回**（`cachedBalanceOf`），不再被折成「缓存未命中」⇒ 不再每个账号打两次上游（对抗审计 P1-3）。
+- 自动签到（`src/auto-checkin.ts`）在 `summary.claimed > 0` 时调 `AutoCheckinDeps.refreshBalances`，装配层用 `createCheckinBalanceRefresh` 调**同一个** `credits.balances` 端点 + 同样的 `{ force: true, afterMutation: true }` 载荷（fire-and-forget + 20 秒上限），不存在第二份实现（对抗审计 P2 / issue #241 的另一半）。
+
+## 2026-12-12 独立对抗审计后的修正（四条）
+
+| # | 问题（探针实测） | 修法 | 守卫用例 |
+|---|---|---|---|
+| P1-1 | 强刷门控成「无条件 `supportsCreditBalance`」⇒ 连点 2 次签到、1 渠道 3 账号 = **9 次上游请求**（TTL 完全不参与），qoder 系并发时一次签到 **14 路** | 判据改 `summary.claimed > 0`；另加 60 秒最小间隔（只约束签到触发的强刷，面板「刷新积分」按钮不受限） | `★ 今日已领（claimed === 0）⇒ 一次强刷都不发`、`★ 连点两次（都今日已领）⇒ 上游余额请求数不增加`、`★ 同一渠道一分钟内只强刷一次` |
+| P1-2 | 补读在 `setCheckinBusy(false)` **之前**、且 `rpcCall` 无 signal/超时 ⇒ 某渠道余额卡住时签到按钮全程 disabled、串行累加、无法取消（PR 自己的用例把该缺陷写成了断言 `disabled === true`） | 补读移出 busy 覆盖范围；`rpcCallWithTimeout` 同时发 `AbortSignal` 与 15 秒 race，定时器在 `finally` 里清 | `★★ 补读在飞时签到按钮已可用`、`★★ 补读永不返回 ⇒ 15 秒后按失败收尾`；原 `disabled === true` 断言已改成 `false` |
+| P1-3 | `readStale` 的 `value === undefined` 被端点折成「缓存未命中」⇒ 回退再查一次，探针 `fetchCount = 2/账号`；上游抖动时请求翻倍 | `cachedBalanceOf(reading, forced)`：`force && error` 时返回 `{ balance: null, error }`（确定失败），`collectCreditBalances` 见 `cached !== undefined` 即不再回源。**非 force 与成功路径逐字节不变** | `★★ force 下上游 503 ⇒ 上游总请求数必须是 1`、`★ 非 force 路径保持原样` |
+| P2 | `src/auto-checkin.ts` 零处涉及余额缓存 ⇒ 自动签到后面板仍显示旧值（issue #241 的另一半） | 见上一节最后一条；自动签到在**宿主侧**执行，直接刷宿主共享缓存，无需给客户端发信号 | `★★ 自动签到后强刷余额` 5 条 + 接线 3 条（载荷/失败不上抛/装配点） |
+
+**关于「领取响应异常」的口径变更**：PR #242 原来写「已领过、部分失败和领取响应异常也补读」。审计后改为：**异常路径拿不到 `summary` ⇒ 未证明有新领取 ⇒ 不刷**。理由是「为一次响应丢失在每次点击时都回源 N 个账号」正是 P1-1 要消灭的放大形态；那一档由 TTL（120 秒）与面板「刷新积分」按钮兜住。
+
+**变异验证**（每条都实测变红，随后 `git checkout --` 还原）：门控改回无条件 ⇒ claimed===0 与连点两条红；补读移回 busy 内 ⇒「补读在飞时按钮已可用」红；`cachedBalanceOf` 改回返回 `undefined` ⇒「上游总请求数必须是 1」红；去掉 auto-checkin 的强刷 ⇒「有新增领取 ⇒ 逐渠道触发一次强刷」红；去掉最小间隔 ⇒「一分钟内只强刷一次」红。
 
 ## 回归证据
 

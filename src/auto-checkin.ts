@@ -1047,6 +1047,33 @@ export interface AutoCheckinDeps {
    */
   claim(provider: string): Promise<BadgeRpcResult<RpcCreditsClaimAllResponse>>
   /**
+   * ★★ 领取**有新到账**后强刷该渠道的余额缓存（2026-12-12 独立对抗审计 P2，issue #241 的另一半）。
+   *
+   * ## 缺陷
+   *
+   * `performRun` 原先**零处**涉及余额缓存：自动签到领到了积分，但面板仍显示旧值，
+   * 直到 TTL（120 秒）过期或用户手动点「刷新积分」。issue #241 报的正是这个现象 ——
+   * PR #242 只修了**手动**一键签到那条路，自动签到这条完全没接。
+   *
+   * ## 信号怎么传（为什么不需要跨进程/跨端协议）
+   *
+   * 自动签到是**宿主侧**执行体（本文件由 `registerJetHubEndpoints` 装配、
+   * 在宿主进程里跑），而余额缓存（`src/balance-cache.ts`）也在同一个进程里。
+   * ⇒ 装配层直接调**同一个** `credits.balances` 端点、带**同样的**
+   * `{ force: true, afterMutation: true }` 载荷即可 ——
+   * 这就是「与手动路径同样的强刷」，**不存在第二份实现**，也不需要给客户端
+   * 发任何信号：客户端下一次读余额（打开面板 / 切渠道 / 手动刷新）就命中新值。
+   *
+   * ## 判据与调用纪律（与手动路径同源）
+   *
+   * - **只在该渠道 `summary.claimed > 0` 时调**（今日已领 / 无活动 ⇒ 余额没变，
+   *   交给 TTL 兜底，不白发请求）；
+   * - **fire-and-forget**：余额刷新失败或卡住**不得**影响签到结果与水位线
+   *   （水位线一旦没推进，下一轮会重打上游签到 —— 那是写操作，代价远高于一次读）。
+   *   装配层自带超时与日志，本模块只负责「发出去」并吞掉异常。
+   */
+  refreshBalances?(provider: string): Promise<unknown>
+  /**
    * 判断账号池里是否真的存在账号。
    *
    * 仅在 onlyOpenProviders=true 且筛后目标为空时用于区分两种终态：
@@ -1339,6 +1366,21 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
       }
       totals.claimed += summary.claimed
       totals.totalCredit += summary.totalCredit
+      /**
+       * ★★ **有新到账 ⇒ 立刻强刷该渠道的余额缓存**
+       *（2026-12-12 独立对抗审计 P2，issue #241 的另一半）。
+       *
+       * ⚠️ 判据与手动一键签到**逐字同构**：`summary.claimed > 0`
+       *   （`computeClaimSummary` 只数 `kind === 'claimed'` 的逐账号结果）。
+       * ⚠️ **fire-and-forget**：`void` + `catch`，理由见 `AutoCheckinDeps.refreshBalances`
+       *   的注释 —— 余额刷新失败/卡住绝不能拖住签到结果与水位线。
+       * ⚠️ 放在**累加之后**：`claimed` 是本次新增领取的权威计数，先读再决定要不要刷。
+       */
+      if (summary.claimed > 0) {
+        void Promise.resolve(deps.refreshBalances?.(provider)).catch((error) => {
+          deps.warn?.(`[jet-hub] 自动签到后强刷 ${provider} 余额失败（不影响签到结果）：${String(error)}`)
+        })
+      }
       // ★ 按单位累加（2026-10-04）：`totalByUnit` 缺省时回落到「全部按积分」，
       //   兼容尚未上报该字段的旧宿主响应 —— 与 `coversToday` 的兜底同思路。
       const byUnit = summary.totalByUnit ?? { credit: summary.totalCredit, token: 0 }
