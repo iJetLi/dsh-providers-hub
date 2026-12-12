@@ -221,6 +221,8 @@ export interface BalanceCache {
     entries: readonly BalanceCacheEntry[],
     options?: { force?: boolean },
   ): Promise<ReadonlyMap<string, BalanceReading>>
+  /** 等待指定账号在调用时已有的查询结束；不清缓存、不发请求，也不回抛旧异常。未知键不建缓存。 */
+  waitForPending(provider: string, accountIds: readonly string[]): Promise<void>
   /** 只看缓存、不触发加载（面板用它显示「数据时间」）。未知键 / 已过期 ⇒ `undefined`。 */
   peek(provider: string, accountId: string): BalanceReading | undefined
   /**
@@ -602,6 +604,12 @@ export function createBalanceCache(options: BalanceCacheOptions): BalanceCache {
         }
       }
       return out
+    },
+
+    async waitForPending(provider, accountIds) {
+      // 同步捕获全部目标的在途任务，避免逐个 await 时等到调用之后才开始的查询。
+      const pending = accountIds.map((id) => perAccount.get(keyOf(provider, id))?.waitForPending())
+      await Promise.all(pending)
     },
 
     peek(provider, accountId) {

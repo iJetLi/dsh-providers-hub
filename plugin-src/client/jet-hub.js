@@ -13836,6 +13836,21 @@ export function JetHubPage({ rpcCall }) {
         parts.push(`${label} 失败（${caught?.message || '未知原因'}）`);
       }
       if (!mounted.current) return;
+      // 领取后显式刷新共享余额，随后重挂载才能读到新值。已领过或响应丢失也要补读。
+      // afterMutation 让宿主先等领取前的在途查询结束，避免 force 复用旧请求。
+      if (supportsCreditBalance(provider)) {
+        try {
+          const refreshed = await rpcCall('credits.balances', { provider, force: true, afterMutation: true });
+          const errors = (refreshed?.accounts || []).filter(item => item.error);
+          if (errors.length > 0) {
+            notes.push(`${label}：${errors.length} 个账号余额刷新失败（${errors[0].error}）`);
+          }
+        } catch (error) {
+          // 余额失败与签到结果分开，不能把已经领到的积分报成领取失败。
+          notes.push(`${label}：余额刷新失败（${error?.message || '未知原因'}）`);
+        }
+      }
+      if (!mounted.current) return;
     }
     if (!mounted.current) return;
     // ★ 汇总行按单位分别报（2026-10-04，真实缺陷）：原先写 `（共 +${totalCredit} 积分）`，
@@ -13860,7 +13875,7 @@ export function JetHubPage({ rpcCall }) {
       notes,
     });
     setCheckinBusy(false);
-    // 领取会改变余额；递增版号让当前面板重新挂载并刷新账号与积分
+    // 各渠道余额已在上方补读；重挂载只同步账号与展示，不承担强制回源。
     setVersion(v => v + 1);
   };
 
