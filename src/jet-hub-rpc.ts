@@ -246,6 +246,9 @@ import { createProviderCredits, creditsOf } from './provider-credits.js'
 // ⚠️ 共享余额读数缓存（2026-10-15，规格 §5.7）：经**进程级注册位**取，不给
 //    `registerJetHubRpc` 加第 5 个形参（那会重开「位置错位复发 6 次」的门）。
 import { balanceCacheOf } from './provider-runtime.js'
+// ⚠️ 只借类型：`cachedBalanceOf` 要把 `readStale` 的读数投影成端点结果，
+//    判据必须读**同一份**形状（见该函数的注释）。
+import type { StaleBalanceReading } from './balance-cache.js'
 import { createProviderOnboarding, onboardingOf } from './provider-onboarding.js'
 import type { ProviderCallContext, ProviderCredits, ProviderOnboarding } from './provider-runtime.js'
 import { QODER, QODER_CN, type QoderProduct } from './qoder-product.js'
@@ -1065,11 +1068,16 @@ export interface CreditsEndpointDeps<
    * @param force - `true` 时跳过缓存（含兼顶），强制回源 —— 面板「刷新」按钮。
    * @returns 读数（成功/兼顶旧值都可能）；`undefined` ⇒ **本次没有可用的缓存读数**，
    *   调用方**照常发请求**（折叠的可用性不得依赖缓存是否接线）。
+   *
+   * ⚠️ **`balance: null` 是「确定失败」不是「没读到」**（2026-12-12 独立对抗审计 P1-3）：
+   *   `force` 下 `readStale` 已经回源过一次，失败读数原样交回来（见 `cachedBalanceOf`）
+   *   ⇒ 调用方**不得**再回源一次（否则上游抖动时每个账号打两次上游）。
+   *   判据是 `undefined` 与否，**不是** `balance` 是否为空。
    */
   readCachedBalance?: (
     accountId: string,
     options: { force?: boolean },
-  ) => Promise<{ balance: CreditBalance; stale: boolean; at: number; error?: string } | undefined>
+  ) => Promise<CachedCreditBalance | undefined>
   /**
    * 载荷里的 `force`（面板「刷新积分」按钮）。
    *
@@ -1519,6 +1527,133 @@ export async function collectClaimResults<TCredential = BuddyCredential, TProduc
  * 凭据解析同样位于每个账号自己的 try 之内：单个账号的凭据缺失/损坏/名称非法
  * 都不会冒泡中断整批。
  */
+/**
+ * 共享缓存的读数为 {@link CreditsEndpointDeps.readCachedBalance} 的投影结果。
+ *
+ * `balance: null` 是**新增**的一格：`force` 下本次回源**确定失败**（不是「缓存未命中」），
+ * 见 {@link cachedBalanceOf}。
+ */
+export interface CachedCreditBalance {
+  /** 折叠后的余额；`null` = 这次确定查不到（只有 `force` 的失败读数会给出这一格）。 */
+  balance: CreditBalance | null
+  /** 该值是否来自上一次的缓存（`true` = 陈旧）。 */
+  stale: boolean
+  /** 值本身取到的时刻（毫秒）。 */
+  at: number
+  /** 失败原因（人话）；成功时为 `undefined`。 */
+  error?: string
+}
+
+/**
+ * ★★ 把共享缓存读数投影成端点的「缓存命中」结果
+ *（2026-12-12 独立对抗审计 P1-3）。
+ *
+ * ## 缺陷（探针实测 `fetchCount = 2/账号`）
+ *
+ * 原实现只判 `reading.value === undefined` ⇒ 直接 `return undefined`，而
+ * `collectCreditBalances` 把 `undefined` 读成「**缓存未命中**」⇒ 回退到
+ * `fetchBalance` **再查一次上游**。
+ *
+ * 但 `force: true` 下 `readStale` **已经替我们回源过一次**（它绕开内存与磁盘、
+ * 直接 `cache.get({ force: true })`）⇒ 此刻的 `error` 是「本次真实失败」，
+ * 不是一个可以「再试一次就有」的空档。结果就是：上游 503 时**每个账号打两次
+ * 上游**，而 PR #242 之后每次签到都会走到这条强刷路径 ⇒ 抖动直接翻倍。
+ *
+ * ## 判据：只在 `forced && error` 时把失败读数原样交出去
+ *
+ * | 情形 | 返回 |
+ * |---|---|
+ * | 有 `value`（新鲜 / 磁盘 / 兼顶）| 折叠成 `{ balance, stale, at, error? }` |
+ * | `force` 且**有 `error`** | `{ balance: null, stale: true, at, error }` ⇒ 调用方**不得**再回源 |
+ * | 其余（无值、非 force）| `undefined`（保持既有「缓存未命中 ⇒ 回源」语义） |
+ *
+ * ⚠️ **非 force 路径与成功路径逐字节不变**：这是本条审计的硬约束 ——
+ *    `readStale` 在非 force 下的 `undefined` 仍可能意味着「上游失败且无旧值」，
+ *    但那里保持原样（回源重试一次是既有且有益的行为，不在本条修法范围内）。
+ */
+export function cachedBalanceOf(
+  reading: StaleBalanceReading | undefined,
+  forced: boolean,
+): CachedCreditBalance | undefined {
+  if (reading === undefined) return undefined
+  if (reading.value !== undefined) {
+    return {
+      balance: reading.value as CreditBalance,
+      stale: reading.stale === true,
+      at: reading.at,
+      ...reading.error === undefined ? {} : { error: reading.error },
+    }
+  }
+  if (forced && reading.error !== undefined) {
+    return { balance: null, stale: true, at: reading.at, error: reading.error }
+  }
+  return undefined
+}
+
+/**
+ * 自动签到后强刷余额的**单次上限**（毫秒，2026-12-12 独立对抗审计 P2）。
+ *
+ * 比客户端手动路径的 15 秒宽 5 秒：宿主侧这一发是**逐账号串行**的余额查询
+ * （多账号渠道天然更慢），15 秒在多账号时容易误判成「卡住」。
+ */
+const AUTO_CHECKIN_BALANCE_REFRESH_TIMEOUT_MS = 20_000
+
+/** `handleMethod` 的最小形状（只为让本工厂可脱离 connection 上下文单测）。 */
+type MethodDispatcher = (method: string, payload: unknown) => Promise<unknown>
+
+/**
+ * ★★ 自动签到后的**余额强刷**（2026-12-12 独立对抗审计 P2，issue #241 的另一半）。
+ *
+ * ## 为什么是「调同一个端点」而不是另写一份刷新
+ *
+ * 手动一键签到走的是客户端 → `credits.balances` + `{ force: true, afterMutation: true }`：
+ * `afterMutation` 屏障（先等领取前已在飞的查询结束）与 `force` 强刷全在端点里。
+ * 自动签到在**宿主侧**执行（同一进程、同一份共享余额缓存），故这里直接调
+ * **同一个**端点、带**同样的**载荷 —— 零复制，两条路的语义不可能漂移。
+ *
+ * ## 失败与超时纪律（为什么必须自己兜底）
+ *
+ * - `handleMethod` 的第三个形参在现实现里**未被使用**（命名 `_signal`）⇒ 只传
+ *   `AbortSignal` 不会真的中止请求，必须自己 race 一个上限。
+ * - 用 `setTimeout` 而不是 `AbortSignal.timeout()`：**后者给不了句柄**，
+ *   每轮会留一个孤儿定时器（`CHECKIN_SAVE_TIMEOUT_MS` 那条兜底踩过同款）。
+ * - 失败/超时**只记日志、不上抛**：余额是只读刷新，绝不能影响签到结果与水位线
+ *   （水位线没推进 ⇒ 下一轮重打**写操作**签到，代价高得多）。
+ *
+ * @param dispatch - 内部方法派发器（生产传 `handleMethod`）。
+ * @param warn - 日志出口（生产传 `ctx.logger?.warn`）。
+ * @returns `AutoCheckinDeps.refreshBalances` 的实现。
+ */
+export function createCheckinBalanceRefresh(
+  dispatch: MethodDispatcher,
+  warn: (message: string) => void,
+): (provider: string) => Promise<void> {
+  return (provider) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`余额强刷超时（${AUTO_CHECKIN_BALANCE_REFRESH_TIMEOUT_MS / 1000} 秒未响应）`)),
+        AUTO_CHECKIN_BALANCE_REFRESH_TIMEOUT_MS,
+      )
+      timer.unref?.()
+    })
+    return Promise.race([
+      dispatch('credits.balances', { provider, force: true, afterMutation: true }),
+      timeout,
+    ])
+      .then(
+        () => { /* 余额刷新结果不参与任何判定 */ },
+        (error) => {
+          warn(`[jet-hub] 自动签到后强刷 ${provider} 余额失败（签到结果不受影响）：${String(error)}`)
+        },
+      )
+      .finally(() => {
+        // ⚠️ 必须清：`Promise.race` 只决定「谁先 settle」，不会清另一侧。
+        if (timer !== undefined) clearTimeout(timer)
+      })
+  }
+}
+
 export async function collectCreditBalances<TCredential = BuddyCredential, TProduct = BuddyProduct>(
   accounts: readonly ProviderAccountEntry[],
   product: TProduct,
@@ -1553,6 +1688,12 @@ export async function collectCreditBalances<TCredential = BuddyCredential, TProd
     let error: string | undefined
     let extra: RpcCreditsBalanceExtra | undefined
     /**
+     * 共享缓存是否已经对**本账号**给过确定结论（有读数、或 `force` 下确定失败）。
+     *
+     * ⚠️ 只影响「要不要再回源一次」这一条判据（见下方 `if (balance === null && !cachedSettled)`）。
+     */
+    let cachedSettled = false
+    /**
      * ★ 先吃共享读数（2026-10-16）：命中即**零网络请求**。
      *
      * ⚠️ **必须排在解析凭据之前**：缓存命中时我们压根不需要凭据 ——
@@ -1571,6 +1712,22 @@ export async function collectCreditBalances<TCredential = BuddyCredential, TProd
       const cached = await deps.readCachedBalance(entry.id, { force: deps.force === true })
       if (cached !== undefined) {
         balance = cached.balance
+        /**
+         * ★ **缓存层已经给过确定结论 ⇒ 本账号不再回源**
+         *（2026-12-12 独立对抗审计 P1-3）。
+         *
+         * `readCachedBalance` 返回 `undefined` 之外的东西，意味着它**要么**拿到了
+         * 可用的读数、**要么**（`force` 下）本次已经回源并确定失败。两种都不该
+         * 再 `fetchBalance` 一次：
+         *
+         * - 有读数 ⇒ `balance !== null`，本来就进不去下面的回源分支；
+         * - `force` 下失败（`balance === null` + `error`）⇒ 再回源一次就是
+         *   **同一个请求打两遍**（探针实测 `fetchCount = 2/账号`，上游 503 时翻倍）。
+         *
+         * ⚠️ **非 force 路径不受影响**：那里失败读数一律返回 `undefined`
+         *   （「缓存未命中 ⇒ 回源」的既有语义），故 `cachedSettled` 仍是 `false`。
+         */
+        cachedSettled = true
         /**
          * ★★★ **只有「真实失败」才设 `error`，缓存命中不设**
          *（2026-11-21 真实回归修复）。
@@ -1622,11 +1779,15 @@ export async function collectCreditBalances<TCredential = BuddyCredential, TProd
          * 且他在 2026-11-21 明确说：「期间都是后台静默完成，**前端也不必要显示任何信息**」。
          */
         if (cached.stale && cached.error !== undefined) {
-          error = `本次查询失败，显示的是 ${new Date(cached.at).toLocaleString('zh-CN')} 的数据（${cached.error}）`
+          // ⚠️ `balance === null` 是「`force` 下本次回源确定失败」（P1-3 新增的那一格）：
+          //    此刻**没有**旧值可展示，文案不能再写「显示的是 HH:MM 的数据」。
+          error = cached.balance === null
+            ? `余额查询失败（${cached.error}）`
+            : `本次查询失败，显示的是 ${new Date(cached.at).toLocaleString('zh-CN')} 的数据（${cached.error}）`
         }
       }
     }
-    if (balance === null) {
+    if (balance === null && !cachedSettled) {
       try {
         let resolved = await deps.resolve(credentialRef(entry.credentialRef))
         /**
@@ -4835,6 +4996,31 @@ function registerJetHubEndpoints(
         modelAdapters?.['aggregate']?.clearExpiryCache?.()
         return result as BadgeRpcResult<RpcCreditsClaimAllResponse>
       }),
+    /**
+     * ★★ **自动签到领到新积分后强刷余额**（2026-12-12 独立对抗审计 P2，issue #241 的另一半）。
+     *
+     * ## 为什么直接在这里调端点（不需要给客户端发信号）
+     *
+     * 自动签到与余额缓存**都在宿主进程里**：本文件装配执行体（`createAutoCheckin`），
+     * `src/balance-cache.ts` 是同一进程的共享缓存。故这里直接调**同一个**
+     * `credits.balances` 端点、带**同样的** `{ force: true, afterMutation: true }`
+     * 载荷 —— 与手动一键签到（客户端 `checkinAll`）**逐字同一条代码路径**：
+     * `afterMutation` 屏障、`force` 强刷、只对真领到的渠道刷，全部复用，零复制。
+     * 客户端下一次读余额（打开面板 / 切渠道 / 手动刷新）就命中新值。
+     *
+     * ## 超时与失败纪律
+     *
+     * - `handleMethod` 的第三个形参在现实现里**未被使用**（命名 `_signal`），
+     *   只传 `AbortSignal` 不会真的中止请求 ⇒ 要「不拖住自动签到」只能自己 race
+     *   一个**带 `clearTimeout` 的上限**（`AbortSignal.timeout()` 给不了句柄，
+     *   每轮会留一个孤儿定时器）。
+     * - 失败/超时**只记日志**：余额是只读刷新，绝不能影响签到结果与水位线
+     *   （水位线没推进 ⇒ 下一轮重打**写操作**签到，代价高得多）。
+     */
+    refreshBalances: createCheckinBalanceRefresh(
+      (method, payload) => handleMethod(method, payload),
+      (message) => ctx.logger?.warn?.(message),
+    ),
     warn: (message) => ctx.logger?.warn?.(message),
   })
   // 启动时排定一轮（延迟 30s；内部自己判开关与「今天是否已跑」）。
@@ -10898,6 +11084,11 @@ function registerJetHubEndpoints(
         if (impl === undefined) {
           return { ok: false, error: { code: 'bad-request', message: `unsupported provider: ${req.provider}` } }
         }
+        // 写操作后的强刷不能复用领取前已在飞的旧查询；等待时保留缓存与成功值兜底。
+        // 只等待本次余额目标，停用账号仍按原列表参与；普通读取不经过此屏障。
+        if (req.force === true && req.afterMutation === true) {
+          await balanceCacheOf()?.waitForPending(req.provider, accounts.map((account) => account.id))
+        }
         // ⚠️ 包一层适配：runtime 的签名是 `(credential, call)`，
         //    `collectCreditBalances` 的入参签名是 `(credential, product)`。
         // ⚠️ `accountId` 经**逐账号**包装传入（Gitee issue IKLTZ2）：Gemini 要按
@@ -10966,7 +11157,8 @@ function registerJetHubEndpoints(
                     { credential: await resolveCredentialForCache(accountId) },
                     { force: forced },
                   )
-                  if (reading.value === undefined) return undefined
+                  const mapped = cachedBalanceOf(reading, forced)
+                  if (mapped === undefined) return undefined
                   /**
                    * ★★★ **记录「本次是否有账号来自磁盘缓存」**
                    *（2026-11-21，用于客户端决定要不要补读一次）。
@@ -10991,12 +11183,7 @@ function registerJetHubEndpoints(
                   if (reading.stale === true && reading.error === undefined) {
                     sawDiskCacheHit = true
                   }
-                  return {
-                    balance: reading.value as CreditBalance,
-                    stale: reading.stale,
-                    at: reading.at,
-                    ...reading.error === undefined ? {} : { error: reading.error },
-                  }
+                  return mapped
                 },
               },
           warn: (msg) => ctx.logger?.warn?.(msg),

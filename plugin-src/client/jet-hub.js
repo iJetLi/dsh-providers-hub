@@ -1197,6 +1197,78 @@ const ACCIO_DAILY_BUCKET = '每日积分';
 const CHECKIN_SAVE_TIMEOUT_MS = 15_000;
 
 /**
+ * 签到后补读余额的**单次上限**（毫秒，2026-12-12 独立对抗审计 P1-2）。
+ *
+ * ## 为什么补读必须有上限
+ *
+ * `rpcCall` 直通宿主 `connection.rpc.call`，**这一层没有任何超时**（与
+ * `CHECKIN_SAVE_TIMEOUT_MS` 那条兜底同因）。补读原先在 `setCheckinBusy(false)`
+ * **之前**执行 ⇒ 某个渠道的余额端点卡住时：签到按钮**全程 disabled**、
+ * 后续渠道的补读被串行累加、用户既不能取消也不能重试。
+ *
+ * ⇒ 现在两件事必须同时成立（缺一条都不够）：
+ * 1. 补读排在 `setCheckinBusy(false)` **之后**（按钮不被余额拖住）；
+ * 2. 每次补读都有自己的 15 秒上限（见 `rpcCallWithTimeout`），
+ *    过期即按「本次余额刷新失败」收尾，不会让面板一直等。
+ *
+ * 15 秒与保存时刻那条兜底取同一个值：一次余额往返（逐账号串行）的宽松上界。
+ */
+const CHECKIN_BALANCE_REFRESH_TIMEOUT_MS = 15_000;
+
+/**
+ * 同一渠道两次「签到触发」的强制回源之间的**最小间隔**（毫秒）。
+ *
+ * ## 为什么要它（同一次审计 P1-1 的第二半）
+ *
+ * 「只在本次真领到时强刷」已经挡掉了「今日已领 / 反复点」这条主路径；
+ * 但用户仍可能在一分钟内多次点到**真的又领了一次**（多账号分次到账、
+ * 上游额度刷新后补领）。60 秒的最小间隔把这种情况压成一次回源 ——
+ * 与页头徽标既有的 60 秒轮询同一节奏，避免「连点放大成 N 路并发上游请求」。
+ *
+ * ⚠️ 只管**签到触发**的强刷：面板/徽标自己的「刷新积分」按钮**不受它约束**
+ *    （那是用户的显式操作，任何限流都不该让它变成假按钮）。
+ */
+const CHECKIN_FORCE_MIN_INTERVAL_MS = 60_000;
+
+/**
+ * 带**超时**的 `rpcCall`（2026-12-12 独立对抗审计 P1-2）。
+ *
+ * ## 三条约束
+ *
+ * 1. **同时**发 `AbortSignal` 与 `Promise.race` 兜底：前者请求宿主取消在飞请求，
+ *    后者保证**即使传输层不认这个 signal**，调用方也能按期收尾。
+ * 2. **定时器必须在 `finally` 里 `clearTimeout`**：`Promise.race` 只负责「谁先
+ *    settle」，不会清另一侧。`AbortSignal.timeout()` 也给不了句柄 ⇒ 每点一次
+ *    就留一个 15 秒的孤儿定时器（`CHECKIN_SAVE_TIMEOUT_MS` 那条兜底踩过同款）。
+ *    故这里用 `AbortController` + `setTimeout` 自己持有句柄：语义等价于
+ *    `AbortSignal.timeout`，但可回收。
+ * 3. 超时文案与「上游报错」区分开：面板上要能看出是**卡住**而不是查询失败。
+ *
+ * @returns `rpcCall` 的结果；超时/失败时 reject。
+ */
+async function rpcCallWithTimeout(rpcCall, method, payload, timeoutMs) {
+  const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
+  let timer;
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(`补读超时（${Math.round(timeoutMs / 1000)} 秒未响应）`);
+      error.name = 'TimeoutError';
+      try { controller?.abort(error); } catch { /* 中止失败不影响收尾 */ }
+      reject(error);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([
+      rpcCall(method, payload, controller?.signal),
+      timeout,
+    ]);
+  } finally {
+    // ⚠️ 正常路径（几十~几百毫秒）下必须清掉，否则每次签到留一个 15 秒孤儿定时器。
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Accio 每日额度的**诚实说明**（本面板唯一的说明文案来源）。
  *
  * ## 为什么必须把这四件事写清楚
@@ -12618,6 +12690,14 @@ export function JetHubPage({ rpcCall }) {
   const [checkinBusy, setCheckinBusy] = React.useState(false);
   const [checkinNotice, setCheckinNotice] = React.useState(null);
   /**
+   * 签到触发强刷余额的**最小间隔**记录（`provider → 上次强刷时刻`）。
+   *
+   * ⚠️ 用 `ref` 而不是 state：它只是限流用的记账，改它**不该**引起重渲染。
+   * ⚠️ 时刻在**发请求之前**写入（预订）：并发两下点击不会都通过判据。
+   * 语义见 `CHECKIN_FORCE_MIN_INTERVAL_MS`。
+   */
+  const balanceForceAtRef = React.useRef(new Map());
+  /**
    * 「一键签到 ▾」展开的**定时签到配置面板**（用户 2026-10-18 需求）。
    *
    * 语义：原先只有「每日首次启动跑一次」，用户要的是**每天固定两个时刻**自动跑，
@@ -13723,6 +13803,66 @@ export function JetHubPage({ rpcCall }) {
     }
   };
 
+  /**
+   * 签到后的余额强刷（**只对本次真有新领取的渠道**，2026-12-12 独立对抗审计 P1-1/P1-2）。
+   *
+   * ## 门控：只认「本次真的领到了」
+   *
+   * 判据是 `credits.claimAll` 返回的 `summary.claimed`（`computeClaimSummary`
+   * 对 `kind === 'claimed'` 的逐账号计数 ⇒ 它数的是**本轮新增领取**，
+   * `already-claimed` / `inactive` / `failed` 都不进这一格）。
+   *
+   * ⚠️ **今日已领 / 反复点不再回源**：原实现只要 `supportsCreditBalance(provider)`
+   *    就无条件强刷 ⇒ 探针实测「连点 2 次签到、1 渠道 3 账号 = 9 次上游请求」
+   *    （TTL 完全不参与），qoder 系 `Promise.all` 并发时一次签到打 14 路。
+   *    已领过时余额没变，缓存里的值就是对的 ⇒ 交给 TTL 兜底即可。
+   *
+   * ⚠️ **领取抛异常时拿不到 `summary`**（响应丢失 / 网关错误）⇒ 没有 `claimed`
+   *    可读 ⇒ 按「**未证明**有新领取」处理，**不**强刷。这条取舍是刻意的：
+   *    「上游已写入但响应丢了」那一档由 TTL（120 秒）/ 面板「刷新积分」按钮兜住 ——
+   *    为它每次点击都回源正是本条审计要消灭的放大形态。
+   *
+   * ## 复制粘贴禁令
+   *
+   * 自动签到（`src/auto-checkin.ts` + `src/jet-hub-rpc.ts` 的 `refreshBalances`
+   * 接线）走的是**同一个** `credits.balances` 端点 + 同样的 `force/afterMutation`
+   * 载荷，不存在第二份「怎么刷」的实现。
+   *
+   * @param targets - `[{ provider, label }]`，只含本次 `claimed > 0` 且有余额能力的渠道。
+   * @param notes - 汇总提示的附加说明收集器（余额失败不许伪装成领取失败）。
+   * @returns 同一份 `notes`（调用方据此判断要不要更新提示）。
+   */
+  const refreshClaimedBalances = async (targets, notes) => {
+    const nowMs = Date.now();
+    for (const { provider, label } of targets) {
+      // ★ 最小间隔（同一次审计 P1-1 的第二半）：一分钟内同一渠道只强刷一次，
+      //   连点 / 多账号分次到账都不会放大成 N 路并发上游请求。
+      const last = balanceForceAtRef.current.get(provider) ?? 0;
+      if (nowMs - last < CHECKIN_FORCE_MIN_INTERVAL_MS) continue;
+      // ⚠️ 先记账再发请求：并发点击时不会两路都通过上面的判据。
+      balanceForceAtRef.current.set(provider, nowMs);
+      try {
+        // ★ `afterMutation` 让宿主先等「领取前已在飞」的查询结束，再强刷 ——
+        //   否则 force 会复用领取前的旧在途结果（PR #242 的正向修复点，保留）。
+        const refreshed = await rpcCallWithTimeout(
+          rpcCall,
+          'credits.balances',
+          { provider, force: true, afterMutation: true },
+          CHECKIN_BALANCE_REFRESH_TIMEOUT_MS,
+        );
+        const errors = (refreshed?.accounts || []).filter(item => item.error);
+        if (errors.length > 0) {
+          notes.push(`${label}：${errors.length} 个账号余额刷新失败（${errors[0].error}）`);
+        }
+      } catch (error) {
+        // 余额失败与签到结果分开，不能把已经领到的积分报成领取失败。
+        notes.push(`${label}：余额刷新失败（${error?.message || '未知原因'}）`);
+      }
+      if (!mounted.current) return notes;
+    }
+    return notes;
+  };
+
   const checkinAll = async () => {
     setCheckinBusy(true);
     setCheckinNotice(null);
@@ -13749,6 +13889,13 @@ export function JetHubPage({ rpcCall }) {
     // 需要用户操作的提示（如「该账号尚未开通，请先用官方客户端登录一次」）。
     // 单独收集、单独渲染：混进计数行会被读漏，而这类提示的价值就在于被看到。
     const notes = [];
+    /**
+     * ★ **本次真有新领取**的渠道 ⇒ 只有它们值得强刷余额（2026-12-12 独立对抗审计 P1-1）。
+     *
+     * 判据是每个渠道 claim 响应的 `summary.claimed > 0`（见 `computeClaimSummary`）。
+     * 今日已领（`claimed === 0`）时余额没有变化，缓存里的值就是对的，不该再打一次上游。
+     */
+    const refreshTargets = [];
     // ★ 按单位分组的合计（2026-10-04，真实缺陷）：见下方累加处的说明。
     //
     // ⚠️ 这里**刻意不设 `totalCredit` 标量**：它是跨单位求和的数，展示路径本就
@@ -13831,9 +13978,20 @@ export function JetHubPage({ rpcCall }) {
           // 去重：多个账号同因未开通时只提示一次，避免刷屏
           if (!notes.includes(msg)) notes.push(msg);
         }
+        // ★ **只有本次真的领到了**才值得强刷余额（2026-12-12 独立对抗审计 P1-1）。
+        //   判据读 `summary.claimed`（`computeClaimSummary` 只数 `kind === 'claimed'`
+        //   的逐账号结果 ⇒ 它数的是本轮**新增领取**；`already-claimed` 不进这一格）。
+        //   `supportsCreditBalance` 仍要判：没有余额能力的渠道强刷只会拿到
+        //   `unsupported provider`。
+        if (Number(s.claimed) > 0 && supportsCreditBalance(provider)) {
+          refreshTargets.push({ provider, label });
+        }
       } catch (caught) {
         failed += 1;
         parts.push(`${label} 失败（${caught?.message || '未知原因'}）`);
+        // ⚠️ 异常路径**拿不到 `summary`** ⇒ 没有 `claimed` 可读 ⇒ 按「未证明有新领取」
+        //    处理、**不**强刷（判据的理由见 `refreshClaimedBalances` 的注释）。
+        //    「上游已写入但响应丢了」那一档由 TTL / 面板「刷新积分」按钮兜住。
       }
       if (!mounted.current) return;
     }
@@ -13851,16 +14009,35 @@ export function JetHubPage({ rpcCall }) {
     //   `... : { credit: totalCredit }` 的三元兜底，而 `totalCredit` 早已不再累加
     //   （恒为 0）⇒ 该分支既走不到、又让人以为旧宿主靠它兜底。已删除。
     const totalAmount = formatClaimGains(totalByUnit);
-    setCheckinNotice({
+    const summaryNotice = {
       // 有待用户处理的提示时用 warn 色调，让那条提示更显眼
       tone: failed > 0 || notes.length > 0 ? 'warn' : 'ok',
       text: parts.length > 0
         ? `一键签到：${parts.join('，')}${totalAmount === null ? '' : `（共 ${totalAmount}）`}`
         : '一键签到：没有可领取的渠道',
       notes,
-    });
+    };
+    // ★★ 顺序是本次审计 P1-2 的修法核心：**先出签到结果、先解禁按钮，再补读余额**。
+    //
+    // 原实现把补读放在 `setCheckinBusy(false)` 之前 ⇒ 某渠道的余额端点卡住时：
+    // 签到按钮全程 disabled、后续渠道的补读串行累加、用户既不能取消也不能重试。
+    // ⇒ 补读现在完全在 busy 覆盖范围之外，且每次调用自带
+    //   `CHECKIN_BALANCE_REFRESH_TIMEOUT_MS` 上限（见 `rpcCallWithTimeout`）。
+    setCheckinNotice(summaryNotice);
     setCheckinBusy(false);
-    // 领取会改变余额；递增版号让当前面板重新挂载并刷新账号与积分
+    // ★ 只有**本次真有新领取**的渠道才强刷（P1-1）；`claimed === 0`（今日已领 /
+    //   反复点）一次上游请求都不发，交给 TTL 兜底。
+    const notesBeforeRefresh = notes.length;
+    await refreshClaimedBalances(refreshTargets, notes);
+    if (!mounted.current) return;
+    // 补读失败与领取结果分开呈现：不把已经领到的积分报成领取失败，
+    // 但必须让用户看到「余额这次没刷上」。
+    // ⚠️ 判据是「补读期间有没有新增说明」——`notes` 与 `summaryNotice.notes`
+    //    是同一个数组引用，靠身份比较永远判不出变化。
+    if (notes.length > notesBeforeRefresh) {
+      setCheckinNotice({ ...summaryNotice, tone: 'warn', notes: [...notes] });
+    }
+    // 余额已在上方补读；重挂载只同步账号与展示，不承担强制回源。
     setVersion(v => v + 1);
   };
 

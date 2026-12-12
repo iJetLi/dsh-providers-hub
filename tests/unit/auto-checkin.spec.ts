@@ -109,6 +109,8 @@ function makeRunner(options: {
   initial?: Partial<AutoCheckinDoc>
   providers?: string[]
   claim?: AutoCheckinDeps['claim']
+  /** ★ 领取后的余额强刷桩（默认只记账，不起网络）。 */
+  refreshBalances?: AutoCheckinDeps['refreshBalances']
   now?: () => number
   delayMs?: number
 } = {}) {
@@ -116,6 +118,8 @@ function makeRunner(options: {
   const store = memoryStore({ enabled: true, ...options.initial })
   const calls: string[] = []
   const warnings: string[] = []
+  /** ★ `refreshBalances` 的调用记录（渠道 id，按调用顺序）。 */
+  const refreshes: string[] = []
   const scheduled: Array<{ fn: () => void; ms: number; cancelled: boolean }> = []
   const deps: AutoCheckinDeps = {
     store: store.store,
@@ -124,6 +128,7 @@ function makeRunner(options: {
       calls.push(provider)
       return ok({ claimed: 1, totalCredit: 100 })
     }),
+    refreshBalances: options.refreshBalances ?? (async (provider) => { refreshes.push(provider) }),
     now: options.now === undefined ? time.now : options.now,
     delayMs: options.delayMs,
     schedule: (fn, ms) => {
@@ -133,7 +138,7 @@ function makeRunner(options: {
     },
     warn: (message) => warnings.push(message),
   }
-  return { runner: createAutoCheckin(deps), store, calls, warnings, scheduled, time }
+  return { runner: createAutoCheckin(deps), store, calls, refreshes, warnings, scheduled, time }
 }
 
 describe('魔搭自动签到开关', () => {
@@ -1837,5 +1842,79 @@ describe('有代价渠道（豆包）：一次 inactive 后不得在本日重试
     now += 31 * 60 * 1000
     await runner.runIfDue()
     expect(calls.length, '普通渠道不该被这条判据连坐').toBeGreaterThan(1)
+  })
+})
+
+/**
+ * ★★ **自动签到领到新积分后必须强刷余额缓存**
+ *（2026-12-12 独立对抗审计 P2，issue #241 的**另一半**）。
+ *
+ * ## 缺陷
+ *
+ * `src/auto-checkin.ts` 原先**零处**涉及余额缓存：自动签到领到了积分，面板仍显示
+ * 旧值，直到 TTL（120 秒）过期或手动点「刷新积分」。PR #242 只修了**手动**
+ * 一键签到那条路，自动签到这条完全没接 —— 而 issue #241 报的正是「签到后余额不刷新」。
+ *
+ * ## 落点（为什么不需要给客户端发信号）
+ *
+ * 自动签到是**宿主侧**执行体，余额缓存也在同一进程 ⇒ 装配层直接调同一个
+ * `credits.balances` 端点 + 同样的 `{ force: true, afterMutation: true }` 载荷
+ * （见 `src/jet-hub-rpc.ts` 的 `refreshBalances` 接线）。本组锁执行体这一侧：
+ * **只有真领到的渠道**才触发，且**绝不**因为余额刷新失败/卡住而影响签到结果。
+ */
+describe('★★ 自动签到后强刷余额（issue #241 的另一半）', () => {
+  const flushAsync = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+  it('★ 有新增领取（claimed > 0）⇒ 逐渠道触发一次强刷', async () => {
+    const { runner, refreshes, calls } = makeRunner({ providers: ['buddy', 'qoder'] })
+    await runner.runIfDue()
+    expect(calls, '先完成领取').toEqual(['buddy', 'qoder'])
+    expect(refreshes, '★ 每个真领到的渠道都要强刷一次').toEqual(['buddy', 'qoder'])
+  })
+
+  it('★ 今日已领（claimed === 0）⇒ 一次强刷都不发（与手动路径同判据）', async () => {
+    const { runner, refreshes, calls } = makeRunner({
+      providers: ['buddy'],
+      claim: async (provider) => { calls.push(provider); return ok({ claimed: 0, alreadyClaimed: 1 }) },
+    })
+    await runner.runIfDue()
+    expect(calls).toEqual(['buddy'])
+    expect(refreshes, '★ 余额没变，交给 TTL 兜底').toEqual([])
+  })
+
+  it('★ 只对「有新领取」的渠道刷：混合结果时逐个判，不看整轮合计', async () => {
+    const { runner, refreshes } = makeRunner({
+      providers: ['buddy', 'qoder'],
+      claim: async (provider) => provider === 'buddy'
+        ? ok({ claimed: 2, totalCredit: 200 })
+        : ok({ claimed: 0, alreadyClaimed: 1 }),
+    })
+    await runner.runIfDue()
+    expect(refreshes).toEqual(['buddy'])
+  })
+
+  it('★★ 强刷抛错不得影响签到结果与水位线（fire-and-forget）', async () => {
+    const { runner, store, warnings } = makeRunner({
+      providers: ['buddy'],
+      refreshBalances: async () => { throw new Error('余额接口 503') },
+    })
+    await runner.runIfDue()
+    await flushAsync()
+    // 签到照常记账：这是**写操作**的结果，不能被一次只读刷新拖累。
+    expect(store.current().lastSlot).not.toBe('')
+    expect(runner.state().ranToday).toBe(true)
+    expect(runner.state().lastResult).toContain('领取成功')
+    expect(warnings.join('\n'), '失败要留痕，不能静默').toContain('余额接口 503')
+  })
+
+  it('★★ 强刷永不返回也不得卡住本轮（水位线照常推进）', async () => {
+    const { runner, store } = makeRunner({
+      providers: ['buddy'],
+      refreshBalances: () => new Promise<never>(() => {}),
+    })
+    // ⚠️ 若实现改回 `await deps.refreshBalances(...)`，这一句会挂到用例超时。
+    await runner.runIfDue()
+    expect(store.current().lastSlot).not.toBe('')
+    expect(runner.state().lastResult).toContain('领取成功')
   })
 })

@@ -1062,6 +1062,12 @@ export interface RpcCreditsBalancesRequest {
    * @see BalanceCache.readStale 的 `force` 语义（`force` 下**不兼顶**）
    */
   force?: boolean
+  /**
+   * 写操作完成后的补读，与 force: true 一起使用。先等待目标账号在共享缓存中
+   * 已在途的查询结束，再强刷；防止领取前启动的旧查询满足领取后的读取。
+   * 省略时保留普通读取与 force 的在途去重语义。
+   */
+  afterMutation?: boolean
 }
 
 /**

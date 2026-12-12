@@ -8296,3 +8296,127 @@ describe('credits.balances 的 stale → error 转换判据', () => {
     expect(line, '且必须判 cached.stale').toMatch(/cached\.stale/)
   })
 })
+
+/**
+ * ★★ **强刷失败只打一次上游**（2026-12-12 独立对抗审计 P1-3）。
+ *
+ * ## 缺陷
+ *
+ * `readStale` 在 `value === undefined` 时被端点折成 `undefined` ⇒
+ * `collectCreditBalances` 把它读成「**缓存未命中**」⇒ 回退 `fetchBalance`
+ * 再查一次上游 ⇒ 探针实测 `fetchCount = 2/账号`。而 `force` 下 `readStale`
+ * **已经回源过一次**（它绕开内存与磁盘，直接 `cache.get({ force: true })`），
+ * 所以那次「再查一遍」纯属重复；上游抖动时请求直接翻倍，而 PR #242 之后
+ * **每次签到**都会走到这条强刷路径。
+ *
+ * ## 判据为什么分两条（force / 非 force）
+ *
+ * 修法**只改 `force`**：非 force 下 `undefined` 仍可能意味着「上游失败且无旧值」，
+ * 那里保持「回源重试一次」的既有语义（那条腿不在本次修法范围内，且改它会
+ * 波及所有普通读取）。两条用例各自锁一侧，防「顺手全改」。
+ */
+describe('★★ credits.balances 强刷失败的上游请求次数（审计 P1-3）', () => {
+  /** 真实共享缓存 + 真实 `readStale` + 真实投影，只把「上游」换成计数桩。 */
+  async function collectWithFailingUpstream(force: boolean): Promise<{
+    cacheFetches: number
+    providerFetches: number
+    results: Awaited<ReturnType<typeof collectCreditBalances>>
+  }> {
+    const { createBalanceCache } = await import('../../src/balance-cache.js')
+    const { cachedBalanceOf } = await import('../../src/jet-hub-rpc.js')
+    let cacheFetches = 0
+    let providerFetches = 0
+    const cache = createBalanceCache({
+      ttlMs: 120_000,
+      fetch: async () => {
+        cacheFetches += 1
+        throw new Error('HTTP 503')
+      },
+    })
+    const results = await collectCreditBalances(
+      [makeEntry({ id: 'a1' })],
+      undefined as never,
+      makeDeps({
+        force,
+        resolve: async () => ({ value: VALID_CREDENTIAL_JSON }),
+        // ⚠️ 这一腿在修好后**不该被调用**（缓存层已给出确定失败）。
+        fetchBalance: async () => { providerFetches += 1; return null },
+        readCachedBalance: async (accountId, options) => cachedBalanceOf(
+          await cache.readStale('workbuddy', accountId, { credential: {} }, { force: options.force === true }),
+          options.force === true,
+        ),
+        warn: () => {},
+      }),
+    )
+    return { cacheFetches, providerFetches, results }
+  }
+
+  it('★★ force 下上游 503 ⇒ 上游总请求数必须是 1（不是 2）', async () => {
+    const { cacheFetches, providerFetches, results } = await collectWithFailingUpstream(true)
+    expect(cacheFetches, '强刷本身就是一次上游请求').toBe(1)
+    expect(providerFetches, '★ 同一个失败不得再回源一次（缺陷形态：2/账号）').toBe(0)
+    expect(cacheFetches + providerFetches, '★ 上游总请求数').toBe(1)
+    expect(results[0]?.balance).toBeNull()
+    expect(results[0]?.error, '失败原因要如实带回').toContain('HTTP 503')
+    // ⚠️ 文案不得说「显示的是 HH:MM 的数据」——`force` 失败时没有旧值可展示。
+    expect(results[0]?.error).not.toContain('显示的是')
+  })
+
+  it('★ 非 force 路径保持原样：失败读数仍由调用方回源一次（不得顺手改坏）', async () => {
+    const { cacheFetches, providerFetches, results } = await collectWithFailingUpstream(false)
+    expect(cacheFetches).toBe(1)
+    expect(providerFetches, '非 force 的「未命中 ⇒ 回源」是既有语义，保留').toBe(1)
+    expect(results[0]?.balance).toBeNull()
+  })
+})
+
+/**
+ * ★★ **自动签到后的余额强刷**（2026-12-12 独立对抗审计 P2，issue #241 的另一半）。
+ *
+ * 自动签到是**宿主侧**执行体、余额缓存也在同一进程 ⇒ 装配层直接调**同一个**
+ * `credits.balances` 端点 + 与手动一键签到**逐字相同**的载荷。本组锁三件事：
+ * ① 载荷真的是 `force: true + afterMutation: true`（与手动路径同源）；
+ * ② 失败只记日志、不上抛（余额是只读刷新，绝不能影响签到结果与水位线）；
+ * ③ 装配层真的把它接进了 `createAutoCheckin`（漏接 = 自动签到路径零刷新）。
+ */
+describe('★★ 自动签到后的余额强刷（审计 P2）', () => {
+  it('★ 载荷与手动路径逐字相同：credits.balances + force + afterMutation', async () => {
+    const { createCheckinBalanceRefresh } = await import('../../src/jet-hub-rpc.js')
+    const calls: Array<{ method: string; payload: unknown }> = []
+    const warnings: string[] = []
+    const refresh = createCheckinBalanceRefresh(
+      async (method, payload) => { calls.push({ method, payload }) },
+      (message) => warnings.push(message),
+    )
+    await refresh('buddy')
+    expect(calls).toEqual([{
+      method: 'credits.balances',
+      payload: { provider: 'buddy', force: true, afterMutation: true },
+    }])
+    expect(warnings).toEqual([])
+  })
+
+  it('★ 失败只记日志、不上抛（否则会把签到结果一起带崩）', async () => {
+    const { createCheckinBalanceRefresh } = await import('../../src/jet-hub-rpc.js')
+    const warnings: string[] = []
+    const refresh = createCheckinBalanceRefresh(
+      async () => { throw new Error('HTTP 503') },
+      (message) => warnings.push(message),
+    )
+    await expect(refresh('buddy')).resolves.toBeUndefined()
+    expect(warnings.join('\n')).toContain('HTTP 503')
+  })
+
+  it('★★ 装配层必须把它接进 createAutoCheckin（漏接 = 自动签到路径零刷新）', () => {
+    const rpcSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), '../../src/jet-hub-rpc.ts'),
+      'utf8',
+    )
+    const idx = rpcSource.indexOf('const autoCheckin = createAutoCheckin({')
+    expect(idx, '找不到 createAutoCheckin 的装配点').toBeGreaterThan(-1)
+    const block = rpcSource.slice(idx, idx + 4000)
+    expect(block, '★★ createAutoCheckin 必须拿到 refreshBalances').toMatch(
+      /refreshBalances:\s*createCheckinBalanceRefresh\(/,
+    )
+  })
+})
