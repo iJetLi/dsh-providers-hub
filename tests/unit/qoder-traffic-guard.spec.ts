@@ -1,5 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { LlmError } from '@deepseek-ai/dsh-llm'
+/**
+ * ⚠️ **必须**从 `src/llm-error-compat.ts` 取 `LlmError`，不要直接从
+ * `@deepseek-ai/dsh-llm` 取（DSH 0.3.0 迁移，2026-12-12）：
+ *
+ * 宿主的第二参类型是 `BuiltinLlmFailureCode`（内置码联合 + `HTTP_${number}`），
+ * 而本仓的自定义码 `QUEUE` 不在表里 ⇒ 直接构造是 `TS2345`
+ * （`dsh-llm@0.3.0-rc.1` 与 `0.2.2-rc.5` 都如此，`--typeRoots` 对着
+ * 0.3.0 实测 2 处红点）。兼容层导出的是**宿主同一个构造函数**（只放宽了
+ * 参数类型），故下面 `toBeInstanceOf(LlmError)` 与 `instanceof 宿主 LlmError`
+ * **等价**，断言强度不变。别改成 `as any` / `as BuiltinLlmFailureCode`。
+ */
+import { LlmError } from '../../src/llm-error-compat.js'
 import { recordsQoderRateLimit, shouldRotateQoderAccount } from '../../src/qoder-adapter.js'
 import { acquireQoderRequest, isQoderSlotBusy, qoderTrafficGuardEnabled } from '../../src/qoder-traffic-guard.js'
 
