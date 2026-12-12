@@ -249,7 +249,42 @@ function readJson(request: IncomingMessage, signal: AbortSignal, limit: number):
       const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
       size += data.length
       if (size > limit) {
+        // ⚠️⚠️ **只标记，不在这里 reject**（2026-12-12 修，实测 ECONNRESET）。
+        //
+        // ## 现象
+        //
+        // 「超出上限很多倍（跨多个 TCP 分片）」用例**偶发** `ECONNRESET`
+        // （全文件跑 5~8 次红 1 次；单独跑该用例 8/8 绿）。
+        //
+        // ## 根因（隔离实验，40 次/组）
+        //
+        // 触发条件是**客户端带 `Connection: close` + 请求体远大于上限**
+        // （该用例正是如此，测试辅助函数显式发了这个头）。客户端把 512 KiB
+        // 一次性灌完后**立刻关掉自己那一侧**；而服务端此时：
+        //
+        // | 超限后的处理 | 结果 |
+        // |---|---|
+        // | 中途 `res.writeHead(413); res.end()`，然后继续读（**本函数原实现**） | 37 ok / **3 reset** |
+        // | 中途写 413 并 `req.destroy()`（即 IKKUBJ 修复前的写法） | 9 ok / **31 reset** |
+        // | **读到 `end` 之后再写 413**（现在这个） | **40 ok / 0 reset** |
+        //
+        // 机制：服务端在**数据流中途**写响应，会和客户端「写完就关」的 FIN 抢跑；
+        // 一旦响应字节还没落到客户端就撞上对端 FIN/RST，内核会把它报成
+        // `ECONNRESET`——于是**已经判对的 413 送达不了**，和 IKKUBJ 当初的症状同形。
+        // 继续排空（`resume`）**不能**解决它：实验里 A 组排空了照样 3/40 重置。
+        //
+        // ⇒ 正确顺序是「先把这个请求体读完丢弃，再写 413」。代价是要读走整段
+        // 超限负载（本来 flowing 模式下也会被读走），换来的是 413 稳定送达。
         tooLarge = true
+        return
+      }
+      chunks.push(data)
+    })
+    request.on('error', reject)
+    request.on('end', () => {
+      signal.removeEventListener('abort', abort)
+      // 超限的判定**推迟到这里**才 reject —— 理由见上面 `tooLarge = true` 处。
+      if (tooLarge) {
         reject(new OpenAiGatewayError(
           `request body is too large: limit is ${limit} bytes`,
           413,
@@ -258,11 +293,6 @@ function readJson(request: IncomingMessage, signal: AbortSignal, limit: number):
         ))
         return
       }
-      chunks.push(data)
-    })
-    request.on('error', reject)
-    request.on('end', () => {
-      signal.removeEventListener('abort', abort)
       try {
         const value = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown
         if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('body must be an object')
