@@ -1086,25 +1086,33 @@ if (this.options.accountPool && (isRateLimited(errorText, response.status) || ch
    有池时（本插件的正常形态）走换号循环、本档生效。修它要改 400 早退分支的**整体口径**，
    超出本 PR 范围。
 2. **会话头复用的适用范围（#234）**。此前 `200→400→200` 的对照每轮都换了三个值，
-   只能说明这些请求可独立判定。后续单账号实测显示，CodeBuddy 的 `deepseek-v4.1-flash`
-   连续使用同一会话头可以完成推理，在长前缀对照中也减少了零命中。其他账号仍需独立验证，
-   不据此改变账号冷却策略。
+   只能说明这些请求可独立判定。CodeBuddy 的 `deepseek-v4.1-flash` 在两个账号上均完成了
+   同值连续 15 次推理，切回首个账号也成功。另一次单账号长前缀对照中观察到的零命中较少，
+   样本不足以判断长期效果或排除分桶差异。账号冷却策略保持不变。
 
 #### CodeBuddy Flash 主对话的会话头
 
 - `BuddyProduct.sessionConversationModels` 仅在 CodeBuddy 配置中列入 `deepseek-v4.1-flash`。
   主对话需要有效的 `options.sessionId` 和可识别的账号。模块加载时生成随机密钥，
   用 HMAC-SHA256 从产品、账号池 ID、凭据用户 ID 和会话 ID 派生 `X-Conversation-ID`。
-  只使用已有的账号标识，不使用令牌。换号、切换会话或重新加载模块都会改变会话头。
+  只使用已有的账号标识，不使用令牌。换号或切换会话都会改变会话头，切回原账号和会话时恢复原值。
+  密钥不落盘。进程重启或模块重新求值时换钥，仅重挂插件且沿用模块缓存时密钥不变。
 - 每次发送都为请求 ID 和消息 ID 生成同一个新值。请求体中的 `prompt_cache_key`
   沿用原有规则。辅助请求、缺少会话或账号标识的请求、其他模型和 WorkBuddy 仍逐次更新三个头。
-- 单测见 `tests/unit/buddy-adapter.spec.ts`。如需实测，请使用含 `user_id` 的 CodeBuddy
-  凭据，并设置 `DSH_BUDDY_E2E=1`、`DSH_BUDDY_E2E_CONFIRM=yes`、
-  `DSH_BUDDY_E2E_MODEL=deepseek-v4.1-flash`。以下命令会消耗三次请求的额度，
-  检查是否可连续完成推理和各个头的变化，不断言服务端命中率。
+- **紧急关闭**。若同一会话连续收到 400，先在 DSH 进程环境中设置 `BUDDY_STABLE_CONV=0`，
+  恢复逐请求生成三个头。每次发送都会读取开关。若从外部修改启动环境，需重启进程使其继承新值。
+  清除变量可恢复默认行为。开关不会清除已有的冷却或封禁标记。
+- `pnpm test` 默认运行 `tests/unit/buddy-flash-conversation.spec.ts`，离线覆盖连续发送、
+  401 刷新、换号、切回、关闭开关、模块换钥和产品隔离。
+- **付费实测**。仅在可信环境中分别注入 `DSH_BUDDY_CREDENTIAL_JSON` 和
+  `DSH_BUDDY_SECOND_CREDENTIAL_JSON`，两者均为含 `user_id`、`access_token` 的有效 CodeBuddy
+  凭据 JSON，账号和令牌均需不同。下列命令会开启 `DSH_BUDDY_E2E=1` 和
+  `DSH_BUDDY_E2E_CONFIRM=yes`，固定使用 Flash 4.1，独立于 `DSH_BUDDY_E2E_MODEL`。
+  同一会话按 A 15 次、B 15 次、切回 A 1 次发送，**共 31 次计费请求**，首次拒绝即停止。
+  检查实际发送的凭据和各个头、缓存键、HTTP 状态与推理结束事件。显式选择账号，不评估自动选号或缓存命中率。
 
 ```sh
-pnpm exec vitest run --config vitest.e2e.config.ts tests/e2e/buddy-cache-probe.e2e.spec.ts -t 'Flash 连续三轮'
+pnpm test:e2e:buddy-flash-conversation
 ```
 
 ### ✅ 可向上游升级的**具体凭据**（IKM7SG 第二次取证，2026-10-16 19:23）

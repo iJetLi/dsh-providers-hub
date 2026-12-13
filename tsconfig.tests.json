@@ -131,6 +131,10 @@
     //    它断言 `RemoteModel.description` 的**三态**（缺失 / 空串 / 非字符串一律
     //    不落键）与 `model_desc` 的读取口径，esbuild 转译下这些形状完全看不见。
     "tests/unit/models.spec.ts",
+    // #234 同一套换号流程用于日常离线回归和显式授权的付费实测。
+    "tests/buddy-flash-conversation.ts",
+    "tests/unit/buddy-flash-conversation.spec.ts",
+    "tests/e2e/buddy-flash-conversation.e2e.spec.ts",
     // ⚠️⚠️ **`model-desc-row.spec.ts` 刻意不纳入**（同 PR，另一条判据）：
     //    它 `await import('../../plugin-src/client/jet-hub.js')` —— 那是**无类型
     //    声明的纯 JS 客户端源码** ⇒ 纳入立刻 `TS7016`（实测），与本 PR 的改动无关。

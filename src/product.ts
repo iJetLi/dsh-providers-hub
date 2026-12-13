@@ -145,7 +145,12 @@ export interface BuddyProduct {
    * 空数组或未提供时全部回退到 {@link BuddyProduct.userAgent}。
    */
   userAgentByModelFamily?: readonly BuddyUserAgentRule[]
-  /** 主对话中按账号和会话稳定 X-Conversation-ID 的模型。未列入的模型逐请求生成。 */
+  /**
+   * 主对话中按账号和会话稳定 X-Conversation-ID 的模型。未列入的模型逐请求生成。
+   * ⚠️ 若上游拒绝复用同一值，可能每轮都返回 400，换号也无益，症状与账号封禁相似。
+   * 若同时命中 11140 拦截判定，账号池还可能记录模型冷却和账号级封禁标记。
+   * 先用 BUDDY_STABLE_CONV=0 恢复逐请求生成并对照验证。扩大范围前请做多账号连续复用实测。
+   */
   sessionConversationModels?: readonly string[]
   /**
    * 归属头名（`X-IDE-Name` / `X-IDE-Type` / `X-Product` 三头共用同一取值）。

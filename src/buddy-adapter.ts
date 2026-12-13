@@ -108,7 +108,7 @@ function isDeepSeekModel(model: string): boolean {
  */
 export const PROVIDER = 'buddy'
 
-// #234 由模块内的随机密钥派生会话头，重载后换钥，无需按会话保存状态。
+// #234 模块重新求值时生成新密钥。仅重挂插件、复用模块缓存时密钥不变。
 const conversationKey = randomBytes(32)
 
 function conversationHeader(
@@ -119,7 +119,8 @@ function conversationHeader(
   requestId: string,
 ): string {
   const { model, sessionId, purpose } = options
-  if (!product.sessionConversationModels?.includes(model)
+  if (process.env.BUDDY_STABLE_CONV === '0'
+    || !product.sessionConversationModels?.includes(model)
     || (purpose && purpose !== 'conversation')
     || typeof sessionId !== 'string' || !sessionId.trim()
     || (!accountId && !userId)) return requestId
@@ -877,7 +878,7 @@ function isContentRejection(body: string): boolean {
  * 「**同一账号 + 同一个 Conv 头值重复使用**时被拒」这类**状态粘性** ——
  * 实测每轮的 `200→400→200` 里，三枚头都是**新值**，从未复用过同一个值。
  * #234 仅在 CodeBuddy Flash 主对话复用会话头。请求和消息头仍逐次刷新，换号时会话头也变。
- * 同一会话头能否连续使用由 buddy-cache-probe.e2e.spec.ts 单独验证。单账号结果不能
+ * 同一会话头能否连续使用由 buddy-flash-conversation.e2e.spec.ts 验证。有限样本不能
  * 推广到所有账号，仍按逐请求失败处理，避免一次请求失败导致整个账号冷却。
  *
  * ## ⚠️ 单账号 + **不注册 accountPool** + HTTP 400 时，本档**不生效**（既有旧洞）
@@ -4253,7 +4254,7 @@ export class BuddyAdapter extends LlmAdapter {
     // 若用户再次看到这类报错：**先取失败报文的 `requestId`**（本档出口已带上它），
     // 并**优先核对「那个账号」**——不要按「内容」方向排查（实测内容无关）。
     //
-    // #234 同一账号、同一主对话复用 X-Conversation-ID 有助于前缀缓存命中。
+    // #234 同一账号、同一主对话可复用 X-Conversation-ID，缓存效果取决于上游。
     // 仅在产品配置列出的模型启用。每次 send（包括重试）都更换请求 ID 和消息 ID。
     // 会话头独立派生，不直接填入 prompt_cache_key，也不用可能跨会话共享的 this.sessionId。
     //
