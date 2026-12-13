@@ -145,6 +145,8 @@ export interface BuddyProduct {
    * 空数组或未提供时全部回退到 {@link BuddyProduct.userAgent}。
    */
   userAgentByModelFamily?: readonly BuddyUserAgentRule[]
+  /** 主对话中按账号和会话稳定 X-Conversation-ID 的模型。未列入的模型逐请求生成。 */
+  sessionConversationModels?: readonly string[]
   /**
    * 归属头名（`X-IDE-Name` / `X-IDE-Type` / `X-Product` 三头共用同一取值）。
    *
@@ -394,6 +396,7 @@ export const CODEBUDDY: BuddyProduct = {
   // **无任何实证**（本机 5 条 workbuddy 凭据的 `iss` 全是 `www.workbuddy.ai`）。
   // 若将来拿到实证，正确修法是**同时**改分派判据与域表，不要只改一处。
   knownDomains: ['copilot.tencent.com', 'www.codebuddy.cn', 'codebuddy.cn'],
+  sessionConversationModels: ['deepseek-v4.1-flash'],
   fallbackModels: CODEBUDDY_FALLBACK_MODELS,
 }
 

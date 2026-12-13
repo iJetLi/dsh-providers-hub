@@ -2140,20 +2140,8 @@ describe('BuddyAdapter credential handling', () => {
     expect(seen!.get('X-Conversation-Message-ID')).toBeTruthy()
   })
 
-  /**
-   * 三头**同值**，且**不得**复用 `prompt_cache_key` 的 `sessionId`。
-   *
-   * 理由（防「顺手复用」型改动）：`sessionId` 是前缀缓存的分桶键，其作用域是
-   * **每会话**（`prompt_cache_key` 取 `options.sessionId`，缺省回落 `this.sessionId`
-   * 这个 fiber 级值）—— 与三头这种**逐请求一次性 id** 是两件事：
-   * 一个是「整段会话共用一个桶」，一个是「每次调用换一个新值」。
-   * 本仓库登记过多次「两处语义不同的东西共用一个值」导致的漂移缺陷。
-   *
-   * ⚠️ 本用例**锁不住「三头是准入必需」那条外部事实** —— 该结论已被 2026-10-16
-   * 真机复测推翻（逐枚消融 14 枚头全部仍 200）。本组用例锁的是「我们确实发出
-   * 三头且形态正确」，目的是**防误删**与**防形态退化**，不是防功能回退。
-   */
-  it('X-Conversation-* 三头同值，且不复用 prompt_cache_key 的 sessionId', async () => {
+  // 未传会话时保留三头同值的原有行为，不能直接复用适配器的缓存键。
+  it('默认路径的 X-Conversation-* 三头同值，且不复用 prompt_cache_key 的 sessionId', async () => {
     let seen: Headers | undefined
     let body: Record<string, unknown> | undefined
     const adapter = makeAdapter({
@@ -2277,25 +2265,8 @@ describe('BuddyAdapter credential handling', () => {
     expect(seen!.get('X-Conversation-ID')).toMatch(/^[0-9a-f]{32}$/)
   })
 
-  /**
-   * 三头是**逐请求**一次性 id —— **同一个 adapter** 连调两次 `stream()` 必须拿到**不同**值。
-   *
-   * ## ⚠️ 为什么必须是同一个 adapter（第二轮对抗审计打穿过我上一版）
-   * 上一版这条用例**每轮新建一个 adapter**（`for` 里 `makeAdapter(...)`），
-   * 于是它实际锁的是「**每 adapter** 一个值」而不是「逐请求」：
-   * 实测把实现改成「构造器里生成一次、存成实例字段」⇒ 上一版**179 全绿（无牙）**。
-   * 它只能区分「全局单例 vs 非全局」，分不出「逐 adapter」与「逐请求」。
-   * ⇒ 现在固定成**一个 adapter**，两次调用共用它。
-   *
-   * ⚠️ 它锁的是**现状**（逐请求），而**上游当前的真实语义是会话稳定**
-   * （官方 `X-Conversation-ID = context.id`），本实现与之**相反**。实测上游
-   * **不做**跨轮状态机（同一 `prompt_cache_key` 连发三轮、每轮换三头值，3/3 接受），
-   * 故当前无害。若将来要按官方对齐改成会话级常量，**这条用例会被迫改**（它会红）
-   * —— 那正是本仓库期望的「改语义必须显式面对守卫」。
-   *
-   * 变异验证：① 改成模块级固定常量 ⇒ 红；② 改成 adapter 实例字段 ⇒ 红（上一版漏的）。
-   */
-  it('三头是逐请求一次性 id：同一 adapter 两次调用取到不同值', async () => {
+  // 用同一个适配器检查默认路径，防止误用构造时只生成一次的 ID。
+  it('默认路径下同一 adapter 两次调用取到不同的会话头', async () => {
     const seenIds: (string | null)[] = []
     // ⚠️ **只建一个** adapter —— 见上方注释（两个 adapter 会让这条守卫无牙）。
     const adapter = makeAdapter({
@@ -2310,6 +2281,83 @@ describe('BuddyAdapter credential handling', () => {
     expect(seenIds[0]).toMatch(/^[0-9a-f]{32}$/)
     expect(seenIds[1]).toMatch(/^[0-9a-f]{32}$/)
     expect(seenIds[0]).not.toBe(seenIds[1])
+  })
+
+  describe('CodeBuddy Flash 会话头（#234）', () => {
+    const flash = 'deepseek-v4.1-flash'
+    const uuid = /^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/
+
+    function capture(options: Parameters<typeof makeAdapter>[0], unauthorized = 0) {
+      const calls: Array<{ id: string | null; request: string | null; body: string }> = []
+      const adapter = makeAdapter({
+        ...options,
+        fetchImpl: async (_url, init) => {
+          const h = new Headers(init?.headers)
+          const id = h.get('X-Conversation-ID')
+          const request = h.get('X-Conversation-Request-ID')
+          expect(id).toMatch(uuid)
+          expect(request).toMatch(uuid)
+          expect(h.get('X-Conversation-Message-ID')).toBe(request)
+          calls.push({ id, request, body: String(init?.body) })
+          if (calls.length <= unauthorized) return new Response('unauthorized', { status: 401 })
+          return sseResponse('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        },
+      })
+      const send = (sessionId?: string, purpose?: string, model = flash) => collectChunks(adapter, {
+        model, sessionId, purpose, messages: [], signal: new AbortController().signal,
+      } as never)
+      return { calls, send }
+    }
+
+    it('同一账号的会话交错发送仍各自稳定，保留每个请求体的缓存键', async () => {
+      const { send, calls } = capture({ credential: makeCredential({ user_id: 'user-a' }) })
+      await send('alpha')
+      await send('beta')
+      await send('alpha', 'conversation')
+      expect(calls.map(c => JSON.parse(c.body).prompt_cache_key)).toEqual(['alpha', 'beta', 'alpha'])
+      expect(calls[0].id).toBe(calls[2].id)
+      expect(calls[0].id).not.toBe(calls[1].id)
+      expect(new Set(calls.map(c => c.request)).size).toBe(3)
+      for (const c of calls) expect(c.id).not.toBe(c.request)
+      const other = capture({ credential: makeCredential({ user_id: 'user-b' }) })
+      await other.send('alpha')
+      expect(other.calls[0].id).not.toBe(calls[0].id)
+    })
+
+    it('同账号 401 刷新后复用会话头，换号时隔离，三次尝试都刷新请求和消息头', async () => {
+      const first = makeCredential()
+      const { send, calls } = capture({
+        credential: first,
+        postRefreshCredential: makeCredential({ access_token: 'refreshed' }),
+        accountPool: makePool([
+          { id: 'acc-1', credential: first },
+          { id: 'acc-2', credential: makeCredential({ access_token: 'other' }) },
+        ]),
+      }, 2)
+      await send('alpha')
+      expect(calls).toHaveLength(3)
+      expect(new Set(calls.map(c => c.body)).size).toBe(1)
+      expect(new Set(calls.map(c => c.request)).size).toBe(3)
+      expect(calls[0].id).toBe(calls[1].id)
+      expect(calls[0].id).not.toBe(calls[2].id)
+      for (const c of calls) expect(c.id).not.toBe(c.request)
+    })
+
+    it.each([
+      ['WorkBuddy', WORKBUDDY, flash, 'alpha', undefined, 'user-a'],
+      ['其他模型', CODEBUDDY, 'deepseek-v4-flash', 'alpha', undefined, 'user-a'],
+      ['自动标题', CODEBUDDY, flash, 'alpha', 'session-title', 'user-a'],
+      ['缺少会话', CODEBUDDY, flash, undefined, undefined, 'user-a'],
+      ['空白会话', CODEBUDDY, flash, '  ', undefined, 'user-a'],
+      ['未知账号', CODEBUDDY, flash, 'alpha', undefined, undefined],
+    ] as const)('%s 保留逐请求随机三头', async (_, product, model, session, purpose, user_id) => {
+      const { send, calls } = capture({ product, credential: makeCredential({ user_id }) })
+      await send(session, purpose, model)
+      await send(session, purpose, model)
+      expect(calls).toHaveLength(2)
+      for (const c of calls) expect(c.id).toBe(c.request)
+      expect(calls[0].id).not.toBe(calls[1].id)
+    })
   })
 
   /**

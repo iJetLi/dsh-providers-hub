@@ -8,6 +8,7 @@
  * 模型列表：静态默认（对齐 /v3/config craft agent models）+ 登录后的动态拉取
  */
 
+import { createHmac, randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { LlmError } from './llm-error-compat.js'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
@@ -106,6 +107,32 @@ function isDeepSeekModel(model: string): boolean {
  * 本常量只表示 CodeBuddy 那一份取值，不再代表所有产品。
  */
 export const PROVIDER = 'buddy'
+
+// #234 由模块内的随机密钥派生会话头，重载后换钥，无需按会话保存状态。
+const conversationKey = randomBytes(32)
+
+function conversationHeader(
+  product: BuddyProduct,
+  options: GenerateOptions,
+  accountId: string | undefined,
+  userId: string | undefined,
+  requestId: string,
+): string {
+  const { model, sessionId, purpose } = options
+  if (!product.sessionConversationModels?.includes(model)
+    || (purpose && purpose !== 'conversation')
+    || typeof sessionId !== 'string' || !sessionId.trim()
+    || (!accountId && !userId)) return requestId
+
+  // 换号重试时使用本次发送的账号。单凭据路径可用用户 ID，两个标识都缺失时不跨请求复用。
+  const id = createHmac('sha256', conversationKey)
+    .update(JSON.stringify([product.id, accountId || '', userId || '', sessionId]))
+    .digest().subarray(0, 16)
+  // 沿用 32 位无连字符 UUID 的版本位和变体位。
+  id[6] = (id[6] & 0x0f) | 0x40
+  id[8] = (id[8] & 0x3f) | 0x80
+  return id.toString('hex')
+}
 
 /** 静态默认模型（对齐 /v3/config 返回的 craft agent models；动态拉取失败时的兜底）。 */
 const DEFAULT_MODELS: readonly string[] = [
@@ -849,11 +876,9 @@ function isContentRejection(body: string): boolean {
  * `200→400→200` 来回可切足以排除「**账号封禁**」，但**排除不了**
  * 「**同一账号 + 同一个 Conv 头值重复使用**时被拒」这类**状态粘性** ——
  * 实测每轮的 `200→400→200` 里，三枚头都是**新值**，从未复用过同一个值。
- * ⇒ 本档「不写冷却」的结论**依赖**「每次 `send()` 都 `crypto.randomUUID()` 生成
- * 新的三头」（见 `send()` 里那三行）。⚠️ **若有人改成会话级复用同一个 Conv 头值**，
- * 该结论的前提就没了，而症状（每轮 400、换号也无益）**与账号封禁同形** ⇒
- * 届时应重新评估本档，并补一组「同值连发 N 次」的 e2e 断言。
- * 本轮**不**补该e2e：它是「上游行为」的未知面，且现状（逐请求换新值）恒不触发。
+ * #234 仅在 CodeBuddy Flash 主对话复用会话头。请求和消息头仍逐次刷新，换号时会话头也变。
+ * 同一会话头能否连续使用由 buddy-cache-probe.e2e.spec.ts 单独验证。单账号结果不能
+ * 推广到所有账号，仍按逐请求失败处理，避免一次请求失败导致整个账号冷却。
  *
  * ## ⚠️ 单账号 + **不注册 accountPool** + HTTP 400 时，本档**不生效**（既有旧洞）
  *
@@ -4228,39 +4253,9 @@ export class BuddyAdapter extends LlmAdapter {
     // 若用户再次看到这类报错：**先取失败报文的 `requestId`**（本档出口已带上它），
     // 并**优先核对「那个账号」**——不要按「内容」方向排查（实测内容无关）。
     //
-    // ## ⚠️⚠️ 语义：三头是**逐请求一次性 id**，不是「会话身份」
-    // 本实现的 `conversationId` 在**每次 `send()` 调用时新生成**
-    // （`send()` 当前有 **6** 个调用点，含换号重试与饱和退避重试；2026-10-18 审计
-    //   实测原注释写「5 个」已漂移，结论「逐请求新值」不受影响）⇒ **零轮稳定性**。
-    // 官方真值对照（§4.4）：
-    // | 头 | 官方取值 | 本实现 | 是否对齐 |
-    // |---|---|---|---|
-    // | `X-Conversation-ID` | `context.id`（**会话稳定**） | 逐请求新 UUID | ❌ **语义相反** |
-    // | `X-Conversation-Request-ID` | `context.conversationRequestId \|\| ""`（**官方默认空串**） | 逐请求新 UUID | ❌ 不一致 |
-    // | `X-Conversation-Message-ID` | 32 位无横线 uuid（**逐消息**） | 逐请求新 UUID | ✅ 同型 |
-    // 只有 Message-ID 对得上。**一个每轮都变的值在语义上不是会话身份** ——
-    // 原注释那句「混用会把缓存分桶与会话身份绑死」因此不成立（复用 `sessionId`
-    // 绑死的其实是「缓存分桶」与「一次性 id」，同样是两件事，但轻重不同）。
-    // ⚠️ 实测上游**不做**跨轮状态机（同一 `prompt_cache_key` 连发三轮、每轮换
-    // 三头值，上游 3/3 接受），故当前**无害**；若上游将来按 conversation id 做
-    // 跨轮归并，本实现会让每轮成为新会话。真要对齐官方需另派生会话级常量。
-    //
-    // ## ⚠️ 刻意不复用 `this.sessionId`
-    // 那是 `prompt_cache_key` 的语义（**前缀缓存的分桶键**）。本仓库登记过多次
-    // 「两处语义不同的东西共用一个值」导致的漂移缺陷，故分开。
-    // ⚠️ `sessionId` 的作用域（本仓**代码可证**的部分）：`this.sessionId =
-    // options.sessionId ?? crypto.randomUUID()...` 在**构造器**里赋值，而
-    // `registerBuddyLlm` 在 `index.ts` 的 `apply()` 内**每个产品造一个 adapter**
-    // ⇒ 它是**每产品一个值、该产品的所有会话与账号共用**，既不是每轮也不是每会话。
-    // ⚠️ **另有一条路径**：`index.ts` 的 `probeById.createProbeAdapter` **每次探测
-    // 另建一个 adapter** ⇒ 探测路径的 `sessionId` 是每次新的（同样非每轮）。
-    // ⚠️ 刻意**不断言**它「是插件进程级」—— 宿主何时重建插件实例，本仓无任何
-    // 证据，属推断，不写成断言句。
-    //
-    // ## ⚠️ 刻意不按 `product.id` 分支
-    // buddy（CodeBuddy 中国站）带上这三头实测**仍 200**（2026-10-16 复核），
-    // 即无害。加分支会制造两条出站路径，而两者在本项上并无真实差异 ——
-    // 未来只改一条就会静默漂移。
+    // #234 同一账号、同一主对话复用 X-Conversation-ID 有助于前缀缓存命中。
+    // 仅在产品配置列出的模型启用。每次 send（包括重试）都更换请求 ID 和消息 ID。
+    // 会话头独立派生，不直接填入 prompt_cache_key，也不用可能跨会话共享的 this.sessionId。
     //
     // ## 两条旁路（`src/buddy-growth.ts`）也打同一端点
     // 原注释称「`buddy-growth.ts` 早已携带 `X-Conversation-ID` ⇒ 属补一致性缺口」，
@@ -4268,10 +4263,11 @@ export class BuddyAdapter extends LlmAdapter {
     // 现状（2026-10-16 起）：两条旁路已同步补齐三枚，**理由按 IKM7SG 更新为
     // 「对『要求三头』的账号是硬需求 + 与主链路形态一致」**（不再是「反正无害」）
     // —— 与本处同源，见该文件内的对应注释。
-    const conversationId = crypto.randomUUID().replace(/-/g, '')
+    const requestId = crypto.randomUUID().replace(/-/g, '')
+    const conversationId = conversationHeader(this.product, options, accountId, credential.user_id, requestId)
     headers.set('X-Conversation-ID', conversationId)
-    headers.set('X-Conversation-Request-ID', conversationId)
-    headers.set('X-Conversation-Message-ID', conversationId)
+    headers.set('X-Conversation-Request-ID', requestId)
+    headers.set('X-Conversation-Message-ID', requestId)
     headers.set('X-IDE-Name', this.product.attributionName)
     headers.set('X-IDE-Type', this.product.attributionName)
     headers.set('X-IDE-Version', this.product.clientVersion)

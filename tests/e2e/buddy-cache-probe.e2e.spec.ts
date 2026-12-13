@@ -43,7 +43,7 @@
  * "web 端 CH 恒为 0"的根因**不是**后端不返回缓存，而是修复前的适配器只挑选
  * prompt_tokens/completion_tokens，把缓存字段全部丢弃了——即使后端返回
  * cached_tokens=7808，适配器输出的 usage 里也没有它。这与后端是否命中无关，
- * 因此 A 组预热与否都不影响该结论。第二个用例走真实适配器断言修复生效。
+ * 因此 A 组预热与否都不影响该结论。最后一个用例走真实适配器断言修复生效。
  */
 
 import { existsSync, readFileSync } from 'node:fs'
@@ -56,7 +56,7 @@ import type { BuddyCredential } from '../../src/buddy.js'
 import { BuddyAdapter, CHAT_API_BASE } from '../../src/buddy-adapter.js'
 
 /**
- * 双重闸门：本探针会发 3 组真实 chat 请求，消耗账号额度。
+ * 双重闸门：本探针会发真实 chat 请求，消耗账号额度。指定 Flash 4.1 时另测三轮会话头。
  * 除 DSH_BUDDY_E2E=1 外还要求 DSH_BUDDY_E2E_CONFIRM=yes 显式确认，
  * 避免该变量被顺手导出后误跑产生真实费用。
  */
@@ -240,6 +240,44 @@ function report(label: string, result: ProbeResult): void {
 }
 
 suite(`buddy ${MODEL} cache probe e2e`, () => {
+  // #234 连续复用同一会话头时仍应能完成推理。缓存读数受服务端影响，不设命中率阈值。
+  it.runIf(MODEL === 'deepseek-v4.1-flash')('Flash 连续三轮复用会话头并刷新请求头', async () => {
+    const credential = loadCredential()
+    if (!credential.user_id) throw new Error('单凭据测试需要包含 user_id 的 CodeBuddy 凭据')
+    const sessionId = crypto.randomUUID()
+    const conversations = new Set<string>()
+    const requests = new Set<string>()
+    const adapter = new BuddyAdapter({
+      credentialRef: credentialRef('BUDDY_ACCESS_TOKEN'),
+      resolveCredential: async () => credential,
+      refresh: async () => { throw new Error('实测期间不自动刷新凭据') },
+      fetchImpl: async (url, init) => {
+        const headers = new Headers(init?.headers)
+        const id = headers.get('X-Conversation-ID')
+        const request = headers.get('X-Conversation-Request-ID')
+        if (!id || !request || request !== headers.get('X-Conversation-Message-ID')) {
+          throw new Error('会话、请求或消息头缺失或不匹配')
+        }
+        conversations.add(id)
+        requests.add(request)
+        return fetch(url, { ...init, redirect: 'error' })
+      },
+    })
+    for (let i = 0; i < 3; i++) {
+      let finished = false
+      for await (const chunk of adapter.stream({
+        provider: 'buddy', model: MODEL, sessionId, maxTokens: 128,
+        messages: [{ role: 'user', content: `第 ${i + 1} 轮，请只回答 OK。` }],
+        signal: AbortSignal.timeout(60_000),
+      } as never)) {
+        if (chunk.type === 'finish') finished = chunk.reason.kind === 'stop'
+      }
+      expect(finished).toBe(true)
+    }
+    expect(conversations.size).toBe(1)
+    expect(requests.size).toBe(3)
+  })
+
   it(
     'dumps raw usage and tests prompt_cache_key / prefix reuse',
     async () => {

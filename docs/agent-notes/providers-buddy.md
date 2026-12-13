@@ -1085,12 +1085,27 @@ if (this.options.accountPool && (isRateLimited(errorText, response.status) || ch
    实测 master 的 `conversation id missing` 同形态**同样**如此 ⇒ **不是本次引入**。
    有池时（本插件的正常形态）走换号循环、本档生效。修它要改 400 早退分支的**整体口径**，
    超出本 PR 范围。
-2. **「逐请求判定」排除不了「同账号 + 同一 Conv 头值重复用」的状态粘性**：
-   实测每轮 `200→400→200` 里三枚头都是**新值**，从未复用过同一个值 ⇒ 该形态**未测**。
-   本仓每次 `send()` 都 `crypto.randomUUID()`（逐请求换新值）⇒ 现状恒不触发。
-   ⚠️ **但本档「不写冷却」的结论依赖这个前提**：若有人改成会话级复用同一个 Conv 头值，
-   前提消失，且症状（每轮 400、换号无益）**与账号封禁同形**。届时须重新评估并补
-   「同值连发 N 次」的 e2e。本轮不补：它是上游行为的未知面，现状恒不触发。
+2. **会话头复用的适用范围（#234）**。此前 `200→400→200` 的对照每轮都换了三个值，
+   只能说明这些请求可独立判定。后续单账号实测显示，CodeBuddy 的 `deepseek-v4.1-flash`
+   连续使用同一会话头可以完成推理，在长前缀对照中也减少了零命中。其他账号仍需独立验证，
+   不据此改变账号冷却策略。
+
+#### CodeBuddy Flash 主对话的会话头
+
+- `BuddyProduct.sessionConversationModels` 仅在 CodeBuddy 配置中列入 `deepseek-v4.1-flash`。
+  主对话需要有效的 `options.sessionId` 和可识别的账号。模块加载时生成随机密钥，
+  用 HMAC-SHA256 从产品、账号池 ID、凭据用户 ID 和会话 ID 派生 `X-Conversation-ID`。
+  只使用已有的账号标识，不使用令牌。换号、切换会话或重新加载模块都会改变会话头。
+- 每次发送都为请求 ID 和消息 ID 生成同一个新值。请求体中的 `prompt_cache_key`
+  沿用原有规则。辅助请求、缺少会话或账号标识的请求、其他模型和 WorkBuddy 仍逐次更新三个头。
+- 单测见 `tests/unit/buddy-adapter.spec.ts`。如需实测，请使用含 `user_id` 的 CodeBuddy
+  凭据，并设置 `DSH_BUDDY_E2E=1`、`DSH_BUDDY_E2E_CONFIRM=yes`、
+  `DSH_BUDDY_E2E_MODEL=deepseek-v4.1-flash`。以下命令会消耗三次请求的额度，
+  检查是否可连续完成推理和各个头的变化，不断言服务端命中率。
+
+```sh
+pnpm exec vitest run --config vitest.e2e.config.ts tests/e2e/buddy-cache-probe.e2e.spec.ts -t 'Flash 连续三轮'
+```
 
 ### ✅ 可向上游升级的**具体凭据**（IKM7SG 第二次取证，2026-10-16 19:23）
 
