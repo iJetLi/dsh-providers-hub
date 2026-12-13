@@ -146,6 +146,13 @@ export interface BuddyProduct {
    */
   userAgentByModelFamily?: readonly BuddyUserAgentRule[]
   /**
+   * 主对话中按账号和会话稳定 X-Conversation-ID 的模型。未列入的模型逐请求生成。
+   * ⚠️ 若上游拒绝复用同一值，可能每轮都返回 400，换号也无益，症状与账号封禁相似。
+   * 若同时命中 11140 拦截判定，账号池还可能记录模型冷却和账号级封禁标记。
+   * 先用 BUDDY_STABLE_CONV=0 恢复逐请求生成并对照验证。扩大范围前请做多账号连续复用实测。
+   */
+  sessionConversationModels?: readonly string[]
+  /**
    * 归属头名（`X-IDE-Name` / `X-IDE-Type` / `X-Product` 三头共用同一取值）。
    *
    * 注意语义：`X-Product` 是**用量归属名**，不是部署类型 —— 历史实现把它发成
@@ -394,6 +401,7 @@ export const CODEBUDDY: BuddyProduct = {
   // **无任何实证**（本机 5 条 workbuddy 凭据的 `iss` 全是 `www.workbuddy.ai`）。
   // 若将来拿到实证，正确修法是**同时**改分派判据与域表，不要只改一处。
   knownDomains: ['copilot.tencent.com', 'www.codebuddy.cn', 'codebuddy.cn'],
+  sessionConversationModels: ['deepseek-v4.1-flash'],
   fallbackModels: CODEBUDDY_FALLBACK_MODELS,
 }
 
