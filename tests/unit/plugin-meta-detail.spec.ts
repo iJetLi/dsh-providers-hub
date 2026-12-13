@@ -47,20 +47,7 @@ import { BRAND_WORDS, channelNameHits } from '../helpers/provider-brand-words.js
 import {
   existsOnDisk,
   isTracked,
-  scanGrade,
-  scanGradeWarning,
 } from './repo-files.js'
-
-/**
- * ⚠️ 扫描面降级时**必须说出来**（2026-12-12）。
- *
- * 本文件的核心判据之一是「文档引用的 docs/ 路径必须**被 git 跟踪**」，因为
- * `existsSync` 抓不到「本机存在但未入库」的笔记（`docs/implementation-notes.md`
- * 就是这种形态，被 `.gitignore` 忽略）。非 git 工作树（Gitee 源码压缩包）时
- * `isTracked()` 返回 `null` ⇒ 该条判据**无法判定**，必须降级成「磁盘存在」并告警，
- * 而不是让 spec 在收集阶段因 `fatal: not a git repository` 整个消失。
- */
-if (scanGrade() === 'filesystem') console.warn(scanGradeWarning('plugin-meta-detail'))
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(HERE, '../..')
@@ -145,19 +132,16 @@ function filesEntryCovers (entry: string, path: string): boolean {
  * 而用户克隆仓库后按图索骥找不到 —— 这正是初版 DETAIL 犯过的错。
  * `git ls-files` 是唯一能区分「仓库里真有」与「我这台机器上有」的判据。
  *
- * ⚠️⚠️ **无法判定时必须说出来**（2026-12-12 修）：非 git 工作树（Gitee 源码压缩包）
- * 里 `git ls-files` 抛 `fatal: not a git repository` ⇒ 原实现让**整个 spec 在收集阶段
- * 失败**（25 条用例一起消失），而不是只降级这一条判据。
- * ⇒ 现在：`isTracked()` 返回 `null` 时降级为「磁盘存在」，并由文件顶层的告警说明
- *   「本次没有真的验到未入库笔记这一档」。
+ * ⚠️⚠️ **非 git 工作树时不做降级，直接抛错**（2026-12-13 按评审 #194 改）：
+ * 原先 `isTracked()` 返回 `null` 时本函数降级为「磁盘存在」并只告警 ⇒ 那让
+ * 「本机存在但未入库」这一类**静默通过**，正是本判据要挡的东西。判据不许在
+ * 「不知道」时返回「通过」，故 `./repo-files.ts` 现在直接抛
+ * `RepoScanUnavailableError`，本文件在非 git 树里会红。
  *
- * @returns `true` = 被跟踪；`false` = 明确未被跟踪；`null` = **无法判定**（已降级）。
+ * @returns `true` = 被跟踪；`false` = 未被跟踪。
  */
-function gitTracks (path: string): boolean | null {
-  const tracked = isTracked(path)
-  if (tracked !== null) return tracked
-  // 降级世代：只能在磁盘上找它（语义更弱，见顶层告警）。
-  return existsOnDisk(path) ? null : false
+function gitTracks (path: string): boolean {
+  return isTracked(path)
 }
 
 /** 只做 `/` 分隔的 dirname（不引入平台差异；测试里的路径已是 posix 形态）。 */
@@ -253,8 +237,6 @@ describe('插件详情文档：meta.detail 必须声明、合法、且真的会�
         const lines = read(path).split('\n')
         const unshipped: string[] = []
         const untracked: string[] = []
-        /** ⚠️ 无法判定（非 git 工作树）的引用 —— **不得**混进上面两个失败清单。 */
-        const undecidable: string[] = []
         for (const line of lines) {
           for (const match of line.matchAll(/`(docs\/[^`]+)`/gu)) {
             const ref = match[1] ?? ''
@@ -262,25 +244,11 @@ describe('插件详情文档：meta.detail 必须声明、合法、且真的会�
             const cell = tail.split('|')[0] ?? ''
             const exempt = /不随包发布|not shipped/u.test(cell)
             if (!exempt && !FILES.some((entry) => filesEntryCovers(entry, ref))) unshipped.push(ref)
-            const tracked = gitTracks(ref)
-            if (tracked === false) untracked.push(ref)
-            if (tracked === null) undecidable.push(ref)
+            if (!gitTracks(ref)) untracked.push(ref)
           }
         }
         expect(unshipped, `${path} 引用了不随包发布的路径: ${unshipped.join(', ')}`).toEqual([])
         expect(untracked, `${path} 引用了源码仓库里并不存在的路径: ${untracked.join(', ')}`).toEqual([])
-        /**
-         * ⚠️ 降级世代（非 git 工作树）：这两条**都判不了**「未入库笔记」那一档，
-         * 只能确认文件在磁盘上存在。**把这个事实写进断言输出**，别让它看起来像验过了。
-         * 恢复权威判据：在 git 工作树里跑。
-         */
-        if (undecidable.length > 0) {
-          expect(
-            undecidable.every((ref) => existsOnDisk(ref)),
-            `${path} 在非 git 工作树下只能验「磁盘存在」，而这些连磁盘上都没有: `
-            + undecidable.filter((ref) => !existsOnDisk(ref)).join(', '),
-          ).toBe(true)
-        }
       })
     })
   }

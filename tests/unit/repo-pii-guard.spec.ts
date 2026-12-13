@@ -47,21 +47,15 @@
  * 需要人工判定；本用例**零依赖、纯形态判定、可直接进 CI**，守住下限。
  */
 import { describe, expect, it } from 'vitest'
-import {
-  isTracked,
-  readRepoText,
-  scanGrade,
-  scanGradeWarning,
-  trackedFiles,
-} from './repo-files.js'
+import { isTracked, readRepoText, trackedFiles } from './repo-files.js'
 
 /**
  * 读取**入库**的文本文件（只看入库文件 —— 未入库的本地文件不算泄露面）。
  *
- * ⚠️ 扫描面与世代判定收敛在 `./repo-files.ts`（与 `plugin-meta-detail.spec.ts`
+ * ⚠️ 扫描面收敛在 `./repo-files.ts`（与 `plugin-meta-detail.spec.ts`
  * 共用同一份实现；本仓明令禁止「一文件两套同义判据」，PR !62）。
- * 非 git 工作树时降级为「文件系统 + .gitignore 近似」并**在控制台告警**
- * （见该模块头的能力对照表；降级丢掉了「本机私有但未 ignore」这一档的区分力）。
+ * 非 git 工作树时该模块**直接抛错**（判据不许在「不知道」时返回「通过」），
+ * 故本文件在那种环境下会红 —— 这是有意为之，见该模块头。
  */
 function trackedTextFiles(): Array<{ path: string; text: string }> {
   const { files } = trackedFiles({ includeTests: false })
@@ -325,16 +319,6 @@ const CONSTRUCTOR_SAMPLES: ReadonlySet<string> = new Set([
 
 const FILES = trackedTextFiles()
 
-/**
- * ⚠️ 扫描面降级时**必须说出来**（2026-12-12）。
- *
- * 本文件全部判据的前提是「扫到的是**入库**文件」。非 git 工作树（Gitee 源码
- * 压缩包就是这种形态）时 `repo-files.ts` 会降级为「文件系统 + .gitignore 近似」，
- * 它**不能**区分「本机私有但没写 ignore」的文件 —— 那正是本文件最想挡的一类。
- * ⇒ 在文件顶层打印一次，别让「绿」被读成「验过了」。
- */
-if (scanGrade() === 'filesystem') console.warn(scanGradeWarning('repo-pii-guard'))
-
 /** 凭据类判据用的扫描面（**含 tests/**）—— 见 {@link trackedTextFilesIncludingTests}。 */
 const ALL_FILES = trackedTextFilesIncludingTests()
 
@@ -518,11 +502,9 @@ describe('仓库内不得残留真实个人敏感信息', () => {
    * 不会因为「内容里正好没敏感词」而放行。
    */
   it('★★ 机器本地的会话导出目录不得入库（导出与自己的聊天记录都是私人数据）', () => {
-    // ⚠️ 扫描面走共享实现（`./repo-files.ts`）：git 世代 = `git ls-files`（权威），
-    //    非 git 工作树降级为「文件系统 + .gitignore 近似」并在文件顶层已告警。
-    //    ⚠️ 降级世代对「已写进 .gitignore 的导出目录」仍能判（规则在场），
-    //    对「本机私有但没写 ignore」则判不了 —— 见该模块头的能力对照表。
-    const { files: tracked } = trackedFiles({ includeTests: true, textOnly: false })
+    // ⚠️ 扫描面走共享实现（`./repo-files.ts`）：唯一判据 = `git ls-files`（权威）。
+    //    非 git 工作树时该模块直接抛错 —— 判据不许在「不知道」时返回「通过」。
+    const { files: tracked } = trackedFiles({ includeTests: true })
     // ⚠️ 判据是「目录名 + auto-saves」的组合，不是某一个具体渠道名
     //    （否则换个客户端就又漏了）。
     const offenders = tracked.filter((p) => /(^|\/)(\.?[a-z0-9-]*cli|agent|client)?\/?auto-saves\//i.test(p)

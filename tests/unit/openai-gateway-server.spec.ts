@@ -738,6 +738,72 @@ describe('请求体上限与超限行为（Issue IKKUBJ）', () => {
     }
   })
 
+
+  /**
+   * ★★ **确定性守卫**：413 必须在 `request` 的 `end` 之后才写出（2026-12-13 评审 #194）。
+   *
+   * ## 为什么必须有这一条
+   *
+   * 上面那条「超出上限很多倍」是**概率性**守卫：把 `readJson` 改回「中途 reject」
+   * 后跑 40 次只红 1 次（实测 39 绿 1 红，失败原文 `read ECONNRESET`）。
+   * 概率 2.5~7.5%/次 ⇒ **它绿着不代表修复在**，CI 上很容易漏。
+   *
+   * ## 判据为什么是「顺序」而不是「结果」
+   *
+   * 竞态的本质是：服务端在**读到 end 之前**写响应，与对端的 FIN 抢跑。
+   * ⇒ 直接断言顺序即可，与内核时序、机器负载无关。
+   *
+   * 这里用 `createOpenAiGateway` 的 `logger` 之外的可观测点：`ServerResponse.writeHead`
+   * 被调用的时刻，与 `IncomingMessage` 的 `end` 事件时刻做比较。两者都在同一进程，
+   * 用序号而非墙钟，避免时钟精度问题。
+   */
+  it('★★ 413 的写出必须晚于 request 的 end（确定性，非概率）', async () => {
+    const http = await import('node:http')
+    const order: string[] = []
+    const originalWriteHead = http.ServerResponse.prototype.writeHead
+    const originalEmit = http.IncomingMessage.prototype.emit
+    // 只在状态码是 413 时记录写出时刻；其余 writeHead 不记（避免 200 噪声）。
+    http.ServerResponse.prototype.writeHead = function patchedWriteHead (
+      this: import('node:http').ServerResponse,
+      statusCode: number,
+      ...rest: unknown[]
+    ) {
+      if (statusCode === 413) order.push('writeHead:413')
+      return (originalWriteHead as (...args: unknown[]) => unknown).apply(this, [statusCode, ...rest])
+    } as typeof originalWriteHead
+    http.IncomingMessage.prototype.emit = function patchedEmit (
+      this: import('node:http').IncomingMessage,
+      event: string,
+      ...rest: unknown[]
+    ) {
+      // 只记录「请求体读完」这一次（每个请求只发一次 end）。
+      if (event === 'end') order.push('request:end')
+      return (originalEmit as (...args: unknown[]) => unknown).apply(this, [event, ...rest])
+    } as typeof originalEmit
+
+    const port = await freePort()
+    const gateway = createOpenAiGateway({ llm, env: ENV(port), maxBodyBytes: LIMIT })
+    try {
+      await gateway.start()
+      const response = await postBytes(port, '/v1/chat/completions', paddedBody(LIMIT * 128))
+      expect(response.status).toBe(413)
+      // ⚠️ 顺序断言：先 end，后 writeHead。反过来说明仍在中途写响应。
+      const endAt = order.indexOf('request:end')
+      const writeAt = order.indexOf('writeHead:413')
+      expect(endAt, '未观测到 request 的 end 事件').toBeGreaterThanOrEqual(0)
+      expect(writeAt, '未观测到 413 的写出').toBeGreaterThanOrEqual(0)
+      expect(
+        writeAt,
+        `413 必须晚于请求体读完才写出（实际顺序: ${order.join(' -> ')}）—— `
+        + '提前写出会与对端 FIN 抢跑，客户端收到 ECONNRESET',
+      ).toBeGreaterThan(endAt)
+    } finally {
+      await gateway.close()
+      http.ServerResponse.prototype.writeHead = originalWriteHead
+      http.IncomingMessage.prototype.emit = originalEmit
+    }
+  })
+
   it('恰好等于上限时放行（判据是 > 而不是 >=）', async () => {
     const port = await freePort()
     const gateway = createOpenAiGateway({ llm, env: ENV(port), maxBodyBytes: LIMIT })

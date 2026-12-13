@@ -60,17 +60,75 @@ async function distTags(name) {
   return body['dist-tags'] ?? {}
 }
 
-/** 只比大小，不做 semver 全序 —— 这里的用途仅是「有没有更新的」。 */
-function isNewer(candidate, baseline) {
-  if (typeof candidate !== 'string' || typeof baseline !== 'string') return false
-  try {
-    // 用 pnpm 自带的 semver（宿主链里必有），避免再加一个依赖
-    const semver = require('semver')
-    return semver.gt(candidate, baseline)
-  } catch {
-    // 没有 semver 时退化成字符串不等判断（只影响「是否提示」，不影响正确性）
-    return candidate !== baseline
+/**
+ * 比较两个 semver（含预发布），返回 <0 / 0 / >0；无法比较返回 null。
+ *
+ * ⚠️⚠️ **不依赖 semver 包**（2026-12-13 评审 #194）：本仓 devDependencies 里没有
+ * semver，它只存在于 pnpm 内部；原实现 `require('semver')` 恒抛，于是每次调用都
+ * 落进 catch 并退化成 `candidate !== baseline` —— 那不是「比较」而是「不等」，
+ * 任何与当前不同的 dist-tag（包括**更旧的**）都会被报成「有新版本」，且不报错。
+ *
+ * ⇒ 本函数自己实现 SemVer 2.0.0 的比较（足够本脚本用）：
+ * `major.minor.patch[-prerelease][+build]`；预发布按规范的标识符逐段比较
+ * （数字段按数值、字母段按字典序、数字段 < 字母段、段多者胜）。
+ * 解析不了的串返回 null，**调用方必须显式处理**（不得当成「不同即更新」）。
+ *
+ * @param {string} a
+ * @param {string} b
+ * @returns {number | null}
+ */
+function compareVersions(a, b) {
+  const pa = parseSemver(a)
+  const pb = parseSemver(b)
+  if (pa === null || pb === null) return null
+  for (const key of ['major', 'minor', 'patch']) {
+    if (pa[key] !== pb[key]) return pa[key] - pb[key]
   }
+  // 无预发布 > 有预发布
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0
+  if (pa.pre.length === 0) return 1
+  if (pb.pre.length === 0) return -1
+  for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i += 1) {
+    const x = pa.pre[i]
+    const y = pb.pre[i]
+    if (x === undefined) return -1
+    if (y === undefined) return 1
+    const xn = /^\d+$/.test(x)
+    const yn = /^\d+$/.test(y)
+    if (xn && yn) {
+      const d = Number(x) - Number(y)
+      if (d !== 0) return d
+      continue
+    }
+    // 数字标识符优先级低于字母标识符
+    if (xn !== yn) return xn ? -1 : 1
+    if (x !== y) return x < y ? -1 : 1
+  }
+  return 0
+}
+
+/** 解析 semver；不合法返回 null。 */
+function parseSemver(version) {
+  if (typeof version !== 'string') return null
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version.trim())
+  if (m === null) return null
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    pre: m[4] === undefined ? [] : m[4].split('.'),
+  }
+}
+
+/** `a` 是否严格新于 `b`；无法比较时返回 false（调用方另行标注「无法判定」）。 */
+function isNewer(a, b) {
+  const cmp = compareVersions(a, b)
+  return cmp !== null && cmp > 0
+}
+
+/** 该版本是否可被解析（用于标记「无法判定」）。 */
+function isComparable(v) {
+  return parseSemver(v) !== null
 }
 
 async function main() {

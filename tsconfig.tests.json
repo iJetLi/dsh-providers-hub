@@ -47,6 +47,12 @@
     "tests/unit/client-registration-id.spec.ts",
     "tests/unit/qoder-traffic-guard.spec.ts",
     "tests/unit/dsh-host-client.ts",
+    // ⚠️ 2026-12-13 补（评审 #194）：本文件断言 `evaluatePluginCompatibility()` 的
+    //    **返回值形状**（`PluginCompatibility | undefined`）与 `requirements` 的
+    //    键类型 —— 这类形状错误在 esbuild 转译下完全看不见，纳入前 `typecheck:tests`
+    //    对它恒为「0 错」。
+    "tests/unit/dsh-version-admission.spec.ts",
+    "tests/unit/repo-files.ts",
     "tests/unit/openai-gateway-lifecycle.spec.ts",
     // ⚠️ 2026-10-31 审计补：本文件此前**不在任何 tsconfig 的 include 里**，
     // 于是 `typecheck:tests` 对它恒为「0 错」—— 而它恰好是「把日聚合表当账号

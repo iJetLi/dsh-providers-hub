@@ -34,11 +34,44 @@ import { createRequire } from 'node:module'
 import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import {
-  evaluatePluginCompatibility,
-  getDshRuntimeVersion,
-  pluginCompatibilityWarning,
-} from '@deepseek-ai/dsh-app-boot'
+
+/**
+ * ⚠️⚠️ **必须是惰性动态 import，不能静态 import**（2026-12-13 评审 #194）。
+ *
+ * `@deepseek-ai/dsh-app-boot` 是 devDependency：别人 `npm i --omit=dev` 装的
+ * 生产副本、或刚 `git clone` 还没 `pnpm install` 的树里，它**不存在**。
+ * 静态 import 会让**整个 spec 在收集阶段失败**（所有断言一起消失，而不是只跳过
+ * 依赖它的那几条），这与本仓既有的两条教训同形：
+ *
+ * - `client-registration-id.spec.ts`：宿主真身读不到时整组 skip，并在控制台**显式告警**；
+ * - `loop-recovery-reentry.spec.ts`：宿主包不在 devDependencies，故按先例惰性 import。
+ *
+ * ⇒ 下方 `describe` 用 `skipIf` 包住，缺失时**干净 skip 并告警**，
+ *   不让「没装依赖」表现成「类型/断言错误」。
+ */
+interface HostCompat {
+  evaluatePluginCompatibility: (
+    manifest: object,
+    exemptions?: Readonly<Record<string, readonly string[]>>,
+    runtimeVersion?: string,
+  ) => { name: string, version: string, runtimeVersion: string, requirements: Record<string, string>, exempted: boolean } | undefined
+  getDshRuntimeVersion: () => string
+  pluginCompatibilityWarning: (issue: unknown) => string
+}
+
+let host: HostCompat | undefined
+try {
+  host = await import('@deepseek-ai/dsh-app-boot') as unknown as HostCompat
+} catch {
+  host = undefined
+}
+if (host === undefined) {
+  console.warn(
+    '[dsh-version-admission] ⚠️ 读不到 @deepseek-ai/dsh-app-boot ⇒ 本文件全部用例 skip。'
+    + '该包是本仓 devDependency（pnpm install 后应存在）；'
+    + '缺失说明这份检出没装开发依赖，**不是**「版本准入没问题」。',
+  )
+}
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '../..')
@@ -101,11 +134,27 @@ function importedDshPackages(): Array<{ name: string; typeOnly: boolean; file: s
   return found
 }
 
-const RUNTIME = getDshRuntimeVersion()
+/** 宿主运行时版本；`host` 缺失时为 `undefined`（整个 describe 会 skip）。 */
+const RUNTIME = host?.getDshRuntimeVersion()
 
-describe('★★★ DSH 版本准入守卫（判据 = 实际安装的宿主，不含版本字面量）', () => {
+/** 宿主函数（`host` 已保证非空时才被调用；见 `describe.skipIf`）。 */
+const evaluate = (manifest: object, exemptions: Readonly<Record<string, readonly string[]>>, runtime: string) =>
+host!.evaluatePluginCompatibility(manifest, exemptions, runtime)
+const warning = (issue: unknown): string => host!.pluginCompatibilityWarning(issue)
+
+describe.skipIf(host === undefined)(
+  '★★★ DSH 版本准入守卫（判据 = 实际安装的宿主，不含版本字面量）',
+  () => {
+  /**
+   * 收窄 `RUNTIME` 的类型。
+   *
+   * `describe.skipIf` 只保证**运行时**会跳过，TS 层看不到这层保证 —— 故在函数体
+   * 内显式断言一次（顺带成为「读不到宿主就红」的第一条守卫）。
+   */
+  const runtime = RUNTIME as string
+
   it('前提：能读到宿主运行时版本（读不到就别假装验过）', () => {
-    expect(RUNTIME, '读不到 @deepseek-ai/dsh-app-boot 的版本 ⇒ 本文件全部断言失去意义')
+    expect(runtime, '读不到 @deepseek-ai/dsh-app-boot 的版本 ⇒ 本文件全部断言失去意义')
       .toMatch(/^\d+\.\d+\.\d+/)
   })
 
@@ -115,11 +164,11 @@ describe('★★★ DSH 版本准入守卫（判据 = 实际安装的宿主，�
    * 这是本文件唯一能「随升级自动变红」的判据 —— 它模拟的正是 DSH 启动时
    * `loadProfileDirectory` 对 bundle 做的那一次检查。
    */
-  it(`★ 真实 manifest 必须被主机 ${RUNTIME} 接受（拒绝 ⇒ 插件在 profile 里整个消失）`, () => {
-    const issue = evaluatePluginCompatibility(MANIFEST as unknown as object, {}, RUNTIME)
+  it(`★ 真实 manifest 必须被主机 ${runtime} 接受（拒绝 ⇒ 插件在 profile 里整个消失）`, () => {
+    const issue = evaluate(MANIFEST as unknown as object, {}, runtime)
     expect(
       issue,
-      issue === undefined ? '' : `${pluginCompatibilityWarning(issue)}\n`
+      issue === undefined ? '' : `${warning(issue)}\n`
         + '⇒ 修法：把 peerDependencies 里对应区间加上覆盖该运行时的那一段（不要用 allow-version 当解）。',
     ).toBeUndefined()
   })
@@ -133,15 +182,15 @@ describe('★★★ DSH 版本准入守卫（判据 = 实际安装的宿主，�
   it('★ 每一条 @deepseek-ai/dsh* 区间都单独覆盖当前运行时（漏改一处即点名）', () => {
     const offenders = declaredDshRequirements()
       .map(({ field, name, range }) => {
-        const issue = evaluatePluginCompatibility(
+        const issue = evaluate(
           { name: MANIFEST.name, version: MANIFEST.version, peerDependencies: { [name]: range } },
           {},
-          RUNTIME,
+          runtime,
         )
         return issue === undefined ? undefined : `${field}.${name}: ${range}`
       })
       .filter((value): value is string => value !== undefined)
-    expect(offenders, `下列区间不覆盖运行时 ${RUNTIME}`).toEqual([])
+    expect(offenders, `下列区间不覆盖运行时 ${runtime}`).toEqual([])
   })
 
   /**
@@ -180,9 +229,9 @@ describe('★★★ DSH 版本准入守卫（判据 = 实际安装的宿主，�
    * 例：运行时 `0.3.0-alpha.1` ⇒ `0.5.0` 必须被拒。
    */
   it('★ 区间必须有上界（由运行时派生，不写死）：运行时 minor + 2 必须被拒', () => {
-    const [, major, minor] = RUNTIME.match(/^(\d+)\.(\d+)\./)!
+    const [, major, minor] = runtime.match(/^(\d+)\.(\d+)\./)!
     const tooFar = `${major}.${Number(minor) + 2}.0`
-    const issue = evaluatePluginCompatibility(MANIFEST as unknown as object, {}, tooFar)
+    const issue = evaluate(MANIFEST as unknown as object, {}, tooFar)
     expect(
       issue,
       `区间连 ${tooFar} 都接受 ⇒ 上界形同虚设，下一个大版本会被无条件放进来。`,
@@ -218,7 +267,7 @@ describe('★★★ DSH 版本准入守卫（判据 = 实际安装的宿主，�
     for (const name of ['dsh-agent', 'dsh-commands', 'dsh-credentials', 'dsh-llm']) {
       const version = installedVersion(`@deepseek-ai/${name}`)
       if (version === undefined) { mismatched.push(`@deepseek-ai/${name}: 未安装`); continue }
-      if (version !== RUNTIME) mismatched.push(`@deepseek-ai/${name}: ${version} ≠ 运行时 ${RUNTIME}`)
+      if (version !== runtime) mismatched.push(`@deepseek-ai/${name}: ${version} ≠ 运行时 ${runtime}`)
     }
     expect(mismatched, `开发基线与运行时不同源：\n${mismatched.join('\n')}`).toEqual([])
   })

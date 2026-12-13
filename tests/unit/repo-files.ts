@@ -1,310 +1,200 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /**
  * **入库文件扫描面**的唯一实现（仓库卫生类守卫共用）。
  *
- * ## 为什么需要这个模块（2026-12-12）
+ * ## 为什么必须以 `git ls-files` 为唯一判据（2026-12-13 按评审 #194 重写）
  *
- * 两条守卫（`repo-pii-guard.spec.ts` / `plugin-meta-detail.spec.ts`）都以
- * `git ls-files` 为判据 —— 那**确实是**区分「仓库里真有」与「我这台机器上有」
- * 的唯一权威手段（`docs/implementation-notes.md` 这类未入库笔记在本机磁盘上
- * **存在**，`existsSync` 会放行，而用户克隆仓库后找不到）。
+ * 原先本文件提供「非 git 树 ⇒ 文件系统遍历 + `.gitignore` 近似」的降级世代。
+ * 那是一个 **fail-open** 判据：它在「不知道」的时候返回「通过」。实测取证
+ * （评审注入 `docs/audit/zz-pos-probe-review.md`，内含伪造手机号）：
  *
- * ⚠️ 但它**没有降级路径**：`execFileSync('git', ...)` 在非 git 目录里直接抛
- * `fatal: not a git repository` ⇒ 整个 spec 收集阶段失败（6 条用例一起消失）。
- * 实测触发场景：**从 Gitee 下载的源码压缩包**（本会话就是这个形态，`Test-Path .git` = False）。
- * 那不是「判据错了」，是「判据没有备用通道」。
+ * | 世代 | 结果 |
+ * |---|---|
+ * | `git ls-files` | 2 failed / 10 passed —— 抓到 |
+ * | 降级扫描 | **12 passed / 12 —— 漏了** |
  *
- * ## 降级判据（`grade = 'filesystem'`）是什么、以及它**丢掉了什么**
+ * 三条独立根因（每一条都足以让判据失效）：
  *
- * 无 git 时改用文件系统遍历 + `.gitignore` 规则近似。**它不等价于 `git ls-files`**：
+ * 1. **目录剪枝误判**：`compileIgnorePattern` 把 `*` 译成 `[^/]*`（允许空匹配），
+ *    于是 `scripts/*` 命中 `scripts/` 自身 ⇒ 整棵子树被剪掉，`!scripts/xxx`
+ *    白名单再也救不回来。连本目录下新增的 `scripts/check-dsh-versions.mjs` 都漏扫。
+ * 2. **force-add 入库后仍被 `.gitignore` 命中的文件必然漏**：本仓
+ *    `docs/audit/*.md` × 11 正是这种形态（`.gitignore` 有 `docs/audit/`，
+ *    而它们被 `git add -f` 显式入库）。
+ * 3. **硬跳过 `lib/`、`dist/`**：里面 force-add 的入库文件同样漏。
  *
- * | 能力 | git 世代 | filesystem 世代 |
- * |---|---|---|
- * | 列出仓库内文件 | 精确（索引） | 近似（遍历 + 忽略规则） |
- * | 区分「入库」与「本机被忽略」 | 精确 | 仅对**已写进 .gitignore** 的形态有效 |
- * | 识别「本机私有但没写 ignore」 | 不会误判（索引里没有就是没有） | **会误判为入库**（看到就算） |
+ * 实测当时漏扫 **24 个文件**（1361 → 1341，其中 `docs/audit/*` × 11、
+ * `scripts/*` × 11）。另外嵌套 `sub/.gitignore` 与 `.git/info/exclude`
+ * 完全不读取，本机私有文件反而被当成入库面。
  *
- * ⇒ **降级世代必须在输出里说出来**（见 {@link scanGradeWarning}），不许静默当成
- *   等价判据 —— 本仓已记录过同型教训（审计 F6：整组静默 skip 而 `vitest` 仍 exit 0，
- *   等于把「绿」当成了「验过」）。
+ * ## 现行纪律
+ *
+ * **判据不许在「不知道」的时候返回「通过」。**
+ *
+ * - 只保留 `git ls-files`（权威：索引就是「入库」的定义）。
+ * - 不是 git 工作树 ⇒ 直接抛 {@link RepoScanUnavailableError}，让用例红，
+ *   而不是降级成一份看起来更弱的「近似扫描」并继续绿。
+ * - 不做扩展名白名单：`.gitignore` / `.gitattributes` / `LICENSE` 这类
+ *   没有扩展名、或扩展名不在白名单里的文本恰恰最该被扫。判文本用 NUL 字节
+ *   （见 {@link readRepoText}），不用扩展名猜。
+ *
+ * 代价：从 Gitee 下载源码压缩包（非 git 树）的开发者跑 `pnpm test` 时，
+ * 依赖本模块的用例会红。这是**有意为之**：那种环境下 PII 闸门根本验不了，
+ * 让它绿着等于谎报「已检查」。要跑测试请用 `git clone`。
  */
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 /** 仓库根（`tests/unit/` 上两级）。 */
 export const REPO_ROOT = resolve(HERE, '../..')
 
-/** 扫描世代：`git` = `git ls-files`；`filesystem` = 遍历 + .gitignore 近似。 */
-export type ScanGrade = 'git' | 'filesystem'
-
 /**
- * 世代判定结果的**进程内缓存**。
+ * 扫描面不可用（当前目录不是 git 工作树，或 git 不可用）。
  *
- * ⚠️ 必须有：`gitTracks()` 按引用逐条调用（一份 DETAIL 里有十几条 `docs/` 引用），
- * 若每次重跑 `git rev-parse` + `git ls-files`，单条用例会超 5s 默认 timeout
- * （fork 首轮实测：`plugin-meta-detail` 两条用例 Test timed out in 5000ms）。
- * 世代的输入只有「cwd 是不是工作树」与一个环境变量，二者在单次进程内不会变。
+ * ⚠️ 刻意**不提供**「降级到文件系统」的分支：那会让判据 fail-open。
  */
-let CACHED_GRADE: ScanGrade | undefined
+export class RepoScanUnavailableError extends Error {
+  constructor(detail: string) {
+    super(
+      `[repo-files] 入库文件判据不可用：${detail}。`
+        + '本模块只接受 \`git ls-files\` 作为「入库」的定义 ——'
+        + '非 git 工作树里无法区分「已入库」与「本机私有」，'
+        + '降级扫描会漏掉 force-add 的文件并把私有文件当成入库面，故直接失败。'
+        + '请用 \`git clone\` 取得工作树后重跑；'
+        + '从源码压缩包解压的目录不属于可验证环境。',
+    )
+    this.name = 'RepoScanUnavailableError'
+  }
+}
 
-/** 已缓存的入库文件清单（`git` 世代一次性取出后复用）。 */
-let CACHED_TRACKED: Set<string> | undefined
+/** 一次扫描的结果：入库文件清单。 */
+export interface TrackedFiles {
+  /** 仓库相对 POSIX 路径。 */
+  files: string[]
+}
+
+/** `git ls-files -z` 的缓存（单进程内一次性取出后复用）。 */
+let CACHED_TRACKED: string[] | undefined
+/** 同上，Set 形态（`isTracked` 的 O(1) 查表用）。 */
+let CACHED_SET: Set<string> | undefined
 
 /**
- * 判定当前目录是不是 git 工作树。
+ * 该目录是否为 git 工作树。
  *
  * ⚠️ 不能用「`.git` 目录是否存在」：worktree / 子模块里 `.git` 是**文件**不是目录。
  * 故用 `git rev-parse --is-inside-work-tree`，它同时覆盖两种形态。
- * git 未安装（`ENOENT`）同样返回 false。
  */
-export function scanGrade(): ScanGrade {
-  if (process.env.DSH_FORCE_FILESYSTEM_SCAN === '1') return 'filesystem'
-  if (CACHED_GRADE !== undefined) return CACHED_GRADE
+let CACHED_IS_WORK_TREE: boolean | undefined
+
+function isGitWorkTree(): boolean {
+  // ⚠️⚠️ **必须缓存**（2026-12-13 实测）：每次调用是一次 `git` 子进程，
+  //    本机 **~660ms**。而 `isTracked()` 会被逐条引用调用（一份 DETAIL 十几条），
+  //    于是单条用例 992ms → **4412ms**；连 `trackedFiles()` 的第二次调用
+  //    也照样 659ms（缓存只免掉了 split/map，免不掉这个子进程）。
+  //    工作树形态在单进程内不会变，缓存不会引入陈旧性。
+  if (CACHED_IS_WORK_TREE !== undefined) return CACHED_IS_WORK_TREE
   try {
     const out = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     })
-    CACHED_GRADE = out.trim() === 'true' ? 'git' : 'filesystem'
+    CACHED_IS_WORK_TREE = out.trim() === 'true'
   } catch {
-    CACHED_GRADE = 'filesystem'
+    CACHED_IS_WORK_TREE = false
   }
-  return CACHED_GRADE
-}
-
-/**
- * 降级时**必须打出去**的告警（由各 spec 在文件顶层打印一次）。
- *
- * @param subject - 调用方名字，便于在输出里定位是谁在降级。
- */
-export function scanGradeWarning(subject: string): string {
-  return `[${subject}] ⚠️ 本次不是 git 工作树（或 git 不可用）⇒ 扫描面降级为"文件系统 + .gitignore 近似"。`
-    + '它**不能**区分「已写入 .gitignore 的私有文件」与「未入库文件」，'
-    + '因此「未入库笔记被引用」这一类判据本次**没有真的验到**。'
-    + '要恢复权威判据：在 git 工作树里跑，或设 DSH_FORCE_FILESYSTEM_SCAN=0。'
-}
-
-// ── filesystem 世代：.gitignore 近似 ──────────────────────────────────
-
-/** `.gitignore` 的一行：模式 + 是否否定（`!` 开头）。 */
-interface IgnoreRule {
-  negated: boolean
-  /** 已编译的正则（匹配**仓库相对 POSIX 路径**）。 */
-  regex: RegExp
-  /** 该规则是否只作用于目录（以 `/` 结尾的原始模式）。 */
-  directoryOnly: boolean
-}
-
-/** 把一个 gitignore glob 转成对「仓库相对 POSIX 路径」的正则。 */
-function compileIgnorePattern(pattern: string): RegExp | null {
-  let body = pattern
-  // 尾部 `/` = 只匹配目录。
-  const directoryOnly = body.endsWith('/')
-  if (directoryOnly) body = body.slice(0, -1)
-  if (body === '') return null
-  // 含 `/`（非末尾）的模式锚定到**仓库根**；否则可匹配任意层级的名字。
-  const anchored = body.includes('/')
-  if (body.startsWith('/')) body = body.slice(1)
-
-  let out = ''
-  for (let i = 0; i < body.length; i += 1) {
-    const c = body[i]!
-    if (c === '*' && body[i + 1] === '*') {
-      // `**` ⇒ 跨目录任意段。
-      i += 1
-      if (body[i + 1] === '/') {
-        i += 1
-        out += '(?:[^/]+/)*'
-      } else {
-        out += '.*'
-      }
-      continue
-    }
-    if (c === '*') { out += '[^/]*'; continue }
-    if (c === '?') { out += '[^/]'; continue }
-    if ('\\^$.|+()[]{}'.includes(c)) { out += `\\${c}`; continue }
-    out += c
-  }
-  // 未锚定的模式允许出现在任意层级；命中目录时其后代全部命中。
-  const prefix = anchored ? '' : '(?:[^/]+/)*'
-  return new RegExp(`^${prefix}${out}(?:/.*)?$`, 'u')
-}
-
-/** 读 `.gitignore`（缺文件 ⇒ 无规则）。 */
-function ignoreRules(root: string): IgnoreRule[] {
-  const path = join(root, '.gitignore')
-  if (!existsSync(path)) return []
-  const rules: IgnoreRule[] = []
-  for (const raw of readFileSync(path, 'utf8').split(/\r?\n/u)) {
-    const line = raw.trim()
-    if (line === '' || line.startsWith('#')) continue
-    const negated = line.startsWith('!')
-    const pattern = negated ? line.slice(1) : line
-    const directoryOnly = pattern.endsWith('/')
-    const regex = compileIgnorePattern(pattern)
-    if (regex !== null) rules.push({ negated, regex, directoryOnly })
-  }
-  return rules
-}
-
-/**
- * 该仓库相对 POSIX 路径是否被 `.gitignore` 忽略（近似）。
- *
- * ⚠️ 「同类文件排在后面就赢」这条 gitignore 语义**照实现了**（后出现的规则覆盖先出现的），
- * 否则 `scripts/*` + 一堆 `!scripts/...` 白名单会把整个 `scripts/` 判成忽略。
- *
- * @param relPath - 仓库相对 POSIX 路径（不要传绝对路径）。
- * @param rules - 已编译规则。
- * @returns 是否忽略。
- */
-export function isIgnoredByGitignore(relPath: string, rules: readonly IgnoreRule[]): boolean {
-  let ignored = false
-  for (const rule of rules) {
-    if (rule.directoryOnly && !relPath.includes('/')) continue
-    if (!rule.regex.test(relPath)) continue
-    ignored = !rule.negated
-  }
-  return ignored
-}
-
-/** 遍历时**永不进入**的目录（无论 .gitignore 怎么写，进去只是浪费）。 */
-const ALWAYS_SKIP_DIRECTORIES = new Set(['.git', 'node_modules', 'lib', 'dist'])
-
-/** 该扩展名是否算「文本」（二进制文件不参与扫描；误判只影响性能不影响判据）。 */
-const TEXT_EXTENSIONS = new Set([
-  '.md', '.txt', '.json', '.yml', '.yaml', '.mjs', '.cjs', '.js', '.ts', '.tsx', '.jsx',
-  '.css', '.html', '.ps1', '.bat', '.sh', '.svg', '.toml', '.ini', '.csv', '.c', '.h',
-])
-
-function looksTextual(path: string): boolean {
-  const dot = path.lastIndexOf('.')
-  if (dot < 0) return false
-  return TEXT_EXTENSIONS.has(path.slice(dot).toLowerCase())
-}
-
-/** filesystem 世代：递归列出仓库相对 POSIX 路径（已排除 .gitignore 命中的）。 */
-function filesystemFiles(): string[] {
-  const rules = ignoreRules(REPO_ROOT)
-  const out: string[] = []
-  const walk = (absDir: string): void => {
-    let entries
-    try {
-      entries = readdirSync(absDir, { withFileTypes: true })
-    } catch {
-      return
-    }
-    for (const entry of entries) {
-      const abs = join(absDir, entry.name)
-      if (entry.isDirectory()) {
-        if (ALWAYS_SKIP_DIRECTORIES.has(entry.name)) continue
-        const rel = relative(REPO_ROOT, abs).split(sep).join('/')
-        // 目录整体被忽略 ⇒ 整棵子树跳过（与 git 行为一致）。
-        if (isIgnoredByGitignore(`${rel}/`, rules) || isIgnoredByGitignore(rel, rules)) continue
-        walk(abs)
-        continue
-      }
-      if (!entry.isFile()) continue
-      const rel = relative(REPO_ROOT, abs).split(sep).join('/')
-      if (isIgnoredByGitignore(rel, rules)) continue
-      out.push(rel)
-    }
-  }
-  walk(REPO_ROOT)
-  return out.sort()
-}
-
-// ── 对外：入库文件清单 ────────────────────────────────────────────────
-
-/** 一次扫描的结果：文件清单 + 世代（供调用方决定是否降级告警）。 */
-export interface TrackedFiles {
-  grade: ScanGrade
-  /** 仓库相对 POSIX 路径。 */
-  files: string[]
+  return CACHED_IS_WORK_TREE
 }
 
 /**
  * 列出**入库**文件（仓库相对 POSIX 路径）。
  *
- * - `grade: 'git'` ⇒ `git ls-files`，权威。
- * - `grade: 'filesystem'` ⇒ 遍历 + `.gitignore` 近似（见模块头的能力表）。
- *
  * @param options.includeTests - 是否包含 `tests/`（凭据类判据要含；手机号/邮箱类不含）。
- * @param options.textOnly - 是否只保留文本扩展名。
- * @returns 文件清单与扫描世代。
+ * @throws {RepoScanUnavailableError} 当前目录不是 git 工作树 —— **不降级**。
  */
-export function trackedFiles(options: { includeTests?: boolean; textOnly?: boolean } = {}): TrackedFiles {
-  const { includeTests = true, textOnly = true } = options
-  const grade = scanGrade()
-  let files: string[]
-  if (grade === 'git') {
-    const list = execFileSync('git', ['ls-files'], { cwd: REPO_ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-    files = list.split(/\r?\n/u).filter((p) => p.length > 0).map((p) => p.split(sep).join('/'))
-  } else {
-    files = filesystemFiles()
-  }
-  if (!includeTests) files = files.filter((p) => !p.startsWith('tests/'))
-  if (textOnly) files = files.filter(looksTextual)
-  return { grade, files }
+export function trackedFiles(options: { includeTests?: boolean } = {}): TrackedFiles {
+  const { includeTests = true } = options
+  ensureTracked()
+  const all = CACHED_TRACKED ?? []
+  const files = includeTests ? all : all.filter((p) => !p.startsWith('tests/'))
+  return { files }
 }
 
-/** 读一个仓库相对路径的文本；读不到（二进制 / 已删除）返回 null。 */
+/**
+ * 读一个仓库相对路径的文本。
+ *
+ * ⚠️ **判文本用 NUL 字节，不用扩展名**：白名单会把没有扩展名的
+ * `.gitignore` / `.gitattributes` / `LICENSE` 排除掉 —— 而它们恰恰最该被扫。
+ * 真实二进制（图片、wasm、压缩包）含 NUL ⇒ 返回 null。
+ *
+ * @param relPath - 仓库相对 POSIX 路径。
+ * @returns 文本；读不到、或含 NUL（二进制）时返回 null。
+ */
 export function readRepoText(relPath: string): string | null {
+  let buf: Buffer
   try {
-    return readFileSync(join(REPO_ROOT, relPath), 'utf8')
+    buf = readFileSync(join(REPO_ROOT, relPath))
   } catch {
     return null
   }
+  if (buf.includes(0)) return null
+  return buf.toString('utf8')
 }
 
 /**
  * 该仓库相对路径是否**被 git 跟踪**。
  *
- * @returns `true`/`false`（git 世代，权威）；`null` = **无法判定**（filesystem 世代）。
- *   调用方必须显式处理 `null`（降级并告警），**不得**把它当 `true` 放行。
+ * @param relPath - 仓库相对 POSIX 路径（目录引用如 `docs/agent-notes/` 也接受，
+ *   只要有任意入库文件落在其下即返回 true）。
+ * @returns 是否入库。
+ * @throws {RepoScanUnavailableError} 当前目录不是 git 工作树。
  */
-export function isTracked(relPath: string): boolean | null {
-  if (scanGrade() !== 'git') return null
-  if (CACHED_TRACKED === undefined) {
-    try {
-      const list = execFileSync('git', ['ls-files', '-z'], {
-        cwd: REPO_ROOT,
-        encoding: 'utf8',
-        maxBuffer: 64 * 1024 * 1024,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      })
-      CACHED_TRACKED = new Set(
-        list.split('\0').filter((p) => p.length > 0).map((p) => p.split(sep).join('/')),
-      )
-    } catch {
-      return null
-    }
-  }
+export function isTracked(relPath: string): boolean {
   const posix = relPath.split(sep).join('/').replace(/\/+$/u, '')
-  if (CACHED_TRACKED.has(posix)) return true
-  // ⚠️ **目录引用**（DETAIL 里会写 `docs/agent-notes/`）：`git ls-files` 只列文件，
-  //    精确集合里永远没有目录本身。原实现用 `git ls-files -- <path>` 天然支持目录，
-  //    换成集合查表时若不做这层前缀回退，目录引用会被误判成「未入库」
-  //    （fork 首轮实测：`docs/agent-notes/` 被列进 untracked 而红）。
+  // ⚠️⚠️ 走 `CACHED_TRACKED` 的 Set，**不要**调 `trackedFiles()`（2026-12-13 修）：
+  //    `trackedFiles()` 每次都会重新 `git ls-files -z`（它自己的缓存只免掉后续的
+  //    split/map，免不掉子进程）。本函数被逐条引用调用（一份 DETAIL 有十几条
+  //    `docs/` 引用），实测单条用例从 992ms 退化到 **4412ms** —— 就是这处。
+  const tracked = trackedSet()
+  if (tracked.has(posix)) return true
+  // ⚠️ 目录引用（DETAIL 里会写 `docs/agent-notes/`）：`git ls-files` 只列文件，
+  //    精确集合里永远没有目录本身 ⇒ 前缀回退。
   const prefix = posix + '/'
-  for (const tracked of CACHED_TRACKED) {
-    if (tracked.startsWith(prefix)) return true
+  for (const entry of tracked) {
+    if (entry.startsWith(prefix)) return true
   }
   return false
 }
 
-/** 该路径在磁盘上存在（降级世代的替代判据，**语义更弱**，见模块头）。 */
-export function existsOnDisk(relPath: string): boolean {
-  return existsSync(resolve(REPO_ROOT, relPath))
+/** 入库文件集合（与 `CACHED_TRACKED` 同源，避免 `trackedFiles()` 重复起子进程）。 */
+function trackedSet(): Set<string> {
+  ensureTracked()
+  return CACHED_SET ?? new Set()
 }
 
-/** 该路径是不是文件（用于区分目录引用）。 */
-export function isFileOnDisk(relPath: string): boolean {
+/** 一次性取回入库文件清单（`trackedFiles()` 与 `isTracked()` 共用）。 */
+function ensureTracked(): void {
+  if (!isGitWorkTree()) {
+    throw new RepoScanUnavailableError(`${REPO_ROOT} 不是 git 工作树（或 git 不可用）`)
+  }
+  if (CACHED_TRACKED !== undefined) return
+  const list = execFileSync('git', ['ls-files', '-z'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  CACHED_TRACKED = list.split('\0').filter((p) => p.length > 0).map((p) => p.split(sep).join('/'))
+  CACHED_SET = new Set(CACHED_TRACKED)
+}
+
+/** 该路径在磁盘上存在（**不作为入库判据**，仅用于诊断信息）。 */
+export function existsOnDisk(relPath: string): boolean {
   try {
-    return statSync(resolve(REPO_ROOT, relPath)).isFile()
+    readFileSync(resolve(REPO_ROOT, relPath))
+    return true
   } catch {
     return false
   }
