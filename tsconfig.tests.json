@@ -112,6 +112,13 @@
     // 只纳入这一份（不把整个 `tests/e2e/**` 塞进来）：其余 e2e 未做类型检查，
     // 一次性纳入会冒出与本文任务无关的诊断，属独立任务。
     "tests/e2e/lobsterai-probe.e2e.spec.ts",
+    // ⚠️ 2026-12-12 补（deveco 接线审计 S4）：同 PR #114 那条「忘了 import、只有真跑
+    // e2e 才炸」的坑 —— 本探针此前**不在任何 tsconfig 的 include 里**，而它由
+    // vitest/esbuild 转译 ⇒ 类型层完全看不见。它恰是 deveco 的**真实端到端报警器**
+    //（目录漂移 / 续期链 / 会话复用），默认 `describe.skip`、只有 `DSH_DEVECO_E2E=1`
+    // 才跑 ⇒ 一个 ReferenceError 可以长期潜伏到有人打开闸门那一刻。只纳入这一份
+    //（不把整个 `tests/e2e/**` 塞进来），理由与上面 lobsterai 那条相同。
+    "tests/e2e/deveco-chat-probe.e2e.spec.ts",
     // ⚠️ 2026-11-02 三审新增的两份**刻意不纳入**（同一条判据：不碰生产类型的细节）：
     //   · `monkeycode-client-wiring.spec.ts` 是**源码字符串断言** —— 读
     //     `plugin-src/client/jet-hub.js` 与两个弹窗文件后做 `indexOf` / `slice`，

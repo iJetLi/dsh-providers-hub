@@ -783,6 +783,9 @@ describe('AStudio Provider Credits & Jet Hub RPC 接线验证', () => {
       today: blank(),
       todayintl: blank(),
       qurwork: blank(),
+      // ⚠️ DevEco Code（2026-12-12）：`JetHubAuths` 是全量键，漏一个就编译失败
+      //    （本文件跑 `pnpm typecheck:tests`）。值必须是同形状的桩。
+      deveco: blank(),
       astudio: astudioAuth,
     }
 

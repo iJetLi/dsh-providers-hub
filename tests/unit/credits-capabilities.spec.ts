@@ -306,7 +306,7 @@ describe('模型限流按钮门控（重测 / 重置）', () => {
     expect(supportsRateLimit('不存在的 provider')).toBe(true)
   })
 
-  it('登记 false 的都是「按钮语义管辖不到」的渠道（accio 2026-10-18 退出、astudio 加入、codely 2026-10-20 退出）', () => {
+  it('登记 false 的都是「按钮语义管辖不到」的渠道（accio 2026-10-18 退出、astudio 加入、codely 2026-10-20 退出、deveco 2026-12-12 加入）', () => {
     const disabled = Object.entries(RATE_LIMIT_CAPABILITIES)
       .filter(([, caps]) => caps.rateLimit === false)
       // ⚠️⚠️ **必须减去「产品取舍」那一类**（2026-10-17）：`rateLimit: false` 有
@@ -338,7 +338,12 @@ describe('模型限流按钮门控（重测 / 重置）', () => {
     //   写点、不在 `probeById` 里 ⇒ 两个按钮恒为惰性（点了零请求、零清除）。
     // - magicrewintl（2026-11-01）：与 magicrew **同一份实现、同一份 registry 字段语义**
     //   ⇒ 必然一起为 false（漏登记会让本条理由失真，与 autoclawintl 同型）。
-    expect(disabled).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'doubao', 'gemini', 'loomy', 'magicrew', 'magicrewintl', 'officeace'])
+    // - deveco（2026-12-12）：**与 astudio 同族** —— `src/deveco-adapter.ts` 零
+    //   `modelRateLimits` 写点（429 不落池标记）、也不在 `probeById` 里
+    //   ⇒ 两个按钮恒为惰性。本家的限流是「新建上游会话 ≈5 次/分钟」闸门，
+    //   由会话池（`DEVECO.sessionTtlMs` / `newSessionMinGapMs`）与错误上的
+    //   `providerRetryAfterMs` 处理，与「重测 / 重置」按钮语义不相交。
+    expect(disabled).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'deveco', 'doubao', 'gemini', 'loomy', 'magicrew', 'magicrewintl', 'officeace'])
   })
 
   it('★ 「产品取舍」那一类也必须被点名（不得悄悄混进「管辖不到」里）', () => {

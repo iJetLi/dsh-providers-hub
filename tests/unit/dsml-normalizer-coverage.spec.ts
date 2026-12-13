@@ -67,6 +67,10 @@ describe('DSML 归一化接线覆盖（防回归）', () => {
       //    第 9 个正文出口 ⇒ 已同步接入 `createDsmlMarkerNormalizer`（push +
       //    flush），②③ 两条守卫现在覆盖它。
       'codely-adapter.ts',
+      // ⚠️ 本次新增 deveco 出口（2026-12-12）：DevEco 渠道的正文出口已接入
+      //    `createDsmlMarkerNormalizer`（整条流共用一个实例 + 流尾 `flush()`），
+      //    ②③ 两条守卫覆盖它。
+      'deveco-adapter.ts',
       'doubao-adapter.ts',
       'gemini-messages.ts',
       'llm-adapter.ts',

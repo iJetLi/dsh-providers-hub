@@ -141,6 +141,12 @@ const STYLES = `
    故容器保持透明（与 zcode / officeace 同因：图标自己不透明，再叠白底是多余的）。
    ⚠️ 本文件的样式整体是一个模板字符串 —— 注释里不能出现反引号（会提前终止）。 */
 .dim-jh-providerIcon.codely { background: transparent; }
+/* DevEco Code（华为开发者账号的内置模型通道）：**手绘内联 SVG**（华为蓝圆角方块 +
+   白色尖括号，见 provider-icons.js 的 DEVECO_ICON 注释），容器用白底，与 qurwork /
+   codearts 同款 —— 该 SVG 是 24 方图，在 30px 容器里居中留白，白底让它在深浅两种
+   主题下都保持同一块「白砖」外观、与相邻行一致。
+   ⚠️ 本文件的样式整体是一个模板字符串 —— 注释里不能出现反引号（会提前终止）。 */
+.dim-jh-providerIcon.deveco { background: white; }
 
 /* provider 文案：align dsh-im .dim-channelCopy */
 .dim-jh-providerLabel { min-width: 0; display: grid; }

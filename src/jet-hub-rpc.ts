@@ -381,6 +381,12 @@ import { handleTodayRpc } from './today-rpc.js'
 import type { QurworkAuth } from './qurwork-auth.js'
 import { QURWORK } from './qurwork-product.js'
 import { qurworkDisplayName, type QurworkCredential } from './qurwork.js'
+// DevEco Code（`deveco`，2026-12-12）：华为账号网页 OAuth 型渠道。凭据是
+// `access_token`（推理/目录）+ 长期 `jwt`（续期唯一材料）；refreshToken 恒空串。
+// 判重按凭据里的稳定身份 `user_id`（换发的令牌不能当身份），走账号池的
+// `findAccountIdByIdentityField` —— 不在这里再写一份逐账号读凭据的循环。
+import type { DevecoAuth } from './deveco-auth.js'
+import { DEVECO } from './deveco-product.js'
 import { clearDeadModels, deadModelIdsFor } from './dead-model-store.js'
 import { OPENCODE } from './opencode-product.js'
 import type {
@@ -2188,6 +2194,24 @@ export interface JetHubAuths {
    */
   readonly qurwork: QurworkAuth
   /**
+   * DevEco Code（`deveco`，2026-12-12）—— 华为 DevEco Studio 内置免费模型通道。
+   *
+   * ⚠️ 两步式登录：`startLogin` 起本地回调 server 并**立即**返回 authorize URL，
+   *    而凭据落盘与池内对账在 `result` resolve **之前**已完成（宿主只等它收口，
+   *    不要在结果回调里重复写凭据 —— 会把续期竞态里刚更新的那份覆盖回旧值）。
+   * ⚠️ `refreshable` 的判据是**长期 JWT 是否存在**，不是 refresh_token 非空 ——
+   *    上游 `refreshToken` 实测恒为空串，照抄别家判据会把每个账号标成不可续期，
+   *    而那是单向门（永不自愈）。
+   * ⚠️ 它**有**真实续期端点（长期 JWT 换 access），但**不进**
+   *    `SELF_HEAL_REFRESHABLE_PROVIDERS`：那个集合服务的是「积分操作前自愈」，
+   *    而本家没有余额能力（registry 里 `credits.balance: false`）⇒ 自愈链永远
+   *    不会为它触发。它的续期走 `wiredRefreshTargets` 的启动首轮 + 每 30 分钟批量
+   *    （以及适配器的 AUTH 兜底）。豁免理由登记在
+   *    `tests/unit/credits-balance-self-heal.spec.ts` 的 `SELF_HEAL_EXEMPT`，
+   *    漏登记即红（那张表是反向守卫）。
+   */
+  readonly deveco: DevecoAuth
+  /**
    * 腾讯 Marvis（`marvis`，2026-11-09）—— **本 fork 独有**。
    *
    * ⚠️ 值是 `MarvisAuth` **Service 实例**（与 modelscope / qiniu 同款）。
@@ -3312,8 +3336,16 @@ function registerJetHubEndpoints(
    *   **有效性探测**，拿来当续期用只会白发请求；
    * - opencode：匿名通道，无凭据可续（且它**不在** `JetHubAuths` 里）。
    *
-   * ⚠️ 本集合的**成员关系**必须与 `JetHubAuths` 的键一致，**只去掉 loomy / zcode**
-   * 这两家「设计上没有 refresh 端点」的（opencode 根本不在 `JetHubAuths` 里）——
+   * ⚠️ 本集合的**成员关系**必须与 `JetHubAuths` 的键一致，**只去掉设计上不该
+   * 自愈的那些家** —— 口径见 `credits-balance-self-heal.spec.ts` 的
+   * `SELF_HEAL_EXEMPT`（反向守卫：`JetHubAuths` 的每个键都必须在集合或豁免表里，
+   * 漏登记即点名变红）。当前豁免分三类：
+   * ① 没有 refresh 端点的（loomy / zcode 等）；
+   * ② 静态 Key / 浏览器 Cookie 型、没有「快过期」概念的（monkeycode 两站 /
+   *    qiniu / baizhi / today 两站 / agnescode 两站 / qurwork / modelscope）；
+   * ③ **有续期端点但没有余额能力**的（deveco，2026-12-12）：积分链永远为它
+   *    不触发，续期由 `wiredRefreshTargets` 的启动首轮 + 每 30 分钟批量与适配器
+   *    AUTH 兜底承担（详见豁免表里那条理由）。
    * 合并 2026-10-08 的 provider 抽象重构后用 {@link authOf} 查表，
    * 故这里只是**能力判据**（该不该尝试自愈），不是分派表本身。
    *
@@ -3938,6 +3970,9 @@ function registerJetHubEndpoints(
         //    `magicrewBrowserLoginPendingAt`；漏这一家会让「登录中途关窗」的占位卡片
         //    永不收口。
         && entry.provider !== QURWORK.id
+        // ⚠️ DevEco Code（2026-12-12）：两步式 OAuth 的本地回调 server 可能一直等
+        //    不到用户（关窗 / 宿主重启）⇒ 占位条目同样必须能被 TTL 收口。
+        && entry.provider !== DEVECO.id
       ) continue
       // 判据 1：有在途任务 ⇒ 用户可能正在窗口里登录，绝不碰。
       if (magicrewBrowserLoginInFlight.has(entry.id)) continue
@@ -5696,6 +5731,9 @@ function registerJetHubEndpoints(
           || req.provider === MONKEYCODE.id || req.provider === MONKEYCODE_INTL.id
           || req.provider === BAIZHI.id
           || req.provider === QURWORK.id
+          // ⚠️ DevEco Code（2026-12-12）：它的 `account.create { mode:'browser' }`
+          //    同样登记 `magicrewBrowserLoginPendingAt`，三处名单必须同源。
+          || req.provider === DEVECO.id
         ) {
           await sweepAbandonedMagicrewBrowserLogins()
         }
@@ -6727,6 +6765,121 @@ function registerJetHubEndpoints(
             magicrewBrowserLoginPendingAt.delete(id)
           })()
           return { ok: true, value: { accountId: id, loginUrl: '' } }
+        }
+
+        /**
+         * DevEco Code（`deveco`，2026-12-12）**华为账号网页 OAuth**
+         * （`mode: 'browser'`）—— 两步式的第一步。
+         *
+         * 与上面 QuWork 同构（占位条目 + 后台任务 + **立刻**返回），但有一处
+         * 关键差异：本家有真实的 `authorize` URL，必须把它**一并返回**给前端。
+         * ⚠️ 浏览器**由宿主侧打开**（`DevecoAuth.startLogin` 内部的
+         *    `openDevecoBrowser`，`account.create` 返回时窗口已开）；前端拿到 URL
+         *    只用于「面板关闭了自动开窗」时显示可点击的手动链接，
+         *    **不再** `window.open`（再开一次用户会同时看到两个登录页）。
+         *
+         * ⚠️ 与 QuWork 的第二处差异：`auths.deveco.startLogin()` 返回的 `result`
+         *    在 resolve **之前**已把凭据写进库、并把 `expiresAt` / `refreshable` /
+         *    昵称回写池（见 `DevecoAuth.startLogin` 的落盘收口）⇒ 成功路径
+         *    **不要**再写一次凭据（重复写会覆盖续期竞态里刚更新的那一份）。
+         * ⚠️ 占位条目**必须先登记再开窗**：客户端 1 秒一拍 `login.poll`，
+         *    而 `startLogin` 要几百毫秒才返回 URL。
+         */
+        if (provider === DEVECO.id && req.mode === 'browser') {
+          await pool.addAccount({
+            id,
+            provider: DEVECO.id,
+            nickname: DEVECO.displayName,
+            enabled: true,
+            credentialRef: refName,
+            // 凭据尚未到手 ⇒ 此刻确实不可续期（占位条目）。登录成功后
+            // `DevecoAuth.startLogin` 会按「有没有长期 JWT」回写成 true。
+            refreshable: false,
+            createdAt: Date.now(),
+          })
+          magicrewBrowserLoginPendingAt.set(id, Date.now())
+          let started: Awaited<ReturnType<typeof auths.deveco.startLogin>>
+          try {
+            started = await auths.deveco.startLogin({ refName, pool, accountId: id })
+          } catch (error) {
+            // 连本地回调 server 都没起来（端口/权限）：占位条目必须收掉。
+            const message = await failLogin(id, error)
+            return message === undefined
+              ? { ok: true, value: { accountId: id, loginUrl: '' } }
+              : { ok: false, error: { code: 'bad-request', message } }
+          }
+          const task = (async (): Promise<{ done: boolean, success?: boolean, error?: string }> => {
+            let tokenSet: Awaited<typeof started.result>
+            try {
+              tokenSet = await started.result
+            } catch (error) {
+              // 超时 / 用户关窗 / 换证失败：文案由 `deveco-oauth.ts` 产出，可直接展示。
+              const message = await failLogin(id, error)
+              return message === undefined
+                ? { done: true, success: true }
+                : { done: true, success: false, error: message }
+            }
+            // 凭据已在库、池内元数据也已回填 ⇒ 此后任何一步失败都不该报「登录失败」。
+            try {
+              /**
+               * ⚠️ 判重按 **`user_id`**（`access_token` / 长期 JWT 每次登录都可能
+               * 换发，不能当身份）。拿不到 `user_id` 时
+               * `findAccountIdByIdentityField` 返回空串 ⇒ 按它自己的约定
+               * **不做判重**（宁可多一张卡，也不误并两个不同账号）。
+               */
+              const duplicateId = await pool.findAccountIdByIdentityField(
+                DEVECO.id,
+                'user_id',
+                typeof tokenSet.userId === 'string' ? tokenSet.userId : '',
+                id,
+              )
+              if (duplicateId.length > 0) {
+                const existing = pool.listAccountsByProvider(DEVECO.id)
+                  .find((entry) => entry.id === duplicateId)
+                if (existing !== undefined) {
+                  const own = pool.findAccount(id)
+                  // ① 先把本次凭据写到旧卡的 ref（顺序不能反：`removeAccount`
+                  //    会 unset **自己**那个 ref）。
+                  const mine = await ctx.credentials
+                    .resolve(credentialRef(refName))
+                    .catch(() => undefined)
+                  if (mine !== undefined) {
+                    await ctx.credentials.set(credentialRef(existing.credentialRef), mine.value)
+                  }
+                  // ② 旧卡承接到期时刻 / 可续期 / 昵称：直接取占位条目上刚由
+                  //    `startLogin` 对账好的值（不在这里重算第二份）。
+                  await pool.updateAccount(existing.id, {
+                    ...own === undefined ? {} : {
+                      refreshable: own.refreshable,
+                      ...own.expiresAt === undefined ? {} : { expiresAt: own.expiresAt },
+                      ...own.nickname.length === 0 ? {} : { nickname: own.nickname },
+                    },
+                  })
+                  // ③ 让 `login.poll` 对**占位 id** 仍报成功（条目即将被删）。
+                  rememberLoginMergedRedirect(id, existing.id)
+                  await pool.removeAccount(id)
+                }
+              }
+            } catch (error) {
+              // 判重/合并失败**不得**报成「登录失败」：凭据已经在库、卡片也在，
+              // 最坏只是多一张指向同一账号的卡（用户可手动删）。
+              ctx.logger?.warn?.(
+                `[jet-hub] deveco 登录成功但判重合并失败（账号 ${id} 照常保留）：${String(error)}`,
+              )
+            }
+            return { done: true, success: true }
+          })()
+          magicrewBrowserLoginInFlight.set(id, task)
+          void (async () => {
+            try {
+              await task
+            } catch {
+              // 上面所有分支都把异常收成了返回值；仍兜住以免跳过清理。
+            }
+            magicrewBrowserLoginInFlight.delete(id)
+            magicrewBrowserLoginPendingAt.delete(id)
+          })()
+          return { ok: true, value: { accountId: id, loginUrl: started.loginUrl } }
         }
 
         /**
@@ -9319,6 +9472,10 @@ function registerJetHubEndpoints(
             || entry.provider === BAIZHI.id
             // ⚠️ QuWork 的 `account.create { mode:'browser' }` 同样进这张表。
             || entry.provider === QURWORK.id
+            // ⚠️ DevEco Code 的 `account.create { mode:'browser' }` 同样进这张表
+            //    （两步式 OAuth：登录中点刷新要能 await 到后台那一轮的三态，
+            //    否则会落到下面的「凭据缺失 ⇒ 直接 done:false」而转圈到 5 分钟）。
+            || entry.provider === DEVECO.id
           ) {
             const shared = magicrewBrowserLoginInFlight.get(req.accountId)
             if (shared !== undefined) return { ok: true, value: await shared }

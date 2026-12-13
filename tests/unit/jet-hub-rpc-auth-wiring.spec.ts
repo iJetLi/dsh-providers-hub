@@ -140,6 +140,10 @@ const AUTH_SERVICE: Readonly<Record<string, string>> = {
   // 与 baizhi / qiniu 同型：没有 refresh 端点，但 `refreshAccountCredential`
   // 要做有效期对账回写池内 `expiresAt`，故占一个真实 auth 键位。
   qurwork: 'qurworkAuth',
+  // ⚠️ DevEco Code（2026-12-12）：服务名由 `${product.id}Auth` 派生 ⇒ `devecoAuth`。
+  //    本家**有**真实续期端点（长期 JWT → access），故必须占一个真实 auth 键位；
+  //    漏登记 ⇒ `account.refresh` 与批量续期全部静默落到 undefined。
+  deveco: 'devecoAuth',
 }
 
 /**
@@ -384,7 +388,8 @@ describe('★ registerJetHubRpc 的命名对象接线（真跑 apply + account.r
     //     下一个加 provider 的人以为“上次是 25”而把数字写回 25。）
     // ⚠️ 2026-11-19 加 agnescode + agnescodeintl（AgnesCode 两站）：28 → 30。
     // ⚠️ 加 today + todayintl（Today 两站）：30 → 32。
-    expect(EXPECTED_AUTH_PROVIDER_IDS).toHaveLength(33)
+    // 2026-12-12: 加 deveco（DevEco Code）：32 -> 33 -> 34（承接前面的历史计数口径）。
+    expect(EXPECTED_AUTH_PROVIDER_IDS).toHaveLength(34)
     // 另一方向（原断言的**全部**证明力都在这条上，单独留着免得它随上面那条一起消失）：
     // 表里的每个键都必须是 registry 里真实存在的 provider id（防拼写错误造成的僵尸项）。
     for (const id of Object.keys(AUTH_SERVICE)) {

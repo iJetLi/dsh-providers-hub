@@ -706,6 +706,8 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     MARVIS: 'marvis',
     // QuWork（2026-12-08）：常量名与 id 同形。
     QURWORK: 'qurwork',
+    // ⚠️ DevEco Code（2026-12-12）：常量名与 id 同形（逐条列举，不靠大写推）。
+    DEVECO: 'deveco',
   }
 
   /**
@@ -776,6 +778,17 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     // 没有换发端点；`access_token` 的 refresh 只影响积分查询、与模型材料无关
     // ⇒ 自愈链（按凭据续期模型令牌）无事可做。
     ['qurwork', '模型令牌 llm_token 只在网页登录时下发一次、无 refresh 端点；access_token 的续期只服务积分查询，不改变模型凭据 ⇒ 自愈链无事可做'],
+    // ⚠️ DevEco Code（2026-12-12）：**有真实续期端点**（长期 JWT → access），
+    //    所以「无 refresh 端点」不是它的理由。它**不进**
+    //    `SELF_HEAL_REFRESHABLE_PROVIDERS` 的理由是**没有余额能力**：
+    //    registry 里 `credits: { balance: false, dailyCheckin: false }`，
+    //    上游三份材料与本机实测探针均无积分/签到端点 ⇒ 积分链（balances /
+    //    claimAll）永远不会为它触发 `healExpiredAccountBeforeBalance`。
+    //    它的续期由 `wiredRefreshTargets`（启动首轮 + 每 30 分钟批量）与适配器
+    //    的 AUTH 兜底承担。
+    //    ⚠️ 可核对：`provider-runtime-wiring.spec.ts` 真跑 apply() 断言它注册了
+    //    auth 实例；`refresh-bootstrap-wiring.spec.ts` 断言它进了批量续期表。
+    ['deveco', '有真实续期端点（长期 JWT → access），但**没有余额能力**（credits.balance: false，上游无积分/签到端点）⇒ 积分链永远不会为它触发自愈；续期由 wiredRefreshTargets（启动首轮 + 每 30 分钟）与适配器 AUTH 兜底承担'],
   ])
 
   it('★ Set 里的字面量恰好是 codearts / buddy / workbuddy（多一个少一个都红）', () => {

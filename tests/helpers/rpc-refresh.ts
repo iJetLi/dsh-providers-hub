@@ -144,6 +144,10 @@ export const REFRESH_PROVIDERS = [
   // 仍按统一接口做有效期对账并回写池内 `expiresAt`（与 qiniu / baizhi 同型）⇒
   // 必须登记，否则 account.refresh 的行为覆盖为零。
   'qurwork',
+  // ⚠️ DevEco Code（2026-12-12）：`channel: true` 且 `refreshAccountCredential`
+  // 有**真实**实现（长期 JWT → 新 access + 回写 `expiresAt`）⇒ 必须登记；
+  // 漏了它这一家的 `account.refresh` 行为覆盖就降为零。
+  'deveco',
 ] as const
 
 /**

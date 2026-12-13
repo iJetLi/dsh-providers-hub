@@ -2088,6 +2088,11 @@ const REF_PREFIX_TO_PROVIDER: ReadonlyArray<readonly [string, string]> = [
   //    漏加 = `state.json` 缺失/损坏时，账号从凭据 ref 反推 provider 失败
   //    ⇒ 重启后**静默消失**（凭据还在 `.credentials.yaml` 里）。
   ['QURWORK', 'qurwork'],
+  // ⚠️ DevEco Code（`DEVECO_ACCOUNT_*`，2026-12-12）：与 QURWORK 同款。
+  //    漏加 = `state.json` 缺失/损坏时，账号从凭据 ref 反推 provider 失败
+  //    ⇒ 重启后**静默消失**（凭据还在 `.credentials.yaml` 里）。
+  //    ⚠️ 前缀必须与 `DevecoProduct.refPrefix` / `defaultCredentialRef` 逐字一致。
+  ['DEVECO', 'deveco'],
   // ⚠️ 第 14 个 provider（gemini，2026-10-03）—— 同款坑第 **三** 次。
   // 漏加 = `GEMINI_ACCOUNT_*` 的账号在 `state.json` 缺失时静默消失
   //（凭据还在 `.credentials.yaml` 里，只是索引建不出来，用户只能重新授权）。

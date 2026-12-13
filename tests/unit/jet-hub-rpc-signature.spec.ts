@@ -124,6 +124,9 @@ describe('registerJetHubRpc：auths 是命名对象（类型层守卫）', () =>
       today: stub,
       todayintl: stub,
       qurwork: stub,
+      // ⚠️ DevEco Code（2026-12-12）：键同样是 provider id；漏掉会让本行报 TS2345
+      //    —— 这正是本用例想守的不变式（`JetHubAuths` 全量键一个都不能少）。
+      deveco: stub,
     })
     // 运行时只要求端点真的注册了（证明桩搭对了，上面那行的类型检查才有意义）。
     expect(registered.length).toBeGreaterThan(0)

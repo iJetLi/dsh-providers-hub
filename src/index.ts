@@ -271,6 +271,21 @@ import { QurworkAuth } from './qurwork-auth.js'
 import { QurworkAdapter, registerQurworkLlm } from './qurwork-adapter.js'
 import { QURWORK } from './qurwork-product.js'
 import { qurworkHeaders, qurworkModelsUrl, type QurworkCredential } from './qurwork.js'
+// DevEco Code（`deveco`，2026-12-12）：华为 DevEco Studio 的**内置免费模型通道**。
+// 与 codearts 同为华为系，但**协议完全不同源**：codearts 走云侧
+// `SDK-HMAC-SHA256` 签名 + STS 换证；本家是浏览器 OAuth（tempToken → 裸 JWT →
+// accessToken）+ 长期 JWT 续期 + 自研 SSE ⇒ 独立适配器，不共用实现
+//（`AGENTS.md` 的「编排可抽象，协议不抽象」）。
+import { DevecoAuth } from './deveco-auth.js'
+import { registerDevecoLlm } from './deveco-adapter.js'
+import { DEVECO } from './deveco-product.js'
+import {
+  devecoAuthHeaders,
+  devecoModelConfigUrl,
+  isDevecoCredential,
+  parseDevecoCredential,
+  type DevecoCredential,
+} from './deveco.js'
 import type { ZcodeCredential } from './zcode.js'
 import { GEMINI_DEFAULT_PROJECT, GEMINI_SESSION_LANE_SMOKE } from './gemini.js'
 import { createProviderCredits, creditsOf } from './provider-credits.js'
@@ -5780,6 +5795,74 @@ export function apply(ctx: Context): void {
     readImage: makeReadImage(ctx),
   })
 
+  // ===== DevEco Code（`deveco`）—— 华为 DevEco Studio 内置的免费模型通道 =====
+  //
+  // 形态与 qiniu / qurwork 同构（账号入口 + 模型网关 + 账号池），差异全在
+  // **登录与协议**：华为账号网页 OAuth（两步式：宿主先返回 authorize URL，
+  // 用户在浏览器里登完，回调落到本机 127.0.0.1），换证链拿到 accessToken
+  //（约 30 分钟）+ 长期 JWT（约 30 天，**续期只靠它**；上游 refreshToken
+  // 实测恒为空串）。凭据由 `DevecoAuth` 保管，服务名按 `product.id` 派生
+  // ⇒ 注册为 `ctx.devecoAuth`。
+  //
+  // ⚠️ `resolveCredential` 与 `refresh` 是**两个回调、两件事**：适配器只在
+  //    AUTH 类错误时调 refresh **一次**，然后**重新**走 `resolveCredential` 取号。
+  //    合在一起会让多账号场景续完 A 号却拿 B 号继续发请求。
+  const deveco = new DevecoAuth(ctx)
+  const devecoAdapter = registerDevecoLlm(ctx, {
+    credentialRef: credentialRef(DEVECO.defaultCredentialRef),
+    // 取号：池内「可用」账号优先（`getAvailableAccount` 已按 enabled / 封禁 /
+    // 模型级限流过滤；空 modelId = 不做限流过滤），没有池条目时回退默认单凭据 ref。
+    // ⚠️ 形状不对的凭据必须返回 `undefined`（**不能**把残缺 JSON 当凭据发出去）：
+    //    适配器据此报 `MISSING_CREDENTIAL`，而不是带病请求上游。
+    resolveCredential: async () => {
+      const picked = await pool.getAvailableAccount<DevecoCredential>(DEVECO.id, '')
+      if (picked !== null && isDevecoCredential(picked.credential)) return picked.credential
+      const resolved = await ctx.credentials
+        .resolve(credentialRef(DEVECO.defaultCredentialRef))
+        .catch(() => undefined)
+      return parseDevecoCredential(resolved?.value)
+    },
+    // AUTH 兜底续期（每轮 stream 最多一次）。适配器的回调**不携带**失败的是哪份
+    // 凭据（形参只有 provider / signal），故这里逐账号续一遍 —— 只刷默认 ref 会
+    // 让「本轮实际用的是池里第 2 个号」时续不到它，重新取号又拿回同一个死凭据。
+    // `refreshAccountCredential` 自带 per-ref 单飞去重，逐账号调不会打出重复请求。
+    //
+    // ⚠️ **必须逐条兜住**：读不到凭据的条目（浏览器登录进行中的占位条目是
+    //    `enabled: true` 但还没有凭据；或凭据 JSON 残缺）会让
+    //    `refreshAccountCredential` 直接 reject。不兜的话循环在这一条就断了，
+    //    排在它后面的**真实过期账号永远续不到** ⇒ 适配器保留原始 AUTH 错误，
+    //    用户看到「凭据失效」，而那张号的长期 JWT 明明可用。
+    //    口径与 `DevecoAuth.refreshAll` 一致（读不到凭据 = 只记日志、继续下一条）。
+    refresh: async () => {
+      const entries = pool.listAccountsByProvider(DEVECO.id)
+      if (entries.length === 0) {
+        await deveco.refreshAccountCredential(DEVECO.defaultCredentialRef, pool)
+        return
+      }
+      for (const entry of entries) {
+        try {
+          await deveco.refreshAccountCredential(entry.credentialRef, pool, entry.id)
+        } catch (error) {
+          ctx.logger?.warn?.(
+            `[jet-hub] deveco 账号 ${entry.id} 本轮续期失败，继续处理其余账号：${String(error)}`,
+          )
+        }
+      }
+    },
+    accountPool: pool,
+    product: DEVECO,
+    // 远端目录：`GET {apiBase}/codeGenie/modelConfig?localVersion=0&pluginVersion`。
+    // 失败回退内置兜底表（`loadDevecoCatalog` 内部兜底，不会抛）。
+    // ⚠️ 必须带超时：桌面版到外部域名的 fetch 可能永不 settle（opencode
+    //    2026-10-02 的真机事故）；`localVersion` 恒 0（见 `devecoModelConfigUrl`）。
+    fetchRemoteCatalog: (accessToken: string, signal?: AbortSignal) =>
+      fetch(devecoModelConfigUrl(DEVECO), {
+        headers: devecoAuthHeaders({ access_token: accessToken }),
+        signal: signal ?? AbortSignal.timeout(10_000),
+      }),
+    readImage: makeReadImage(ctx),
+  })
+
   // 一次性修复**老账号**的昵称与凭据字段（与上面 WorkBuddy 的启动清理同类）。
   //
   // 早期实现把服务端的 `name` 直接当昵称用，而实测它是**自动生成的默认名**
@@ -6419,6 +6502,9 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
     baizhi.stop()
     // QuWork：网页登录同样可能仍在等用户；卸载后必须立刻停止轮询。
     qurwork.stop()
+    // DevEco Code：两步式 OAuth 的本地回调 server 可能在等用户授权，
+    // 卸载后必须软关闭（`stop()` 幂等；不关会一直占着 127.0.0.1 的端口）。
+    deveco.stop()
   }, 'jet-hub: multi-account refresh scheduler')
 
   // 保留旧的 stop scheduler（兼容旧命令）
@@ -6448,6 +6534,8 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
     todayIntl.stop()
     baizhi.stop()
     qurwork.stop()
+    // 同上：DevEco 的在途 OAuth 回调 server 必须随插件一起回收。
+    deveco.stop()
   }, 'codearts-auth.scheduler (legacy)')
 
   // ===== OfficeAce（华为 ModelArts MaaS，云端直连）=====
@@ -7364,6 +7452,10 @@ async function fetchBalanceReading(
     //    读的是 `listAllModels()` 那份**不套黑名单**的全量目录，表里缺它
     //    ⇒「关闭整个 provider」时漏写黑名单 ⇒「显示已关闭、模型仍可选用」。
     qurwork: pruned(QURWORK.id, qurworkAdapter),
+    // ⚠️ DevEco Code（2026-12-12）：必须进本表 —— `provider.status` 的「已关闭」
+    //    判据读的是 `listAllModels()` 那份**不套黑名单**的全量目录，表里缺它
+    //    ⇒「关闭整个 provider」时漏写黑名单 ⇒「显示已关闭、模型仍可选用」。
+    deveco: pruned(DEVECO.id, devecoAdapter),
     magicrew: pruned(MAGICREW.id, magicrewAdapter),
     // MagiCrew 国际站（2026-11-01）：与国内版同款剪枝，目录/黑名单逻辑共用。
     magicrewintl: pruned(MAGICREW_INTL.id, magicrewIntlAdapter),
@@ -7876,6 +7968,10 @@ async function fetchBalanceReading(
       // ⚠️ QuWork（2026-12-08）：漏加这一行 = 它不进 runtime 注册表 ⇒
       //    续期 / 积分 / 探测三条链路全部**静默失效**（面板 RPC 报 unknown provider）。
       ['qurwork', qurwork],
+      // ⚠️ DevEco Code（2026-12-12）：有真实续期端点（长期 JWT → access），
+      //    漏加这一行 = 它不进 runtime 注册表 ⇒ 启动首轮 + 每 30 分钟的批量续期
+      //    与 `account.refresh` 分派全部**静默失效**（日志零字）。
+      ['deveco', deveco],
       // ⚠️ 腾讯 Marvis（2026-11-09）：必须**单独一行**。漏加 = 它不进注册表
       //    ⇒ 续期 / 积分 / 探测三条链路全部**静默失效**。
       //    ⚠️ 位置：必须在 `['magicrew', …]` 之前（与 registry 声明序一致）。
@@ -8143,6 +8239,11 @@ async function fetchBalanceReading(
     //    是**同一个实例**，否则 `provider-runtime-wiring.spec.ts` 布在该实例上的
     //    spy 收不到调用；漏加 ⇒ 客户端 qurwork 面板所有 RPC 报 `unknown provider`。
     qurwork,
+    // ⚠️ DevEco Code（2026-12-12）：值必须与上面 registry 数组里
+    //    `['deveco', deveco]` 是**同一个实例**，否则 `provider-runtime-wiring.spec.ts`
+    //    布在该实例上的 spy 收不到调用；漏加 ⇒ 客户端 deveco 面板所有 RPC 报
+    //    `unknown provider`。
+    deveco,
     // ⚠️ 超级麦吉（Magicrew，2026-10-29）：值必须是 `registerProviderRuntime` 那个
     //    registry 数组里 `['magicrew', magicrewAuth]` 的**同一个实例**，否则
     //    `provider-runtime-wiring.spec.ts` 布在该实例上的 spy 收不到调用。

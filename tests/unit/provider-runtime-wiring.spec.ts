@@ -126,6 +126,10 @@ const AUTH_SERVICE_OF: ReadonlyArray<readonly [string, string]> = [
   //    它是网页登录型渠道（`llm_token` 无换发端点），但 `refreshAccountCredential`
   //    仍要做有效期对账回写池内 `expiresAt`，所以必须注册 auth 实例。
   ['qurwork', 'qurworkAuth'],
+  // ⚠️ DevEco Code（2026-12-12）：服务名由 `${product.id}Auth` 派生 ⇒ `devecoAuth`。
+  //    它有**真实**续期端点（长期 JWT 换 access）⇒ 必须注册 auth 实例（漏注册 =
+  //    启动首轮 + 每 30 分钟的批量续期与 `account.refresh` 全部静默失效）。
+  ['deveco', 'devecoAuth'],
   // ⚠️ 腾讯 Marvis（2026-11-09）：服务名由 `${product.id}Auth` 派生 ⇒
   //    `marvisAuth`。它有**真实** refresh 端点（`POST /marvis_client_login/
   //    marvis_refresh_token`）⇒ 必须注册 auth 实例（漏注册 = 续期链路静默失效，
@@ -477,7 +481,8 @@ describe('★ index.ts 的能力注册表接线（行为断言，替代源码文
     // 2026-11-09: marvis 接入后 27 -> 28。
     // 2026-11-19: agnescode + agnescodeintl 接入后 28 -> 30（两站各一个 id）。
     // today + todayintl 接入后 30 -> 32（两站各一个 id）。
-    expect(shouldRegister, 'channel 集合变了，请复核 opencode 豁免是否仍成立').toHaveLength(33)
+    // 2026-12-12: deveco 接入后 33 -> 34（它有真实续期端点，占一个 auth 键）。
+    expect(shouldRegister, 'channel 集合变了，请复核 opencode 豁免是否仍成立').toHaveLength(34)
     expect(
       registeredRuntimeIds().sort(),
       'registry 里有账号的 provider 必须都注册进能力注册表（左侧多出 = 清单里多了僵尸项，' +
@@ -617,6 +622,12 @@ describe('★ index.ts 的 probe 域接线（Task 8 复审补齐：此前零守�
     // `rateLimit: false`，与 officeace / astudio 同形。留空是**被验证的声明**
     // （下面那条「登记为不写标记的确实没有写点」会真跑源码确认）。
     ['doubao-adapter.ts', []],
+    // ⚠️ DevEco Code（2026-12-12）**不写** `modelRateLimits`：本家的限流是
+    //    「新建上游会话」闸门（≈5 次/分钟），由会话池（`DEVECO.sessionTtlMs` /
+    //    `newSessionMinGapMs`）与错误上的 `providerRetryAfterMs` 处理，**不落
+    //    池标记** ⇒ registry 里 `rateLimit: false`、不在 `probeById` 里。
+    //    留空是**被验证的声明**（下面那条「登记为不写标记的确实没有写点」会真跑）。
+    ['deveco-adapter.ts', []],
   ]
 
   /**

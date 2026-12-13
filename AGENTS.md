@@ -14,7 +14,7 @@
 - [4. 账号池与凭据续期铁律](#4-账号池与凭据续期铁律)
 - [5. 跨渠道工程红线与核心机制定案](#5-跨渠道工程红线与核心机制定案)
 - [6. 开发、调试与 Subagent 审计纪律](#6-开发调试与-subagent-审计纪律)
-- [7. 深细节按需索引（docs/agent-notes/ 全 30 份导航）](#7-深细节按需索引docsagent-notes-全-30-份导航)
+- [7. 深细节按需索引（docs/agent-notes/ 全 32 份导航）](#7-深细节按需索引docsagent-notes-全-32-份导航)
 
 ---
 
@@ -163,7 +163,7 @@
 
 ### 3.3 LLM Provider 协议与配置约定
 
-> **现状说明**：当前 `PROVIDER_REGISTRY` 已扩展至 **34 个渠道路由 + 1 个 `aggregate` 聚合路由**，协议覆盖 OpenAI Chat Completions、Responses API、Anthropic Messages、SOLO、网页 Cookie SSE / 私有轮询等多种形态；完整清单以 `src/provider-registry.ts` 为唯一真源。下方 6 家代表案例展示「同源复用 Adapter + Product 驱动」与「异源独立 Adapter 平行配置」两类架构范式。
+> **现状说明**：当前 `PROVIDER_REGISTRY` 已扩展至 **36 个渠道路由 + 1 个 `aggregate` 聚合路由**，协议覆盖 OpenAI Chat Completions、Responses API、Anthropic Messages、SOLO、网页 Cookie SSE / 私有轮询等多种形态；完整清单以 `src/provider-registry.ts` 为唯一真源。下方 6 家代表案例展示「同源复用 Adapter + Product 驱动」与「异源独立 Adapter 平行配置」两类架构范式。
 
 - provider 名称：`codearts` / `buddy` / `workbuddy` / `lobsterai` / `qoder` / `trae`
 - 端点格式为 OpenAI 兼容
@@ -997,9 +997,9 @@ cmd /c mklink /J "D:\...\wt-a1\node_modules" "D:\...\主工作区\node_modules"
 
 ---
 
-## 7. 深细节按需索引（docs/agent-notes/ 全 30 份导航）
+## 7. 深细节按需索引（docs/agent-notes/ 全 32 份导航）
 
-> **按需阅读原则**：以下 30 份专项笔记**不进每轮默认上下文**。改动某个 provider 或触及对应主题前，**必须先按表定位并完整阅读对应笔记**；历史长篇摘要索引已无损归档于 `docs/agent-notes/README.md`。
+> **按需阅读原则**：以下 32 份专项笔记**不进每轮默认上下文**。改动某个 provider 或触及对应主题前，**必须先按表定位并完整阅读对应笔记**；历史长篇摘要索引已无损归档于 `docs/agent-notes/README.md`。
 
 ### 7.1 通用架构、UI、网关与专题笔记（9 份）
 
@@ -1015,7 +1015,7 @@ cmd /c mklink /J "D:\...\wt-a1\node_modules" "D:\...\主工作区\node_modules"
 | `docs/agent-notes/provider-abstraction-g3-exceptions.md` | 改动 provider 抽象骨架或核对行为等价性前 | 2026-10-08 抽象重构 G3「零行为变化」的 6 处逐项登记例外、基线对比与变异验证结论 |
 | `docs/agent-notes/pr102-manual-acceptance.md` | 验收聚合未接入渠道放行、手工排序或余额缓存时 | PR #102（`IKL7F9` / `IKLQR2`）7 项真机手工验收清单及离线探针脚本局限说明 |
 
-### 7.2 各 Provider 专属实测与事故笔记（21 份）
+### 7.2 各 Provider 专属实测与事故笔记（23 份）
 
 | 文档路径 | 对应 Provider | 关键协议特征与必防陷阱 |
 |---|---|---|
@@ -1027,6 +1027,7 @@ cmd /c mklink /J "D:\...\wt-a1\node_modules" "D:\...\主工作区\node_modules"
 | `docs/agent-notes/providers-buddy.md` | `buddy` 系 / 全局风控 | 腾讯系 5 条系统提示词风控指纹（含 Web 运行面 221 字符与 `11128` 区分）、`reasoning_effort` 强制思考开关、CodeArts benefit 通道与压缩插件 |
 | `docs/agent-notes/providers-cline.md` | `cline` | `workos:` 前缀不可剥、免费集合、429 倒计时取报文可读时长（402 不倒计）、目录构建按数组身份记忆化消除 O(N^2) |
 | `docs/agent-notes/providers-codearts.md` | `codearts` | 华为 WAF 推理侧官方 IDE UA 覆盖、`TM.00000001`/`1041`/`10051` 独立分类、上下文窗口取内核日志与 `524_288` 兜底、`image_url` 收图与 `analyzeImage` 块保留 |
+| `docs/agent-notes/providers-deveco.md` | `deveco` | 浏览器 OAuth 换证（JWT 续期、`refreshToken` 恒空）+ 自研 SSE（每帧带 `usage`）+ **新建会话 ≈5 次/分闸门 ⇒ 必须会话复用**；**200 里藏错误帧**（先判 `type` 再映射状态）、未知模型 `InvalidModel` 不回落、`max_tokens` 必须按目录 `output` 本地夹取 |
 | `docs/agent-notes/providers-doubao.md` | `doubao` | 纯 Cookie 鉴权、签到 `a_bogus` 沙箱内置 `bdms` SDK、确定性 19 位设备号防串号、`quota_balance_overview` 与唯一 `end_time` 临期折算、多轮会话增量复用 |
 | `docs/agent-notes/providers-kukuai.md` | `kukuai` | 明文登录态免 DPAPI、`freepoint/homenew` 常量 query、余额走 `getgfvipremain`、`rewardClaim` 为写入型请求 |
 | `docs/agent-notes/providers-loomy-raccoon-minimax.md` | `loomy` / `raccoon` / `minimax` 系 | Loomy 图片覆盖与 UTC+8 24:00 冷却；Raccoon `/authorize` 回调防复用与立即关口；MiniMax 双 id 隔离、`minimaxFetchWithRetry` 与国际站公开目录边界 |
