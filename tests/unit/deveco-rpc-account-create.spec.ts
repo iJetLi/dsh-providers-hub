@@ -35,6 +35,43 @@ import { readFileSync } from 'node:fs'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+/**
+ * 把「找系统默认浏览器 / 真的 spawn 浏览器」换成**可控替身**（2026-12-13）。
+ *
+ * ## 为什么需要
+ *
+ * deveco 的建号分支与其余浏览器登录渠道同款，由宿主拉起**无痕独立窗口**
+ * （`openIncognitoWindow`）。该函数在单测里被 `NODE_ENV === 'test'` 断路器
+ * 挡住、恒回 `false` ⇒ 「到底有没有尝试拉起、传的是哪个地址」这两格在默认
+ * 环境里**不可观察**。这里保留 `login.js` 的其余导出，只把断路器与
+ * 「找浏览器」换成可编程的替身：
+ *
+ * - `setIncognitoProbe({ browser: 'found' | 'missing' })` 决定「找不找得到默认浏览器」；
+ * - `incognitoProbe` 记录**尝试拉起的地址**与**是否真的走到 spawn**。
+ *
+ * ⚠️ 替身**绝不 spawn** 任何进程：`child_process.spawn` 一被调用就抛错并记账。
+ */
+const incognitoProbe = { attemptedUrls: [] as string[], spawned: 0 }
+const incognitoSwitch = { browser: 'missing' as 'found' | 'missing' }
+vi.mock('../../src/login.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/login.js')>()
+  const { autoOpenBrowserEnabled } = await import('../../src/login-preferences.js')
+  return {
+    ...actual,
+    openIncognitoWindow: (url: string): boolean => {
+      // 与真实实现**同序**的两道闸（测试断路器在真实实现里恒开，这里不模拟它）：
+      // ① 面板的「自动打开浏览器」开关 → ② 找不找得到默认浏览器。
+      // ⚠️ ① 直接读真实的开关函数（它住在 `login-preferences.ts`）：默认开，
+      //    被关掉时各用例会自己把它关上再断言「不拉起」。
+      if (!autoOpenBrowserEnabled()) return false
+      if (incognitoSwitch.browser === 'missing') return false
+      incognitoProbe.attemptedUrls.push(url)
+      incognitoProbe.spawned += 1
+      return true
+    },
+  }
+})
+
 import { AccountPool } from '../../src/account-pool.js'
 import { DevecoAuth } from '../../src/deveco-auth.js'
 import { DEVECO } from '../../src/deveco-product.js'
@@ -98,6 +135,11 @@ interface Script {
   gate?: boolean
   /** 让 `DevecoAuth.startLogin` **同步抛**（模拟本地回调端口起不来 / 被占用）。 */
   startLoginThrows?: Error
+  /**
+   * 系统里「找不找得到默认浏览器」。默认 `missing`（拉不起无痕窗 ⇒ 回报 `false`）。
+   * ⚠️ 默认取 `missing` 是刻意的：既有用例都不关心开窗，保持「什么都没拉起」。
+   */
+  browser?: 'found' | 'missing'
 }
 
 /**
@@ -140,8 +182,12 @@ async function setup(script: Script = {}) {
   }
 
   const warnings: string[] = []
+  /** 最底层登录入口收到的 `openBrowser`（`undefined` = 调用方没传这一项）。 */
+  const loginOptionsSeen: Array<boolean | undefined> = []
+  incognitoSwitch.browser = script.browser ?? 'missing'
   const auth = new DevecoAuth(ctxLike as never, {
-    loginFlowFactory: async (): Promise<DevecoLoginFlow> => {
+    loginFlowFactory: async (params): Promise<DevecoLoginFlow> => {
+      loginOptionsSeen.push(params.openBrowser)
       const result = (async (): Promise<DevecoOAuthTokenSet> => {
         // 先挂上「等用户」的闸门再落定：让占位条目有机会被观察到。
         if (script.gate === true) await gate.promise
@@ -214,6 +260,8 @@ async function setup(script: Script = {}) {
     store,
     auth,
     warnings,
+    /** 最底层登录入口收到的 `openBrowser` 逐次记录（断言「宿主有没有把开窗接过去」）。 */
+    loginOptionsSeen,
     release: () => { gate.release() },
     callCreate: () => invoke('account.create', { provider: 'deveco', mode: 'browser' }),
     callPoll: (accountId: string) => invoke('login.poll', { accountId, provider: 'deveco' }),
@@ -285,7 +333,65 @@ async function seedOrphanPlaceholder(pool: AccountPool, id: string): Promise<str
 // ── ① account.create 的 browser 分支 ────────────────────────────────────
 
 describe("★ account.create({ provider: 'deveco', mode: 'browser' })：占位条目 + 立刻返回", () => {
-  afterEach(() => { vi.restoreAllMocks() })
+  afterEach(() => {
+    vi.restoreAllMocks()
+    // 无痕窗替身的记账必须逐用例清零，否则「拉起次数」会跨用例累加。
+    incognitoProbe.attemptedUrls.length = 0
+    incognitoProbe.spawned = 0
+    incognitoSwitch.browser = 'missing'
+  })
+
+  // ── 无痕独立窗口（2026-12-13：与其余浏览器登录渠道同款）────────────────
+
+  /**
+   * 变异：把建号分支里 `startLogin({ …, openBrowser: false })` 的 `openBrowser: false`
+   * 删掉 ⇒ 登录入口回到「自己开系统浏览器」的默认行为，而宿主又拉起一个无痕窗
+   * ⇒ 用户同时面对**两个登录页**。本用例红在「最底层入口必须收到 false」。
+   */
+  it('★★ 建号时把「打开浏览器」交给宿主：最底层登录入口收到 openBrowser:false（不得自己再开一个系统浏览器）', async () => {
+    const h = await setup({ browser: 'found' })
+
+    const created = await h.callCreate()
+    expect(created.ok, `account.create 应当成功：${created.error?.message ?? ''}`).toBe(true)
+
+    expect(h.loginOptionsSeen, '建号分支必须显式传 openBrowser:false').toEqual([false])
+  })
+
+  /**
+   * 变异：删掉建号分支末尾的 `const incognitoOpened = openIncognitoWindow(started.loginUrl)`
+   * ⇒ ① `incognitoOpened` 恒为 `false`（前端据此改开普通窗口，隔离性丢失）；
+   *    ② `attemptedUrls` 为空。两格都红。
+   */
+  it('★★ 找得到默认浏览器 ⇒ 宿主拉起无痕独立窗口打开**登录地址**，并回报 incognitoOpened:true', async () => {
+    const h = await setup({ browser: 'found' })
+
+    const created = await h.callCreate()
+    expect(created.ok).toBe(true)
+    const value = created.value as { accountId: string, loginUrl: string, incognitoOpened?: boolean }
+
+    expect(value.incognitoOpened, '拉起成功必须如实回报 true（前端据此不再自己开窗）').toBe(true)
+    // 拉起的是**登录入口给的**那个地址（含实际端口与本次 nonce），不是另造的一个。
+    expect(incognitoProbe.attemptedUrls).toEqual([value.loginUrl])
+    expect(incognitoProbe.spawned, '一次建号只拉起一个窗口').toBe(1)
+  })
+
+  /**
+   * 变异：把建号分支的返回值写死成 `incognitoOpened: true`（不看 `openIncognitoWindow`
+   * 的结果）⇒ 找不到浏览器时前端以为自己不用开窗 ⇒ **没有任何登录窗口**，
+   * 用户只能等到超时。本用例红在「必须如实回报 false」。
+   */
+  it('★★ 找不到默认浏览器 ⇒ 不假装开了窗：如实回报 incognitoOpened:false，且一次都没拉起', async () => {
+    const h = await setup({ browser: 'missing' })
+
+    const created = await h.callCreate()
+    expect(created.ok).toBe(true)
+    const value = created.value as { accountId: string, loginUrl: string, incognitoOpened?: boolean }
+
+    expect(value.incognitoOpened, '拉不起来必须回报 false（前端据此回退到普通窗口）').toBe(false)
+    expect(incognitoProbe.attemptedUrls, '找不到浏览器时不该有任何拉起动作').toEqual([])
+    // 回退要靠这个地址：拉起失败时它必须照常返回，不能一并丢掉。
+    expect(value.loginUrl).toBe('http://127.0.0.1:10101/authorize')
+  })
 
   /**
    * 变异：删掉 ① 的 `provider === DEVECO.id && req.mode === 'browser'` 整条分支

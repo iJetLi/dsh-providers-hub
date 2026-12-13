@@ -295,6 +295,88 @@ describe('★★ 关闭「自动打开浏览器」时，deveco 必须把授权�
     expect(noticeTexts(r.writes).some((hit) => hit.text.includes('登录窗口已打开'))).toBe(true)
   })
 
+  // ── 无痕独立窗口（2026-12-13：与其余浏览器登录渠道同款）────────────────
+  //
+  // 宿主现在在 `account.create` 的返回值里带 `incognitoOpened`，面板据它分四种去向。
+  // 下面四条**互斥**地各守一格；顺序也有讲究（① 必须排在最前，见第 4 条）。
+
+  /**
+   * 变异：把面板分支里的 `created.incognitoOpened === false` 写成 `!== true`
+   * ⇒ 宿主回报「已开窗」时也会被当成「没开成」⇒ 面板再开一个普通窗口
+   * ⇒ 用户同时面对**两个登录页**。本用例红在「不得再开窗」。
+   */
+  it('★★ 宿主已拉起无痕独立窗口（incognitoOpened:true）⇒ 面板不再开任何窗口', async () => {
+    const r = await clickNewAccount(async (method) => {
+      if (method === 'account.create') return { accountId: 'deveco-spec-incognito', loginUrl: LOGIN_URL, incognitoOpened: true }
+      return { ok: true, order: [], statuses: {}, accounts: [] }
+    })
+    expect(r.opened, '宿主已开无痕窗，面板再开一个 ⇒ 两个登录页').toHaveLength(0)
+    expect(stringWriteIndex(r.writes, LOGIN_URL), '已开窗时不该进入手动模式').toBeUndefined()
+    expect(noticeTexts(r.writes).some((hit) => hit.text.includes('登录窗口已打开'))).toBe(true)
+    expect(intervals.length, '登录轮询必须照常启动').toBeGreaterThan(0)
+  })
+
+  /**
+   * 变异：删掉面板分支里回退到 `window.open` 的那一句 ⇒ 宿主拉不起无痕窗
+   * （读不到默认浏览器 / spawn 失败）时**没有任何登录窗口**，用户只能干等到超时。
+   * 本用例红在「必须回退打开一个普通窗口」。
+   */
+  it('★★ 宿主明确回报没拉起来（incognitoOpened:false）⇒ 面板回退打开一个普通窗口', async () => {
+    const r = await clickNewAccount(async (method) => {
+      if (method === 'account.create') return { accountId: 'deveco-spec-fallback', loginUrl: LOGIN_URL, incognitoOpened: false }
+      return { ok: true, order: [], statuses: {}, accounts: [] }
+    })
+    // 记账形态是 `[url, target, features]` 一组 ⇒ 只比「开过几个、各开的哪个地址」。
+    expect(r.opened.map((call) => call[0]), '宿主没开成，面板又不回退 ⇒ 没有任何登录窗口').toEqual([LOGIN_URL])
+    expect(stringWriteIndex(r.writes, LOGIN_URL), '已回退开窗时不该再进手动模式').toBeUndefined()
+    const notice = noticeTexts(r.writes).find((hit) => hit.text.includes('华为账号'))
+    expect(notice?.text, '回退时必须如实说明「独立窗口没开成、改用了普通窗口」').toContain('未能打开独立登录窗口')
+    expect(intervals.length).toBeGreaterThan(0)
+  })
+
+  /**
+   * ★ 这一条守的是 2026-12-13 实现过程中**真的写错过一次**的逻辑：
+   * 先判 `incognitoOpened`、再判开关 ⇒ 开关关闭时宿主回的是 `false`，
+   * 被当成「没开成、回退开窗」，**手动链接那一格被吞掉** —— 而手动链接是
+   * 关闭态下用户完成登录的**唯一**途径。
+   *
+   * 变异（**实测过、会红**）：把回退分支从 `else if (fallbackWindowOpened)` 改成
+   * 独立的 `if (…)` ⇒ 开关关闭时「交出链接」与「回退开窗」**同时发生** ⇒ 本用例
+   * 红在「不得开窗」。
+   * ⚠️ 只改 `fallbackWindowOpened` 的定义、去掉其中的 `!manualMode` **不会红**：
+   *    `manualMode` 为真时控制流根本走不到 `else if`，那一处是**冗余的保险**，
+   *    行为上无法区分 —— 不要把它当成测试失效。
+   */
+  it('★★★ 开关关闭 + 宿主回报 false：仍然只交出链接，绝不回退开窗（优先级不得被吞）', async () => {
+    __setLoginAutoOpenForTest(false)
+    const copied: string[] = []
+    const r = await withClipboard(copied, () => clickNewAccount(async (method) => {
+      if (method === 'account.create') return { accountId: 'deveco-spec-off', loginUrl: LOGIN_URL, incognitoOpened: false }
+      return { ok: true, order: [], statuses: {}, accounts: [] }
+    }))
+    expect(r.opened, '开关关闭的含义是「不要替我开窗」，回退分支不得绕过它').toHaveLength(0)
+    expect(copied, '关闭态下链接必须进剪贴板（用户唯一的登录途径）').toEqual([LOGIN_URL])
+    expect(stringWriteIndex(r.writes, LOGIN_URL), '链接必须写进面板 state').not.toBeUndefined()
+    const notice = noticeTexts(r.writes).find((hit) => hit.text.includes('华为账号'))
+    expect(notice?.text).toContain('已关闭「自动打开浏览器」')
+    expect(notice?.text, '关闭态下不得提示「已改用普通浏览器窗口」（根本没有开窗）').not.toContain('已改用普通浏览器窗口')
+  })
+
+  /**
+   * 老版本宿主不返回 `incognitoOpened`（`undefined`）：它自己已经开过系统浏览器
+   * ⇒ 面板**不得**再开窗。这条就是上面「打开态」那条老用例的显式对照，
+   * 写明了它为什么必须继续绿：`=== false` 精确匹配，`undefined` 不算「没开成」。
+   */
+  it('★★ 老版本宿主（不返回 incognitoOpened）⇒ 视为宿主已开窗，面板不开窗、不进手动模式', async () => {
+    const r = await clickNewAccount(async (method) => {
+      if (method === 'account.create') return { accountId: 'deveco-spec-legacy', loginUrl: LOGIN_URL, incognitoOpened: undefined }
+      return { ok: true, order: [], statuses: {}, accounts: [] }
+    })
+    expect(r.opened, 'undefined 被当成「没开成」⇒ 多开一个登录页').toHaveLength(0)
+    expect(stringWriteIndex(r.writes, LOGIN_URL)).toBeUndefined()
+    expect(noticeTexts(r.writes).some((hit) => hit.text.includes('登录窗口已打开'))).toBe(true)
+  })
+
   /** 宿主没回 `loginUrl`（异常响应）时不能进入手动模式：否则面板显示一个空链接。 */
   it('★ 关闭态但宿主没回 loginUrl ⇒ 不进入手动模式，提示不谎称「已复制」', async () => {
     __setLoginAutoOpenForTest(false)

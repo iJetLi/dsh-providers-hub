@@ -191,6 +191,15 @@ export interface DevecoStartLoginOptions {
   readonly accountId?: string
   /** 等待用户完成的超时（毫秒），默认 10 分钟。 */
   readonly timeoutMs?: number
+  /**
+   * 是否由登录入口**自己**打开系统默认浏览器（默认 `true`）。
+   *
+   * ⚠️ 宿主决定改用**无痕独立窗口**时必须传 `false`：否则登录入口先开一个
+   *    系统浏览器标签页、宿主再开一个无痕窗口 ⇒ 用户同时看到**两个登录页**。
+   *    关掉之后「打开浏览器」这件事完全交给调用方（宿主拉起无痕窗失败时，
+   *    再由面板按 `loginUrl` 打开普通窗口或把链接交给用户）。
+   */
+  readonly openBrowser?: boolean
 }
 
 /** `loginViaBrowser` 的入参（全部可省：省掉时自动生成 ref / 账号 id）。 */
@@ -251,10 +260,14 @@ export class DevecoAuth extends Service {
   // ── 登录 ──────────────────────────────────────────────────────────────
 
   /**
-   * 两步式登录：起本地回调 server、**由宿主侧打开系统浏览器**（见
-   * `deveco-oauth.ts` 的 `openDevecoBrowser`），并立即返回登录 URL
-   * （客户端只拿它做「自动开窗被关闭 / 失败时」的手动链接，**不再** `window.open`
-   * —— 再开一次用户会同时看到两个登录页），随后用 `login.poll` 轮询三态）。
+   * 两步式登录：起本地回调 server 并立即返回登录 URL，随后用 `login.poll`
+   * 轮询三态。「用哪个浏览器窗口打开授权页」由**调用方**决定：
+   *
+   * - 默认（`openBrowser` 省略或为 `true`）：登录入口自己调系统默认浏览器
+   *   （`deveco-oauth.ts` 的 `openDevecoBrowser`）；
+   * - 传 `openBrowser: false`：入口**不开窗**，由宿主拉起**无痕独立窗口**
+   *   （见 `jet-hub-rpc.ts` 的 deveco 建号分支）；拉起失败时面板按 `loginUrl`
+   *   打开普通窗口，或（关了「自动打开浏览器」时）把链接交给用户。
    *
    * 返回的 `result` 在**落定前**已经完成凭据落盘与池内对账（`result` resolve 时
    * 「凭据已可读、池内 `expiresAt` 已更新」），调用方可以只等它来收口。
@@ -262,7 +275,7 @@ export class DevecoAuth extends Service {
    */
   async startLogin(options: DevecoStartLoginOptions): Promise<DevecoLoginFlow> {
     this.active = true
-    const started = await this.createLoginFlow(options.timeoutMs)
+    const started = await this.createLoginFlow(options.timeoutMs, options.openBrowser)
     /**
      * 落盘收口：`result` 在 resolve **之前**就已经把凭据写进库里并完成池内对账
      * （调用方可以只等它来收口）；失败时原样把原因抛给宿主。
@@ -322,12 +335,22 @@ export class DevecoAuth extends Service {
     }
   }
 
-  /** 起一次登录流（统一挂上空消费者，避免「结果早于消费者落定」的未处理拒绝）。 */
-  private async createLoginFlow(timeoutMs: number | undefined): Promise<DevecoLoginFlow> {
+  /**
+   * 起一次登录流（统一挂上空消费者，避免「结果早于消费者落定」的未处理拒绝）。
+   *
+   * ⚠️ `openBrowser` **只在显式传入时才下传**：登录入口的默认值是「自己开窗」，
+   *    传 `undefined` 与「不传这个字段」必须等价，否则旧的一次性登录入口
+   *    （`loginViaBrowser`，不传该参数）会被意外改成不开窗。
+   */
+  private async createLoginFlow(
+    timeoutMs: number | undefined,
+    openBrowser?: boolean,
+  ): Promise<DevecoLoginFlow> {
     const started = await this.loginFlowFactory({
       product: this.product,
       fetcher: this.fetcher,
       ...timeoutMs === undefined ? {} : { timeoutMs },
+      ...openBrowser === undefined ? {} : { openBrowser },
     })
     started.result.catch(() => {})
     return started

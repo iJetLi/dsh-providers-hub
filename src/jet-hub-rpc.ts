@@ -6773,10 +6773,18 @@ function registerJetHubEndpoints(
          *
          * 与上面 QuWork 同构（占位条目 + 后台任务 + **立刻**返回），但有一处
          * 关键差异：本家有真实的 `authorize` URL，必须把它**一并返回**给前端。
-         * ⚠️ 浏览器**由宿主侧打开**（`DevecoAuth.startLogin` 内部的
-         *    `openDevecoBrowser`，`account.create` 返回时窗口已开）；前端拿到 URL
-         *    只用于「面板关闭了自动开窗」时显示可点击的手动链接，
-         *    **不再** `window.open`（再开一次用户会同时看到两个登录页）。
+          * ⚠️ 浏览器**由宿主侧打开**，与其余浏览器登录渠道同款走**无痕独立窗口**
+          *    （`openIncognitoWindow`：每次全新 profile ⇒ 不带用户日常浏览器里的
+          *    登录状态，连续新建两个账号也不会被静默复用成同一个号）。
+          *    - 拉起成功 ⇒ `incognitoOpened: true`，前端**不再**自己开窗（再开一次
+          *      用户会同时看到两个登录页），直接进入 `login.poll` 轮询；
+          *    - 拉起失败（读不到默认浏览器 / 面板关了「自动打开浏览器」/ spawn 失败）
+          *      ⇒ `incognitoOpened: false`，前端按 `loginUrl` 打开普通窗口，或
+          *      （自动开窗被关闭时）把链接交给用户 —— 与 codearts 分支同一条语义。
+          * 
+          * ⚠️ 这里**必须**给 `startLogin` 传 `openBrowser: false`：登录入口默认会
+          *    自己调系统默认浏览器，不关掉的话它先开一个标签页、这里再开一个无痕窗
+          *    ⇒ 用户同时面对两个登录页。
          *
          * ⚠️ 与 QuWork 的第二处差异：`auths.deveco.startLogin()` 返回的 `result`
          *    在 resolve **之前**已把凭据写进库、并把 `expiresAt` / `refreshable` /
@@ -6800,7 +6808,7 @@ function registerJetHubEndpoints(
           magicrewBrowserLoginPendingAt.set(id, Date.now())
           let started: Awaited<ReturnType<typeof auths.deveco.startLogin>>
           try {
-            started = await auths.deveco.startLogin({ refName, pool, accountId: id })
+            started = await auths.deveco.startLogin({ refName, pool, accountId: id, openBrowser: false })
           } catch (error) {
             // 连本地回调 server 都没起来（端口/权限）：占位条目必须收掉。
             const message = await failLogin(id, error)
@@ -6879,7 +6887,10 @@ function registerJetHubEndpoints(
             magicrewBrowserLoginInFlight.delete(id)
             magicrewBrowserLoginPendingAt.delete(id)
           })()
-          return { ok: true, value: { accountId: id, loginUrl: started.loginUrl } }
+          // 无痕窗**在用户点击的同步窗口内**拉起（上面没有任何等待），失败时
+          // `openIncognitoWindow` 自己返回 `false`（不抛），由前端回退。
+          const incognitoOpened = openIncognitoWindow(started.loginUrl)
+          return { ok: true, value: { accountId: id, loginUrl: started.loginUrl, incognitoOpened } }
         }
 
         /**

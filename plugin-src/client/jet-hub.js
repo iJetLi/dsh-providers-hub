@@ -7140,14 +7140,18 @@ function ProviderPanel({
      * 它含登录状态参数（同「凭据不进 console」口径，见下方通用路径的说明）。
      *
      * ★★ **面板关闭「自动打开浏览器」时必须把 `loginUrl` 交给用户**（2026-12-13
-     * 独立评审发现）：宿主的 `openDevecoBrowser` 遇到这道闸门时**只把地址写进
-     * 宿主日志**，不开窗。此时 deveco 是唯一「有真实授权地址、却又只靠宿主开窗」
-     * 的渠道（qurwork / marvis / baizhi 没有地址可给）⇒ 若这里把 `loginUrl` 丢掉，
+     * 独立评审发现）：宿主遇到这道闸门时**不拉起登录窗口**（无痕窗与普通开窗都
+     * 不做）。此时 deveco 是唯一「有真实授权地址、却又只靠宿主开窗」的渠道
+     * （qurwork / marvis / baizhi 没有地址可给）⇒ 若这里把 `loginUrl` 丢掉，
      * 用户在面板上**没有任何办法**完成登录，只能去翻宿主日志。
      * ⇒ 复用通用的「手动登录链接」兜底（可点击链接 + 复制按钮，下方
      *    `loginUrlForManual` 区块渲染）：与通用路径同一组 state、同一套收口
      *    （`startLoginPoll` 在成功 / 失败 / 超时三个收口点都会清掉它）。
-     * ⚠️ 仍然**不 `window.open`**：开关关闭的含义就是「不要替我开窗」。
+     * ⚠️ 开关关闭时仍然**不 `window.open`**：它的含义就是「不要替我开窗」。
+     *
+     * ★★ **登录窗口默认是宿主拉起的无痕独立窗口**（与其余浏览器登录渠道同款）：
+     * 宿主返回 `incognitoOpened`，本分支按它分三种去向，见下方 `createAccount`
+     * 内的第一段注释。
      */
     if (provider === 'deveco') {
       setCreating(true);
@@ -7159,20 +7163,32 @@ function ProviderPanel({
           setProbeNotice({ tone: 'error', text: '宿主未返回账号 id，请重试', details: [] });
           return;
         }
-        // 宿主没自动开窗（面板关闭了「自动打开浏览器」）⇒ 把链接交给用户手动打开。
-        // 自动复制用 `silent`：复制失败不再弹通用复制面板，下面的链接区块本身就是兜底。
+        // 打开授权页的去向，按优先级**互斥**地分四种（判据与下方通用路径同一取向）：
+        // ① 面板关闭了「自动打开浏览器」⇒ **最高优先**：宿主没开任何窗口，把 `loginUrl`
+        //    交给用户手动打开。⚠️ 必须排在最前面：若先看 `incognitoOpened`，这道闸门
+        //    就会被后面的分支吞掉，用户在面板上再没有办法完成登录。
+        // ② 宿主已拉起**无痕独立窗口**（`incognitoOpened === true`）⇒ 这里**不再开窗**。
+        // ③ 宿主明确回报没拉起来（`incognitoOpened === false`：读不到默认浏览器 /
+        //    spawn 失败）⇒ 退回普通窗口（`window.open`）。
+        // ④ 老版本宿主不返回该字段（`undefined`）⇒ 它自己已开过系统浏览器，**不再开窗**。
+        //    ⚠️ 所以第 ③ 格必须用 `=== false` **精确匹配**，不能写成 `!== true`。
         const manualUrl = created && typeof created.loginUrl === 'string' ? created.loginUrl : '';
         const manualMode = !loginAutoOpenEnabled() && manualUrl.length > 0;
+        const fallbackWindowOpened = !manualMode && created.incognitoOpened === false && manualUrl.length > 0;
         if (manualMode) {
           setLoginUrlForManual(manualUrl);
           setLoginManualMode(true);
           setLoginLinkCopied(await copyToClipboard(manualUrl, { silent: true }));
+        } else if (fallbackWindowOpened) {
+          try { window.open(manualUrl, '_blank', 'width=980,height=760'); } catch { /* 开不了窗：下面的轮询会超时并给出提示 */ }
         }
         setProbeNotice({
           tone: 'ok',
           text: manualMode
             ? '已关闭「自动打开浏览器」：DevEco Code 登录链接已复制到剪贴板，请粘贴到浏览器打开，并用华为账号完成登录。'
-            : '登录窗口已打开，请在浏览器里用华为账号完成登录，完成后会自动创建账号。',
+            : fallbackWindowOpened
+              ? '未能打开独立登录窗口，已改用普通浏览器窗口。请用华为账号完成登录，完成后会自动创建账号。'
+              : '登录窗口已打开，请在浏览器里用华为账号完成登录，完成后会自动创建账号。',
           details: [],
         });
         startLoginPoll({ accountId, provider: 'deveco' });
