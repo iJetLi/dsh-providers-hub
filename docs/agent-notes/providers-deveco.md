@@ -167,11 +167,17 @@ GET /codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.0.2.0
   `GLM-5.3` 带图 ⇒ HTTP 200 + `BadRequest` + `originalMessage:"GLM_5_3_… is not a multimodal model"`【实测】。
   ⇒ 按**逐模型**声明模态，非视觉模型带图在前置拦截里报 `UNSUPPORTED_CONTENT`，**别透传**。
 
-## 7. 未接入（如实登记）
+## 7. 用量 / 积分查询（公开文档与源码证据）
 
-- **积分 / 余额 / 签到**：三份材料 + 本机目录均**未发现任何端点** ⇒
-  `credits: { balance: false, dailyCheckin: false }` 显式登记（「查不到」≠「没接线」），
-  且不建 `deveco-credits.ts`。
-- **临期折算**：无余额报文 ⇒ 登记在 `expiry-runtime-parity.spec.ts` 的 `NOT_EXPIRY_WIRED`。
+- **修订此前结论**：旧版「未发现积分、余额端点」已过时。DevEco Code 第一方公开仓库的提交 `022f71a`（提交说明：`feat(deveco): replace the token quota with the credit balance`）明确记录：`/usage` 请求 `POST /codeGenie/credit/query` 并显示单条积分余额；当接口返回 `CreditDisabled`（409）、未部署（404/501）或网关边缘拒绝（401 + 124002）时回退到旧 token quota 页面。见[第一方变更记录](https://gitcode.com/openharmony-sig/deveco-code/commit/022f71a0ef9bc4b5444590602e81e29dfc709f5a?ref=develop)及其[GitCode API 提交元数据](https://gitcode.com/api/v5/repos/openharmony-sig/deveco-code/commits/022f71a0ef9bc4b5444590602e81e29dfc709f5a)。
+- 官方 DevEco Code 模型配置文档描述了登录、模型配置及每账号默认 50 次/分钟的限流，但未公开记载上述查询接口或其响应 schema：[DevEco Code 配置 Models](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/ide-deveco-code-model/)。因此结论应表述为「第一方客户端源码实现了内部用量查询」，**不能**称为有公开、受支持的 Huawei account quota API。
+- 可交叉核对的实现细节来自非官方适配器：其 README 明确说明这是从 DevEco Code 0.2.6 MIT 源码读取端点、只用 fake server 测试且尚未用真实华为账号验证；该适配器将积分查询写为 `POST /codeGenie/credit/query`，未启用积分时查 `/sse/codeGenie/queryUsageQuota` 的 `userHourly` / `userWeekly` / `userMonthly` 窗口：[适配器 README](https://github.com/magpie-community/plugins/tree/main/packages/deveco)、[适配器实现](https://github.com/magpie-community/plugins/blob/main/packages/deveco/index.mjs)。此处只作为源码阅读线索，不视为华为服务端契约的独立验证。
+- **响应 schema 未从第一方公开文档确认**：社区适配器按 `data.availableCredit`、`data.totalUsedCredit`、`data.totalGrantedCredit` 读取积分，quota 走 `data.userHourly/userWeekly/userMonthly` 与 `nextResetTime`；这些字段目前只能标为二手实现所读取的字段，不能保证稳定或对外兼容。
+- 本仓库本机 2026-12-12 的探测范围只覆盖登录、目录和推理，并未探测用量查询端点；当前集成测试只用 fake fetch 验证查询与解析，不发真实华为账号请求。余额查询已接入，但 endpoint/schema 仍须标为第一方客户端内部实现及二手字段推断，而非公开稳定 API。
+- **token 配额回退（2026-12-13 实测驱动，2026-12-14 修正两处）**：本机真实账号打 `/codeGenie/credit/query` 收到 `HTTP 401 + "用户修改的审核状态非法"`。按第一方客户端的回退条件（409 / 404 / 501 / 401 含 124002；401 无业务码时也回退；`HTTP 200 + code: 409` 的信封形态同样回退），`deveco-credits.ts` 会改查 `POST /sse/codeGenie/queryUsageQuota`。⚠️ 两处实测修正：① 配额端点在 `/sse/` 网关下，**必带 `Chat-Id` 头**（32 位 hex）—— 首版没带，网关回 `HTTP 400`，错误正文藏在 `param.originalMessage`（"SSE request missing header:Chat-Id"）而不是顶层 `message`，这就是「配额查询也失败（HTTP 400）」那次报障的根因；② 真实 schema 不是社区 README 简写的窗口级标量，而是 `data.userHourly/userWeekly/userMonthly` 各为 `{ enabled, usage: Record<model, { used, total }>, nextResetTime? }` —— **逐模型**给出 used/total，窗口级数值须对 usage 求和；`enabled: false` 的窗口整体跳过；`nextResetTime` 映射为包的 `cycleEndTime`。配额端点也失败时错误原文读 `message` / `param.originalMessage` / `error.msg` 三种形态，保留两段 HTTP 状态，不伪造 0。
+
+## 8. 暂不接入
+
+- **临期折算**：本渠道已有聚合余额查询，但报文未提供逐包、周期或到期元数据，暂不接入临期折算；登记在 `expiry-runtime-parity.spec.ts` 的 `NOT_EXPIRY_WIRED`。
 - **图片生成 / 语音**：产物目录里没有这类模型，不做。
 - **国际站**：登录页只接受 `siteId=1`（中国站），没有第二套站点 ⇒ 不做「同族两站」。

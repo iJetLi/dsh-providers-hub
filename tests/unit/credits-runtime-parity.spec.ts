@@ -236,6 +236,82 @@ describe('★ credits 表真的驱动分派（注入哨兵，硬编码分支不�
     ).toBe(4242)
   })
 
+  it('credits.balances 对 DevEco Code 返回真实查询到的余额', async () => {
+    const { call, pool, credentials } = makeRpc()
+    await seed(pool, 'deveco', 'deveco-1', 'DEVECO_ACCOUNT_SPEC')
+    await credentials.set('DEVECO_ACCOUNT_SPEC', JSON.stringify({ access_token: 'deveco-balance-test' }))
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      expect(String(input)).toBe('https://cn.devecostudio.huawei.com/codeGenie/credit/query')
+      expect(init?.method).toBe('POST')
+      return new Response(JSON.stringify({
+        code: 200,
+        data: { availableCredit: '75.25', totalUsedCredit: '24.75', totalGrantedCredit: '100' },
+      }), { status: 200 })
+    })
+
+    const result = await call('credits.balances', { provider: 'deveco' })
+
+    expect(result.ok).toBe(true)
+    expect(result.value.accounts).toHaveLength(1)
+    expect(result.value.accounts[0]?.balance?.total).toBe(75.25)
+    expect(result.value.accounts[0]?.balance?.packages[0]?.name).toBe('Credits')
+    expect(result.value.accounts[0]?.error).toBeUndefined()
+  })
+
+  it('credits.balances 对 DevEco Code 保留上游失败原因且不伪装成 0', async () => {
+    const { call, pool, credentials } = makeRpc()
+    await seed(pool, 'deveco', 'deveco-1', 'DEVECO_ACCOUNT_SPEC')
+    await credentials.set('DEVECO_ACCOUNT_SPEC', JSON.stringify({ access_token: 'deveco-balance-test' }))
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({
+      code: 409,
+      message: 'CreditDisabled',
+    }), { status: 200 }))
+
+    const result = await call('credits.balances', { provider: 'deveco' })
+    const row = result.value.accounts[0] as { balance: unknown; error?: string }
+
+    expect(result.ok).toBe(true)
+    expect(row.balance).toBeNull()
+    expect(row.error).toContain('CreditDisabled')
+  })
+
+  it('credits.balances 对 DevEco Code 在积分被拒时回退到 token 配额窗口', async () => {
+    const { call, pool, credentials } = makeRpc()
+    await seed(pool, 'deveco', 'deveco-1', 'DEVECO_ACCOUNT_SPEC')
+    await credentials.set('DEVECO_ACCOUNT_SPEC', JSON.stringify({ access_token: 'deveco-balance-test' }))
+    const urls: string[] = []
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      urls.push(url)
+      if (url.endsWith('/codeGenie/credit/query')) {
+        return new Response(JSON.stringify({ message: '用户修改的审核状态非法' }), { status: 401 })
+      }
+      expect(new Headers(init?.headers).get('Chat-Id')).toMatch(/^[0-9a-f]{32}$/)
+      return new Response(JSON.stringify({
+        code: 200,
+        data: {
+          userHourly: { enabled: true, usage: { 'model-a': { used: '1200', total: '100000' } } },
+          userWeekly: {
+            enabled: true,
+            usage: {
+              'model-a': { used: '34000', total: '500000' },
+              'model-b': { used: '1000', total: '100000' },
+            },
+          },
+        },
+      }), { status: 200 })
+    })
+
+    const result = await call('credits.balances', { provider: 'deveco' })
+    const row = result.value.accounts[0] as { balance?: { total?: number }, error?: string }
+
+    expect(urls[0]).toBe('https://cn.devecostudio.huawei.com/codeGenie/credit/query')
+    expect(urls[1]).toBe('https://cn.devecostudio.huawei.com/sse/codeGenie/queryUsageQuota')
+    expect(result.ok).toBe(true)
+    expect(row.balance?.total).toBe(600000 - 35000)
+    expect(row.error).toBeUndefined()
+  })
+
   it('credits.balances 走注入的表：buddy 与 workbuddy 各自拿到**自己**那条实现', async () => {
     // 两家各回一个不同的哨兵 ⇒ 同时证明「查到了表」与「没有串到隔壁」。
     const { call, pool, credentials } = makeRpc({
@@ -687,6 +763,8 @@ const BALANCE_PATH_OF: Readonly<Record<string, string>> = {
   doubao: '/alice/commerce/sale/subscription/overview/',
   // QuWork（2026-12-08）：余额在账号域 `llm.rrzu.com` 的 `/api/user/self`，
   // 与模型网关 `llm.quwork.cn/v1` 不同源。
+  // DevEco Code 使用第一方客户端内部查询端点（服务端 schema 未公开）。
+  deveco: '/codeGenie/credit/query',
   qurwork: '/api/user/self',
 }
 
@@ -911,7 +989,8 @@ describe('★★ 生产积分表的内容（源码文本断言的行为替代）
     //    `credits.balance: true`、不在特例表）⇒ 25 → 27。余额走账号级
     //    `{apiRoot}/api/v2/subscription/credits-balance`（**不在 `/v1` 下**、
     //    信封 `code` 是字符串 `"000000"`），两站同一路径、不同 host。
-    expect(expected.length).toBe(30)
+    // DevEco Code 加入 credits.balance（2026-12-13）：30 → 31。
+    expect(expected.length).toBe(31)
     // ⚠️ **关键集合判据必须对「生产真正调用的那种形态」也成立**（2026-10-08 复审 C1）：
     //    上面那次是 `createProviderCredits()`（无 deps），而端点与 `index.ts` 调的
     //    都是 `createProviderCredits({ loomy, raccoon, zcode })`。deps 只应影响**实现**，

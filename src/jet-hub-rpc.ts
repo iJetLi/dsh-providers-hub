@@ -3209,6 +3209,8 @@ function registerJetHubEndpoints(
     // ⚠️ 与 `src/index.ts` 的 `creditsTable` 是**两个独立调用**，必须同改
     //（本仓库记过「只接一处」的复发形态：minimaxXff 就漏过一次）。
     minimaxIntlFetchFor: (accountId) => minimaxIntlFetchForAccount(accountId),
+    // DevEco 余额查询使用同一按账号网络路由。
+    devecoFetchFor: (accountId) => getChannelFetcher(DEVECO.id, accountId),
   })
   /**
    * **一次性奖励**能力表（Loomy 新手任务 / raccoon 登录奖励）。
@@ -3343,9 +3345,8 @@ function registerJetHubEndpoints(
    * ① 没有 refresh 端点的（loomy / zcode 等）；
    * ② 静态 Key / 浏览器 Cookie 型、没有「快过期」概念的（monkeycode 两站 /
    *    qiniu / baizhi / today 两站 / agnescode 两站 / qurwork / modelscope）；
-   * ③ **有续期端点但没有余额能力**的（deveco，2026-12-12）：积分链永远为它
-   *    不触发，续期由 `wiredRefreshTargets` 的启动首轮 + 每 30 分钟批量与适配器
-   *    AUTH 兜底承担（详见豁免表里那条理由）。
+   * ③ 有真实续期端点且余额查询启用的 provider（含 DevEco）：积分入口会调用其续期链，
+   *    不应因之前 balance:false 时的豁免理由继续排除。
    * 合并 2026-10-08 的 provider 抽象重构后用 {@link authOf} 查表，
    * 故这里只是**能力判据**（该不该尝试自愈），不是分派表本身。
    *
@@ -3374,6 +3375,8 @@ function registerJetHubEndpoints(
     //    只需一次 refresh，且**日志零字**。
     MINIMAX_INTL.id,
     GEMINI.id,
+    // DevEco access token 由长期 JWT 续期；其余额能力已启用，必须参与积分前自愈。
+    DEVECO.id,
     // ⚠️ officeace（2026-10-13 审计补）：STS 寿命**约 2 小时**，正落在
     // 「睡眠/挂起恢复后到定时器补触发那一轮之间」这个窗口内 ⇒ 漏登记的症状
     // 与 issue IKKHL5 逐字相同（卡片红「已过期」+ 积分行 HTTP 401 + 窗口内

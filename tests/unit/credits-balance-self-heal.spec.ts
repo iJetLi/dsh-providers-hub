@@ -109,6 +109,7 @@ function setup(options: HarnessOptions) {
     trae: a('trae'), cline: a('cline'), loomy: a('loomy'),
     raccoon: a('raccoon'), minimax: a('minimax'), zcode: a('zcode'),
     gemini: a('gemini'),
+    deveco: a('deveco'),
     officeace: {} as never,
     // ⚠️ accio 必须在这里：本 harness 的 auths 与 `JetHubAuths` **逐键同形**
     //（少一个键本应编译不过，但调用处是 `as never` 转型，故由下面那条
@@ -150,6 +151,16 @@ describe('credits.balances 的按需自愈（issue IKKHL5 建议 C）', () => {
     expect(calls).toEqual([{ provider: 'minimax', ref: 'MINIMAX_ACCOUNT_1', accountId: 'a1' }])
     // 续期失败不改变端点契约：仍回 ok（逐账号带 error）
     expect(result.ok).toBe(true)
+  })
+
+  it('DevEco 过期 access token 在 credits.balances 前触发长期 JWT 续期', async () => {
+    const { call, calls } = setup({
+      accounts: [expiredEntry({ id: 'deveco-a1', provider: 'deveco', credentialRef: 'DEVECO_ACCOUNT_1' })],
+    })
+
+    await call('credits.balances', { provider: 'deveco' })
+
+    expect(calls).toEqual([{ provider: 'deveco', ref: 'DEVECO_ACCOUNT_1', accountId: 'deveco-a1' }])
   })
 
   it('未过期的账号**一个续期请求都不多发**', async () => {
@@ -706,7 +717,6 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     MARVIS: 'marvis',
     // QuWork（2026-12-08）：常量名与 id 同形。
     QURWORK: 'qurwork',
-    // ⚠️ DevEco Code（2026-12-12）：常量名与 id 同形（逐条列举，不靠大写推）。
     DEVECO: 'deveco',
   }
 
@@ -778,17 +788,6 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     // 没有换发端点；`access_token` 的 refresh 只影响积分查询、与模型材料无关
     // ⇒ 自愈链（按凭据续期模型令牌）无事可做。
     ['qurwork', '模型令牌 llm_token 只在网页登录时下发一次、无 refresh 端点；access_token 的续期只服务积分查询，不改变模型凭据 ⇒ 自愈链无事可做'],
-    // ⚠️ DevEco Code（2026-12-12）：**有真实续期端点**（长期 JWT → access），
-    //    所以「无 refresh 端点」不是它的理由。它**不进**
-    //    `SELF_HEAL_REFRESHABLE_PROVIDERS` 的理由是**没有余额能力**：
-    //    registry 里 `credits: { balance: false, dailyCheckin: false }`，
-    //    上游三份材料与本机实测探针均无积分/签到端点 ⇒ 积分链（balances /
-    //    claimAll）永远不会为它触发 `healExpiredAccountBeforeBalance`。
-    //    它的续期由 `wiredRefreshTargets`（启动首轮 + 每 30 分钟批量）与适配器
-    //    的 AUTH 兜底承担。
-    //    ⚠️ 可核对：`provider-runtime-wiring.spec.ts` 真跑 apply() 断言它注册了
-    //    auth 实例；`refresh-bootstrap-wiring.spec.ts` 断言它进了批量续期表。
-    ['deveco', '有真实续期端点（长期 JWT → access），但**没有余额能力**（credits.balance: false，上游无积分/签到端点）⇒ 积分链永远不会为它触发自愈；续期由 wiredRefreshTargets（启动首轮 + 每 30 分钟）与适配器 AUTH 兜底承担'],
   ])
 
   it('★ Set 里的字面量恰好是 codearts / buddy / workbuddy（多一个少一个都红）', () => {
@@ -805,12 +804,11 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     //    回头改数字）—— 快照式数字必然腐坏（本仓库既有教训）。
     const { constants } = selfHealSetParts()
     expect(constants.slice().sort()).toEqual([
-      'ACCIO', 'ASTUDIO', 'AUTOCLAW', 'AUTOCLAW_INTL', 'CLINE', 'CODERLY', 'GEMINI',
-      'LOBSTERAI',
+      'ACCIO', 'ASTUDIO', 'AUTOCLAW', 'AUTOCLAW_INTL', 'CLINE', 'CODERLY',
+      'DEVECO', 'GEMINI', 'LOBSTERAI',
       // ⚠️ 2026-11-09 加 marvis（腾讯 Marvis）：有真实 refresh 端点。
       'MARVIS',
-      'MINIMAX', 'MINIMAX_INTL', 'OFFICEACE', 'QODER', 'QODER_CN', 'RACCOON',
-      'TRAE',
+      'MINIMAX', 'MINIMAX_INTL', 'OFFICEACE', 'QODER', 'QODER_CN', 'RACCOON', 'TRAE',
     ])
   })
 
@@ -819,7 +817,7 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     const inSet = new Set([...literals, ...constants.map((c) => ID_OF[c] ?? c)])
     expect([...inSet].sort()).toEqual([
       'accio', 'astudio', 'autoclaw', 'autoclawintl', 'buddy', 'cline', 'codearts', 'codely',
-      'gemini', 'lobsterai', 'magicrew', 'magicrewintl', 'marvis', 'minimax', 'minimaxintl', 'officeace',
+      'deveco', 'gemini', 'lobsterai', 'magicrew', 'magicrewintl', 'marvis', 'minimax', 'minimaxintl', 'officeace',
       'qoder', 'qodercn', 'raccoon', 'trae', 'workbuddy',
     ])
     // 反向：两家没有 refresh 端点，必须**静默跳过**而非尝试续期。

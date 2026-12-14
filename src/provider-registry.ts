@@ -1331,19 +1331,20 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
      *
      * ## 能力登记的依据（2026-12-12 本机真机实测 + 调研材料）
      *
-     * - `credits: { balance: false, dailyCheckin: false }` —— **显式 false 是
-     *   「确认过没有」，不是「忘了登记」**。依据：本机实测的端点全表与调研材料里
-     *   **均无积分/签到端点**（登记在 `docs/agent-notes/providers-deveco.md` §7）；
-     *   DevEco 是「内置免费模型通道」，账号级配额由上游按限流形态表达
-     *   （见 `deveco-product.ts` 的新建会话 ≈5 次/分钟闸门），没有可查询的余额。
+     * - `credits.balance: true` —— DevEco Code 第一方客户端提交已增加 `/codeGenie/credit/query`
+     *   用量查询（第一方客户端内部实现，未形成公开、受支持的 Huawei API 契约）；
+     *   schema 依据二手实现读取的 `data.availableCredit` 等字段，按 `deveco-credits.ts`
+     *   保守解析，异常/未知结构必须回可读失败，不能伪造成 0。依据登记在
+     *   `docs/agent-notes/providers-deveco.md` §7。
+     * - `dailyCheckin: false` —— 未发现第一方签到能力，不推测签到端点。
      * - `rateLimit: false` —— 依据：`src/deveco-adapter.ts` **不写** `modelRateLimits`
      *   （429 不落池标记）。本家的限流是「新建上游会话」闸门，已由会话池
      *   （`DEVECO.sessionTtlMs` / `newSessionMinGapMs`）与错误上的
      *   `providerRetryAfterMs` 处理 ⇒ 客户端「重测 / 重置」两个按钮点下去是
      *   **零请求、零清除**，故显式关入口（与 astudio / magicrew 同型同因）。
      * - `accountTest` 省略：探活要真发一次推理（消耗额度），且本家有独立限流闸门。
-     * - `creditPackages` / `permanentLock` / `usesExpiryWindow` 省略：没有余额，
-     *   三类都以「能读到逐包额度」为前提。
+     * - `creditPackages` / `permanentLock` / `usesExpiryWindow` 省略：目前只从客户端读到聚合余额，
+     *   没有逐包/周期/到期字段证据，三类能力不能推测开启。
      * - `settingsNamespace` **刻意不写**：它是老契约（DSH ≤0.1.6）的 namespace，
      *   只有当年那份硬清单里的家才登记；`provider-registry.spec.ts` 对这份清单
      *   有硬断言（恰好 20 个 id），多写一个就红。新渠道一律不登记（qurwork 同款）。
@@ -1357,7 +1358,7 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     label: 'DevEco Code (华为)',
     displayName: 'DevEco Code',
     logoClass: 'deveco',
-    credits: { balance: false, dailyCheckin: false },
+    credits: { balance: true, dailyCheckin: false },
     rateLimit: false,
     channel: true,
   },

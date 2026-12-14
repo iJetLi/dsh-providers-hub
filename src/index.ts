@@ -7764,6 +7764,8 @@ async function fetchBalanceReading(
     // 不接它 ⇒ 用户配好代理后对话能用、**积分行却仍报「余额查询失败」**，
     // 症状与 issue IKMEVG 逐字相同（PR !145 当时只接了选号器，本文件这处漏了）。
     minimaxIntlFetchFor: minimaxIntlFetchForAccount,
+    // DevEco 余额查询使用同一按账号网络路由。
+    devecoFetchFor: (accountId) => getChannelFetcher(DEVECO.id, accountId),
   })
   /**
    * **一次性奖励**能力表（Loomy 新手任务 / raccoon 登录奖励）。
