@@ -18,10 +18,10 @@
  *
  * 只有 `DSH_DEVECO_E2E=1` 时才跑；**未设置时整个文件 `describe.skip`**（CI 不会红）。
  *
- * ⚠️ 本渠道是**免费通道**（官方口径：50 请求/分钟/账号，无月总量），没有 credits /
- * 余额 / 签到端点（`docs/agent-notes/providers-deveco.md` §7）⇒ 不像 qoder/minimax 那样需要
- * `_CONFIRM=yes`。代价是它会真实消耗上游的**新建会话额度**（≈5 次/分钟），故本探针
- * 全程复用同一会话，整轮默认只新建 2 个上游会话。
+ * ⚠️ 本渠道是**免费通道**（官方口径：50 请求/分钟/账号，无月总量），积分与配额查询
+ * 属只读端点（`docs/agent-notes/providers-deveco.md` §7，不消耗对话额度）⇒ 不像
+ * qoder/minimax 那样需要 `_CONFIRM=yes`。代价是它会真实消耗上游的**新建会话额度**
+ * （≈5 次/分钟），故本探针全程复用同一会话，整轮默认只新建 2 个上游会话。
  *
  * 凭据按优先级三选一（**任何令牌都不得写进仓库文件**，见各分支注释）：
  * 1. `DSH_DEVECO_CREDENTIAL_JSON`：直接给一段 JSON（其它 provider 的探针同款逃生口）；

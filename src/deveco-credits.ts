@@ -3,14 +3,14 @@ import { channelFetch } from './channel-http-client.js'
 import { devecoAuthHeaders, devecoChatId, type DevecoCredential } from './deveco.js'
 import type { CreditBalance, CreditPackage } from './credits.js'
 
-/** 查询 DevEco 积分余额的网络超时。 */
-export const DEVECO_CREDITS_TIMEOUT_MS = 15_000
+/** 查询 DevEco 积分/配额的网络超时。 */
+const DEVECO_CREDITS_TIMEOUT_MS = 15_000
 
 /** DevEco Code 内置积分查询的第一方客户端路径；它不是公开承诺的 API。 */
-export const DEVECO_CREDIT_QUERY_PATH = '/codeGenie/credit/query'
+const DEVECO_CREDIT_QUERY_PATH = '/codeGenie/credit/query'
 
 /** 未启用积分时的旧 token 配额窗口端点（第一方客户端的回退目标）。 */
-export const DEVECO_USAGE_QUOTA_PATH = '/sse/codeGenie/queryUsageQuota'
+const DEVECO_USAGE_QUOTA_PATH = '/sse/codeGenie/queryUsageQuota'
 
 export interface DevecoCreditBalanceResult {
   balance: CreditBalance | null
@@ -80,9 +80,7 @@ function toCreditBalance(parsed: ParsedCreditResponse): CreditBalance | undefine
     unit: 'credit',
     remaining: balance,
     total: totalKnown ? totalGranted : balance,
-    ...(totalKnown
-      ? { totalKnown: true }
-      : { totalKnown: false }),
+    totalKnown,
     used: totalUsed ?? 0,
     active: true,
     cycleStartTime: '',
@@ -144,17 +142,17 @@ function parseQuotaResponse(input: unknown): ParsedQuotaResponse {
     return { error: '配额响应缺少 data 对象' }
   }
   const data = body.data as Record<string, unknown>
+  // 表驱动：键名 → 展示名（小时/周/月三个窗口同形，只是键与中文名不同）。
+  const QUOTA_WINDOWS: ReadonlyArray<readonly [key: string, label: string]> = [
+    ['userHourly', '本小时'],
+    ['userWeekly', '本周'],
+    ['userMonthly', '本月'],
+  ]
   const windows: QuotaWindow[] = []
-  if (typeof data.userHourly === 'object' && data.userHourly !== null) {
-    const w = parseQuotaWindow(data.userHourly as Record<string, unknown>, '本小时')
-    if (w !== undefined) windows.push(w)
-  }
-  if (typeof data.userWeekly === 'object' && data.userWeekly !== null) {
-    const w = parseQuotaWindow(data.userWeekly as Record<string, unknown>, '本周')
-    if (w !== undefined) windows.push(w)
-  }
-  if (typeof data.userMonthly === 'object' && data.userMonthly !== null) {
-    const w = parseQuotaWindow(data.userMonthly as Record<string, unknown>, '本月')
+  for (const [key, label] of QUOTA_WINDOWS) {
+    const raw = data[key]
+    if (typeof raw !== 'object' || raw === null) continue
+    const w = parseQuotaWindow(raw as Record<string, unknown>, label)
     if (w !== undefined) windows.push(w)
   }
   if (windows.length === 0) {
@@ -195,10 +193,14 @@ function shouldFallbackToQuota(
   body: Record<string, unknown> | undefined,
 ): boolean {
   if (httpStatus === 404 || httpStatus === 501) return true
+  // ⚠️ 上游业务码常以字符串形态出现（SSE 错误帧实测 `code:"403"`），
+  // 逐个数字/字符串都认，不做数字强转 —— 假命中会把 5xx 故障藏进回退。
   const code = readUpstreamCode(body)
+  const codeIs = (expected: string): boolean =>
+    code !== undefined && String(code) === expected
   if (httpStatus === 409) return true
-  if (httpStatus === 200 && code === 409) return true
-  if (httpStatus === 401) return code === undefined || code === 124002 || code === '124002'
+  if (httpStatus === 200 && codeIs('409')) return true
+  if (httpStatus === 401) return code === undefined || codeIs('124002')
   return false
 }
 
@@ -258,16 +260,16 @@ export async function fetchDevecoCreditBalance(
     ? credit.json as Record<string, unknown>
     : undefined
   if (shouldFallbackToQuota(credit.status, creditBody)) {
+    // 统一叫「回退到配额」；对 404/501（未部署）场景同样成立 —— 第一方
+    // 客户端对这三种形态都走同一条回退路径。
     let quota: { status: number, json: unknown, response: Response }
     try {
       // ⚠️ 配额端点在 `/sse/` 网关下：与对话路径同因，**必带 Chat-Id**
       // （实测缺它回 HTTP 400，body 的 param.originalMessage 写着
-      // "SSE request missing header:Chat-Id"）。
+      // "SSE request missing header:Chat-Id"）。复用积分请求头再补 Chat-Id。
       quota = await requestJson(`${product.apiBase}${DEVECO_USAGE_QUOTA_PATH}`, {
-        ...devecoAuthHeaders(credential, product),
+        ...creditHeaders(),
         'Chat-Id': devecoChatId(),
-        lang: 'cn',
-        'Content-Type': 'application/json;charset=UTF-8',
       })
     } catch (error) {
       return {
@@ -282,14 +284,14 @@ export async function fetchDevecoCreditBalance(
       const message = readUpstreamErrorMessage(quotaBody)
       return {
         balance: null,
-        error: `DevEco 积分未启用（HTTP ${credit.status}），配额查询也失败（HTTP ${quota.status}）：${message}`,
+        error: `DevEco 积分不可用（HTTP ${credit.status}），配额查询也失败（HTTP ${quota.status}）：${message}`,
       }
     }
     const parsedQuota = parseQuotaResponse(quota.json)
     if (parsedQuota.error !== undefined) {
       return {
         balance: null,
-        error: `DevEco 积分未启用（HTTP ${credit.status}），配额响应无效：${parsedQuota.error}`,
+        error: `DevEco 积分不可用（HTTP ${credit.status}），配额响应无效：${parsedQuota.error}`,
       }
     }
     return { balance: quotaBalance(parsedQuota.windows ?? []) }

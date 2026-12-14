@@ -123,10 +123,12 @@ describe('fetchDevecoCreditBalance', () => {
     expect(result.balance?.total).toBe(600000 - 35000)
   })
 
-  it('HTTP 200 + 业务码 409（积分未启用）同样回退到配额窗口', async () => {
+  it('HTTP 200 + 业务码 409（积分未启用，字符串形态 code）同样回退到配额窗口', async () => {
     const fetcher = (async (url: string | URL | Request) => {
       if (String(url).endsWith('/codeGenie/credit/query')) {
-        return new Response(JSON.stringify({ code: 409, message: 'CreditDisabled' }), { status: 200 })
+        // 上游业务码常以字符串出现（SSE 错误帧实测 code 为字符串），
+        // "409" 与 409 都必须触发回退。
+        return new Response(JSON.stringify({ code: '409', message: 'CreditDisabled' }), { status: 200 })
       }
       return new Response(JSON.stringify({
         code: 200,

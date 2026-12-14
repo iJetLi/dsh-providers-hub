@@ -1343,8 +1343,9 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
      *   `providerRetryAfterMs` 处理 ⇒ 客户端「重测 / 重置」两个按钮点下去是
      *   **零请求、零清除**，故显式关入口（与 astudio / magicrew 同型同因）。
      * - `accountTest` 省略：探活要真发一次推理（消耗额度），且本家有独立限流闸门。
-     * - `creditPackages` / `permanentLock` / `usesExpiryWindow` 省略：目前只从客户端读到聚合余额，
-     *   没有逐包/周期/到期字段证据，三类能力不能推测开启。
+     * - `creditPackages` / `permanentLock` / `usesExpiryWindow` 省略：配额窗口虽有
+     *   窗口级重置时刻（`nextResetTime`，映射为包的 cycleEndTime），但**没有逐包
+     *   到期 / 永久锁定语义**证据，三类能力不能推测开启。
      * - `settingsNamespace` **刻意不写**：它是老契约（DSH ≤0.1.6）的 namespace，
      *   只有当年那份硬清单里的家才登记；`provider-registry.spec.ts` 对这份清单
      *   有硬断言（恰好 20 个 id），多写一个就红。新渠道一律不登记（qurwork 同款）。
