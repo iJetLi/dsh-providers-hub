@@ -1085,12 +1085,35 @@ if (this.options.accountPool && (isRateLimited(errorText, response.status) || ch
    实测 master 的 `conversation id missing` 同形态**同样**如此 ⇒ **不是本次引入**。
    有池时（本插件的正常形态）走换号循环、本档生效。修它要改 400 早退分支的**整体口径**，
    超出本 PR 范围。
-2. **「逐请求判定」排除不了「同账号 + 同一 Conv 头值重复用」的状态粘性**：
-   实测每轮 `200→400→200` 里三枚头都是**新值**，从未复用过同一个值 ⇒ 该形态**未测**。
-   本仓每次 `send()` 都 `crypto.randomUUID()`（逐请求换新值）⇒ 现状恒不触发。
-   ⚠️ **但本档「不写冷却」的结论依赖这个前提**：若有人改成会话级复用同一个 Conv 头值，
-   前提消失，且症状（每轮 400、换号无益）**与账号封禁同形**。届时须重新评估并补
-   「同值连发 N 次」的 e2e。本轮不补：它是上游行为的未知面，现状恒不触发。
+2. **会话头复用的适用范围（#234）**。此前 `200→400→200` 的对照每轮都换了三个值，
+   只能说明这些请求可独立判定。CodeBuddy 的 `deepseek-v4.1-flash` 在两个账号上均完成了
+   同值连续 15 次推理，切回首个账号也成功。另一次单账号长前缀对照中观察到的零命中较少，
+   样本不足以判断长期效果或排除分桶差异。账号冷却策略保持不变。
+
+#### CodeBuddy Flash 主对话的会话头
+
+- `BuddyProduct.sessionConversationModels` 仅在 CodeBuddy 配置中列入 `deepseek-v4.1-flash`。
+  主对话需要有效的 `options.sessionId` 和可识别的账号。模块加载时生成随机密钥，
+  用 HMAC-SHA256 从产品、账号池 ID、凭据用户 ID 和会话 ID 派生 `X-Conversation-ID`。
+  只使用已有的账号标识，不使用令牌。换号或切换会话都会改变会话头，切回原账号和会话时恢复原值。
+  密钥不落盘。进程重启或模块重新求值时换钥，仅重挂插件且沿用模块缓存时密钥不变。
+- 每次发送都为请求 ID 和消息 ID 生成同一个新值。请求体中的 `prompt_cache_key`
+  沿用原有规则。辅助请求、缺少会话或账号标识的请求、其他模型和 WorkBuddy 仍逐次更新三个头。
+- **紧急关闭**。若同一会话连续收到 400，先在 DSH 进程环境中设置 `BUDDY_STABLE_CONV=0`，
+  恢复逐请求生成三个头。每次发送都会读取开关。若从外部修改启动环境，需重启进程使其继承新值。
+  清除变量可恢复默认行为。开关不会清除已有的冷却或封禁标记。
+- `pnpm test` 默认运行 `tests/unit/buddy-flash-conversation.spec.ts`，离线覆盖连续发送、
+  401 刷新、换号、切回、关闭开关、模块换钥和产品隔离。
+- **付费实测**。仅在可信环境中分别注入 `DSH_BUDDY_CREDENTIAL_JSON` 和
+  `DSH_BUDDY_SECOND_CREDENTIAL_JSON`，两者均为含 `user_id`、`access_token` 的有效 CodeBuddy
+  凭据 JSON，账号和令牌均需不同。下列命令会开启 `DSH_BUDDY_E2E=1` 和
+  `DSH_BUDDY_E2E_CONFIRM=yes`，固定使用 Flash 4.1，独立于 `DSH_BUDDY_E2E_MODEL`。
+  同一会话按 A 15 次、B 15 次、切回 A 1 次发送，**共 31 次计费请求**，首次拒绝即停止。
+  检查实际发送的凭据和各个头、缓存键、HTTP 状态与推理结束事件。显式选择账号，不评估自动选号或缓存命中率。
+
+```sh
+pnpm test:e2e:buddy-flash-conversation
+```
 
 ### ✅ 可向上游升级的**具体凭据**（IKM7SG 第二次取证，2026-10-16 19:23）
 

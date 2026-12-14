@@ -1,6 +1,6 @@
 {
   "name": "dsh-providers-hub",
-  "version": "0.3.0-rc.1",
+  "version": "0.3.0-rc.2",
   "description": "DeepSeek Harness plugin: one hub for AI coding providers — account login, multi-account pools, silent credential refresh, credit claiming, and a local OpenAI-compatible gateway",
   "type": "module",
   "main": "lib/index.js",
@@ -43,6 +43,7 @@
     "test:e2e:officeace-jar": "cross-env DSH_OFFICEACE_JARPROBE_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/officeace-jar-isolation.e2e.spec.ts",
     "test:e2e:buddy": "cross-env DSH_BUDDY_E2E=1 DSH_BUDDY_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/buddy-models.e2e.spec.ts",
     "test:e2e:buddy-cache": "cross-env DSH_BUDDY_E2E=1 DSH_BUDDY_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/buddy-cache-probe.e2e.spec.ts",
+    "test:e2e:buddy-flash-conversation": "cross-env DSH_BUDDY_E2E=1 DSH_BUDDY_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/buddy-flash-conversation.e2e.spec.ts",
     "test:e2e:trae-cache": "cross-env DSH_TRAE_E2E=1 DSH_TRAE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/trae-cache-probe.e2e.spec.ts",
     "test:e2e:zcode-identity": "cross-env DSH_ZCODE_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/zcode-identity-probe.e2e.spec.ts",
     "test:e2e:zcode-claim": "cross-env DSH_ZCODE_E2E=1 DSH_ZCODE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/zcode-claim-probe.e2e.spec.ts",

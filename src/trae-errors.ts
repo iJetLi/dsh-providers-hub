@@ -105,6 +105,10 @@ export function classifyTraeError(status: number, body: string): TraeErrorKind {
   }
 
   // 3. 频率超限（4011）
+  //
+  // ⚠️ 4011 实测是**设备号形态拒绝**（文案却在说 rate limit）—— 归 `soft-rate`
+  // 是刻意保留的取舍（三条改法都更差），完整论据见
+  // {@link TRAE_STREAM_ERROR_KINDS} 的 4011 条目，别只改这里一处。
   if (body.includes('4011') || body.includes('"code":4011')) {
     return 'soft-rate'
   }
@@ -144,7 +148,35 @@ const TRAE_STREAM_ERROR_KINDS: Readonly<Record<number, TraeErrorKind>> = {
   1005: 'hard-plan',
   /** `ide_credits` 日配额耗尽 ⇒ 24h。 */
   4008: 'quota-exceeded',
-  /** 频率超限 ⇒ 60s。 */
+  /**
+   * 频率超限 ⇒ 60s。**实测其实是「设备号形态拒绝」，但刻意仍归此类**。
+   *
+   * ## 为什么（Gitee IL25VS 建议 3 的评估结论：不改，2026-12-13）
+   *
+   * 4011 的文案是 `exceeded the rate limit`，而 GitHub #239 的真机 ABAB 证明
+   * 它是**按设备号形态拒绝**（同账号、同一秒、只换设备头：hex32 → 4011 8/8，
+   * 15 位数字 → 200 SSE 8/8）—— 形态拒绝确实**等多久都不自愈**，报障者据此
+   * 认为「换号循环在 4011 下是空转」。三条候选改法都更差：
+   *
+   * 1. **不写冷却（换号一次即止）**：冷却的真实作用不是「等自愈」，而是
+   *    「60 秒内**别再为已知坏的账号花上游请求**」—— `AccountPool` 的
+   *    `candidateAccounts` 会把冷却中的账号排除，全池冷却时 `getAvailableAccount`
+   *    返回 `null`（**0 次上游请求**）。去掉标记后每次调用都会实打实打满
+   *    `TRAE_MAX_ROTATE`（3 个）账号 ⇒ **请求量放大 3 倍**，可用性一点没变；
+   *    只有个别账号坏时更糟：它在手动顺序里靠前，于是**每一次**调用都先撞它一次。
+   * 2. **长冷却（12h/24h）**：这正是 `AGENTS.md` §5.1 明令禁止的形态
+   *    （把一次上游形态变更放大成「全池一天不可用」）。认证/身份类失败
+   *    **不许**写长状态标记。
+   * 3. **改分类名**（另立 `identity-rejected`）：纯改名，行为不变，只会让
+   *    「可换号集合」与冷却表多一处漂移风险。
+   *
+   * ⇒ 真因已在**出站**修掉（`src/trae.ts` 的 `resolveSoloDeviceId`：对话头改为
+   * `uid` 派生的 15 位数字）。本格保持「换号 + 60s 短冷却」，它同时是
+   * 「真·突发节流」的合法兜底（形态探针里 16 位纯数字曾 4 发 1 次瞬时失败）。
+   * 详见 `docs/agent-notes/providers-trae.md` 的「设备号只接受『纯数字、≤ 16 位』」
+   * 一节（本仓库有一条源码级守卫：**请求头名的字面量只许出现在 `src/trae.ts`**，
+   * 故这里只描述语义，不写那个头名）。
+   */
   4011: 'soft-rate',
 }
 

@@ -101,9 +101,14 @@ export const TRAE_LOGIN_TIMEOUT_MS = 10 * 60 * 1000
  *
  * - `machine_id`：32 位 hex 字符串（设备指纹），登录时生成，**不可每次重新生成**。
  *   上传端按 `machine_id` 标识设备，换机器需要重新登录。
- * - `device_id`：16 位纯数字（签到设备号），登录时生成。同一天内两个账号
- *   共用同一 device_id 会让签到互斥（第二个账号报已签到）。
- *   因此每个账号必须有自己的 device_id。
+ * - `device_id`：**32 位 hex**（登录协议形态，与真实客户端 `login.sh:34` 的
+ *   `openssl rand -hex 16` 一致），登录时生成，每个账号必须互不相同。
+ *   ⚠️ 它随**登录 URL** 的 `device_id` / `x_device_id` 下发，故这里必须保持
+ *   hex32；而**对话/签到请求头**发出的设备号是另一回事 —— 那两条链路都按
+ *   `uid` 现场派生 15 位纯数字（见 {@link resolveSoloDeviceId}），因为上游对
+ *   **请求头**只接受「纯数字、长度 ≤ 16」（GitHub #239 真机 ABAB：hex32 8/8
+ *   被拒成 4011，15 位数字 8/8 通过）。**两条链路的形态约束不同，别用一条去
+ *   改另一条。**
  * - `refresh_token`：ExchangeToken 每次返回会轮换，续期后必须回写。
  */
 export interface TraeCredential {
@@ -160,10 +165,16 @@ export interface TraeCredential {
    */
   machine_id: string
   /**
-   * 签到设备号（16 位纯数字）。
+   * 登录设备号（**32 位 hex**，`openssl rand -hex 16` 的产物）。
    *
-   * 每个账号必须互不相同。Go 端 `deviceid.go` 用 `crypto/rand` 生成。
-   * 登录时生成并持久化，签到接口需要它（空值会报 9004）。
+   * 每个账号必须互不相同。登录时生成并持久化，随**登录 URL** 的
+   * `device_id` / `x_device_id` 下发（`buildTraeLoginURL`）—— 与真实客户端
+   * `login.sh:34` 的 `DEVICE_ID="$(openssl rand -hex 16)"` 逐字同形。
+   *
+   * ⚠️ **它不是对话/签到请求头的设备号**：那两条链路都从 `uid` 现场派生
+   * 15 位纯数字（`traeCheckinHeaders` / {@link resolveSoloDeviceId}），
+   * 因为上游对**请求头**只接受「纯数字、长度 ≤ 16」（GitHub #239 / Gitee IL25VS）。
+   * 存量凭据不需要重登：派生发生在出站时，不读本字段。
    */
   device_id: string
   /** 域名（如 `trae.cn`）。 */
@@ -1533,16 +1544,31 @@ export function generateMachineId(): string {
 }
 
 /**
- * 生成 32 位 hex 字符的 `device_id`。
+ * 生成 32 位 hex 字符的 `device_id`（**登录协议形态，刻意不是 15 位数字**）。
  *
  * 对齐 `login.sh:34`：`DEVICE_ID="$(openssl rand -hex 16)"` —— **hex32**，
- * 与 `machine_id` 同格式。
+ * 与 `machine_id` 同格式。它随登录 URL 的 `device_id` / `x_device_id` 下发、
+ * 并被持久化进凭据（`buildTraeCredential`），故必须与真实客户端同形。
  *
- * ⚠️ 早期实现错误地生成了「16 位纯数字」（那是 CodeBuddy 的签到设备号格式），
- * 与 TRAE 协议不符：该值会随登录 URL 的 `device_id` / `x_device_id` 一起下发，
- * 也会写进凭据并用于签到请求的 `X-Device-Id` 头。
+ * ## ⚠️ 不要为绕开 4011 把它改成「15 位纯数字」（Gitee IL25VS 建议 1，已评估否决）
  *
- * 每个账号必须互不相同 —— 同一天两个账号共用会被「该设备已签到」拦截。
+ * 那个建议的论据是「登录 URL 里的 `device_id` / `x_device_id` 也一起受益」，
+ * 但方向反了 —— 上游对设备号的**形态约束是请求头那一条**，与登录 URL 无关：
+ *
+ * 1. **登录 URL 用 hex32 是实测通的**：本机 4 个存量账号（`TRAE_ACCOUNT_*`）
+ *    全部由本函数生成 hex32、经该 URL 登录成功，凭据至今可用 ⇒ 登录本身
+ *    不因 hex32 被拒；
+ * 2. **请求头的 4011 已由出站派生解决**：`resolveSoloDeviceId` 在构造对话头时
+ *    按 `uid` 现场派生 15 位数字，与 `device_id` 无关（存量凭据因此**免重登**）；
+ * 3. 登录 URL 是 17 参数逐一对齐真实客户端的协议面（`buildTraeLoginURL`），
+ *    在**没有反证**的前提下改这里只是偏离协议 —— 而登录流程是本 provider
+ *    历史上最容易坏的一段（参数名 / 端口 / 回调用例一大堆）。
+ *
+ * 早前本注释写「16 位纯数字与 TRAE 协议不符」，那是**把两条链路的约束搞混了**：
+ * 实测 12 / 14 / 15 / 16 位纯数字在**请求头**上都能通过，被拒的恰恰是 hex32
+ * （形态域外）。所以这里的 hex32 是**登录协议**的要求，不是设备号形态的结论。
+ *
+ * 每个账号必须互不相同（凭据之间不共享设备身份）。
  */
 export function generateDeviceId(): string {
   const buf = new Uint8Array(16)
