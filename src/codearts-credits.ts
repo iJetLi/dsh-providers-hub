@@ -341,14 +341,23 @@ function readRecord(source: Record<string, unknown>, key: string): Record<string
  * - `statistics/plugin`（`PackageInfoService.doFetch`）**直接返回裸对象**
  *   （`toPackageInfo(JSON.parse(body))`，没有 `data` 解包步骤）。
  *
- * 判定顺序：先看 `code`（存在且非 0 即失败），再取 `data`，没有 `data`
- * 就认为 body 本身即数据。这样两种形态都能正确解析，且不会把业务失败
- * 当成成功 —— 那会让「活动未开始」被误报成「领取成功」。
+ * 活动接口必须有合法的 `code` 与对象 `data`，数值业务码允许用数字字符串表达。
+ * 只有账户查询在没有 `code` 时可使用裸对象，不能把这条兼容规则用于领取或确认，
+ * 否则错误响应会被误报为领取成功。
  */
-function unwrapSnapEnvelope(raw: Record<string, unknown>): SnapResult {
-  const code = raw.code
-  const hasCode = typeof code === 'number'
-  if (hasCode) {
+function unwrapSnapEnvelope(raw: Record<string, unknown>, requireEnvelope: boolean): SnapResult {
+  const rawCode = raw.code
+  // 只有账户查询支持裸对象。活动/领取/确认必须提供明确的成功业务码，
+  // 数字字符串按同一套码表处理；空值及非法码不能退化成裸对象成功。
+  if (Object.hasOwn(raw, 'code')) {
+    const code = typeof rawCode === 'number'
+      ? rawCode
+      : typeof rawCode === 'string' && /^-?\d+$/.test(rawCode.trim())
+        ? Number(rawCode.trim())
+        : Number.NaN
+    if (!Number.isSafeInteger(code)) {
+      return { ok: false, code: -1, message: '响应 code 字段无效' }
+    }
     if (code !== 0) {
       const message = readString(raw, 'message') || readString(raw, 'msg')
       return { ok: false, code, message: message.length > 0 ? message : `业务码 ${code}` }
@@ -359,7 +368,8 @@ function unwrapSnapEnvelope(raw: Record<string, unknown>): SnapResult {
     }
     return { ok: false, code, message: '响应缺少 data 字段' }
   }
-  // 无 code 字段：裸对象形态（statistics/plugin）。
+  if (requireEnvelope) return { ok: false, code: -1, message: '响应缺少 code 字段' }
+  // 无 code 字段：裸对象形态仅适用于 statistics/plugin。
   return { ok: true, data: raw }
 }
 
@@ -413,7 +423,10 @@ async function signedSnapRequest(
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       return { ok: false, code: -1, message: UNPARSABLE_RESPONSE_MESSAGE }
     }
-    return unwrapSnapEnvelope(parsed as Record<string, unknown>)
+    return unwrapSnapEnvelope(
+      parsed as Record<string, unknown>,
+      new URL(url).pathname.startsWith('/v1/ops/'),
+    )
   } catch (error) {
     return {
       ok: false, code: -1,
@@ -802,17 +815,24 @@ export async function claimCodeArtsDailyCheckin(
   }
 
   // 服务端要求确认时才补 confirm：IDE 的判据是 `benefit.id !== null`。
-  // confirm 失败**不**把整体判为失败 —— 积分已进入待确认态，报 failed 会让
-  // 用户以为没领到而重复点击；这里如实返回 claimed，把确认异常留在日志层。
+  // 请求受理不等于已经到账。确认失败必须透出，不能计入领取收益或今日完成；
+  // 本次不自动重发 claim，避免在结果不确定时重复执行写操作。
   const benefitId = claimResult.data.id
   if (benefitId !== null && benefitId !== undefined) {
-    await signedSnapRequest(
+    const confirmation = await signedSnapRequest(
       'POST',
       `${CODEARTS_SNAP_ENGINE_URL}${CODEARTS_OPS_CONFIRM_PATH}`,
       credential,
       JSON.stringify({ campaignId: activity.campaignId }),
       fetcher,
     )
+    if (!confirmation.ok) {
+      return {
+        kind: 'failed',
+        code: confirmation.code,
+        message: `领取请求已受理，但积分确认失败，尚不能确认到账：${confirmation.message}。请在官方客户端核对待确认权益。`,
+      }
+    }
   }
 
   // 积分取多级回退：领取响应 → 活动条目。两处都没有时如实记 0，
