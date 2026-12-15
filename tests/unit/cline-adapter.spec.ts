@@ -37,9 +37,9 @@ const cred: ClineCredential = {
   access_token: 'workos:eyJhbGciOiJSUzI1NiIs',
   refresh_token: '<REDACTED-cline-workos-refresh-token>',
   expire_time: Date.now() + 3_600_000,
-  account_id: 'usr-01M3BCV4FYCGJKAWD3MJG3DBQM',
-  email: 'ijetlee@163.com',
-  nickname: 'ijetlee@163.com',
+  account_id: 'usr-example-0001',
+  email: 'user@example.com',
+  nickname: 'user@example.com',
 }
 
 /**

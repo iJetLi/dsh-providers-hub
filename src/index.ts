@@ -6184,7 +6184,7 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
  */
 
   // 一次性修复**老 TRAE 账号**的展示名（与上面 Raccoon 同类，同因）：
-  // 服务端 ScreenName 是**按 uid 自动生成的默认名**（`用户26815487395`），
+  // 服务端 ScreenName 是**按 uid 自动生成的默认名**（`用户00000000000`），
   // 多账号无法区分；`GetUserInfo` 的 `NonPlainTextMobile`（脱敏手机号）可区分。
   // 光改代码只影响新登录的账号，故这里主动补一次。
   //

@@ -1075,7 +1075,7 @@ describe('合并导入（mode: merge）', () => {
     const credentials = createCredentials()
     await credentials.set(
       credentialRef('CLINE_ACCOUNT_E1'),
-      '{"access_token":"a","refresh_token":"r","account_id":"usr-01M3BCV4FYCGJKAWD3MJG3DBQM"}',
+      '{"access_token":"a","refresh_token":"r","account_id":"usr-example-0001"}',
     )
     const pool = createPool({
       accounts: [account({ id: 'cline-existing', provider: 'cline', credentialRef: 'CLINE_ACCOUNT_E1' })],
@@ -1084,7 +1084,7 @@ describe('合并导入（mode: merge）', () => {
 
     const result = await importBackup(credentials, pool, payloadOf({
       credentials: {
-        CLINE_ACCOUNT_N1: '{"access_token":"b","refresh_token":"r2","account_id":"usr-01M3BCV4FYCGJKAWD3MJG3DBQM"}',
+        CLINE_ACCOUNT_N1: '{"access_token":"b","refresh_token":"r2","account_id":"usr-example-0001"}',
       },
       accounts: [account({ id: 'cline-new', provider: 'cline', credentialRef: 'CLINE_ACCOUNT_N1' })],
     }), { mode: 'merge' })

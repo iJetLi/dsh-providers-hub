@@ -464,7 +464,7 @@ describe('AStudio 微信扫码登录与凭据交换（Wechat Scan & completeLogi
       text: async () => JSON.stringify({
         code: 0,
         data: [
-          { uid: '17469144703', ssoSessionId: 'sso-val-123', username: 'TestUser' },
+          { uid: '13900000000', ssoSessionId: 'sso-val-123', username: 'TestUser' },
         ],
       }),
     } as Response)
@@ -472,7 +472,7 @@ describe('AStudio 微信扫码登录与凭据交换（Wechat Scan & completeLogi
     const res = await pollAstudioWechatScan('testfd', { fetcher: mockFetch })
     expect(res.status).toBe('scanned')
     if (res.status === 'scanned') {
-      expect(res.account.uid).toBe('17469144703')
+      expect(res.account.uid).toBe('13900000000')
       expect(res.account.ssoSessionId).toBe('sso-val-123')
       expect(res.account.username).toBe('TestUser')
       expect(res.accounts).toHaveLength(1)
@@ -487,14 +487,14 @@ describe('AStudio 微信扫码登录与凭据交换（Wechat Scan & completeLogi
     } as Response)
 
     const account: AstudioWechatAccount = {
-      uid: '17469144703',
+      uid: '13900000000',
       ssoSessionId: 'sso-bind-token',
     }
     const bindRes = await bindAstudioWechatSession('fd123456', account, { fetcher: mockFetch })
     expect(bindRes.ok).toBe(true)
     const callArgs = mockFetch.mock.calls[0]
     expect(callArgs[0]).toContain('/SSOService/wx/scanlogin/bind')
-    expect(callArgs[1].body).toContain('accountId=17469144703')
+    expect(callArgs[1].body).toContain('accountId=13900000000')
     expect(callArgs[1].body).toContain('ssoSessionId=sso-bind-token')
   })
 
@@ -512,7 +512,7 @@ describe('AStudio 微信扫码登录与凭据交换（Wechat Scan & completeLogi
         status: 200,
         json: async () => ({
           code: 0,
-          data: { nickname: 'AstronDev', mobile: '17469144703' },
+          data: { nickname: 'AstronDev', mobile: '13900000000' },
         }),
       } as Response)
       // 3. bot/models/configs
@@ -532,15 +532,15 @@ describe('AStudio 微信扫码登录与凭据交换（Wechat Scan & completeLogi
       } as Response)
 
     const account: AstudioWechatAccount = {
-      uid: '17469144703',
+      uid: '13900000000',
       ssoSessionId: 'sso-exchange-token',
       username: 'InitUser',
     }
 
     const cred = await completeAstudioLogin(account, { fetcher: mockFetch })
     expect(cred.access_token).toBe('model-bearer-token-12345')
-    expect(cred.account_id).toBe('17469144703')
-    expect(cred.uid).toBe('17469144703')
+    expect(cred.account_id).toBe('13900000000')
+    expect(cred.uid).toBe('13900000000')
     expect(cred.nickname).toBe('AstronDev')
     expect(cred.sso_session_id).toBe('sso-exchange-token')
     expect(cred.login_method).toBe('wechat')

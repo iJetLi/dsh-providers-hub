@@ -6202,7 +6202,7 @@ describe('account.test 端点（**无条件**真发一次请求）', () => {
     access_token: 'AT-gemini',
     refresh_token: 'RT-gemini',
     expiry: '2099-01-01T00:00:00Z',
-    email: 'yinghaolin12@gmail.com',
+    email: 'user2@example.com',
   })
 
   /**
@@ -6563,8 +6563,8 @@ describe('cline.quota / cline.requestLog 端点', () => {
   const CLINE_CREDENTIAL = {
     access_token: 'workos:eyJhbGciOiJSUzI1NiIs',
     refresh_token: '<REDACTED-cline-workos-refresh-token>',
-    account_id: 'usr-01M3BCV4FYCGJKAWD3MJG3DBQM',
-    email: 'ijetlee@163.com',
+    account_id: 'usr-example-0001',
+    email: 'user@example.com',
   }
 
   const LIMITS_RESPONSE = {

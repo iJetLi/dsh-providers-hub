@@ -528,12 +528,12 @@ describe('exchangeBaizhiSessionForKey（网页登录态 ⇒ 自动取回 sk-）'
 describe('fetchBaizhiProfile（登录后取昵称/用户 id）', () => {
   it('200 ⇒ 回 name 与 userId', async () => {
     const { fetchImpl } = makeFetch({
-      body: JSON.stringify({ code: 0, data: { id: 187965886890053, name: 'Spring🐻', status: 'active' } }),
+      body: JSON.stringify({ code: 0, data: { id: 187965886890053, name: 'SpringExample', status: 'active' } }),
     })
     const res = await fetchBaizhiProfile(COOKIE, BAIZHI, { fetchImpl })
     expect(res.ok).toBe(true)
     if (res.ok) {
-      expect(res.name).toBe('Spring🐻')
+      expect(res.name).toBe('SpringExample')
       expect(res.userId).toBe('187965886890053')
     }
   })

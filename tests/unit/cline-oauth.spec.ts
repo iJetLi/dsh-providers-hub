@@ -35,8 +35,8 @@ function registerResponse(): Response {
       expiresAt: '2026-09-25T05:23:47.000Z',
       tokenType: 'Bearer',
       userInfo: {
-        clineUserId: 'usr-01M3BCV4FYCGJKAWD3MJG3DBQM',
-        email: 'ijetlee@163.com',
+        clineUserId: 'usr-example-0001',
+        email: 'user@example.com',
         firstName: '',
         lastName: '',
       },

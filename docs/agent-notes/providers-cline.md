@@ -371,7 +371,7 @@ Cline 面板的账号管理区有一个**订阅额度**按钮（只在 Cline 出
 | 位置 | 值 | 形如 |
 |---|---|---|
 | 面板的过滤条件 `cline.requestLog.accountId` | **账号池 id**（取自 `cline.quota` 的 `accounts[].accountId`，即 `account.id`） | `cline-bb211a53` |
-| 适配器原先在**成功路径**记的 | 凭据里的 `account_id`（Cline 的**用户 id**） | `usr-01M3BCV4FY…` |
+| 适配器原先在**成功路径**记的 | 凭据里的 `account_id`（Cline 的**用户 id**） | `usr-example-0001…` |
 
 两者不相等 ⇒ `readClineRequestHistory({ accountId })` 恒返回空 ⇒ 表格**永远空白**。
 （换号路径当时记的却是池 id —— 同一缺陷的两半，两条出口口径不一致。）
@@ -384,7 +384,7 @@ Cline 面板的账号管理区有一个**订阅额度**按钮（只在 Cline 出
 
 ⚠️ **反向验证已做**（本仓库要求）：把正常路径改回 `credential.account_id ?? …`
 → `cline-adapter.spec.ts` 的「请求记录归属『账号池 id』」**变红**，报错为
-`expected 'usr-01M3BCV4FYCGJKAWD3MJG3DBQM' to be 'cline-bb211a53'`；还原后全绿。
+`expected 'usr-example-0001' to be 'cline-bb211a53'`；还原后全绿。
 
 ⚠️ **做这次反向验证时连踩两个工具坑**（都会让验证**假绿**，务必避开）：
 1. **同一表达式在文件里出现两次**（换号路径 + 正常路径，文本完全相同）——
@@ -1510,7 +1510,7 @@ Cline 面板的账号管理区有一个**订阅额度**按钮（只在 Cline 出
 | 位置 | 值 | 形如 |
 |---|---|---|
 | 面板的过滤条件 `cline.requestLog.accountId` | **账号池 id**（取自 `cline.quota` 的 `accounts[].accountId`，即 `account.id`） | `cline-bb211a53` |
-| 适配器原先在**成功路径**记的 | 凭据里的 `account_id`（Cline 的**用户 id**） | `usr-01M3BCV4FY…` |
+| 适配器原先在**成功路径**记的 | 凭据里的 `account_id`（Cline 的**用户 id**） | `usr-example-0001…` |
 
 两者不相等 ⇒ `readClineRequestHistory({ accountId })` 恒返回空 ⇒ 表格**永远空白**。
 （换号路径当时记的却是池 id —— 同一缺陷的两半，两条出口口径不一致。）
@@ -1523,7 +1523,7 @@ Cline 面板的账号管理区有一个**订阅额度**按钮（只在 Cline 出
 
 ⚠️ **反向验证已做**（本仓库要求）：把正常路径改回 `credential.account_id ?? …`
 → `cline-adapter.spec.ts` 的「请求记录归属『账号池 id』」**变红**，报错为
-`expected 'usr-01M3BCV4FYCGJKAWD3MJG3DBQM' to be 'cline-bb211a53'`；还原后全绿。
+`expected 'usr-example-0001' to be 'cline-bb211a53'`；还原后全绿。
 
 ⚠️ **做这次反向验证时连踩两个工具坑**（都会让验证**假绿**，务必避开）：
 1. **同一表达式在文件里出现两次**（换号路径 + 正常路径，文本完全相同）——

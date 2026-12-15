@@ -92,7 +92,7 @@ const NOW_SEC = Math.floor(Date.now() / 1000)
 const EXPIRED_CREDENTIAL = JSON.stringify({
   access_token: `${b64({ alg: 'HS256' })}.${b64({ exp: NOW_SEC - 3600, name: '账号 A' })}.sig`,
   refresh_token: 'old-refresh',
-  user_id: '7445120',
+  user_id: '0000000',
   nickname: '账号 A',
   phone: '13999991100',
 })

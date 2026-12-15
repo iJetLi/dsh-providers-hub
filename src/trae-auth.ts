@@ -509,7 +509,7 @@ export class TraeAuth extends Service {
    * > 用 trae provider 登录后用户名字显示无法区分各个用户，有其他名字昵称或者
    * > 手机尾号之类的信息可以区分吗？
    *
-   * 服务端的 `ScreenName` 是**按 uid 自动生成的默认名**（`用户26815487395`
+   * 服务端的 `ScreenName` 是**按 uid 自动生成的默认名**（`用户00000000000`
    * 这种），四个账号形态完全一致，一屏列出来认不出谁是谁。
    * `GetUserInfo` 会下发 `NonPlainTextMobile`（脱敏手机号），实测可区分。
    *

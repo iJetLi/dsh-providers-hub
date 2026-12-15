@@ -220,12 +220,12 @@ const SNAPSHOT = {
 const ACCOUNTS: Record<string, Array<Record<string, unknown>>> = {
   qodercn: [
     // nickname 优先：用户自己填的备注名赢过上游用户名。
-    { id: 'qodercn-00000000', nickname: '账号 B 959', accountName: 'account-name-a' },
+    { id: 'qodercn-00000000', nickname: '账号 B', accountName: 'account-name-a' },
     // nickname 是空串 ⇒ 用 accountName（上游真实用户名）。
-    { id: 'qodercn-11111111', nickname: '', accountName: 'upstream-016' },
+    { id: 'qodercn-11111111', nickname: '', accountName: 'upstream-name-b' },
   ],
   workbuddy: [
-    { id: 'workbuddy-00000000', nickname: '账号 C', accountName: 'clover-upstream' },
+    { id: 'workbuddy-00000000', nickname: '账号 C', accountName: 'account-name-c' },
   ],
 }
 
@@ -340,9 +340,9 @@ describe('★ Token 面板按账号归档 · 接线层行为守卫', () => {
     const accountHeads = findAll((node) => node.props?.className === 'dim-jh-ledgerAccountName')
     const labels = accountHeads.map((node) => textsIn([node]).join(''))
     // nickname 优先
-    expect(labels).toContain('账号 B 959')
+    expect(labels).toContain('账号 B')
     // nickname 空串 ⇒ accountName
-    expect(labels).toContain('upstream-016')
+    expect(labels).toContain('upstream-name-b')
     expect(labels).toContain('账号 C')
     // 裸 id 一个都不该露在**文本**里（它们只允许出现在 title 悬停里）。
     expect(labels).not.toContain('qodercn-00000000')
@@ -513,8 +513,8 @@ describe('★ Token 面板按账号归档 · 接线层行为守卫', () => {
     await renderPanel(rpcCall)
     const cells = findAll((node) => node.props?.className === 'dim-jh-ledgerEntryAccount')
     const cellTexts = cells.map((node) => textsIn([node]).join(''))
-    expect(cellTexts).toContain('账号 B 959')
-    expect(cellTexts).toContain('upstream-016')
+    expect(cellTexts).toContain('账号 B')
+    expect(cellTexts).toContain('upstream-name-b')
     expect(cellTexts).toContain('账号 C')
     // 第四笔没有 accountId ⇒ 「未归属」（不是空白）。
     expect(cellTexts).toContain('未归属')
@@ -636,7 +636,7 @@ describe('★ Token 面板按账号归档 · 接线层行为守卫', () => {
       inCard.filter((node) => node.props?.className === 'dim-jh-ledgerAccountName')
         .map((node) => textsIn([node]).join('')),
       '历史树的账号行必须显示 account.list 给的昵称（不是裸池 id）',
-    ).toContain('账号 B 959')
+    ).toContain('账号 B')
 
     // ⑥ 单模型账号在历史树里也必须**合并**成一行（与实时卡同一条判据）
     expect(

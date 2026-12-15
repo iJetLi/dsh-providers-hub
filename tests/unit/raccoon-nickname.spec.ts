@@ -16,16 +16,16 @@ import { buildRaccoonNickname } from '../../src/jet-hub-rpc.js'
 describe('buildRaccoonNickname', () => {
   it('昵称 + 手机号尾号（典型情形）', () => {
     expect(buildRaccoonNickname(
-      { nickname: '账号 A', phone: '13999991100', user_id: '7445120' },
+      { nickname: '账号 A', phone: '13999991100', user_id: '0000000' },
       'RACCOON_ACCOUNT_ABD05EAC',
     )).toBe('账号 A (1100)')
   })
 
   it('无手机号时退化为用户 id', () => {
     expect(buildRaccoonNickname(
-      { nickname: '账号 A', user_id: '7445120' },
+      { nickname: '账号 A', user_id: '0000000' },
       'fallback',
-    )).toBe('账号 A (7445120)')
+    )).toBe('账号 A (0000000)')
   })
 
   it('只有昵称时原样返回（不产出孤立括号）', () => {
@@ -34,13 +34,13 @@ describe('buildRaccoonNickname', () => {
 
   it('无昵称但有手机号时用 `Raccoon 尾号`（照 Loomy 形态）', () => {
     expect(buildRaccoonNickname(
-      { phone: '13999991100', user_id: '7445120' },
+      { phone: '13999991100', user_id: '0000000' },
       'fallback',
     )).toBe('Raccoon 1100')
   })
 
   it('只有用户 id 时用它作后缀', () => {
-    expect(buildRaccoonNickname({ user_id: '7445120' }, 'fallback')).toBe('Raccoon 7445120')
+    expect(buildRaccoonNickname({ user_id: '0000000' }, 'fallback')).toBe('Raccoon 0000000')
   })
 
   it('全都没有时回退到账号 id（不产出空名）', () => {

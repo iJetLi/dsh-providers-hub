@@ -109,7 +109,7 @@ function credentialBody(patch: Record<string, unknown> = {}): string {
 
 /** userinfo 桩（返回可辨认身份），并统计请求次数。 */
 function userInfoFetcher(
-  payload: Record<string, unknown> = { id: '105005203060879919709', email: 'yinghaolin12@gmail.com' },
+  payload: Record<string, unknown> = { id: '105005203060879919709', email: 'user2@example.com' },
 ): { fetcher: typeof fetch; calls: () => number } {
   const spy = vi.fn(async () => new Response(JSON.stringify(payload), { status: 200 }))
   return { fetcher: spy as unknown as typeof fetch, calls: () => spy.mock.calls.length }
@@ -118,7 +118,7 @@ function userInfoFetcher(
 describe('repairAccountNicknames', () => {
   it('凭据已有 email 时**零请求**把池 id 昵称改回邮箱（本次报障的形态）', async () => {
     const { ctx, credentials } = makeCtx()
-    await credentials.set('GEMINI_ACCOUNT_0CDFBE09', credentialBody({ email: 'yinghaolin12@gmail.com' }))
+    await credentials.set('GEMINI_ACCOUNT_0CDFBE09', credentialBody({ email: 'user2@example.com' }))
     const { fetcher, calls } = userInfoFetcher()
     const service = newService(ctx, fetcher)
     const { pool, updates } = makePool([accountOf()])
@@ -126,7 +126,7 @@ describe('repairAccountNicknames', () => {
     const repaired = await service.repairAccountNicknames(pool)
 
     expect(repaired).toEqual(['gemini-6a53dbca'])
-    expect(updates).toEqual([{ id: 'gemini-6a53dbca', nickname: 'yinghaolin12@gmail.com' }])
+    expect(updates).toEqual([{ id: 'gemini-6a53dbca', nickname: 'user2@example.com' }])
     // ⚠️ 身份已在凭据里 ⇒ 一次网络都不该发。
     expect(calls(), '凭据已有身份时不应请求 userinfo').toBe(0)
   })
@@ -142,11 +142,11 @@ describe('repairAccountNicknames', () => {
 
     expect(repaired).toEqual(['gemini-6a53dbca'])
     expect(calls()).toBe(1)
-    expect(updates).toEqual([{ id: 'gemini-6a53dbca', nickname: 'yinghaolin12@gmail.com' }])
+    expect(updates).toEqual([{ id: 'gemini-6a53dbca', nickname: 'user2@example.com' }])
     // 身份必须**落进凭据**：账号条目会随账号操作整体重写，凭据里存一份才稳
     // （与 trae 把脱敏手机号写回凭据同款）。凭据是整体替换，回写不得丢字段。
     const stored = JSON.parse(credentials.store.get('GEMINI_ACCOUNT_0CDFBE09')!) as Record<string, unknown>
-    expect(stored.email).toBe('yinghaolin12@gmail.com')
+    expect(stored.email).toBe('user2@example.com')
     expect(stored.sub).toBe('105005203060879919709')
     expect(stored.refresh_token).toBe('RT')
     expect(stored.expiry).toBeDefined()
@@ -154,10 +154,10 @@ describe('repairAccountNicknames', () => {
 
   it('昵称已是邮箱时幂等：不发请求、不写账号池', async () => {
     const { ctx, credentials } = makeCtx()
-    await credentials.set('GEMINI_ACCOUNT_0CDFBE09', credentialBody({ email: 'yinghaolin12@gmail.com' }))
+    await credentials.set('GEMINI_ACCOUNT_0CDFBE09', credentialBody({ email: 'user2@example.com' }))
     const { fetcher, calls } = userInfoFetcher()
     const service = newService(ctx, fetcher)
-    const { pool, updates } = makePool([accountOf({ nickname: 'yinghaolin12@gmail.com' })])
+    const { pool, updates } = makePool([accountOf({ nickname: 'user2@example.com' })])
 
     const repaired = await service.repairAccountNicknames(pool)
 

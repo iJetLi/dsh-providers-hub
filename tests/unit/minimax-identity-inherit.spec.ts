@@ -52,7 +52,7 @@ const WITH_IDENTITY: MinimaxCredential = {
   token_type: 'Bearer',
   expires_at: String(Date.now() + 3600_000),
   scope: 'agent.default',
-  nickname: 'MiniMax523348',
+  nickname: 'MiniMax000002',
   user_id: 'RZwmwvOBJEGE',
 }
 
@@ -111,7 +111,7 @@ describe('inheritMinimaxIdentity：纯函数判据', () => {
       { access_token: 'new', refresh_token: 'nr', token_type: 'Bearer', scope: 'agent.default' },
       WITH_IDENTITY,
     )
-    expect(merged.nickname).toBe('MiniMax523348')
+    expect(merged.nickname).toBe('MiniMax000002')
     expect(merged.user_id).toBe('RZwmwvOBJEGE')
   })
 
@@ -180,7 +180,7 @@ describe('★★ 真跑一次续期：落盘凭据里身份必须还在（行为
     expect(after?.access_token, '令牌必须是新的（否则本用例可能压根没续期）')
       .not.toBe(WITH_IDENTITY.access_token)
     expect(after?.nickname, '★ nickname 丢了 ⇒ 账号卡片退回内部 id（IKP8UA 复发）')
-      .toBe('MiniMax523348')
+      .toBe('MiniMax000002')
     expect(after?.user_id, '★★ user_id 丢了 ⇒ 同账号去重失去唯一判据')
       .toBe('RZwmwvOBJEGE')
   })
@@ -292,7 +292,7 @@ describe('★★ refresh()：单凭据兜底路径也必须继承身份', () => 
     expect(after?.access_token, '令牌必须是新的（否则本用例压根没续期）')
       .not.toBe(WITH_IDENTITY.access_token)
     expect(after?.nickname, '★ refresh() 路径丢了 nickname ⇒ 账号卡片退回内部 id')
-      .toBe('MiniMax523348')
+      .toBe('MiniMax000002')
     expect(after?.user_id, '★★ refresh() 路径丢了 user_id ⇒ 同账号去重失去唯一判据')
       .toBe('RZwmwvOBJEGE')
   })
@@ -327,7 +327,7 @@ describe('★★ 存量账号自愈：repairAccountNicknames 必须把 user_id �
       token_type: 'Bearer',
       expires_at: String(Date.now() + 3_600_000),
       scope: 'agent.default',
-      nickname: 'MiniMax523348',
+      nickname: 'MiniMax000002',
     }))
     const ctx = new Context() as never as Record<string, unknown>
     const provide = (ctx as { provide: (n: string, v: unknown) => void }).provide.bind(ctx)
@@ -346,7 +346,7 @@ describe('★★ 存量账号自愈：repairAccountNicknames 必须把 user_id �
 
     const { MinimaxAuth } = await import('../../src/minimax-auth.js')
     const identity = {
-      name: 'MiniMax523348',
+      name: 'MiniMax000002',
       userId: 'RZwmwvOBJEGE',
     }
     const auth = new MinimaxAuth(ctx as never, {
@@ -362,7 +362,7 @@ describe('★★ 存量账号自愈：repairAccountNicknames 必须把 user_id �
         id: 'minimax-old',
         provider: 'minimax',
         credentialRef: 'MINIMAX_ACCOUNT_OLD',
-        nickname: 'MiniMax523348',
+        nickname: 'MiniMax000002',
         enabled: true,
         refreshable: true,
       }],
@@ -373,7 +373,7 @@ describe('★★ 存量账号自愈：repairAccountNicknames 必须把 user_id �
     const after = parseCred(store.get('MINIMAX_ACCOUNT_OLD') as string)
     expect(after?.user_id, '★★ 存量凭据仍没有 user_id ⇒ 同账号去重对它永不触发（PR 的前提场景没被覆盖）')
       .toBe('RZwmwvOBJEGE')
-    expect(after?.nickname).toBe('MiniMax523348')
+    expect(after?.nickname).toBe('MiniMax000002')
     expect(after?.access_token, '自愈只补身份，绝不能动令牌').toBeTruthy()
   })
 })

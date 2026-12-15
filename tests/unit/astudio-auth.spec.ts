@@ -65,7 +65,7 @@ const astudioScope = sourceScope(astudioSrc, 'astudio.ts')
 
 const FIXTURE_TOKEN = 'fixture-model-bearer-token-never-real'
 const FIXTURE_SSO = 'fixture-sso-session-id'
-const FIXTURE_ACCOUNT = '17469144703'
+const FIXTURE_ACCOUNT = '13900000000'
 
 // ════════════════════════════════════════════════════════════════════════
 // 假替身

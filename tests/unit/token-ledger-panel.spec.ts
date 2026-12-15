@@ -147,8 +147,8 @@ describe('账号维度（第 2 期）', () => {
  */
 describe('账号显示名 · nameMap 优先级与回落', () => {
   it('nameMap 命中 ⇒ 用映射里的名字（昵称）', () => {
-    const names = new Map([['qodercn-00000000', '账号 B 959']])
-    expect(accountLabel('qodercn-00000000', names)).toBe('账号 B 959')
+    const names = new Map([['qodercn-00000000', '账号 B']])
+    expect(accountLabel('qodercn-00000000', names)).toBe('账号 B')
   })
 
   it('nameMap 未命中 ⇒ 回落 id（账号删了但账本还有历史，这是对的）', () => {

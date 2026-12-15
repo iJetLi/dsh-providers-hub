@@ -33,8 +33,8 @@ const LIMITS_FIXTURE = {
 const CRED: ClineCredential = {
   access_token: 'workos:eyJhbGciOiJSUzI1NiIs',
   refresh_token: '<REDACTED-cline-workos-refresh-token>',
-  account_id: 'usr-01M3BCV4FYCGJKAWD3MJG3DBQM',
-  email: 'ijetlee@163.com',
+  account_id: 'usr-example-0001',
+  email: 'user@example.com',
 }
 
 describe('parseClineUsageLimits', () => {

@@ -41,7 +41,7 @@ const CRED: MinimaxCredential = {
 /** 上游身份响应（真机形态，见 `minimax-identity.ts` 的矩阵）。 */
 const IDENTITY_OK = {
   statusInfo: { code: 0, httpCode: 0, message: '成功' },
-  data: { userInfo: { name: 'MiniMax909127', userID: 'ZDxY6oEjmoaX' } },
+  data: { userInfo: { name: 'MiniMax000001', userID: 'ZDxY6oEjmoaX' } },
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -198,7 +198,7 @@ describe('★★ MiniMax 登录后昵称回填（IKP8UA，RPC 层行为判据）
       nicknameOf(id),
       '★★ 昵称仍是内部 id ⇒ `result.nickname` 那条腿没接线（删掉它全量零红，'
       + '故本用例是它唯一的守卫）',
-    ).toBe('MiniMax909127')
+    ).toBe('MiniMax000001')
     // 账号确实在池里（不是被别的原因清理掉了）。
     expect(pool.findAccount(id), '账号必须真实存在').toBeDefined()
   })

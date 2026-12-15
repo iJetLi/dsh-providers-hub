@@ -529,7 +529,7 @@ describe('repairAccountNicknames 老账号回填', () => {
     return new Response(JSON.stringify({
       Result: {
         UserID: 'uid-1',
-        ScreenName: '用户26815487395',
+        ScreenName: '用户00000000000',
         TenantID: '7n',
         NonPlainTextMobile: phone,
         NonPlainTextEmail: email,
@@ -542,7 +542,7 @@ describe('repairAccountNicknames 老账号回填', () => {
     await credentials.set('TRAE_ACCOUNT_AAAA1111', JSON.stringify(makeCredential()))
     const fetcher = (async () => userInfoResponse('138******00')) as unknown as typeof fetch
     const service = newService(ctx, { fetcher })
-    const pool = makePool([accountEntry({ nickname: '用户26815487395' })])
+    const pool = makePool([accountEntry({ nickname: '用户00000000000' })])
 
     const repaired = await service.repairAccountNicknames(pool as never)
 
@@ -576,7 +576,7 @@ describe('repairAccountNicknames 老账号回填', () => {
     await credentials.set('TRAE_ACCOUNT_AAAA1111', JSON.stringify(makeCredential()))
     const fetcher = (async () => { throw new Error('network down') }) as unknown as typeof fetch
     const service = newService(ctx, { fetcher })
-    const pool = makePool([accountEntry({ nickname: '用户26815487395' })])
+    const pool = makePool([accountEntry({ nickname: '用户00000000000' })])
 
     const repaired = await service.repairAccountNicknames(pool as never)
 

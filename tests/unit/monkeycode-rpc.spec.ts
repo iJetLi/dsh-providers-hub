@@ -139,7 +139,7 @@ describe('monkeycode.setApiKey · 合并写回', () => {
     const existing: FakeAccount = {
       id: existingId,
       provider: MONKEYCODE.id,
-      nickname: 'Spring🐻',
+      nickname: 'SpringExample',
       enabled: false,
       credentialRef: refId,
     }

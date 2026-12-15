@@ -36,9 +36,9 @@ function foreignRecord(overrides = {}) {
   const refreshToken = fakeJwt({ exp: 1795874579 })
   return {
     id: 'codebuddy_cn_3312275cb7a5bac360f99ec6d1085997',
-    email: '17030827532',
+    email: '13900000000',
     uid: '30317387-39ee-4130-a01c-ee58f9f3c46a',
-    nickname: '17030827532',
+    nickname: '13900000000',
     tags: ['淘宝1'],
     access_token: accessToken,
     refresh_token: refreshToken,
@@ -181,7 +181,7 @@ describe('convertForeignAccounts', () => {
     // domain / user_id 由 access_token 的 JWT 推出（实测与真实凭据一致）
     expect(credential.domain).toBe('www.codebuddy.cn')
     expect(credential.user_id).toBe('30317387-39ee-4130-a01c-ee58f9f3c46a')
-    expect(credential.nickname).toBe('17030827532')
+    expect(credential.nickname).toBe('13900000000')
     expect(credential.enterprise_id).toBe('')
     expect(credential.account_type).toBe('personal')
     // 真实凭据里有 scope，但插件从不读它，且第三方没有 → 不猜。

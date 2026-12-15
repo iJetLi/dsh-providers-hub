@@ -25,7 +25,7 @@
  *
  * | 情形 | 国内站 | 国际站 |
  * |---|---|---|
- * | 参数齐全 | 200、`code=0`、`name="MiniMax909127"` | 200、`code=0`、`name="8fsmz"` |
+ * | 参数齐全 | 200、`code=0`、`name="MiniMax000001"` | 200、`code=0`、`name="8fsmz"` |
  * | **缺 `biz_id=3`** | 200、`code=1200019`、`userInfo` **整块缺失** | 200、**`code=0`**、但 `name=""`、`userID` 变成**另一个值**、`realUserID="0"` |
  * | 缺 `device_platform=web` | 400、`code=2` | 400、`code=2` |
  *

@@ -86,7 +86,7 @@ const FRESH = JSON.stringify({
   access_token: 'mmoat_NEW',
   refresh_token: 'rt_NEW',
   nicknock: undefined,
-  nickname: 'MiniMax909127',
+  nickname: 'MiniMax000001',
   user_id: 'ZDxY6oEjmoaX',
 })
 
@@ -96,7 +96,7 @@ function args(overrides: Partial<Parameters<typeof dedupeMinimaxAccount>[1]> = {
     newAccountId: 'minimax-new',
     newCredentialRefName: 'MINIMAX_ACCOUNT_NEW',
     identity: 'ZDxY6oEjmoaX',
-    nickname: 'MiniMax909127',
+    nickname: 'MiniMax000001',
     expiresAtMs: 1_700_000_000_000,
     refreshable: true,
     ...overrides,

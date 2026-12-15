@@ -20,7 +20,7 @@
  *
  * | 站点 | 结果 |
  * |---|---|
- * | 国内站 `agent.minimax.cn` | 200、`statusInfo.code=0`、`name="MiniMax909127"` |
+ * | 国内站 `agent.minimax.cn` | 200、`statusInfo.code=0`、`name="MiniMax000001"` |
  * | 国际站 `agent.minimax.io` | 200、`code=0`、`name="8fsmz"`（**必须带海外 XFF**） |
  *
  * ## ⚠️⚠️ 两站的「参数缺失」失败形态**完全不同**（本文件的核心判据来源）
@@ -72,7 +72,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 /** 国内站的**正确**响应（真机形态）。 */
 const CN_OK = {
   statusInfo: { code: 0, httpCode: 0, message: '成功' },
-  data: { userInfo: { name: 'MiniMax909127', userID: 'ZDxY6oEjmoaX', realUserID: '560979762519912454', subUserName: 'MiniMax909127' } },
+  data: { userInfo: { name: 'MiniMax000001', userID: 'ZDxY6oEjmoaX', realUserID: '560979762519912454', subUserName: 'MiniMax000001' } },
 }
 
 /** 国际站的**正确**响应（真机形态）。 */
@@ -96,7 +96,7 @@ describe('★★ MiniMax 账号身份读取（issue IKP8UA）', () => {
   it('★★ 国内站：取到 name（真机形态）', async () => {
     const fetcher = vi.fn(async () => jsonResponse(CN_OK))
     const identity = await fetchMinimaxUserIdentity(CRED, fetcher as never, MINIMAX)
-    expect(identity?.name, '国内站必须取到账号名').toBe('MiniMax909127')
+    expect(identity?.name, '国内站必须取到账号名').toBe('MiniMax000001')
   })
 
   it('★★ 国际站：取到 name（真机形态）', async () => {
@@ -248,9 +248,9 @@ describe('★★ MinimaxAuth.persistLogin 回填身份（登录路径）', () =>
   it('★★ 查到身份 ⇒ 返回值带 nickname，且写进凭据', async () => {
     const { auth, written } = await makeAuth()
     const result = await auth.persistLogin(CRED, { refName: 'MINIMAX_ACCOUNT_X' })
-    expect(result.nickname, '★★ 查到了却没回填 ⇒ 账号卡片仍显示内部 id').toBe('MiniMax909127')
+    expect(result.nickname, '★★ 查到了却没回填 ⇒ 账号卡片仍显示内部 id').toBe('MiniMax000001')
     const payload = JSON.parse(written[0]!.value) as { nickname?: string }
-    expect(payload.nickname, '凭据里也要写（自愈路径读它）').toBe('MiniMax909127')
+    expect(payload.nickname, '凭据里也要写（自愈路径读它）').toBe('MiniMax000001')
   })
 
   it('★ 查不到 ⇒ 不带 nickname，但凭据照常落盘（不得阻塞登录）', async () => {
@@ -359,12 +359,12 @@ describe('★★ MinimaxAuth.repairAccountNicknames（存量自愈）', () => {
     })
     const repaired = await auth.repairAccountNicknames(pool)
     expect(repaired, '存量账号必须被修复').toEqual(['minimax-5aac2759'])
-    expect(updates[0]?.patch.nickname, '昵称必须改成真名').toBe('MiniMax909127')
+    expect(updates[0]?.patch.nickname, '昵称必须改成真名').toBe('MiniMax000001')
   })
 
   it('★ 昵称已是真名 ⇒ 不重复写池（防每次启动平白落盘）', async () => {
     const { auth, pool, updates } = await makeAuthWith({
-      accounts: [{ id: 'minimax-1', credentialRef: 'MINIMAX_ACCOUNT_A', nickname: 'MiniMax909127' }],
+      accounts: [{ id: 'minimax-1', credentialRef: 'MINIMAX_ACCOUNT_A', nickname: 'MiniMax000001' }],
     })
     const repaired = await auth.repairAccountNicknames(pool)
     expect(repaired, '没变化就不该报「已修复」').toEqual([])
