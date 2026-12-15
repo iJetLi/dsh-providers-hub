@@ -12,6 +12,23 @@ lib/
 .tmp-*.mjs
 .atomcode/
 .deveco/
+
+# DevEco Code 接入时的取证产物（协议研究用，仅本地保留，不入库）
+#
+# ⚠️⚠️ `.secrets/` 里是**真实的 access / JWT 凭据落盘**（换证链与续期探针的原始
+#   报文都原样写在这里），不是夹具、也不是脱敏样例 —— 一旦 commit 就永久留在
+#   公开仓库的 git 历史里，事后删文件也清不干净（与 `tests/fixtures/test.png`
+#   同型考虑，只是后果更重：那是隐私截图，这是可直接调用上游的凭据）。
+# ⚠️ `probe/` 是**能换出真实凭据的登录探针脚本**（跑一次就会把新 token 写进
+#   `.secrets/`）。它依赖本机环境与当时的上游页面形态，属一次性取证工具：
+#   结论已经沉淀进 `docs/agent-notes/providers-deveco.md`，别人 clone 后用不上，
+#   留在仓库里只会随上游改版变成误导。
+#
+# 两个目录都是「取证过程的产物」而非运行时依赖：`src/` 不 import、构建链路也不读，
+# 所以不入库不会让任何人少任何东西；而漏掉这两条，下一个 `git add .` 就会把
+# 凭据一起带上 —— 本仓库 `.e2e-logs/`、`.codely-cli/` 都是这样被提交进去过的。
+.secrets/
+probe/
 -1
 stderr.log']
 commit-msg.tmp

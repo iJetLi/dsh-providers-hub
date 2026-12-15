@@ -109,6 +109,7 @@ function setup(options: HarnessOptions) {
     trae: a('trae'), cline: a('cline'), loomy: a('loomy'),
     raccoon: a('raccoon'), minimax: a('minimax'), zcode: a('zcode'),
     gemini: a('gemini'),
+    deveco: a('deveco'),
     officeace: {} as never,
     // ⚠️ accio 必须在这里：本 harness 的 auths 与 `JetHubAuths` **逐键同形**
     //（少一个键本应编译不过，但调用处是 `as never` 转型，故由下面那条
@@ -150,6 +151,16 @@ describe('credits.balances 的按需自愈（issue IKKHL5 建议 C）', () => {
     expect(calls).toEqual([{ provider: 'minimax', ref: 'MINIMAX_ACCOUNT_1', accountId: 'a1' }])
     // 续期失败不改变端点契约：仍回 ok（逐账号带 error）
     expect(result.ok).toBe(true)
+  })
+
+  it('DevEco 过期 access token 在 credits.balances 前触发长期 JWT 续期', async () => {
+    const { call, calls } = setup({
+      accounts: [expiredEntry({ id: 'deveco-a1', provider: 'deveco', credentialRef: 'DEVECO_ACCOUNT_1' })],
+    })
+
+    await call('credits.balances', { provider: 'deveco' })
+
+    expect(calls).toEqual([{ provider: 'deveco', ref: 'DEVECO_ACCOUNT_1', accountId: 'deveco-a1' }])
   })
 
   it('未过期的账号**一个续期请求都不多发**', async () => {
@@ -706,6 +717,7 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     MARVIS: 'marvis',
     // QuWork（2026-12-08）：常量名与 id 同形。
     QURWORK: 'qurwork',
+    DEVECO: 'deveco',
   }
 
   /**
@@ -792,12 +804,11 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     //    回头改数字）—— 快照式数字必然腐坏（本仓库既有教训）。
     const { constants } = selfHealSetParts()
     expect(constants.slice().sort()).toEqual([
-      'ACCIO', 'ASTUDIO', 'AUTOCLAW', 'AUTOCLAW_INTL', 'CLINE', 'CODERLY', 'GEMINI',
-      'LOBSTERAI',
+      'ACCIO', 'ASTUDIO', 'AUTOCLAW', 'AUTOCLAW_INTL', 'CLINE', 'CODERLY',
+      'DEVECO', 'GEMINI', 'LOBSTERAI',
       // ⚠️ 2026-11-09 加 marvis（腾讯 Marvis）：有真实 refresh 端点。
       'MARVIS',
-      'MINIMAX', 'MINIMAX_INTL', 'OFFICEACE', 'QODER', 'QODER_CN', 'RACCOON',
-      'TRAE',
+      'MINIMAX', 'MINIMAX_INTL', 'OFFICEACE', 'QODER', 'QODER_CN', 'RACCOON', 'TRAE',
     ])
   })
 
@@ -806,7 +817,7 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     const inSet = new Set([...literals, ...constants.map((c) => ID_OF[c] ?? c)])
     expect([...inSet].sort()).toEqual([
       'accio', 'astudio', 'autoclaw', 'autoclawintl', 'buddy', 'cline', 'codearts', 'codely',
-      'gemini', 'lobsterai', 'magicrew', 'magicrewintl', 'marvis', 'minimax', 'minimaxintl', 'officeace',
+      'deveco', 'gemini', 'lobsterai', 'magicrew', 'magicrewintl', 'marvis', 'minimax', 'minimaxintl', 'officeace',
       'qoder', 'qodercn', 'raccoon', 'trae', 'workbuddy',
     ])
     // 反向：两家没有 refresh 端点，必须**静默跳过**而非尝试续期。

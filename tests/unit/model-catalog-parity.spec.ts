@@ -90,6 +90,10 @@ import { DoubaoAdapter } from '../../src/doubao-adapter.js'
 import { QiniuAdapter } from '../../src/qiniu-adapter.js'
 import { QurworkAdapter } from '../../src/qurwork-adapter.js'
 import { QURWORK } from '../../src/qurwork-product.js'
+// ⚠️ DevEco Code（2026-12-12）：本段不注入 `fetchRemoteCatalog` ⇒ 走内置兜底表
+// （零网络）；`resolveCredential` 喂一条恒可用凭据，避免目录被「无账号」门控挡空。
+import { DevecoAdapter } from '../../src/deveco-adapter.js'
+import { DEVECO } from '../../src/deveco-product.js'
 import { CodelyAdapter } from '../../src/codely-adapter.js'
 import { ClineAdapter } from '../../src/cline-adapter.js'
 import { CodeArtsAdapter, CODEARTS_FALLBACK_CONTEXT_WINDOW } from '../../src/llm-adapter.js'
@@ -748,6 +752,15 @@ id: 'autoclaw',
         product: QURWORK,
       } as never),
     },
+    // ⚠️ DevEco Code（2026-12-12）：`channel: true` ⇒ 必须进本表，否则它不过本段
+    //    任何对拍（目录 / 模态 / 窗口 / 档位全部零覆盖）。
+    //    不注入 `fetchRemoteCatalog`、凭据解析回 `undefined` ⇒ 走内置兜底表
+    //    （`DEVECO_FALLBACK_MODELS`，2 条）⇒ **零网络、确定性**。
+    //    ⚠️ 冷缓存下 `listAllModels()` 同样回兜底表（非空）⇒ 不会被设置页误判「已关闭」。
+    {
+      id: 'deveco',
+      make: () => new DevecoAdapter({ ...NO_CRED, product: DEVECO } as never),
+    },
     // ⚠️ 超级麦吉（Magicrew，2026-10-29）：`channel: true` ⇒ 必须进本表，
     //    否则它不过本段任何对拍（目录 / 模态 / 窗口 / 档位全部零覆盖）。
     //    ⚠️ `fetchRemoteModels` 不给 ⇒ 走静态兜底表（27 条），那是**可预期**的目录；
@@ -1083,7 +1096,8 @@ id: 'autoclaw',
     // ⚠️ 加 today + todayintl（Today 两站）⇒ 31 → 33。
     // ⚠️ 加 doubao（豆包翻 channel: true 接入聚合路由）⇒ 33 → 34。
     // ⚠️ 加 qurwork（QuWork，2026-12-08）⇒ 34 → 35。
-    expect(CASES).toHaveLength(35)
+    // 2026-12-12: 加 deveco（DevEco Code）⇒ 35 → 36。
+    expect(CASES).toHaveLength(36)
   })
 
   it('★★ `catalog` 具备 `refresh` 的家，适配器上必须**存在** `refresh` 成员（转发接线）', () => {
@@ -1279,6 +1293,12 @@ id: 'autoclaw',
       // 档位来自上游目录（`reasoning_effort_config` / `thinkingConfig` / …），
       // 本用例的夹具不注入远端模型表 ⇒ 只能测到冷缓存形态。
       'trae', 'lobsterai', 'accio', 'qiniu',
+      // ⚠️ DevEco Code（2026-12-12）：档位来自远端目录的 `reasoning_effort`
+      //    （`{"level":["low","high","max"],"default":"high"}`，实测），
+      //    冷缓存走兜底表时它**没声明**档位 ⇒ 本格测到的 `anyReasoning` 恒 false。
+      //    与上面四家同因：**不是**「该家结构上没有档位」（热目录下有两个模型
+      //    都会声明 low/high/max），故**不**进 `PROVIDERS_WITHOUT_REASONING`。
+      'deveco',
       // ⚠️ opencode 的档位来自 models.dev 的共享**磁盘**缓存（`opencode-capability`
       // 的 `getOpencodeCapabilitiesSync`）：干净工作区/CI 上没有那份缓存 ⇒ 恒空。
       // 它**不是**「该家不提供档位」—— 缓存落地后就有档位选择器。

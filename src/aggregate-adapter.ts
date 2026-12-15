@@ -1384,6 +1384,17 @@ export class AggregateAdapter extends LlmAdapter {
     //    被那张表剔掉，与 qiniu 同格；它登记在 `expiry-runtime-parity.spec.ts`
     //    的 `NOT_EXPIRY_WIRED` 豁免表里。
     'qurwork',
+    // DevEco Code（2026-12-12）：`channel: true` ⇒ 必须进本清单，否则它的模型
+    // （GLM-5.3 / DeepSeek-V4.1-Flash-1017）**永不进聚合目录、静默不可见**。
+    //
+    // ⚠️⚠️ **本数组只是第一道门**（模型层归并）。第二道门是
+    //    `aggregate-expiry.ts` 的 `WIRED_EXPIRY_PROVIDERS`（决定「在不在候选表里」）
+    //    —— 本家**不接临期折算**，且不是「可接而未接」：它**没有余额/额度端点**
+    //    （registry 里 `credits.balance: false`）⇒ 折算层读不到任何「剩多少」，
+    //    强行接线只能编一个假临期档（本仓库红线「绝不编造数字」）。
+    //    ⇒ 它登记在 `expiry-runtime-parity.spec.ts` 的 `NOT_EXPIRY_WIRED`
+    //    豁免表里（带可核对理由），候选层与 qiniu 同格。
+    'deveco',
     // ⚠️ AgnesCode（两站，2026-11-19）：`channel: true` ⇒ 必须进本清单，否则
     //    它的模型**永不进聚合、静默不可见**。
     //    ⚠️⚠️ 本数组只是**第一道门**；决定候选表可见性的是

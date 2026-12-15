@@ -7108,6 +7108,101 @@ function ProviderPanel({
       }
       return;
     }
+    /**
+     * ⚠️ DevEco Code（`deveco`，2026-12-12）：新增账号 = 华为账号网页登录。
+     *
+     * 与上面 QuWork 同构：宿主 `account.create { mode: 'browser' }` 先登记占位
+     * 条目、起好登录流程后**立刻**返回 `accountId`；用户在浏览器里登完由既有
+     * 的 `startLoginPoll`（`login.poll`）收口，本分支不再自写第二个轮询循环。
+     *
+     * ⚠️ 必须在通用 `account.create` 之前早退：通用载荷（`buildCreateAccountPayload`）
+     * 对 deveco 只产出 `{ provider }`、不带 `mode` ⇒ 宿主的 deveco 分支判据
+     * `provider === DEVECO.id && req.mode === 'browser'` 不成立，一路落到链尾的
+     * 「未识别 provider」分支，用户看到的就是 `unknown provider: deveco`。
+     * 这正是把 DevEco Code 接进宿主后漏掉的**客户端入口**（QuWork 当初同款）。
+     *
+     * ⚠️⚠️ **登录窗口由宿主打开，客户端这里不再 `window.open`**（2026-12-12 按代码
+     * 事实核对，不是照注释抄的结论）：
+     * - `src/deveco-oauth.ts` 的 `startDevecoLogin` 在本地回调 server `listen`
+     *   成功之后、`return { loginUrl, result, close }` 之前，只要
+     *   `options.openBrowser !== false` 就自己调 `openDevecoBrowser(loginUrl)`
+     *   （Windows 上是 `rundll32 url.dll,FileProtocolHandler` 开**系统默认
+     *   浏览器**；它还要过 `autoOpenBrowserEnabled()` 这道面板闸门）；
+     * - `src/deveco-auth.ts` 的 `DevecoAuth.createLoginFlow` 调 `loginFlowFactory`
+     *   时**不传 `openBrowser`**（只传 `product` / `fetcher` / `timeoutMs`）
+     *   ⇒ 默认就是自动开窗；
+     * - 宿主 `src/jet-hub-rpc.ts` 的 deveco 分支调的正是 `auths.deveco.startLogin(...)`。
+     * ⇒ 等 `account.create` 返回时窗口**已经开了**。客户端若再 `window.open` 一次，
+     *   用户会同时看到两个登录页（且第二个还可能被浏览器拦截）。所以这里与
+     *   marvis / qurwork / baizhi 同款：拿到 `accountId` 后**只轮询**。
+     *
+     * ⚠️ 宿主回的 `loginUrl`（带实际回调端口与一次性 nonce）**不打印、不外传**：
+     * 它含登录状态参数（同「凭据不进 console」口径，见下方通用路径的说明）。
+     *
+     * ★★ **面板关闭「自动打开浏览器」时必须把 `loginUrl` 交给用户**（2026-12-13
+     * 独立评审发现）：宿主遇到这道闸门时**不拉起登录窗口**（无痕窗与普通开窗都
+     * 不做）。此时 deveco 是唯一「有真实授权地址、却又只靠宿主开窗」的渠道
+     * （qurwork / marvis / baizhi 没有地址可给）⇒ 若这里把 `loginUrl` 丢掉，
+     * 用户在面板上**没有任何办法**完成登录，只能去翻宿主日志。
+     * ⇒ 复用通用的「手动登录链接」兜底（可点击链接 + 复制按钮，下方
+     *    `loginUrlForManual` 区块渲染）：与通用路径同一组 state、同一套收口
+     *    （`startLoginPoll` 在成功 / 失败 / 超时三个收口点都会清掉它）。
+     * ⚠️ 开关关闭时仍然**不 `window.open`**：它的含义就是「不要替我开窗」。
+     *
+     * ★★ **登录窗口默认是宿主拉起的无痕独立窗口**（与其余浏览器登录渠道同款）：
+     * 宿主返回 `incognitoOpened`，本分支按它分三种去向，见下方 `createAccount`
+     * 内的第一段注释。
+     */
+    if (provider === 'deveco') {
+      setCreating(true);
+      setError(null);
+      try {
+        const created = await rpcCall('account.create', { provider: 'deveco', mode: 'browser' });
+        const accountId = created && created.accountId ? created.accountId : '';
+        if (!accountId) {
+          setProbeNotice({ tone: 'error', text: '宿主未返回账号 id，请重试', details: [] });
+          return;
+        }
+        // 打开授权页的去向，按优先级**互斥**地分四种（判据与下方通用路径同一取向）：
+        // ① 面板关闭了「自动打开浏览器」⇒ **最高优先**：宿主没开任何窗口，把 `loginUrl`
+        //    交给用户手动打开。⚠️ 必须排在最前面：若先看 `incognitoOpened`，这道闸门
+        //    就会被后面的分支吞掉，用户在面板上再没有办法完成登录。
+        // ② 宿主已拉起**无痕独立窗口**（`incognitoOpened === true`）⇒ 这里**不再开窗**。
+        // ③ 宿主明确回报没拉起来（`incognitoOpened === false`：读不到默认浏览器 /
+        //    spawn 失败）⇒ 退回普通窗口（`window.open`）。
+        // ④ 老版本宿主不返回该字段（`undefined`）⇒ 它自己已开过系统浏览器，**不再开窗**。
+        //    ⚠️ 所以第 ③ 格必须用 `=== false` **精确匹配**，不能写成 `!== true`。
+        const manualUrl = created && typeof created.loginUrl === 'string' ? created.loginUrl : '';
+        const manualMode = !loginAutoOpenEnabled() && manualUrl.length > 0;
+        const fallbackWindowOpened = !manualMode && created.incognitoOpened === false && manualUrl.length > 0;
+        if (manualMode) {
+          setLoginUrlForManual(manualUrl);
+          setLoginManualMode(true);
+          setLoginLinkCopied(await copyToClipboard(manualUrl, { silent: true }));
+        } else if (fallbackWindowOpened) {
+          try { window.open(manualUrl, '_blank', 'width=980,height=760'); } catch { /* 开不了窗：下面的轮询会超时并给出提示 */ }
+        }
+        setProbeNotice({
+          tone: 'ok',
+          text: manualMode
+            ? '已关闭「自动打开浏览器」：DevEco Code 登录链接已复制到剪贴板，请粘贴到浏览器打开，并用华为账号完成登录。'
+            : fallbackWindowOpened
+              ? '未能打开独立登录窗口，已改用普通浏览器窗口。请用华为账号完成登录，完成后会自动创建账号。'
+              : '登录窗口已打开，请在浏览器里用华为账号完成登录，完成后会自动创建账号。',
+          details: [],
+        });
+        startLoginPoll({ accountId, provider: 'deveco' });
+      } catch (caught) {
+        setProbeNotice({
+          tone: 'error',
+          text: caught && caught.message ? caught.message : '打开 DevEco Code 登录窗口失败',
+          details: [],
+        });
+      } finally {
+        setCreating(false);
+      }
+      return;
+    }
 
     setCreating(true);
     let accountId = '';

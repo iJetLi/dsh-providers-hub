@@ -145,6 +145,9 @@ import { BAIZHI } from './baizhi-product.js'
 // ⚠️ QuWork（2026-12-08）：积分在账号域 `llm.rrzu.com`，与模型网关不同域。
 import { fetchQurworkBalanceDetailed } from './qurwork-credits.js'
 import type { QurworkCredential } from './qurwork.js'
+import { DEVECO } from './deveco-product.js'
+import { fetchDevecoCreditBalance } from './deveco-credits.js'
+import type { DevecoCredential } from './deveco.js'
 import type { MonkeycodeCredential } from './monkeycode.js'
 import { MONKEYCODE, MONKEYCODE_INTL } from './monkeycode-product.js'
 
@@ -226,6 +229,8 @@ export interface ProviderCreditsDeps {
    * ⚠️ 同样必须**惰性**调用（按 `accountId` 现取）：账号可能随时在面板里改代理。
    */
   readonly minimaxIntlFetchFor?: (accountId: string) => typeof fetch
+  /** DevEco Code 的按账号传输层（积分端点需与代理 / 账号网络配置一致）。 */
+  readonly devecoFetchFor?: (accountId: string) => typeof fetch
 }
 
 /**
@@ -1411,6 +1416,20 @@ export function createProviderCredits(
           { warn: call.warn },
         ),
       precheckStatus: false,
+    },
+    /**
+     * DevEco Code（华为 DevEco Studio 内置模型通道）。
+     *
+     * 第一方客户端有内部积分端点；响应 schema 尚非公开契约，失败保留为可读错误。
+     */
+    deveco: {
+      fetchBalanceDetailed: (credential, call) => fetchDevecoCreditBalance(
+        credential as DevecoCredential,
+        DEVECO,
+        call?.accountId !== undefined
+          ? deps.devecoFetchFor?.(call.accountId)
+          : undefined,
+      ),
     },
     /**
      * QuWork（2026-12-08，本 fork 独有）。
