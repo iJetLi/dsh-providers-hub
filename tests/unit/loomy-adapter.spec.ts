@@ -2166,3 +2166,95 @@ describe('Loomy 429 冷却时长与文案（issue #249 问题 1）', () => {
       .toEqual({ message: '', providerName: '' })
   })
 })
+
+// ─────────────────────────────────────────────────────────────────────────────
+// issue #249 问题 2：上游静默改写模型时记 warning
+// ─────────────────────────────────────────────────────────────────────────────
+/**
+ * ## 报障者取证（账号 A 目录只有 `spark-x2.6-low` / `spark-x2.6-4b`）
+ *
+ * | 请求的 model | HTTP | 响应里的 `model` | points_consumed |
+ * |---|---|---|---|
+ * | `deepseek-v4.1-flash-1017` | **200** | **`spark-x2.6-low`** | 1 |
+ * | `qwen3.8-flash` | **200** | **`spark-x2.6-low`** | 1 |
+ *
+ * 账号 B（目录 12 个）请求同样的模型则原样返回；积分按**降级后**的模型扣。
+ *
+ * ## 本轮独立复核到的事实
+ *
+ * `src/loomy-adapter.ts` 的响应处理只有 `rebuildAuthBusinessFailure`（只认认证
+ * 业务码，其余 `return rebuiltOk()` 放行），**全仓没有任何地方比对响应 model**
+ * （`responseModel` / `actualModel` / `model !== options.model` 零命中）。
+ *
+ * ## 判据为什么可信（不是猜字段）
+ *
+ * Loomy chat 恒 `stream: true`，而协议侦察的**实测流式响应**首帧即
+ * `"model":"spark-x"`（`docs/superpowers/specs/2026-09-26-loomy-protocol-recon.md`）。
+ * 守卫挂在共享消费器的 `onFrame` 旁路（Cline 用同一个口子取网关路由元数据）。
+ * ⚠️ 若某次帧里**没有** `model`，按「拿不到」跳过 —— 见第三条用例。
+ */
+describe('Loomy 上游静默改写模型的告警（issue #249 问题 2）', () => {
+  /** 造一个带/不带 `model` 字段的标准 OpenAI chunk（照协议侦察的实测形态）。 */
+  function sseFrame(model?: string): Response {
+    const frame: Record<string, unknown> = {
+      id: 'cht000db329@dx1a0d9e557d529c4503',
+      object: 'chat.completion.chunk',
+      created: 1790362081,
+      choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: null }],
+    }
+    if (model !== undefined) frame.model = model
+    return new Response(`data: ${JSON.stringify(frame)}\n\ndata: [DONE]\n\n`, {
+      status: 200, headers: { 'content-type': 'text/event-stream' },
+    })
+  }
+
+  /** 跑一次完整 stream，返回**只属于本守卫**的告警（避免被别的 warn 干扰）。 */
+  async function rewrittenWarns(requested: string, makeResponse: () => Response): Promise<string[]> {
+    const warn = vi.fn()
+    const adapter = makeAdapter({ warn, fetchImpl: (async () => makeResponse()) as unknown as typeof fetch })
+    for await (const _chunk of adapter.stream({
+      provider: 'loomy', model: requested, messages: [{ role: 'user', content: 'hi' }],
+    } as never)) {
+      // 只为把请求跑完
+    }
+    return warn.mock.calls
+      .map(([line]) => String(line))
+      .filter((line) => line.includes('静默改写模型'))
+  }
+
+  it('★ 响应 model ≠ 请求 model ⇒ 有 warning，且内容含两个模型名', async () => {
+    const warns = await rewrittenWarns('deepseek-v4.1-flash-1017', () => sseFrame('spark-x2.6-low'))
+    expect(warns).toHaveLength(1)
+    expect(warns[0]).toContain('deepseek-v4.1-flash-1017')
+    expect(warns[0]).toContain('spark-x2.6-low')
+  })
+
+  it('★ 响应 model == 请求 model ⇒ 无 warning（防误报）', async () => {
+    expect(await rewrittenWarns('spark-x2.6-low', () => sseFrame('spark-x2.6-low'))).toHaveLength(0)
+  })
+
+  /**
+   * ★ 响应**没有** `model` 字段 ⇒ 不 warn、不崩。
+   *
+   * 这是刻意的一侧：拿不到就如实跳过，绝不为凑校验去猜字段、也不把「未知」
+   * 报成「被改写」。同时锁住「帧里少字段不会让 stream 抛错」。
+   */
+  it('★ 响应没有 model 字段 ⇒ 不 warn、不崩', async () => {
+    expect(await rewrittenWarns('spark-x2.6-low', () => sseFrame())).toHaveLength(0)
+  })
+
+  /** 每帧都带 `model`（实测如此）⇒ 不一致时必须**只告警一次**，否则日志被刷爆。 */
+  it('★ 多帧都不一致 ⇒ 只告警一次', async () => {
+    const frames = [1, 2, 3]
+      .map(() => `data: ${JSON.stringify({
+        object: 'chat.completion.chunk',
+        model: 'spark-x2.6-low',
+        choices: [{ index: 0, delta: { content: 'x' } }],
+      })}\n\n`)
+      .join('')
+    const warns = await rewrittenWarns('qwen3.8-flash', () => new Response(`${frames}data: [DONE]\n\n`, {
+      status: 200, headers: { 'content-type': 'text/event-stream' },
+    }))
+    expect(warns).toHaveLength(1)
+  })
+})

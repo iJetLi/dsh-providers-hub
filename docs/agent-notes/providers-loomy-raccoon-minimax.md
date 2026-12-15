@@ -1362,6 +1362,47 @@ qoder / zcode / codearts 三家同口径。
 | `LOOMY_RATE_LIMIT_COOLDOWN_MS` 退回 `3_600_000` | **5 红**（纯函数终点、5 分钟后重新选号 + 1h 反向对照、端到端写入值、无池路径文案） |
 | 恢复后 | **108/108 绿**（`loomy-adapter.spec.ts`） |
 
+### ⚠️⚠️ 上游**静默改写模型**：此前全仓零校验（issue #249 问题 2，2026-12-15）
+
+报障者取证（账号 A 目录只有 `spark-x2.6-low` / `spark-x2.6-4b`）：
+
+| 请求的 model | HTTP | 响应里的 `model` | points_consumed |
+|---|---|---|---|
+| `deepseek-v4.1-flash-1017` | **200** | **`spark-x2.6-low`** | 1 |
+| `qwen3.8-flash` | **200** | **`spark-x2.6-low`** | 1 |
+
+账号 B（目录 12 个模型）请求同样的模型 ⇒ 响应 `model` **原样**；积分流水确认
+**按降级后的模型扣分**。
+
+**本仓现状（本轮独立核实）**：全仓 `responseModel` / `actualModel` /
+`model !== options.model` **零命中**，唯一的响应校验是 loomy 的
+`rebuildAuthBusinessFailure`（只认认证业务码 `100002`，其余一律放行）。
+⇒ **没有任何 adapter 校验响应 model**，34 个渠道路由全都没做。
+
+**修法：只告警，不换号、不报错**（采纳报障者建议）。理由：换号会引入新语义
+（换谁？被改写大概率换号也绕不开），且与限流换号路径混在一起后失败归因更难推理。
+
+**判据挂在共享消费器的 `onFrame` 旁路**（`consumeOpenAiSse` 的既有扩展点，
+Cline 用同一个口子取网关路由元数据）—— 因为 loomy chat 恒 `stream: true`，而实测
+**每一帧都是标准 OpenAI chunk、带顶层 `model`**（见
+`docs/superpowers/specs/2026-09-26-loomy-protocol-recon.md` 的「✅ 实测流式响应」，
+首帧即 `"model":"spark-x"`）。
+
+三条边界：① 帧里没有 `model` / 不是非空字符串 ⇒ **静默跳过**（拿不到就不报，
+不为凑校验猜字段）；② **只告警一次**（每帧都带 `model`，不节流会刷爆日志）；
+③ 只读不改，不动流。
+
+**未动 token-ledger**：账本记的是**请求**模型，响应被改写后遥测会失真（积分按实际
+模型扣、账本按请求模型记）。本轮**刻意不改** —— 账本字段语义（是「用户要的」还是
+「实际计的」）需要单独定义，且改动面横跨记账与遥测两边。已在 issue 中登记为待办。
+
+**守卫与变异实测**：
+
+| 变异 | 结果 |
+|---|---|
+| 两处 `onFrame: guardModelRewrite` 删掉（= 不校验） | **2 红**（「不一致有 warning」、「多帧只告警一次」） |
+| 恢复后 | **108/108 绿** |
+
 ### ⚠️ 401 续期后必须**重新反查账号 id**（loomy 与 raccoon 同款，2026-10-06）
 
 `options.resolveCredential` 是**池优先**的（loomy 还叠加余额分档：

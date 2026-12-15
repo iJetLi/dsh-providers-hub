@@ -1129,6 +1129,60 @@ export class LoomyAdapter extends LlmAdapter {
   }
 
   /**
+   * ★★ **上游静默改写模型的守卫**（issue #249 问题 2）。
+   *
+   * ## 缺陷形态（报障者真机取证，账号 A 目录只有 `spark-x2.6-low` / `spark-x2.6-4b`）
+   *
+   * | 请求的 model | HTTP | 响应里的 `model` | points_consumed |
+   * |---|---|---|---|
+   * | `deepseek-v4.1-flash-1017` | **200** | **`spark-x2.6-low`** | 1 |
+   * | `qwen3.8-flash` | **200** | **`spark-x2.6-low`** | 1 |
+   *
+   * 账号 B（目录 12 个模型）请求同样的模型则**原样返回**；积分流水确认**按降级后的
+   * 模型扣分**。⇒ 上游会**静默改写**成目录内另一个模型：不改状态码、不报错。
+   * 插件此前**零校验**（{@link rebuildAuthBusinessFailure} 只处理认证业务码，
+   * 其余一律放行）。
+   *
+   * ## 为什么只 warning（不换号、不报错）—— 报障者建议，本轮采纳
+   *
+   * 换号会引入**新语义**：换谁？而且它与限流换号路径混在一起后，「这次失败到底是
+   * 被改写还是被限流」更难推理；被改写大概率**换号也绕不开**（同一模型在别的号上
+   * 可能同样不在目录里）。⇒ 先把事实变成可观测的，行为不变。
+   *
+   * ## 判据落在哪一帧（不是猜的）
+   *
+   * Loomy 的 chat **恒为 SSE**（请求体固定 `stream: true`），且实测每帧都是标准
+   * OpenAI chunk、**带顶层 `model` 字段** —— 协议侦察记录里首帧即
+   * `"model":"spark-x"`（`docs/superpowers/specs/2026-09-26-loomy-protocol-recon.md`
+   * 的「✅ 实测流式响应」）。故经共享消费器的 `onFrame` 旁路读它：
+   * Cline 用同一个口子取网关路由元数据，是既有的、被设计过的扩展点。
+   *
+   * ## 三条边界
+   *
+   * 1. **拿不到就不 warn**：帧里没有 `model`、或它不是非空字符串 ⇒ **静默跳过**。
+   *    不为凑校验去猜字段，也不把「未知」说成「被改写」。
+   * 2. **只告警一次**：每帧都带 `model`，逐帧告警会把日志与 UI 刷爆。
+   * 3. **只读不改**：不修改帧、不拦截流（`onFrame` 的回调抛错本来也会被消费器吞掉，
+   *    但本函数根本不会抛）。
+   *
+   * ⚠️ 已知残余：**非 SSE 形态不覆盖**。本家响应恒为 SSE（含错误信封也是 JSON
+   * 分支单独处理），故没有第二处可挂；若将来上游改成非流式，这条守卫需要另加一条腿。
+   */
+  private modelMismatchGuard(requestedModel: string): (frame: Record<string, unknown>) => void {
+    let warned = false
+    return (frame) => {
+      if (warned) return
+      const reported = nonEmptyString(frame.model)
+      if (reported.length === 0 || reported === requestedModel) return
+      warned = true
+      this.options.warn?.(
+        `[loomy] 上游静默改写模型：请求 ${requestedModel}，响应实际为 ${reported}`
+        + '（HTTP 200 且计费按实际模型；本次仅告警，不换号）',
+      )
+    }
+  }
+
+  /**
    * 把 `HTTP 200 + 业务码 100002` 的响应**重建**成一个 `401` 响应，交给既有换号循环。
    *
    * 返回 `undefined` 表示「不是这种形态，原样继续」。
@@ -1437,6 +1491,12 @@ export class LoomyAdapter extends LlmAdapter {
         : {},
     })
 
+    /**
+     * 上游**静默改写模型**的守卫（issue #249 问题 2）。两处 `consumeOpenAiSse`
+     * 调用（换号成功后 / 主路径）共用**同一个**实例 ⇒ 同一次用户请求最多一条告警。
+     */
+    const guardModelRewrite = this.modelMismatchGuard(options.model)
+
     /** 发送一次 chat 请求。 */
     const send = async (token: string): Promise<Response> => {
       try {
@@ -1641,6 +1701,7 @@ export class LoomyAdapter extends LlmAdapter {
               label: 'loomy',
               firstTokenTimeoutMs: resolveFirstTokenTimeoutMs(),
               chunkTimeoutMs: resolveChunkTimeoutMs(),
+              onFrame: guardModelRewrite,
               ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
             })
             return
@@ -1691,6 +1752,7 @@ export class LoomyAdapter extends LlmAdapter {
       label: 'loomy',
       firstTokenTimeoutMs: resolveFirstTokenTimeoutMs(),
       chunkTimeoutMs: resolveChunkTimeoutMs(),
+      onFrame: guardModelRewrite,
       ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
     })
   }
