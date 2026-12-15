@@ -447,6 +447,57 @@ export const CANONICAL_OVERRIDES: Readonly<Record<string, Readonly<Record<string
     codearts: Object.freeze({
       'deepseek-v4.1-flash-1017': 'deepseek-v4-1-flash',
     }),
+    /**
+     * **loomy**（issue #180，主理人定方向 A：登记规范键，让**跨渠道回落**成立）。
+     *
+     * ## 为什么这一条可以合并（实测依据，不是看名字猜的）
+     *
+     * | 渠道 | realId | 展示名 |
+     * | --- | --- | --- |
+     * | loomy | `deepseek-v4.1-flash-1017` | `DeepSeek V4.1 Flash 1017` |
+     * | codearts | `deepseek-v4.1-flash-1017`（与无后缀那条并存） | `Deepseek-V4.1-Flash` |
+     * | modelscope | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | 同左 |
+     *
+     * loomy 的 realId 与 codearts 的 `-1017` 条目**逐字相同**，展示名也带同一个
+     * 日期；modelscope 上在服务的同样只有 `-1017` 那一条（见上方实测表）。
+     * ⇒ 三个渠道承载的是**同一个模型的同一个 build**，差别只在渠道。
+     * （loomy 目录实测：`~/.dsh/jet-hub/cache/model-catalog/loomy.json` 里
+     * `id: deepseek-v4.1-flash-1017`、`name: DeepSeek V4.1 Flash 1017`、
+     * `contextWindow 1048576`、`inputModalities ["text","image"]`。）
+     *
+     * ## 不登记的后果（#180 的现象）
+     *
+     * loomy 不在 `PRIMARY_CHANNEL` 里 ⇒ 走 `id` 通道 ⇒ `-1017` 后缀**不剥**
+     *（本文件铁律：日期快照不剥离）⇒ loomy 自成一个**孤立虚拟模型**、候选只有它
+     * 自己。于是 `DeepSeek V4.1 Flash` 只剩 buddy + workbuddy 两家候选：
+     * loomy 那条限流时**没有任何跨渠道回落**，请求直接失败（用户报障「卡 24 分钟」）。
+     *
+     * ## ⚠️ 风险：必须让人知道，别当成纯收益
+     *
+     * 合并之后，用户选「DeepSeek V4.1 Flash」时请求可能在
+     * **buddy / workbuddy / loomy** 之间切换，而三家的**上游倍率与生命周期不同**
+     *（codearts 上 `-1017` 与无后缀就是两个 id、两段生命周期，倍率 x0.09 / x0.12）。
+     * 同一句话的计费与可用时间窗都可能变 ⇒ 面板上的候选子列表与 `⚠️补丁` 标记
+     * 就是留给用户逐条核对并关掉的（正是本文件模块头「保守方向」登记的代价项）。
+     *
+     * ⚠️ 与上方 codearts / modelscope 同一条规矩：**不要**推广成「剥 `-NNNN`」的
+     * 通用规则 —— 同目录里 `trae:Doubao-Seed-2.1-Pro`（展示名 `Seed-2.1-Pro-0915`）、
+     * `mistral-large-instruct-2407`、`xiyansql-qwencoder-32b-2412/2504` 的数字都是
+     * **模型名本体或独立型号**，剥了就错并。逐条实测登记是刻意的。
+     *
+     * ⚠️ loomy 目录里其它 id 都**没有**登记，逐条实测后的理由：
+     * - `GLM-5.3-Flash` → `glm-5-3-flash`、`qwen3.8-flash` → `qwen3-8-flash`：
+     *   走 id 通道算出的键与 buddy / codearts **逐字相同**，加补丁是多此一举
+     *   （且会遮住将来真实的对不上）；
+     * - `Hy4-Flash` → `hy4-flash`：buddy 那边是 `hy4flash-free` / `hy4-preview` /
+     *   `hy4-preview-f` / `hy4-preview-x`（`-free` 后缀**不剥**）⇒ **字面不同、
+     *   是否同源未实测** ⇒ 不登记（猜着并 = 打错模型）；
+     * - `Seedance-2.0*` / `Spark X2.6`：别家没有同源条目。
+     */
+    loomy: Object.freeze({
+      // 与上方 codearts 那条**同一个规范键**（= `normalizeModelKey('deepseek-v4.1-flash')`）。
+      'deepseek-v4.1-flash-1017': 'deepseek-v4-1-flash',
+    }),
     // ⚠️ modelscope 的 id **带命名空间**（`deepseek-ai/…`）。补丁查找**先**按 `realId`
     //    原文精确匹配（`Object.hasOwn(providerPatch, realId)`），**再**按归一化后的
     //    `idKey` 兜底（PR #89 D 域：两条口径同源，否则上游换个书写形态就静默退回孤立键）

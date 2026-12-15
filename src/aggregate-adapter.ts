@@ -339,6 +339,38 @@ interface ContextWindowEntry {
   degraded: boolean
 }
 
+/**
+ * 「候选序为空」的**成因** —— **只服务于错误文案**，不参与路由与选号。
+ *
+ * ## 为什么要有它（issue #180 第 ③ 项）
+ *
+ * `targets.length === 0` 原先只有一句话，把**两种互斥的原因**混在一起：
+ * 「候选都在限流中（等一会儿自己会好）」与「本来就没有候选 / 候选未参与轮换
+ *（要用户去面板开）」。用户拿着前者会去重登录，拿着后者会干等 —— 两种都是误导。
+ *
+ * ## ⚠️ 判据必须是「能证明」，不是「猜」
+ *
+ * 只有从账号池里**真的读到**该 `(provider, realId)` 上的未来解禁时刻才归
+ * `rate-limited`；读不到就退回原文案（`no-candidates` / `unusable` 走同一句），
+ * 宁可少区分，不可编造一个「最近解禁」时间（本仓库红线：绝不编造数字）。
+ */
+type EmptyCandidateCause =
+  | { kind: 'no-candidates' }
+  | { kind: 'rate-limited'; resetAt: number; providers: string[] }
+
+/**
+ * `listAllAccounts()` 在「成因判定」这条路径上需要的**三个字段**。
+ *
+ * ⚠️ 用结构最小集而不是 `ProviderAccountEntry`：本判据只读 `provider` /
+ * `enabled` / `modelRateLimits`，绑到完整条目类型会让单测桩被迫造一堆无关字段
+ *（本仓库既有做法：`availableByModel` 同样只收窄到它真正要用的那个方法）。
+ */
+interface RateLimitAccountView {
+  provider?: string
+  enabled?: boolean
+  modelRateLimits?: Readonly<Record<string, number>>
+}
+
 export interface AggregateAdapterOptions {
   accountPool: AccountPool
   /** 注入的当前时刻（测试用）。 */
@@ -474,6 +506,24 @@ export class AggregateAdapter extends LlmAdapter {
    * ⚠️ 一分钟内临期时刻不会显著变化，故 60 秒 TTL 不破坏「临期优先」的语义。
    */
   private readonly choiceCache = new Map<string, { at: number; targets: DispatchTarget[] }>()
+
+  /**
+   * 「上一次 `candidatesFor` 为空」的**成因**（键 = 虚拟模型 id）。
+   *
+   * ⚠️ 只服务于**错误文案**（{@link AggregateAdapter.emptyCandidatesMessage}），
+   * **不参与路由、不参与选号** —— 读它的只有 `prepareCall` 的
+   * `targets.length === 0` 分支。故意做成「旁路记录」而不是给 `candidatesFor`
+   * 换返回值：那个返回值是候选序本身，改形状会波及 `dispatch` 与全部既有用例，
+   * 而本条需求只是「让报错说真话」。
+   *
+   * ⚠️ 必须**按模型**分别记（不能一个字段）：`prepareCall` 可能并发（多会话同时
+   * 发消息），共用一格会让 A 模型的成因盖掉 B 模型的。
+   *
+   * ⚠️ 非空时**删除**该键（不是留着）：留着会让「上次为空」的成因去解释一个
+   * 已经恢复的模型 —— 而空候选不进 `choiceCache`（见那里的注释），下一次调用
+   * 必然重算，故删掉不会丢信息。
+   */
+  private readonly emptyCandidateCause = new Map<string, EmptyCandidateCause>()
 
   /**
    * 「上次**实际**转发成功的渠道」——按虚拟模型分别记录（P3，供用量徽标显示）。
@@ -1122,6 +1172,9 @@ export class AggregateAdapter extends LlmAdapter {
     this.contextWindowCache.clear()
     this.capabilityFailureCache.clear()
     this.capabilityInFlight.clear()
+    // ⚠️ 空候选成因也随目录失效：它记的是「上一次为什么没有候选」，而目录一变
+    //    候选表就换了（这正是 `prepareCall` 报错文案要解释的东西）。
+    this.emptyCandidateCause.clear()
     // ⚠️⚠️ **维持「整个 provider 已关闭」的语义**（真实缺陷，实测复现）。
     //
     // ## 机制（本适配器的**动态目录**与宿主「一键关闭」的**快照**假设相撞）
@@ -2174,12 +2227,22 @@ export class AggregateAdapter extends LlmAdapter {
       //    用户会把它读成「我明明登录了渠道却报没账号」（本仓库反复修的误导性报错）。
       //    ⚠️ 错误码保持 `MISSING_CREDENTIAL` **不变**：改码会翻转宿主的错误分类与既有用例，
       //    本处要的只是让 message 说真话。
+      //
+      // ⚠️⚠️ **2026-12-15（issue #180 ③）：先分清「限流中」与「本来就没有候选」。**
+      //
+      //    原先这里一律报「没有任何可用候选（渠道被关闭、模型被关、所有渠道都无可用
+      //    账号，或未参与轮换）」。但两个**互斥**的成因被混成一句，用户会走错路：
+      //
+      //    | 真实成因 | 用户该做什么 | 原文案给出的暗示 |
+      //    | --- | --- | --- |
+      //    | 候选**都在限流中**（会自己好） | 等解禁 / 换别的模型 | 「去面板检查、去重登录」❌ |
+      //    | 候选**本来就没有**（未接入/被用户拒绝） | 去面板打开候选 | 干等 ❌ |
+      //
+      //    现在：能**证明**是限流（账号池里真有该 `(provider, realId)` 的未来解禁时刻）
+      //    就报「候选都在限流中 + 最近解禁 HH:MM（约 N 分钟后）」；证明不了就**原样**
+      //    保留上面那句。⚠️ 只改可观测性：错误码、候选序、选号逻辑一个字都没动。
       throw new LlmError(
-        `aggregate: 「${model}」当前没有任何可用候选（渠道被关闭、模型被关、`
-        + '所有渠道都无可用账号，或该模型的候选在聚合面板里未参与轮换）。'
-        + '请在 Jet Hub 设置页的「聚合」面板里检查各候选是否参与轮换'
-        + '（无临期积分的候选默认不参与，可逐条打开），'
-        + '或换用「聚合（跨渠道临期优先）」分组下的其它模型、或直连对应渠道使用该模型。',
+        this.emptyCandidatesMessage(model),
         'MISSING_CREDENTIAL',
       )
     }
@@ -2280,7 +2343,12 @@ export class AggregateAdapter extends LlmAdapter {
       }
     } else {
       const virtual = this.catalog.find((entry) => entry.key === model)
-      if (virtual === undefined) return []
+      if (virtual === undefined) {
+        // ⚠️ 记成因只为错误文案（#180 ③）：模型在**当前目录**里根本不存在
+        //    ⇒ 属于「本来就没有候选」，绝不能报成「候选都在限流中」。
+        this.emptyCandidateCause.set(model, { kind: 'no-candidates' })
+        return []
+      }
       // ⚠️ `rejectedFor`（含 D4 漂移降级）—— 这是**建池**路径，用户拒绝的候选必须真的不进池。
       const rejected = this.rejectedFor(virtual)
       for (const candidate of virtual.candidates) {
@@ -2308,10 +2376,19 @@ export class AggregateAdapter extends LlmAdapter {
     //
     // ⇒ 判据必须落到 `expiry` 上（那才是 `rankCandidates` 读的字段）。
     const available = await this.availableByModel(pool, signal)
+    /**
+     * 被 `availableByModel` 判为「该候选自己的模型上没有可用账号」的候选。
+     *
+     * ⚠️ 只用于**错误文案的成因判定**（#180 ③）：它们的 `expiry` 随后被置
+     * `UNUSABLE`，若最终候选序为空，说明「候选存在但都被剔除」—— 这时再去账号池
+     * 读一次 `modelRateLimits`，能证明是限流就把解禁时刻报给用户。
+     */
+    const removed: RankedCandidate[] = []
     const usable = pool.filter((candidate) => {
       if (available.get(candidate) !== false) return true
       // ⚠️ 关键一行：显式标记为不可用，否则它会以 `NEVER` 的身份留在候选序里。
       candidate.expiry = UNUSABLE
+      removed.push(candidate)
       return false
     })
 
@@ -2437,8 +2514,108 @@ export class AggregateAdapter extends LlmAdapter {
     // ⚠️ 只在**非空**时写缓存：空候选通常意味着「所有渠道都不可用」——那是**瞬时**
     // 状态（如额度刚好用尽、账号正在限流），缓存 60 秒会让用户在这期间即使恢复了
     // 也仍报「没有任何可用候选」。
-    if (targets.length > 0) this.choiceCache.set(cacheKey, { at: now, targets })
+    if (targets.length > 0) {
+      this.choiceCache.set(cacheKey, { at: now, targets })
+      // ⚠️ 非空 ⇒ 成因作废（别拿上次的「限流中」去解释一个已经恢复的模型）。
+      this.emptyCandidateCause.delete(model)
+    } else {
+      // ⚠️ 只记成因**文案**（#180 ③）：路由与选号的判据一个字都没改 ——
+      //    `targets` 仍是空数组，`prepareCall` 仍会在此处抛错。
+      this.emptyCandidateCause.set(model, await this.describeEmptyCandidates(pool, removed, now))
+    }
     return targets
+  }
+
+  /**
+   * 把「候选序为空」的成因折算成**错误文案**（#180 ③）。
+   *
+   * ## 两句话的分工（这是本方法的全部价值）
+   *
+   * - **限流中**：候选**存在**、只是账号池里带着未来解禁时刻 ⇒ 用户该做的是
+   *   「等 / 换模型」，不是去面板翻开关、也不是重登录；
+   * - **本来就没有**：`pool` 为空（模型未接入、被用户拒绝、或候选默认不参与轮换）
+   *   ⇒ **原样保留**旧文案，它要引导用户去面板逐条打开。
+   *
+   * ⚠️ 旧文案**逐字保留**（不改写、不合并）：既有用例按
+   * `/没有任何可用候选/` 断言，而那句话对「未参与轮换」这一格仍然准确。
+   *
+   * ⚠️ 时间按**本机时区**渲染（`getHours`/`getMinutes`）：用户看到的「最近解禁」
+   * 必须是他自己墙上钟的时刻，不是 UTC。
+   */
+  private emptyCandidatesMessage(model: string): string {
+    const cause = this.emptyCandidateCause.get(model)
+    if (cause?.kind === 'rate-limited') {
+      const now = this.options.now?.() ?? Date.now()
+      // ⚠️ `Math.max(1, …)`：解禁时刻刚好落在「这一秒」时不该报「约 0 分钟后」。
+      const minutes = Math.max(1, Math.ceil((cause.resetAt - now) / 60_000))
+      const at = new Date(cause.resetAt)
+      const hhmm = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`
+      return `aggregate: 「${model}」的候选当前都在限流中（${cause.providers.join(' / ')}），`
+        + `最近解禁 ${hhmm}（约 ${minutes} 分钟后）。`
+        + '解禁后重新发送即可；也可以换用「聚合（跨渠道临期优先）」分组下的其它模型、'
+        + '或直连对应渠道使用该模型。'
+    }
+    return `aggregate: 「${model}」当前没有任何可用候选（渠道被关闭、模型被关、`
+      + '所有渠道都无可用账号，或该模型的候选在聚合面板里未参与轮换）。'
+      + '请在 Jet Hub 设置页的「聚合」面板里检查各候选是否参与轮换'
+      + '（无临期积分的候选默认不参与，可逐条打开），'
+      + '或换用「聚合（跨渠道临期优先）」分组下的其它模型、或直连对应渠道使用该模型。'
+  }
+
+  /**
+   * 判定「候选序为空」的**成因**：只在**能证明是限流**时返回 `rate-limited`。
+   *
+   * ## 判据（两步，缺一不可）
+   *
+   * 1. `pool` 非空 —— 候选**存在**过（被用户拒绝 / 未参与轮换的候选在建池时就
+   *    被剔掉了 ⇒ `pool` 为空 ⇒ 归 `no-candidates`，文案保持原文案，因为它要
+   *    引导用户去面板打开候选）；
+   * 2. 账号池里**真的**有一条仍有效的 `modelRateLimits[realId]`（未来时刻）。
+   *
+   * ⚠️ 只问 `(provider, realId)` 这一对 —— 各家「额度耗尽/限流」都是**逐模型**
+   * 记账的（`account-pool.ts` 的 `candidateAccounts` 按 `modelRateLimits[modelId]`
+   * 过滤），问错了模型就会把「A 模型限流」报成「B 模型限流」。
+   *
+   * ⚠️ 读不到就**不编**（返回 `no-candidates`，走原文案）：本仓库红线是「绝不编造
+   * 数字」，一个凭空猜的「最近解禁」比不区分更糟。
+   *
+   * ⚠️ 复用 `listAllAccounts()`（同步内存副本，无凭据解析、无上游请求）——
+   * 这里只需要 `provider` / `enabled` / `modelRateLimits` 三个字段。
+   * 单测桩常常不实现它 ⇒ 必须 `typeof` 守卫（同 {@link AggregateAdapter.availableByModel}）。
+   */
+  private async describeEmptyCandidates(
+    pool: readonly RankedCandidate[],
+    removed: readonly RankedCandidate[],
+    now: number,
+  ): Promise<EmptyCandidateCause> {
+    if (pool.length === 0 || removed.length === 0) return { kind: 'no-candidates' }
+    const accountPool = this.options.accountPool as unknown as {
+      listAllAccounts?: () => Promise<ReadonlyArray<RateLimitAccountView>>
+    }
+    if (typeof accountPool.listAllAccounts !== 'function') return { kind: 'no-candidates' }
+    let accounts: ReadonlyArray<RateLimitAccountView>
+    try {
+      accounts = await accountPool.listAllAccounts()
+    } catch {
+      // 读池异常不该把「一次报错」升级成「报错内容也错了」：退回原文案。
+      return { kind: 'no-candidates' }
+    }
+    let resetAt: number | undefined
+    const providers = new Set<string>()
+    for (const candidate of removed) {
+      for (const account of accounts) {
+        if (account.provider !== candidate.provider) continue
+        // 停用账号不参与选号（`candidateAccounts` 只看 `enabled`）⇒ 它的限流标记
+        // 与「这次为什么没候选」无关，算了会报一个错的解禁时刻。
+        if (account.enabled === false) continue
+        const until = account.modelRateLimits?.[candidate.realId]
+        if (typeof until !== 'number' || !Number.isFinite(until) || until <= now) continue
+        providers.add(candidate.provider)
+        if (resetAt === undefined || until < resetAt) resetAt = until
+      }
+    }
+    if (resetAt === undefined) return { kind: 'no-candidates' }
+    return { kind: 'rate-limited', resetAt, providers: [...providers].sort() }
   }
 
   /**
