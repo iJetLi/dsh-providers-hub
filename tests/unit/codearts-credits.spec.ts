@@ -647,6 +647,8 @@ describe('claimCodeArtsDailyCheckin（领取）', () => {
     items?: unknown[]
     claimBody?: unknown
     claimStatus?: number
+    confirmBody?: unknown
+    confirmStatus?: number
   }) {
     return jsonFetcher((url) => {
       if (url.includes(CODEARTS_PACKAGE_INFO_PATH)) {
@@ -661,7 +663,7 @@ describe('claimCodeArtsDailyCheckin（领取）', () => {
         return { status: options.claimStatus ?? 200, body: options.claimBody ?? { code: 0, data: { id: null, credit: 1000 } } }
       }
       if (url.includes('/v1/ops/confirm')) {
-        return { body: { code: 0, data: {} } }
+        return { status: options.confirmStatus ?? 200, body: options.confirmBody ?? { code: 0, data: {} } }
       }
       return { status: 404, body: {} }
     })
@@ -833,27 +835,76 @@ describe('claimCodeArtsDailyCheckin（领取）', () => {
     expect(calls.some((call) => call.url.includes('/v1/ops/confirm'))).toBe(false)
   })
 
-  it('confirm 失败不影响 claimed 结论', async () => {
-    // 积分已进入待确认态；报 failed 会让用户以为没领到而重复点击。
-    const calls: string[] = []
-    const fetcher = (async (input: RequestInfo | URL) => {
-      const url = String(input)
-      calls.push(url)
-      if (url.includes(CODEARTS_PACKAGE_INFO_PATH)) {
-        return Response.json(packageInfoBody())
-      }
-      if (url.includes('/v1/ops/delivery')) {
-        return Response.json(deliveryBody([
-          { campaignId: 'c-1', type: 'USER_LOGIN', title: '每日签到', claimable: true, status: 'ENTRY', amount: 1000 },
-        ]))
-      }
-      if (url.includes('/v1/ops/claim')) {
-        return Response.json({ code: 0, data: { id: 'benefit-1', credit: 1000 } })
-      }
-      return new Response('nope', { status: 500 })
-    }) as unknown as typeof fetch
+  it.each([
+    { name: 'HTTP 503', confirmStatus: 503, message: 'HTTP 503' },
+    { name: '业务码失败', confirmBody: { code: 40002, message: '权益确认失败', data: null }, message: '权益确认失败' },
+    { name: '字符串业务码失败', confirmBody: { code: '40002', message: '权益确认失败', data: null }, message: '权益确认失败' },
+    { name: '缺少业务码', confirmBody: {}, message: 'code' },
+  ])('confirm $name 失败不得报告 claimed 成功', async ({ confirmStatus, confirmBody, message }) => {
+    const { fetcher } = claimFetcher({
+      claimBody: { code: 0, data: { id: 'benefit-1', credit: 1000 } },
+      confirmStatus, confirmBody,
+    })
     const outcome = await claimCodeArtsDailyCheckin(CREDENTIAL, fetcher)
-    expect(outcome.kind).toBe('claimed')
+    expect(outcome.kind).toBe('failed')
+    if (outcome.kind === 'failed') {
+      expect(outcome).not.toHaveProperty('credit')
+      expect(outcome.message).toContain(message)
+      expect(outcome.message).toContain('确认')
+    }
+  })
+
+  it('领取响应 code 为数字字符串时按业务失败处理，不得假报 claimed', async () => {
+    const { fetcher } = claimFetcher({ claimBody: { code: '40002', message: '活动已结束', data: null } })
+    const outcome = await claimCodeArtsDailyCheckin(CREDENTIAL, fetcher)
+    expect(outcome.kind).toBe('failed')
+    if (outcome.kind === 'failed') {
+      expect(outcome.code).toBe(40002)
+      expect(outcome.message).toContain('活动已结束')
+      expect(outcome).not.toHaveProperty('credit')
+    }
+  })
+
+  it.each([
+    { name: '缺少 code', body: { data: { id: null, credit: 50 } } },
+    { name: '空 code', body: { code: '', data: { id: null, credit: 50 } } },
+    { name: '非法 code', body: { code: 'success', data: { id: null, credit: 50 } } },
+  ])('领取响应 $name 不得作为裸账户数据报成功', async ({ body }) => {
+    const { fetcher, calls } = claimFetcher({ claimBody: body })
+    const outcome = await claimCodeArtsDailyCheckin(CREDENTIAL, fetcher)
+    expect(outcome.kind).toBe('failed')
+    expect(outcome).not.toHaveProperty('credit')
+    expect(calls.filter((call) => call.url.includes('/v1/ops/confirm'))).toHaveLength(0)
+  })
+
+  it('字符串成功码照常解包，不能退回活动金额', async () => {
+    const { fetcher } = claimFetcher({ claimBody: { code: '0', data: { id: null, credit: 50 } } })
+    expect(await claimCodeArtsDailyCheckin(CREDENTIAL, fetcher)).toMatchObject({ kind: 'claimed', credit: 50 })
+  })
+
+  it('字符串幂等码照常判已领，不累计新收益', async () => {
+    const { fetcher } = claimFetcher({ claimBody: { code: '40001', message: '尚未到达权益刷新时间', data: null } })
+    const outcome = await claimCodeArtsDailyCheckin(CREDENTIAL, fetcher)
+    expect(outcome.kind).toBe('already-claimed')
+    expect(outcome).not.toHaveProperty('credit')
+  })
+
+  it('确认失败结果通过共享批量领取时，不能计入已领、收益或今日完成', { timeout: 30_000 }, async () => {
+    const { collectClaimResults } = await import('../../src/jet-hub-rpc.js')
+    const { fetcher } = claimFetcher({
+      claimBody: { code: 0, data: { id: 'pending', credit: 50 } },
+      confirmBody: { code: 40002, message: '权益确认失败', data: null },
+    })
+    const response = await collectClaimResults([{
+      id: 'codearts-test', provider: 'codearts', nickname: '测试账号', credentialRef: 'CODEARTS_ACCOUNT_TEST',
+      enabled: false, refreshable: true, createdAt: 1,
+    }], undefined, {
+      resolve: async () => ({ value: JSON.stringify(CREDENTIAL) }),
+      precheckStatus: false,
+      claim: (credential) => claimCodeArtsDailyCheckin(credential, fetcher),
+    })
+    expect(response.summary).toMatchObject({ claimed: 0, totalCredit: 0, alreadyClaimed: 0, failed: 1, coversToday: 0 })
+    expect(response.results[0]?.outcome).toMatchObject({ kind: 'failed', code: 40002 })
   })
 
   it('领取业务失败判为 failed 并带出服务端文案', async () => {
