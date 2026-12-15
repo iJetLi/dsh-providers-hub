@@ -443,8 +443,31 @@ export const LOOMY_PROBE_BACKOFF_MS = 5 * 60_000
 function isLoomyTerminalRefreshError(error: unknown): boolean {
   return error instanceof Error && error.name === 'RefreshTokenExpiredError'
 }
-/** 429 限流冷却：1 小时（与 trae soft-rate 同档）。 */
-const LOOMY_RATE_LIMIT_COOLDOWN_MS = 3_600_000
+/**
+ * 429 限流冷却：**5 分钟**（天数级冷却见 {@link loomyCooldownResetAtMs} 的 `quota` 分支）。
+ *
+ * ## ⚠️ 原值是 1 小时（`3_600_000`），与 Loomy 的实测恢复时间**不符**（issue #249 问题 1）
+ *
+ * 报障者真机取证：同一账号、同一模型，8 秒间隔连发 → **第 3 发即 429**；
+ * 429 后**约 2 分钟**恢复 200（两轮独立复现）。报文形态：
+ *
+ * ```json
+ * {"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error","param":null,
+ *   "code":429,"metadata":{"provider_name":"iflytek-spark-loomy-2"}}}
+ * ```
+ *
+ * `metadata.provider_name` 说明这是**上游集群繁忙**，不是账号额度问题、也不是账号被罚。
+ * 而旧值写 1 小时 ⇒ 撞一次 429 就白丢约 **58 分钟**可用性；两个 loomy 号先后撞墙
+ * ⇒ 整条线 1 小时不可用。
+ *
+ * ⇒ 取「实测恢复 2 分钟 + 余量」= 5 分钟。
+ *
+ * ⚠️ **时长依据是 issue #249 报障者的真机实测，本轮未独立打上游复核**
+ * （如实登记：本轮只验证了代码现状与用例，没有真机 429 实验）。
+ * ⚠️ 与 trae `soft-rate`（60s）**不再同档**，这是刻意的：两家的实测恢复时间不同，
+ * 「为统一而同档」会让其中一家必然不合理。冷却时长由各自实测决定。
+ */
+const LOOMY_RATE_LIMIT_COOLDOWN_MS = 5 * 60_000
 
 /**
  * Loomy 的失败类别。**「要不要换号」与「要不要写冷却」是两件事**——
@@ -523,6 +546,97 @@ export function loomyTraceHeadersOf(
     if (typeof value === 'string' && value.trim().length > 0) parts.push(`${name}=${value.trim()}`)
   }
   return parts.length === 0 ? '' : ` [${parts.join(' ')}]`
+}
+
+/** 把未知值读成「非空字符串」；其余（缺失 / 数字 / 嵌套对象 / 空白串）一律空串。 */
+function nonEmptyString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+/** 从上游错误报文里摘出的可读信息。两个字段**都可能为空**（拿不到就不编）。 */
+export interface LoomyUpstreamErrorInfo {
+  /** 上游原始 message（`error.message` → 顶层 `message` → `desc`）。 */
+  message: string
+  /** 上游集群 / 提供方名（`error.metadata.provider_name`）。 */
+  providerName: string
+}
+
+/** {@link parseLoomyUpstreamError} 的「什么都没拿到」结果（共享同一个不可变对象）。 */
+const NO_LOOMY_UPSTREAM_INFO: LoomyUpstreamErrorInfo = { message: '', providerName: '' }
+
+/**
+ * ★★ **从上游错误报文里摘出「谁在忙」**（issue #249 问题 1）。
+ *
+ * ## 为什么要它
+ *
+ * 429 的真实含义不在状态码里：报障者实测的报文是
+ *
+ * ```json
+ * {"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error","param":null,
+ *   "code":429,"metadata":{"provider_name":"iflytek-spark-loomy-2"}}}
+ * ```
+ *
+ * `metadata.provider_name` 说明是**上游集群繁忙**，**不是**本账号额度用尽、也不是
+ * 账号被罚。而旧文案只说「loomy: 模型服务当前繁忙，请稍候」—— 用户读到的第一反应
+ * 是「我的账号怎么了」，于是去翻积分、去重新登录。
+ *
+ * ## 容错要求（**每一个字段都必须独立容错**）
+ *
+ * - `error` 可能是**对象**（OpenAI 形态），也可能是**字符串**（Cline 形态），还可能缺失；
+ * - `error.metadata` 可能缺失、可能是数组、可能是字符串；
+ * - `provider_name` 可能缺失、可能是**嵌套对象** —— 此时 `String(...)` 会产出
+ *   `[object Object]` 并写进给用户的文案，**比没有更糟** ⇒ 非字符串一律当「没拿到」。
+ *
+ * ⇒ 任何一层不符合预期都退化成空串，**绝不抛错**：拿不到信息只是文案少一段，
+ * 不能把「一次 429」变成「解析崩溃」。
+ */
+export function parseLoomyUpstreamError(errorText: string): LoomyUpstreamErrorInfo {
+  if (typeof errorText !== 'string' || errorText.trim().length === 0) return NO_LOOMY_UPSTREAM_INFO
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(errorText)
+  } catch {
+    // 非 JSON（HTML 网关页等）：不是本函数能读的形态，不是错误。
+    return NO_LOOMY_UPSTREAM_INFO
+  }
+  if (typeof parsed !== 'object' || parsed === null) return NO_LOOMY_UPSTREAM_INFO
+  const root = parsed as Record<string, unknown>
+  const errorObject = typeof root.error === 'object' && root.error !== null
+    ? root.error as Record<string, unknown>
+    : undefined
+  const message = (errorObject === undefined
+    ? nonEmptyString(root.error)
+    : nonEmptyString(errorObject.message))
+    || nonEmptyString(root.message)
+    || nonEmptyString(root.desc)
+  const metadata = errorObject !== undefined
+    && typeof errorObject.metadata === 'object'
+    && errorObject.metadata !== null
+    ? errorObject.metadata as Record<string, unknown>
+    : undefined
+  const providerName = metadata === undefined ? '' : nonEmptyString(metadata.provider_name)
+  return { message, providerName }
+}
+
+/**
+ * 429 的错误文案后缀：带上**上游集群名**与**上游原话**，并说明冷却时长。
+ *
+ * - 非 429 一律返回空串（本提示只服务于「上游集群繁忙」这一格）；
+ * - 两个字段都拿不到时**仍输出一句可读的归因**，不返回空串以外的东西、也不抛错。
+ *
+ * ⚠️ 文案里同时写明「非本账号额度问题」：这是本格最关键的一句 —— 用户看到 429
+ * 会先怀疑自己的账号（积分 / 凭证），而实测证据（`metadata.provider_name`）说明
+ * 是上游集群在限流。
+ */
+export function loomyRateLimitHint(errorText: string, status: number): string {
+  if (status !== 429) return ''
+  const { message, providerName } = parseLoomyUpstreamError(errorText)
+  const parts: string[] = []
+  if (providerName.length > 0) parts.push(`上游集群：${providerName}`)
+  if (message.length > 0) parts.push(`上游消息：${message}`)
+  parts.push('属上游集群繁忙，非本账号额度问题')
+  parts.push(`已按 ${Math.round(LOOMY_RATE_LIMIT_COOLDOWN_MS / 60_000)} 分钟冷却该号该模型`)
+  return `（${parts.join('；')}）`
 }
 
 export function classifyLoomyFailure(errorText: string, status: number): LoomyFailureClass {
@@ -669,7 +783,7 @@ export function recordsLoomyRateLimit(cls: LoomyFailureClass): cls is 'quota' | 
  * | 类别 | 冷却终点 | 依据 |
  * |---|---|---|
  * | `quota` | **UTC+8 当日 24:00**（`nextUtc8DayStartMs`） | 每日赠送额度按自然日重置 |
- * | `rate` | 撞墙时刻 + 1 小时 | 频率类分钟级恢复，与 trae soft-rate 同档 |
+ * | `rate` | 撞墙时刻 + **5 分钟**（`LOOMY_RATE_LIMIT_COOLDOWN_MS`） | 频率类分钟级恢复；实测 429 后约 2 分钟放行（issue #249），5 分钟留余量 |
  *
  * ## ⚠️⚠️ `quota` 原先记的是「撞墙时刻 + 24h」—— 真实缺陷（Gitee IKL80H）
  *
@@ -1472,7 +1586,7 @@ export class LoomyAdapter extends LlmAdapter {
        * - **可换**：额度耗尽（14018 / Credits / 积分不足等）、429、认证（401/403）；
        *   **不可换**：其余 4xx（换号无益，按原错误抛）。
        * - **每个账号只试一次**（`tried` 传池）。
-       * - **只有配额 / 限流类才写冷却**（24h / 1h）；**认证类只换号、绝不写标记**
+       * - **只有配额 / 限流类才写冷却**（配额到 UTC+8 自然日终点 / 限流 5 分钟）；**认证类只换号、绝不写标记**
        *   —— 详见 {@link LoomyFailureClass} 记的 2026-10-06 全池被封事故。
        * - **全部试完才报错**，带最后一次的真实原因。
        * - ⚠️ 换到的号**绕过余额选号器**（直接用池的候选凭据）——选号器的
@@ -1485,7 +1599,7 @@ export class LoomyAdapter extends LlmAdapter {
         const tried = new Set<string>()
         if (activeAccountId) tried.add(activeAccountId)
         /**
-         * 给**当前**账号记冷却（配额 24h / 限流 1h），认证类不记。
+         * 给**当前**账号记冷却（配额到 UTC+8 自然日终点 / 限流 5 分钟），认证类不记。
          *
          * ⚠️ 必须**每次失败后立刻调用**（含第一次、也在轮换预算用尽之前），
          * 不能挪到 `for` 循环开头：那样最后一个失败账号永远等不到下一次迭代，
@@ -1504,7 +1618,7 @@ export class LoomyAdapter extends LlmAdapter {
             activeAccountId,
             options.model,
             // ⚠️ 时长按类别算：quota = **UTC+8 当日 24:00**（自然日重置，不是 +24h，
-            //    见 `loomyCooldownResetAtMs` 记的 Gitee IKL80H）；rate = +1h。
+            //    见 `loomyCooldownResetAtMs` 记的 Gitee IKL80H）；rate = +5min（issue #249）。
             loomyCooldownResetAtMs(failureClass),
           )
         }
@@ -1538,14 +1652,14 @@ export class LoomyAdapter extends LlmAdapter {
           if (failureClass === 'other') {
             // ⚠️ 附上游追踪头（IKXQMQ）：此前一个响应头都没读，上游把码放头里就永远看不到。
             throw new LlmError(
-              `loomy: ${errorDetail(errorText)}${loomyTraceHeadersOf(response.headers)}`,
+              `loomy: ${errorDetail(errorText)}${loomyRateLimitHint(errorText, status)}${loomyTraceHeadersOf(response.headers)}`,
               httpErrorCode(status),
               { status },
             )
           }
         }
         throw new LlmError(
-          `loomy: 模型 ${options.model} 所有账号均不可用（${errorDetail(errorText)}）${loomyTraceHeadersOf(response.headers)}`,
+          `loomy: 模型 ${options.model} 所有账号均不可用（${errorDetail(errorText)}）${loomyRateLimitHint(errorText, status)}${loomyTraceHeadersOf(response.headers)}`,
           failureClass === 'rate' ? 'RATE_LIMIT'
             : failureClass === 'auth' ? 'AUTH'
               /**
@@ -1569,7 +1683,7 @@ export class LoomyAdapter extends LlmAdapter {
           { status },
         )
       }
-      throw new LlmError(`loomy: ${errorDetail(errorText)}`, httpErrorCode(status), { status })
+      throw new LlmError(`loomy: ${errorDetail(errorText)}${loomyRateLimitHint(errorText, status)}`, httpErrorCode(status), { status })
     }
 
     // ⚠️ 业务失败也可能以 HTTP 200 + SSE 内嵌错误帧返回，由 consumeOpenAiSse 处理。
