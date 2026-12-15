@@ -56,6 +56,13 @@ export interface OpenAiGatewayOptions {
    * 必须有真实 HTTP 往返才立得住。它不是面向用户的配置项，插件调用方不传。
    */
   maxBodyBytes?: number
+  /**
+   * 请求体读取的总时长 deadline（毫秒）；缺省 {@link BODY_READ_DEADLINE_MS}。
+   *
+   * 存在的唯一理由是**可测**（评审 #194 第四版）：默认 30s，「超限但客户端不发完」
+   * 的回归用例不可能真等 30s。它不是面向用户的配置项，插件调用方不传。
+   */
+  bodyReadDeadlineMs?: number
   home?: string
   env?: NodeJS.ProcessEnv
   logger?: GatewayLogger
@@ -127,6 +134,27 @@ export interface OpenAiGateway {
  * —— `tests/unit/openai-gateway-server.spec.ts` 有一条纯算术用例锁住这个关系。
  */
 export const BODY_LIMIT = 300 * 1024 * 1024
+
+/**
+ * 请求体读取的**总时长** deadline（毫秒）。
+ *
+ * ## 为什么需要它（评审 #194 第四版补）
+ *
+ * 413 的写出被延迟到 `request` 的 `end` 之后（避免与对端 FIN 抢跑导致
+ * `ECONNRESET`，见 {@link readJson} 里的说明）。但如果客户端**超限后始终不发完**，
+ * 那就永远等不到 `end` —— 旧实现最长挂到 Node 默认 `requestTimeout`（300s）
+ * 才静默断链；而更早的实现此时是**立刻**回 413。
+ *
+ * ⇒ 这里给「读取请求体」加一个总时长上限：
+ * - **已超限 + deadline 到点** ⇒ reject 413（与读完时同形状，客户端能稳定收到
+ *   `request_too_large`）；
+ * - **未超限 + deadline 到点** ⇒ 什么都不做，交给 Node 自身的 `requestTimeout`
+ *   （不在本函数里重复实现一套空闲/总时长超时）。
+ *
+ * 取 30s：正常本地完整请求体远小于此；超过者要么是极大负载（读 30s 也该够了），
+ * 要么是对端已经卡住。它是兜底而不是性能策略，不阻塞任何正常路径。
+ */
+export const BODY_READ_DEADLINE_MS = 30_000
 
 /**
  * `close()` 等待在途连接自行收尾的宽限窗口。
@@ -226,13 +254,59 @@ function jsonResponse(response: ServerResponse, status: number, value: unknown):
   response.end(body)
 }
 
-function readJson(request: IncomingMessage, signal: AbortSignal, limit: number): Promise<OpenAiChatRequest> {
+function readJson(
+  request: IncomingMessage,
+  signal: AbortSignal,
+  limit: number,
+  deadlineMs: number,
+): Promise<OpenAiChatRequest> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let size = 0
     let tooLarge = false
-    const abort = () => reject(new OpenAiGatewayError('request was aborted', 499, 'aborted', 'aborted'))
+    let settled = false
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined
+    function cleanup(): void {
+      if (deadlineTimer !== undefined) {
+        clearTimeout(deadlineTimer)
+        deadlineTimer = undefined
+      }
+      signal.removeEventListener('abort', abort)
+    }
+    function fail(error: unknown): void {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(error)
+    }
+    function succeed(value: OpenAiChatRequest): void {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(value)
+    }
+    function abort(): void {
+      fail(new OpenAiGatewayError('request was aborted', 499, 'aborted', 'aborted'))
+    }
     signal.addEventListener('abort', abort, { once: true })
+
+    // ⚠️ **总时长 deadline**（评审 #194 第四版补）：超限后我们只标记 `tooLarge`、
+    //    等 `end` 才 reject 413（避免中途写响应与对端 FIN 抢跑，见下方）。
+    //    但客户端**超限后始终不发完**时永远等不到 `end` ⇒ 最长挂到 Node 默认
+    //    `requestTimeout`（300s）才静默断链；而旧实现在此时是**立刻** 413。
+    //    ⇒ 到点后：已超限 ⇒ reject 413；未超限 ⇒ 交给 Node 的 requestTimeout。
+    deadlineTimer = setTimeout(() => {
+      deadlineTimer = undefined
+      if (tooLarge) {
+        fail(new OpenAiGatewayError(
+          `request body is too large: limit is ${limit} bytes`,
+          413,
+          'invalid_request_error',
+          'request_too_large',
+        ))
+      }
+    }, deadlineMs)
+
     request.on('data', (chunk: Buffer | string) => {
       // ⚠️ 判超限后**排空但不累积，且绝不销毁 socket**（Issue IKKUBJ）。
       //
@@ -275,17 +349,19 @@ function readJson(request: IncomingMessage, signal: AbortSignal, limit: number):
         //
         // ⇒ 正确顺序是「先把这个请求体读完丢弃，再写 413」。代价是要读走整段
         // 超限负载（本来 flowing 模式下也会被读走），换来的是 413 稳定送达。
+        // ⚠️ 唯一的例外是**读取 deadline 到点**（见 {@link BODY_READ_DEADLINE_MS}）：
+        //    客户端超限后始终不发完时不能无限等 `end`，此时宁可中途写 413
+        //    （否则会挂到 Node 默认 300s 的 `requestTimeout` 后静默断链）。
         tooLarge = true
         return
       }
       chunks.push(data)
     })
-    request.on('error', reject)
+    request.on('error', (error) => fail(error))
     request.on('end', () => {
-      signal.removeEventListener('abort', abort)
       // 超限的判定**推迟到这里**才 reject —— 理由见上面 `tooLarge = true` 处。
       if (tooLarge) {
-        reject(new OpenAiGatewayError(
+        fail(new OpenAiGatewayError(
           `request body is too large: limit is ${limit} bytes`,
           413,
           'invalid_request_error',
@@ -296,9 +372,9 @@ function readJson(request: IncomingMessage, signal: AbortSignal, limit: number):
       try {
         const value = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown
         if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('body must be an object')
-        resolve(value as OpenAiChatRequest)
+        succeed(value as OpenAiChatRequest)
       } catch {
-        reject(new OpenAiGatewayError('request body must be valid JSON'))
+        fail(new OpenAiGatewayError('request body must be valid JSON'))
       }
     })
   })
@@ -321,6 +397,7 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
   const apiKey = loadOrCreateApiKey(getHome(options), env)
   const key = apiKey.value
   const bodyLimit = options.maxBodyBytes ?? BODY_LIMIT
+  const bodyDeadlineMs = options.bodyReadDeadlineMs ?? BODY_READ_DEADLINE_MS
   const logger = options.logger ?? defaultLogger
   let server: Server | undefined
   /**
@@ -637,7 +714,7 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
 
   const handleChat = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     await withRequest(request, response, async (signal) => {
-      const body = await readJson(request, signal, bodyLimit)
+      const body = await readJson(request, signal, bodyLimit, bodyDeadlineMs)
       const route = parseModelRoute(body.model)
       const modelInfo = await resolveModelInfo(route, signal)
       const reasoningEffort = normalizeReasoningEffort(
@@ -697,7 +774,7 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
    */
   const handleResponses = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     await withRequest(request, response, async (signal) => {
-      const body = await readJson(request, signal, bodyLimit) as OpenAiResponsesRequest
+      const body = await readJson(request, signal, bodyLimit, bodyDeadlineMs) as OpenAiResponsesRequest
       const route = parseModelRoute(body.model)
       const modelInfo = await resolveModelInfo(route, signal)
       const reasoningEffort = normalizeReasoningEffort(

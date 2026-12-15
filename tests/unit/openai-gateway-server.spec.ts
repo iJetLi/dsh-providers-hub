@@ -757,12 +757,34 @@ describe('请求体上限与超限行为（Issue IKKUBJ）', () => {
    * 被调用的时刻，与 `IncomingMessage` 的 `end` 事件时刻做比较。两者都在同一进程，
    * 用序号而非墙钟，避免时钟精度问题。
    */
-  it('★★ 413 的写出必须晚于 request 的 end（确定性，非概率）', async () => {
+  it('★★ 413 的写出必须晚于服务端 request 的 end 或读取 deadline（确定性，非概率）', async () => {
     const http = await import('node:http')
     const order: string[] = []
     const originalWriteHead = http.ServerResponse.prototype.writeHead
-    const originalEmit = http.IncomingMessage.prototype.emit
-    // 只在状态码是 413 时记录写出时刻；其余 writeHead 不记（避免 200 噪声）。
+    const originalServerEmit = http.Server.prototype.emit
+    const originalSetTimeout = globalThis.setTimeout
+    // 本用例请求会很快发完；用一个绝不会在完成前到点的 deadline，
+    // 只为能确定性识别「deadline 路径」（区别于「读完才写」）。
+    const DEADLINE_MS = 20_000
+
+    // ① 只监听**服务端 request 实例**的 end。
+    //    ⚠️ 不能 patch IncomingMessage.prototype.emit（评审 #194）：客户端响应
+    //    也是 IncomingMessage，`indexOf('request:end')` 会把客户端那次也数进去
+    //    （实测出现两个 request:end）。这里从 http.Server 的 'request' 事件里
+    //    拿到服务端 req 引用，只给这一个实例挂 once('end')。
+    http.Server.prototype.emit = function patchedServerEmit (
+      this: import('node:http').Server,
+      event: string | symbol,
+      ...rest: unknown[]
+    ) {
+      if (event === 'request') {
+        const serverRequest = rest[0] as import('node:http').IncomingMessage
+        serverRequest.once('end', () => order.push('server-request:end'))
+      }
+      return (originalServerEmit as (...args: unknown[]) => unknown).apply(this, [event, ...rest])
+    } as typeof originalServerEmit
+
+    // ② 只在状态码是 413 时记录写出时刻；其余 writeHead 不记（避免 200 噪声）。
     http.ServerResponse.prototype.writeHead = function patchedWriteHead (
       this: import('node:http').ServerResponse,
       statusCode: number,
@@ -771,36 +793,104 @@ describe('请求体上限与超限行为（Issue IKKUBJ）', () => {
       if (statusCode === 413) order.push('writeHead:413')
       return (originalWriteHead as (...args: unknown[]) => unknown).apply(this, [statusCode, ...rest])
     } as typeof originalWriteHead
-    http.IncomingMessage.prototype.emit = function patchedEmit (
-      this: import('node:http').IncomingMessage,
-      event: string,
-      ...rest: unknown[]
+
+    // ③ readJson 用 setTimeout(…, deadlineMs) 设总时长 deadline；包一层只在延迟
+    //    恰为该常量时记录，从而能判断「writeHead 是否晚于 deadline」。
+    globalThis.setTimeout = function patchedSetTimeout (
+      callback: (...args: unknown[]) => void,
+      delay?: number,
+      ...args: unknown[]
     ) {
-      // 只记录「请求体读完」这一次（每个请求只发一次 end）。
-      if (event === 'end') order.push('request:end')
-      return (originalEmit as (...args: unknown[]) => unknown).apply(this, [event, ...rest])
-    } as typeof originalEmit
+      if (delay === DEADLINE_MS) {
+        return originalSetTimeout(() => {
+          order.push('deadline:reached')
+          callback(...args)
+        }, delay, ...args)
+      }
+      return originalSetTimeout(callback, delay, ...args)
+    } as typeof setTimeout
 
     const port = await freePort()
-    const gateway = createOpenAiGateway({ llm, env: ENV(port), maxBodyBytes: LIMIT })
+    const gateway = createOpenAiGateway({
+      llm,
+      env: ENV(port),
+      maxBodyBytes: LIMIT,
+      bodyReadDeadlineMs: DEADLINE_MS,
+    })
     try {
       await gateway.start()
       const response = await postBytes(port, '/v1/chat/completions', paddedBody(LIMIT * 128))
       expect(response.status).toBe(413)
-      // ⚠️ 顺序断言：先 end，后 writeHead。反过来说明仍在中途写响应。
-      const endAt = order.indexOf('request:end')
+      expect(JSON.parse(response.body).error.code).toBe('request_too_large')
+      const endAt = order.indexOf('server-request:end')
+      const deadlineAt = order.indexOf('deadline:reached')
       const writeAt = order.indexOf('writeHead:413')
-      expect(endAt, '未观测到 request 的 end 事件').toBeGreaterThanOrEqual(0)
       expect(writeAt, '未观测到 413 的写出').toBeGreaterThanOrEqual(0)
+      // 两条合法路径：正常发完 ⇒ 写完晚于 end；客户端不发完 ⇒ 晚于 deadline。
+      // ⚠️ 仍然禁止「正常发完时中途写」：把 readJson 改回中途 reject 时两者都不满足。
+      const afterEnd = endAt >= 0 && writeAt > endAt
+      const afterDeadline = deadlineAt >= 0 && writeAt > deadlineAt
       expect(
-        writeAt,
-        `413 必须晚于请求体读完才写出（实际顺序: ${order.join(' -> ')}）—— `
-        + '提前写出会与对端 FIN 抢跑，客户端收到 ECONNRESET',
-      ).toBeGreaterThan(endAt)
+        afterEnd || afterDeadline,
+        `413 只能在服务端 request 的 end 之后或读取 deadline 之后写出`
+        + `（实际顺序: ${order.join(' -> ')}）—— `
+        + '中途写出会与对端 FIN 抢跑，客户端收到 ECONNRESET',
+      ).toBe(true)
     } finally {
       await gateway.close()
       http.ServerResponse.prototype.writeHead = originalWriteHead
-      http.IncomingMessage.prototype.emit = originalEmit
+      http.Server.prototype.emit = originalServerEmit
+      globalThis.setTimeout = originalSetTimeout
+    }
+  })
+
+  /**
+   * ★★ **超限 + 客户端不发完**：读取 deadline 到点仍要回 413（评审 #194 第四版）。
+   *
+   * 旧行为：`tooLarge` 只等 `request` 的 `end` 才 reject ⇒ 客户端始终不发完时
+   * 永远等不到，最长挂到 Node 默认 `requestTimeout`（300s）后静默断链；
+   * 而更早的实现此时是**立刻** 413。
+   */
+  it('★★ 超限但客户端不发完：读取 deadline 到点仍回 413', async () => {
+    const http = await import('node:http')
+    const DEADLINE_MS = 200
+    const port = await freePort()
+    const gateway = createOpenAiGateway({
+      llm,
+      env: ENV(port),
+      maxBodyBytes: LIMIT,
+      bodyReadDeadlineMs: DEADLINE_MS,
+    })
+    await gateway.start()
+    let req: import('node:http').ClientRequest | undefined
+    try {
+      const payload = paddedBody(LIMIT * 2)
+      const response = await new Promise<{ status: number, body: string }>((resolve, reject) => {
+        req = request({
+          host: '127.0.0.1',
+          port,
+          path: '/v1/chat/completions',
+          method: 'POST',
+          headers: {
+            authorization: 'Bearer test-key',
+            'content-type': 'application/json',
+            // 声明远超上限的长度，但只写一部分且**绝不调用 end()** ⇒ 服务端永远等不到 end。
+            'content-length': String(LIMIT * 64),
+            connection: 'close',
+          },
+        }, (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }))
+        })
+        req.on('error', reject)
+        req.write(payload)
+      })
+      expect(response.status).toBe(413)
+      expect(JSON.parse(response.body).error.code).toBe('request_too_large')
+    } finally {
+      req?.destroy()
+      await gateway.close()
     }
   })
 

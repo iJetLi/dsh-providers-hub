@@ -59,9 +59,21 @@ interface HostCompat {
   pluginCompatibilityWarning: (issue: unknown) => string
 }
 
+/**
+ * ⚠️ `@deepseek-ai/dsh-app-boot` 的模块名必须放进**字符串变量**再 import
+ * （2026-12-15 评审 #194 第四版补）。
+ *
+ * 原先写 `await import('@deepseek-ai/dsh-app-boot')`：运行时确实是惰性的
+ * （包缺失不会让整个 spec 收集失败），但 **`tsc -p tsconfig.tests.json`
+ * 仍会静态解析这个字面量** —— 缺 devDependency 时直接 `TS2307`，
+ * `pretest`（= `typecheck:tests`）EXIT=2。把模块名放进变量后 `tsc` 不再
+ * 静态解析，运行时仍由 Node/vitest 按变量值真实加载：
+ * 装了 app-boot 时用例照常跑，没装时干净 skip。
+ */
+const APP_BOOT_MODULE = '@deepseek-ai/dsh-app-boot'
 let host: HostCompat | undefined
 try {
-  host = await import('@deepseek-ai/dsh-app-boot') as unknown as HostCompat
+  host = await import(APP_BOOT_MODULE) as unknown as HostCompat
 } catch {
   host = undefined
 }

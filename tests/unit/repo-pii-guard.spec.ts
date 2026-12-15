@@ -46,8 +46,9 @@
  * `~/.dsh/.credentials.yaml` 做「真实凭据反查」，且输出按 P0–P4 分档、
  * 需要人工判定；本用例**零依赖、纯形态判定、可直接进 CI**，守住下限。
  */
+import { execFileSync } from 'node:child_process'
 import { describe, expect, it } from 'vitest'
-import { isTracked, readRepoText, trackedFiles } from './repo-files.js'
+import { isTracked, readRepoText, REPO_ROOT, trackedFiles } from './repo-files.js'
 
 /**
  * 读取**入库**的文本文件（只看入库文件 —— 未入库的本地文件不算泄露面）。
@@ -366,6 +367,54 @@ describe('仓库内不得残留真实个人敏感信息', () => {
     // 真实缺陷：gemini-credits.ts 的「实测第二个 Google 账号」、
     // zcode-auth.ts 的 issue 原文引用。
     expect(hits, '发现真实邮箱，改成 <账号已脱敏> 之类的措辞').toEqual([])
+  })
+
+  /**
+   * ★★ **扫描面必须与 `git ls-files` 逐字一致**（评审 #194 第四版补）。
+   *
+   * ## 为什么必须是一条「相等」守卫
+   *
+   * 现有 `FILES.length > 200` 只防「空面」——它挡不住 v3 那种
+   * 「fs 遍历 + gitignore 近似」（实测 1341 个文件）的**降级世代复活**：
+   * 近似集合数量足够大、`README.md` 也在，于是上面两条照样全绿，
+   * 但 force-add 的 `docs/audit/*` 与 `scripts/*` 已经漏扫（详见 repo-files.ts 头）。
+   *
+   * ⇒ 这里在测试里**现算**一份 `git ls-files` 基准，与 `trackedFiles()` 结果
+   *    做集合相等 + 长度相等断言：任何「接近但不等于」的实现都会红。
+   */
+  it('★★ 扫描面与 git ls-files 逐字一致（禁止降级成近似扫描）', () => {
+    const raw = execFileSync('git', ['ls-files', '-z'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    })
+    const baseline = raw.split('\0').filter((p) => p.length > 0).map((p) => p.split('\\').join('/'))
+    const actual = trackedFiles({ includeTests: true }).files
+    expect([...actual].sort(), '扫描面必须与 git ls-files 逐字一致').toEqual([...baseline].sort())
+    expect(new Set(actual), '不得有重复项或缺失项').toEqual(new Set(baseline))
+    expect(actual).toHaveLength(baseline.length)
+  })
+
+  /**
+   * ★★ **判文本用 NUL 字节，不得换回扩展名白名单**（评审 #194 第四版补）。
+   *
+   * `.gitignore` / `LICENSE` 这类没有扩展名的文本、`.idea/misc.xml` 这类
+   * 非常规目录、`.d.mts` 这类特殊扩展名，恰恰最该被扫。把 NUL 判定换成
+   * 扩展名白名单后它们会悄悄从扫描面消失 —— 这里逐个点名锁死。
+   */
+  it('★★ 无扩展名/特殊扩展名文件在扫描面里且可按文本读取（NUL 判据，不是白名单）', () => {
+    const { files } = trackedFiles({ includeTests: true })
+    const required = [
+      '.gitignore',
+      '.gitattributes',
+      'LICENSE',
+      '.idea/misc.xml',
+      'plugin-src/client/registration-id-check.d.mts',
+    ]
+    for (const path of required) {
+      expect(files, `${path} 必须在 trackedFiles() 结果里`).toContain(path)
+      expect(readRepoText(path), `${path} 必须能被当作文本读出（不是二进制/被白名单排除）`).not.toBeNull()
+    }
   })
 
   it('扫描面本身是有效的（否则上面两条是同义反复）', () => {
