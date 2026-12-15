@@ -46,23 +46,23 @@
  * `~/.dsh/.credentials.yaml` 做「真实凭据反查」，且输出按 P0–P4 分档、
  * 需要人工判定；本用例**零依赖、纯形态判定、可直接进 CI**，守住下限。
  */
-import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
+import { isTracked, readRepoText, trackedFiles } from './repo-files.js'
 
-/** 读取 git 跟踪的文本文件（只看入库文件 —— 未入库的本地文件不算泄露面）。 */
+/**
+ * 读取**入库**的文本文件（只看入库文件 —— 未入库的本地文件不算泄露面）。
+ *
+ * ⚠️ 扫描面收敛在 `./repo-files.ts`（与 `plugin-meta-detail.spec.ts`
+ * 共用同一份实现；本仓明令禁止「一文件两套同义判据」，PR !62）。
+ * 非 git 工作树时该模块**直接抛错**（判据不许在「不知道」时返回「通过」），
+ * 故本文件在那种环境下会红 —— 这是有意为之，见该模块头。
+ */
 function trackedTextFiles(): Array<{ path: string; text: string }> {
-  const list = execFileSync('git', ['ls-files'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  const { files } = trackedFiles({ includeTests: false })
   const out: Array<{ path: string; text: string }> = []
-  for (const path of list.split(/\r?\n/).filter((p) => p.length > 0)) {
-    // ⚠️ 测试目录豁免（见文件头「不拦」）：里面的号码是断言输入。
-    if (path.startsWith('tests/')) continue
-    let text: string
-    try {
-      text = readFileSync(path, 'utf8')
-    } catch {
-      continue   // 二进制或已被删除
-    }
+  for (const path of files) {
+    const text = readRepoText(path)
+    if (text === null) continue   // 二进制或已被删除
     out.push({ path, text })
   }
   return out
@@ -85,15 +85,11 @@ function trackedTextFiles(): Array<{ path: string; text: string }> {
  * —— 见 {@link CREDENTIAL_CONSTRUCTOR_SAMPLES} 白名单。
  */
 function trackedTextFilesIncludingTests(): Array<{ path: string; text: string }> {
-  const list = execFileSync('git', ['ls-files'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  const { files } = trackedFiles({ includeTests: true })
   const out: Array<{ path: string; text: string }> = []
-  for (const path of list.split(/\r?\n/).filter((p) => p.length > 0)) {
-    let text: string
-    try {
-      text = readFileSync(path, 'utf8')
-    } catch {
-      continue
-    }
+  for (const path of files) {
+    const text = readRepoText(path)
+    if (text === null) continue
     out.push({ path, text })
   }
   return out
@@ -518,8 +514,9 @@ describe('仓库内不得残留真实个人敏感信息', () => {
    * 不会因为「内容里正好没敏感词」而放行。
    */
   it('★★ 机器本地的会话导出目录不得入库（导出与自己的聊天记录都是私人数据）', () => {
-    const list = execFileSync('git', ['ls-files'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-    const tracked = list.split(/\r?\n/).filter((p) => p.length > 0)
+    // ⚠️ 扫描面走共享实现（`./repo-files.ts`）：唯一判据 = `git ls-files`（权威）。
+    //    非 git 工作树时该模块直接抛错 —— 判据不许在「不知道」时返回「通过」。
+    const { files: tracked } = trackedFiles({ includeTests: true })
     // ⚠️ 判据是「目录名 + auto-saves」的组合，不是某一个具体渠道名
     //    （否则换个客户端就又漏了）。
     const offenders = tracked.filter((p) => /(^|\/)(\.?[a-z0-9-]*cli|agent|client)?\/?auto-saves\//i.test(p)

@@ -24,7 +24,7 @@
  * ⚠️ 注册的是**生产那张表**（`src/index.ts` 的 `probeById`），不是在测试里重写
  * 一份 —— 与 `account-probe-adapter.spec.ts` 同一条纪律。
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   creditExhaustedResetAtMs,
   explicitRateResetAtMs,
@@ -87,13 +87,66 @@ function makePool(): ProbePool & { writes: Array<{ modelId: string; resetAtMs: n
   } as never
 }
 
-beforeEach(async () => {
+/**
+ * **重型模块导入放在 `beforeAll`，不放在 `beforeEach`**（2026-12-12 改）。
+ *
+ * ## 观测到的事实
+ *
+ * 738 个文件并行跑全量时，本文件红过一次，**失败点在 hook 而不是用例**：
+ *
+ * ```
+ * Error: Hook timed out in 10000ms.
+ *  ❯ tests/unit/account-probe-credit-exhausted.spec.ts:90:1
+ *     90| beforeEach(async () => {
+ * ```
+ *
+ * 同一文件单独跑是绿的。修复后该文件首条用例从 **4370ms → 21ms**。
+ *
+ * ## ⚠️ 「每次 import 要 4.8s」这个说法是**错的**，别照抄
+ *
+ * 我一度测到 `import('../../src/index.js')` 要 **4783ms**，据此写下了
+ * 「必须在 beforeAll」的因果。复查发现 **4783ms 是第一次运行时 vite 编译
+ * `src/index.ts` 的开销**（那一次跑在一个全新的临时 spec 里，没有任何已编译缓存）。
+ * 干净进程里直接量 `import('./lib/index.js')` 稳定在 **522 / 565 / 529 ms**。
+ *
+ * 反向验证也印证了这点：把 import 改回 `beforeEach` 后，**暖缓存下首条用例只有
+ * 18ms，整文件仍 4 passed** —— 这个变异**没能变红**，所以下面的「已证实」是假的。
+ *
+ * ## 这处改动仍然保留，理由换成「去掉重复付费」而非「修一个已证实的超时」
+ *
+ * 模块 import 本就是**进程级缓存**，四个用例重复 import 是纯浪费；而那笔
+ * 「首轮编译 + 加载」的**偶发大额开销**（冷启动 + 738 文件抢 CPU 时可能到秒级）
+ * 摊在 `beforeEach` 上，就意味着**每个用例**都可能撞 hook 上限。挪到 `beforeAll`
+ * 后它只在文件加载时发生一次，且给了显式 `120_000` 预算。
+ *
+ * 用例间隔离语义逐字不变：「清表 + 重建 runtime」仍在 `beforeEach`（实测 0ms）。
+ *
+ * ⚠️ 若将来它又红，**先看失败点是不是 hook、以及当时是不是冷启动**，别假设是 import 慢。
+ */
+let beforeAllBindings: {
+  probeById: Record<string, unknown>
+  registerProviderRuntime: (input: { descriptor: unknown, probe: unknown }) => unknown
+  clearProviderRuntimes: () => void
+  descriptorOf: (id: string) => unknown
+}
+
+beforeAll(async () => {
   const [{ probeById }, { registerProviderRuntime, clearProviderRuntimes }, { descriptorOf }] =
     await Promise.all([
       import('../../src/index.js'),
       import('../../src/provider-runtime.js'),
       import('../../src/provider-registry.js'),
     ])
+  beforeAllBindings = {
+    probeById: probeById as Record<string, unknown>,
+    registerProviderRuntime: registerProviderRuntime as never,
+    clearProviderRuntimes,
+    descriptorOf: descriptorOf as never,
+  }
+}, 120_000)
+
+beforeEach(() => {
+  const { probeById, registerProviderRuntime, clearProviderRuntimes, descriptorOf } = beforeAllBindings
   clearProviderRuntimes()
   for (const [id, probe] of Object.entries(probeById)) {
     const descriptor = descriptorOf(id)

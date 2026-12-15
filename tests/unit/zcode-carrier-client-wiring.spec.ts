@@ -426,8 +426,41 @@ describe('A. 桌面判据（规则 1：web 版零动作）', () => {
 describe('B. 不主动预产（规则 2：每轮先问 demand）', () => {
   it('★ demand=false 的窗口里一次都不产：只问 demand，绝不 acquire / 绝不建 webview', async () => {
     const { stop, calls, doc, bridge, logs } = setup({ page: { stages: ['success'] }, demand: false })
-    await new Promise((r) => setTimeout(r, 40))
-    expect(calls.length).toBeGreaterThan(1)
+    /**
+     * 原来是固定 `setTimeout(40)` + `calls.length > 1`（2026-12-12 改）。
+     *
+     * ## 观测到的事实
+     *
+     * 738 个文件并行跑全量时，该用例**红过一次**：`expected 1 to be greater than 1`
+     * （`calls.length` 只有 1）。同一文件单独跑是绿的。
+     *
+     * ## ⚠️ 但「固定睡眠 vs 轮询周期」这个归因**没能证实**，别照抄
+     *
+     * 我按这个假设做了反向验证，**四种负载剖面下变异版全绿**：
+     *
+     * | 复现手段 | 变异版（改回 40ms 固定睡眠）结果 |
+     * |---|---|
+     * | 单独连跑 6 次 | 6/6 绿 |
+     * | 6 份并发跑同一 spec | 6/6 绿 |
+     * | 12 个 CPU 尖峰进程争抢 | 绿 |
+     * | 60 个 spec 并发真实负载 | 绿 |
+     *
+     * ⇒ **真因未定位**。可能是全量跑时某个特定的兄弟文件竞争（vitest 线程池的
+     * 调度剖面依文件集合而变，上面 60 个也只是近似），也可能另有机制。
+     *
+     * ## 这处改动仍然保留，但理由换成「健壮性」而非「修一个已证实的竞态」
+     *
+     * `vi.waitFor` 是**等真实进度**（`calls` 真涨到 2 次就立刻过，最多等 3s），
+     * 而 `setTimeout(40)` 是**猜一个时长**。前者在任何调度剖面下都不会因为
+     * 「猜短了」而假红，也用不着「猜长了」而拖慢。断言语义逐字不变
+     * （仍然要求「不止一轮轮询」）。
+     *
+     * ⚠️ 若将来它又红，**不要再假设是这里的睡眠太短** —— 先记录当时的
+     * 文件集合与失败时的 `calls` 内容，再定位。
+     */
+    await vi.waitFor(() => {
+      expect(calls.length).toBeGreaterThan(1)
+    }, WAIT_FOR)
     expect(calls.every((call) => call.endpoint === 'captcha.demand')).toBe(true)
     expect(doc.created).toHaveLength(0)
     expect(bridge.state.acquires).toBe(0)

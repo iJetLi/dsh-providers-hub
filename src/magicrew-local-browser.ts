@@ -45,7 +45,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-import { registeredBrowserUserDataRoots } from './chromium-session.js'
+import { registeredBrowserUserDataRoots, windowsRegisteredBrowserPathsCached } from './chromium-session.js'
 import {
   leveldbRecordsText,
   leveldbVisibleRecords,
@@ -137,7 +137,20 @@ export interface MagicrewBrowserRoot {
  * ⚠️ Windows 为主（本插件用户面），macOS / Linux 照参考实现给全 —— 少一行
  * 只意味着「那个浏览器上的已登录态读不到」，不会报错，极难发现。
  */
-export function magicrewBrowserRoots(): readonly MagicrewBrowserRoot[] {
+export function magicrewBrowserRoots(
+  /**
+   * 注入的「已登记浏览器可执行文件」清单（**单测专用**）。
+   *
+   * ⚠️ 为什么必须可注入（2026-12-12 实测）：本函数默认走
+   * {@link registeredBrowserUserDataRoots} → `windowsRegisteredBrowserPathsCached`
+   * → **8 次 `reg.exe` spawnSync**，本机实测 **7525ms**（单次 0.5s 量级）。
+   * 单测直接调它 ⇒ 一条用例 5283ms ⇒ 撞 vitest 默认 5000ms 上限而超时。
+   *
+   * 这与文件头那条「单测**绝不能**扫真实浏览器目录」是同一条纪律的另一半：
+   * 目录内容要注入，**枚举目录这一步本身**也得能注入。
+   */
+  registeredExecutables: readonly string[] = windowsRegisteredBrowserPathsCached(),
+): readonly MagicrewBrowserRoot[] {
   const home = homedir()
   if (process.platform === 'win32') {
     const local = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local')
@@ -150,7 +163,7 @@ export function magicrewBrowserRoots(): readonly MagicrewBrowserRoot[] {
       { browser: 'Chromium', root: join(local, 'Chromium', 'User Data') },
       { browser: 'Vivaldi', root: join(local, 'Vivaldi', 'User Data') },
       // Windows App Paths 会登记便携版 Chrome；其 `<install>/Data` 不在上面的固定目录里。
-      ...registeredBrowserUserDataRoots().map((root) => ({ browser: '已登记浏览器（含便携版）', root })),
+      ...registeredBrowserUserDataRoots(registeredExecutables).map((root) => ({ browser: '已登记浏览器（含便携版）', root })),
       ...process.env.MAGICREW_CHROME_USER_DATA?.trim()
         ? [{ browser: 'Chrome 便携版', root: process.env.MAGICREW_CHROME_USER_DATA.trim() }]
         : [],

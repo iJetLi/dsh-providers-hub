@@ -955,7 +955,18 @@ describe('Today 双站隔离、主机分离与 todayExpiry 三态（含 NEVER）
   })
 
   it('todayExpiry 三态全覆盖：有 resetAt -> 截止时刻；有余额无 resetAt -> NEVER；无余额/失效 -> UNUSABLE', async () => {
-    const resetAt = '2026-12-10T00:00:00.000Z'
+    // ⚠️⚠️ resetAt 必须**相对现在**算，不能写死绝对时刻（2026-12-12 修）。
+    //
+    // 原实现写死 '2026-12-10T00:00:00.000Z'。而 `sharedPackageExpiry`
+    // 有一条**刻意存在**的判据：「已作废的额度不参与可用额度与排序」
+    // （`endMs <= Date.now()` ⇒ 不计入 `hasAnyCredit`，见 aggregate-expiry.ts）。
+    // 写死的时刻一旦成为过去，这一格就**必然**从「截止时刻」翻成 UNUSABLE。
+    // 到 2026-12-12 时那个时刻已过去两天 ⇒ 用例以 `expected -1 to be 1796860800000`
+    // 失败，而产品代码一行没动 —— 是夹具随时间腐坏，不是回归。
+    //
+    // ⇒ 取「3 天后」：恒在未来（避开上面那条判据），且具体要求的是
+    //   「有 resetAt ⇒ 返回该时刻」这一档，与「多久以后」无关。
+    const resetAt = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString()
     const withDate = await todayExpiry(
       makeCred('e1.sig', 'cn'),
       TODAY,

@@ -38,13 +38,16 @@
  * 走的是同一条路。
  */
 
-import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { BRAND_WORDS, channelNameHits } from '../helpers/provider-brand-words.js'
+import {
+  existsOnDisk,
+  isTracked,
+} from './repo-files.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(HERE, '../..')
@@ -125,13 +128,20 @@ function filesEntryCovers (entry: string, path: string): boolean {
  * 该路径是否**被 git 跟踪**（文件命中本身、目录命中其下的文件都算）。
  *
  * 为什么不用 `existsSync`：`docs/implementation-notes.md` 在本机磁盘上**存在**
- * （它是未入库的私人笔记、被 `.gitignore:161` 忽略），`existsSync` 会放行，
+ * （它是未入库的私人笔记、被 `.gitignore` 忽略），`existsSync` 会放行，
  * 而用户克隆仓库后按图索骥找不到 —— 这正是初版 DETAIL 犯过的错。
  * `git ls-files` 是唯一能区分「仓库里真有」与「我这台机器上有」的判据。
+ *
+ * ⚠️⚠️ **非 git 工作树时不做降级，直接抛错**（2026-12-13 按评审 #194 改）：
+ * 原先 `isTracked()` 返回 `null` 时本函数降级为「磁盘存在」并只告警 ⇒ 那让
+ * 「本机存在但未入库」这一类**静默通过**，正是本判据要挡的东西。判据不许在
+ * 「不知道」时返回「通过」，故 `./repo-files.ts` 现在直接抛
+ * `RepoScanUnavailableError`，本文件在非 git 树里会红。
+ *
+ * @returns `true` = 被跟踪；`false` = 未被跟踪。
  */
 function gitTracks (path: string): boolean {
-  const out = execFileSync('git', ['ls-files', '--', path], { cwd: ROOT, encoding: 'utf8' })
-  return out.trim().length > 0
+  return isTracked(path)
 }
 
 /** 只做 `/` 分隔的 dirname（不引入平台差异；测试里的路径已是 posix 形态）。 */
