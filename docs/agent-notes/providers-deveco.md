@@ -78,6 +78,9 @@
   表现为「200 但空回复」。
 - 会话生命周期：默认 30 分钟 TTL 轮换；新建会话要有互斥 + 最小间隔（12 s），
   账号池换号时会话必须跟着换（`Session-Id` 的闸是**按账号**算的）。
+  ⚠️ **现状缺口**（2026-12-15 记录，本次未修）：会话键取 `session:${dshSessionId}` 时
+  **不含账号身份** ⇒ 多账号下换号后可能拿 A 号的 `Session-Id` 配 B 号的 token；
+  只有 `dshSessionId` 缺失时才按 `account:<user_id>` 分桶（见 §4 末「AUTH 重试的边界」）。
 - 撞闸后的冷却约 **40–60 s**【实测】：冷却期内再新建会话仍然得到同一个
   `UserSessionLimitExceeded` 帧。⇒ 本渠道把它冒泡成 `providerRetryAfterMs = 60 s`
   （取上界：宁可比上游多等一会儿，也不要让宿主在 15 秒内重试 5 次全部再撞一次）。
@@ -89,22 +92,51 @@
   **存在性**（`Chat-Id` 给 8 个字符也能过），但形状不对会被日志/风控当成非官方客户端
   ⇒ 仍按官方形状生成。
 
-## 4. 轮换的「类别 → 动作」表
+## 4. 失败的「类别 → 动作」表（**本渠道不做请求级轮换**）
 
-| 类别 | 判据（本渠道专属） | 换号 | 写限流标记 | 抛什么 |
+> ⚠️ **本表 2026-12-15 合并审计（PR #246）按实现整体重写。** 旧表写满了「换号」与
+> 「写冷却标记」，而实现里**两者都不存在** —— 照旧表去加轮换的人会直接落进
+> AGENTS.md §5.1 记的那格真实事故（2026-10-06：认证类写冷却 ⇒ 上游对全池回 401 时
+> 一个请求内把 6 个号各封 24 h，整个 provider 死一天）。
+
+**本渠道不做请求级轮换**：`DevecoAdapter.stream()` 只用 `resolveCredential` 取到的
+**那一个**账号凭据跑完，代码里**没有** `tried` 集合、也没有
+`getAvailableAccount(exclude)` 循环。这与两件事自洽：
+
+- §3 的结论 —— 真正会拦人的闸是「新建上游会话」，且**换号救不了**
+  （闸按账号的新会话数算，根因是「又新建了会话」）；
+- `src/provider-registry.ts` 登记 `rateLimit: false` —— 适配器全文**不写**
+  `modelRateLimits`（连撞闸冷却也只经 `LlmError.providerRetryAfterMs` 冒泡给宿主），
+  故客户端「重测 / 重置」两个按钮点下去是**零请求、零清除**。
+
+⇒ 下表每一行的「换号」「写状态标记」都是**否**；唯一的自动动作是 AUTH 的
+**同请求内续期一次**（边界见下方小节）。
+
+| 类别 | 判据（本渠道专属，**按 `classifyDevecoFailureCode` 的判定顺序**） | 抛什么 | 续期并重试？ | 写状态标记？ |
 |---|---|---|---|---|
-| `auth` | HTTP 200 + 裸 JSON `{errorCode:4016}`（`invalid accessToken`）、HTTP 401/403 + `error` | 换 | **不写** | 全试完抛原文（`AUTH`） |
-| `rate_limit` | `error.type === "UserSessionLimitExceeded"`（**先判 type**）、`WaitingInLine` | 换 | 写（冷却 60 s） | `QUOTA_EXCEEDED` |
-| `quota` | `error.type === "FreeUsageLimitException"`【未验证】 | 换 | 写（到次日 UTC+8 零点） | `QUOTA_EXCEEDED` |
-| `invalid_model` | `error.type === "InvalidModel"` | **不换** | 不写 | `BAD_REQUEST`（列可选模型） |
-| `invalid_request` | `error.type === "BadRequest"`（参数 / 多模态不匹配 / 缺头） | **不换** | 不写 | `BAD_REQUEST` |
-| `context_window` | 报文命中上下文超限文案【未验证】 | 不换 | 不写 | `CONTEXT_WINDOW_EXCEEDED` |
-| `server` | `ModelServiceError`、5xx | 换 | 不写 | 全试完抛原文 |
-| `transport` | 无 `[DONE]` 且无 error 帧 = 传输中断 | 换 | 不写 | 全试完抛原文 |
+| `rate_limit`（新会话闸） | `error.type === "UserSessionLimitExceeded"` —— **先判 type**：它的 `code` 是字符串 `"403"`，按 code 判会落到 403，进而被当成认证失败/无权限 | `QUOTA_EXCEEDED` + `providerRetryAfterMs = 60 s`（实测冷却 40–60 s，取上界） | 否 | **不写** |
+| `auth` | `isDevecoAuthError`：`errorCode:4016` / `code:"401"` / 文案 `invalid accessToken` / `type` 含 `auth` 字样。⚠️ **`403` 本身不算认证失败**（本上游用 `code:"403"` 承载限流与未知模型） | `AUTH` | **是，一次**（见下方「AUTH 重试的边界」） | **不写**（AGENTS.md §5.1：认证类写冷却 = 把网关故障放大成全池不可用） |
+| `context_window` | 宿主共享判据 `isContextWindowExceededError`（吃 `type` + `code` + `message` 的拼串） | `CONTEXT_WINDOW_EXCEEDED` | 否 | 不写 |
+| `invalid_model` | `error.type === "InvalidModel"` | `INVALID_REQUEST`（模型不在目录白名单时**请求前**就抛，文案带可选列表） | 否 | 不写 |
+| `invalid_request` | `error.type === "BadRequest"`（参数 / 多模态不匹配 / 缺头） | `INVALID_REQUEST` | 否 | 不写 |
+| `server` | `error.type === "ModelServiceError"` | `SERVER` | 否 | 不写 |
+| `rate_limit(429)` | 归一后的状态码恰为 429 —— 只有上游显式给 `code:"429"` 才走到这里（`UserSessionLimitExceeded` 已在第 1 行被截走） | `RATE_LIMIT`；⚠️ **不挂** `providerRetryAfterMs`（2026-12-15 记录，本次刻意未改） | 否 | 不写 |
+| `invalid_request(400/422)` | 归一后的状态码恰为 400 / 422（无 `type` 时的兜底） | `INVALID_REQUEST` | 否 | 不写 |
+| `server`（兜底） | 其余：`error` 归一不出来、5xx、语义不明（`devecoErrorStatus` 回 502） | `SERVER` | 否 | 不写 |
+| `transport` | 见过 `data:` 帧但**没有 `[DONE]`** = 传输中断；读流失败；首帧 60 s / 帧间 300 s 空闲超时 | `TRANSPORT` | 否 | 不写 |
+| `empty` | 一个 `data:` 帧都没有（网关直接回了 HTML/JSON），错误里带原文片段 | `SERVER` | 否 | 不写 |
 
-⚠️ 认证类**绝不写限流标记**（AGENTS.md §5.1）。⚠️ `ModelServiceError` 的文案会被上游复用：
-实测**`max_tokens` 超模型 output 上限**时它回的是 `"Built-in model service is currently overloaded"`
-（看着像服务端故障，其实是**参数超限**）⇒ 本地必须先按目录 `output` 夹取 `max_tokens`。
+⚠️ **没有 `quota` 这一类**：旧表那一行写的是 `error.type === "FreeUsageLimitException"`，
+而代码里**零命中**（`grep -r FreeUsageLimitException src/` 为空）—— 那是二手材料里的
+臆测类型，别照它去加分支。
+
+⚠️ `WaitingInLine` 也**不是**错误类别：它只作为**首帧空闲超时**的依据（60 s，
+避免把「排队」误报成超时），没有任何分支按它分类。
+
+⚠️ `ModelServiceError` 的文案会被上游复用：实测**`max_tokens` 超模型 output 上限**时它回的是
+`"Built-in model service is currently overloaded"`（看着像服务端故障，其实是**参数超限**）
+⇒ 本地必须先按目录 `output` 夹取 `max_tokens`（`clampDevecoMaxTokens`：
+`max(地板, min(请求值 ?? 上限, 上限))`）。
 
 两条只在本表体现、别处容易漏的实现约束【实测】：
 
@@ -117,6 +149,26 @@
   也与目录（131072）矛盾。正确形状是「先取小、再抬到地板」：`max(地板, min(请求值 ?? 上限, 上限))`。
 - 把 `stream:false` 打到流式端点 ⇒ **200 + 流内** `argument stream is false`（不是 400）⇒
   本适配器恒发 `stream:true`，非流式走另一个路径。
+
+### AUTH 重试的边界（实现事实，别扩宽）
+
+`stream()` 的重试由两个标志同时把住：
+
+```ts
+if (code === 'AUTH' && !refreshed && !delivered && this.options.refresh !== undefined) { … }
+```
+
+- **只续期一次**（`refreshed`）：第二次 AUTH 直接抛给宿主，不连环续期；
+- **只在尚未吐出任何 chunk 时**（`delivered`）：已经流出去的内容不能重放 ——
+  重试会造成「同一段回答出现两遍 + 工具调用可能被执行两次」；
+- 续期**失败**不吞掉原始 AUTH 错误（只记一条 warn）：用户要看到的是「凭据失效」；
+- 重试**重新取号**（`resolveCredential`，池内可用账号优先），**没有** `tried` 集合、
+  也不为同一个请求逐个试账号 ⇒ 多账号场景下这一次可能落到另一个号上。
+  ⚠️ 与会话键 `session:${dshSessionId}`（不含账号身份）叠在一起，就存在
+  「A 号的 `Session-Id` 配 B 号的 token」这一缺口 —— **已知、本次未改**
+  （trigger 面窄：只有 AUTH 且尚未出 chunk 才走到这里）。
+
+⚠️ 将来若真要给本渠道加请求级轮换，**认证类仍然绝不能写冷却标记** —— 见 AGENTS.md §5.1。
 
 ## 5. 目录与模型白名单
 

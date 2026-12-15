@@ -304,6 +304,18 @@ const CREDENTIAL_CONSTRUCTOR_SAMPLES: ReadonlySet<string> = new Set([
   // ⚠️ 不用「含 `_test_` 就放过」这类启发式 —— 那会让真凭据起个 `mmoat_test_`
   // 前缀就溜过去。按本仓纪律**逐条登记**。
   'mmoat_test_token',
+  // ⚠️ **DevEco Code 单测的构造样例**（2026-12-15 合并审计补登记，PR #246）。
+  //
+  // 两条都在测试夹具的 `access_token` 位置上：
+  // `credits-runtime-parity.spec.ts` 用 `deveco` 账号的凭据跑「积分查表分派」，
+  // `deveco-credits.spec.ts` 的 `CREDENTIAL` 就是它，且**同一文件第 42 行**
+  // 逐字断言 `Authorization: Bearer <它>` —— 即这个字符串是**被断言的主体**，
+  // 不是「从某处抄来的真实 token」。
+  //
+  // `deveco-` 前缀 + 全小写字母、零随机性 ⇒ 与上面 `access-token-abc` /
+  // `mmoat_test_token` 同性质。按本仓纪律**逐条登记**，不用「含 test 就放过」。
+  'deveco-balance-test',
+  'deveco-access-test',
 ])
 
 /** 构造示例号码白名单（见文件头）。 */

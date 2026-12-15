@@ -1389,11 +1389,21 @@ export class AggregateAdapter extends LlmAdapter {
     //
     // ⚠️⚠️ **本数组只是第一道门**（模型层归并）。第二道门是
     //    `aggregate-expiry.ts` 的 `WIRED_EXPIRY_PROVIDERS`（决定「在不在候选表里」）
-    //    —— 本家**不接临期折算**，且不是「可接而未接」：它**没有余额/额度端点**
-    //    （registry 里 `credits.balance: false`）⇒ 折算层读不到任何「剩多少」，
-    //    强行接线只能编一个假临期档（本仓库红线「绝不编造数字」）。
+    //    —— 本家**不接临期折算**，理由**不是**「没有额度端点」：它**有**
+    //    （registry 里 `credits: { balance: true, dailyCheckin: false }`，且
+    //    `src/deveco-credits.ts` 的 `fetchDevecoCreditBalance` 真的接了
+    //    `/codeGenie/credit/query` + 配额回退）。真正缺的是**临期档的数据源**：
+    //    积分端点只回三个聚合标量（`availableCredit` / `totalUsedCredit` /
+    //    `totalGrantedCredit`），配额回退端点只有**窗口级** `nextResetTime`
+    //    （映射为包的 `cycleEndTime`）—— 两者都**没有逐包到期 / 永久锁定元数据**
+    //    ⇒ 本家没有 `expiry` 域（`expiryOf('deveco')` 恒 `undefined`），
+    //    折算层拿不到「哪一包什么时候到期、还能用多久」。
     //    ⇒ 它登记在 `expiry-runtime-parity.spec.ts` 的 `NOT_EXPIRY_WIRED`
-    //    豁免表里（带可核对理由），候选层与 qiniu 同格。
+    //    豁免表里（理由与本文一致：窗口级重置时刻、无逐包到期 ⇒ 暂不接）。
+    //    ⚠️ **别照抄 qiniu 那条「没有余额/额度端点」的理由** —— 那句话对本家不成立；
+    //    也别把它加进 `WIRED_EXPIRY_PROVIDERS`：清单与豁免表**重叠**本身就是
+    //    「豁免是假的」那条不变式的失败形态（清单才是真的），而 runtime 侧又没有
+    //    对应的 `expiry` 域可挂。
     'deveco',
     // ⚠️ AgnesCode（两站，2026-11-19）：`channel: true` ⇒ 必须进本清单，否则
     //    它的模型**永不进聚合、静默不可见**。
