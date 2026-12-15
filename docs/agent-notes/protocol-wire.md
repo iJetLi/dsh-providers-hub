@@ -2813,10 +2813,14 @@ e2e：`tests/e2e/image-burst-cross-provider.e2e.spec.ts`（跨家探测 + 腾讯
 误报**），但有**两条真实凭据是仓库所有者主动决定入库的**。登记在此，
 免得它们继续是「无人知晓的静默事实」。
 
+> **2026-12-15：这两条原值已全部从仓库清除**（原值已于 2026-12-15 清除；若你曾复制过
+> 该凭据，请到上游吊销并重新签发。）。下表「决定」列保留**当时的决定**，并补记现状 ——
+> 历史不要回写成「从来没入库过」，那是篡改审计记录。
+
 | 凭据 | 位置 | 性质 | 决定 |
 |---|---|---|---|
-| 讯飞 Loomy `AccessKeySecret`（+ `AccessKeyId`） | `src/loomy-product.ts:341-342` | 从 Loomy 客户端 `resources/.env.prod` **解密提取**的凭据本体；`src/loomy-sign.ts:135` 用它做 HMAC-SHA1 签名发往 `account.xfinfr.com` | **仓库所有者已明确决定明文入库**（决策记录在本地 `docs/loomy-protocol-notes.md`，该文件已 gitignore）。安全边界：只用于讯飞**账号**端点（短信/微信登录），与推理端点无关；讯飞官方自身也是「随客户端分发 + AES 混淆」。⚠️ **它仍在公开仓库里可检索** —— 若要收回，改为运行时从本机解密读取（代价：未装 Loomy 桌面端就不能登录） |
-| Cline WorkOS `refresh_token`（+ `account_id` / 邮箱） | `tests/unit/cline-adapter.spec.ts` 等 6 个文件 | 真实抓取值（24 位无字典词随机串），注释自承「实测凭据形态」 | ⚠️ **建议轮换**（用户侧），并把 6 处换成构造样例。⚠️ 关联的邮箱是**仓库所有者自己的**（值见 `tests/unit/cline-adapter.spec.ts`，此处不复述 —— 文档里再写一遍等于把它抄进第二处） |
+| 讯飞 Loomy `AccessKeySecret`（+ `AccessKeyId`） | `src/loomy-product.ts:341-342` | 从 Loomy 客户端 `resources/.env.prod` **解密提取**的凭据本体；`src/loomy-sign.ts:135` 用它做 HMAC-SHA1 签名发往 `account.xfinfr.com` | **仓库所有者已明确决定明文入库**（决策记录在本地 `docs/loomy-protocol-notes.md`，该文件已 gitignore）。安全边界：只用于讯飞**账号**端点（短信/微信登录），与推理端点无关；讯飞官方自身也是「随客户端分发 + AES 混淆」。⚠️ **原值已于 2026-12-15 从公开仓库清除** —— `src/loomy-product.ts` 现为 `accessKeySecret: '<REDACTED-loomy-access-key-secret>'` 占位。**已知副作用**（清除时确认接受）：真实 secret 未还原前，**Loomy 的短信/微信登录会因签名不匹配失败**。还原方式二选一：把原值放回该常量，或改为运行时从本机 Loomy 客户端解密读取（后者不必再入库，代价：未装 Loomy 桌面端就不能登录）。若你曾复制过该凭据，请到上游吊销并重新签发。 |
+| Cline WorkOS `refresh_token`（+ `account_id` / 邮箱） | `tests/unit/cline-adapter.spec.ts` 等 6 个文件 | 真实抓取值（24 位无字典词随机串），注释自承「实测凭据形态」 | ⚠️ **原值已于 2026-12-15 从全仓清除**：6 个 fixture 里的 `refresh_token` 全部换成 `<REDACTED-cline-workos-refresh-token>` 占位；**请到 Cline / WorkOS 侧吊销该 refresh_token 并重新签发**。⚠️ 同一批 fixture 里**仍有同一次抓取的其它值**（`access_token` / `account_id` / 邮箱），见本节末尾「仍待处理」。 |
 
 ⚠️ **守卫的覆盖缺口**（本次一并修好，见 `tests/unit/repo-pii-guard.spec.ts`）：
 - 原守卫**豁免整个 `tests/`** ⇒ 上面第二条（在 `tests/` 里）抓不到；
@@ -2826,9 +2830,27 @@ e2e：`tests/e2e/image-burst-cross-provider.e2e.spec.ts`（跨家探测 + 腾讯
   **「凭据字段名 + 高熵字面量」**（最后这条是**唯一**能抓到上面两条的判据）。
   凭据类判据**连 `tests/` 一起扫**（手机号/邮箱仍豁免 —— 它们是断言输入）。
 
-⚠️ 上面两条**已逐条登记进白名单**（`CREDENTIAL_CONSTRUCTOR_SAMPLES`）——
+⚠️ 上面两条**曾逐条登记进白名单**（`CREDENTIAL_CONSTRUCTOR_SAMPLES`）——
 白名单是**逐条列出**的（不用「含 test 字样就放过」这类启发式）⇒ 将来任何
-**新的**真实凭据都会当场变红。
+**新的**真实凭据都会当场变红。**2026-12-15 起这两条条目已移除**：原值不存在了，
+留着会变成「未使用的白名单」，而且它本身**就是一份泄露记录**（`repo-pii-guard.spec.ts`
+里删掉条目时留了一行说明，别把它加回去）。
+
+### 仍待处理（2026-12-15 清除时登记，**未**在本轮改动）
+
+上表两条的**凭据本体**已清除，但同一次抓取里还有这些值留在 `tests/`（都是
+`cline-adapter.spec.ts` 那一个 `cred` 对象的字段，散布在其副本里）：
+
+| 残留 | 性质 | 为什么没顺手清 |
+|---|---|---|
+| `refresh_token` 之外的 `access_token`（`workos:` 前缀） | 同一份抓取的短寿命令牌 | 属另一条凭据，轮换后自然失效；要清就一并轮换 |
+| `account_id`（`usr-…`） | WorkOS 账号标识 | 属账号级标识（`IDENTITY_LITERAL` 只认 32 位 hex，抓不到 `usr-` 形态） |
+| `email` | **仓库所有者自己的邮箱** | `tests/` 下邮箱判据**刻意豁免**（它是断言输入），故守卫不会报 |
+
+⇒ 处置建议：**先在 Cline 侧重新登录拿到新凭据**，然后把这三项一起换成构造样例。
+
+⚠️ 仍然存在的守卫**覆盖缺口**：`IdentityLiteral` 只认 32 位 hex，`usr-…` 这种
+WorkOS 账号 id 与 `tests/` 下的邮箱都抓不到 —— **别因为守卫绿了就以为清干净了**。
 
 <h3>⚠️⚠️⚠️ 「关闭供应商」被后来的「全关模型」静默删除 —— 三态参数缺失（2026-11-04 真机报障）</h3>
 

@@ -377,7 +377,11 @@ export const LOOMY: LoomyProduct = {
   accountBase: LOOMY_ACCOUNT_BASE,
   // 取自 `.env.prod`（VITE_XFYUN_ACCESS_KEY_ID / _SECRET / _APP_ID）。
   accessKeyId: '2thryby66wxi53sk',
-  accessKeySecret: 'zsak6eadrbawz683wf5r3m2snrwj868r',
+  // ⚠️ 原值（从 Loomy 客户端 `resources/.env.prod` 解密提取）已于 2026-12-15
+  //    从公开仓库清除（曾经的入库决定见 `docs/agent-notes/protocol-wire.md`
+  //    的「凭据入库登记」）。若你曾复制过该凭据，请到上游吊销并重新签发。
+  //    ⚠️ 当前是**占位**：未还原真实 secret 时 Loomy 的短信/微信登录会因签名不匹配失败。
+  accessKeySecret: '<REDACTED-loomy-access-key-secret>',
   appId: 'GM3LOOMY',
   defaultCredentialRef: 'LOOMY_ACCESS_TOKEN',
   fallbackModels: LOOMY_FALLBACK_MODELS,
