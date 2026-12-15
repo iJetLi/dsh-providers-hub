@@ -126,9 +126,8 @@
 | `transport` | 见过 `data:` 帧但**没有 `[DONE]`** = 传输中断；读流失败；首帧 60 s / 帧间 300 s 空闲超时 | `TRANSPORT` | 否 | 不写 |
 | `empty` | 一个 `data:` 帧都没有（网关直接回了 HTML/JSON），错误里带原文片段 | `SERVER` | 否 | 不写 |
 
-⚠️ **没有 `quota` 这一类**：旧表那一行写的是 `error.type === "FreeUsageLimitException"`，
-而代码里**零命中**（`grep -r FreeUsageLimitException src/` 为空）—— 那是二手材料里的
-臆测类型，别照它去加分支。
+⚠️ **没有 `quota` 这一类**：旧表那一行臆测了一个上游业务类型（`Free…Exception` 形态），
+而代码里**零命中**（全仓 grep 无此符号名）—— 那是二手材料里的臆测类型，别照它去加分支。
 
 ⚠️ `WaitingInLine` 也**不是**错误类别：它只作为**首帧空闲超时**的依据（60 s，
 避免把「排队」误报成超时），没有任何分支按它分类。
