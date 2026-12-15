@@ -71,7 +71,8 @@ describe('★★★ codeArtsExpiry：从 packages[] 折算（issue #187 缺陷 1
     stubFetch(upstreamWithEndDate('2026-12-01T08:00:00+08:00'))
     const value = await codeArtsExpiry(cred)
     /**
-     * ⚠️ 这是 issue #187 症状表里 `codearts-c588859f` 的真实读数
+     * ⚠️ 这是 issue #187 症状表里 `codearts-00000000` 的真实读数
+     * （id 已脱敏，原为真实账号）。
      * （`deductionEndTime` = 1796083200000 = 2026-12-01 08:00 UTC+8）。
      * 修前返回 `NEVER` ⇒ 在「临期优先」排序里**永远排最后** ⇒ 这 500 分闲置过期。
      */
@@ -150,12 +151,12 @@ describe('★★★ provider-expiry 表项：必须把 context.cachedBalance 透
     } as unknown as CreditBalance
     let asked: string[] = []
     const context = {
-      accountId: 'codearts-c588859f',
+      accountId: 'codearts-00000000',
       cachedBalance: async (id: string) => { asked.push(id); return shared },
     }
     const value = await table.codearts.credentialExpiry(cred as never, context as never)
     expect(value, '共享读数里的 deductionEndTime 必须被用上').toBe(1796083200000)
-    expect(asked, '★ 表项必须把 accountId 透下去').toEqual(['codearts-c588859f'])
+    expect(asked, '★ 表项必须把 accountId 透下去').toEqual(['codearts-00000000'])
     expect(calls.length, '★ 表项丢掉 context ⇒ 每轮探测白打一次华为云（缺陷 2 原症状）').toBe(0)
   })
 
