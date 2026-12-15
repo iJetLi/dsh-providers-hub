@@ -514,7 +514,8 @@ export async function refreshRaccoonCredential(
  * 不该因为它失败而让整个登录流程失败（登录已经成功了）。
  *
  * ⚠️ `nickname` 取的是远端的 `name`，而**它是服务端自动生成的默认名**
- *（实测 `RaccoonAva`），微信扫码不回传微信昵称 —— 故多账号消歧要靠 `phone`。
+ *（实测 `账号 A`；昵称已脱敏，原为真实账号），微信扫码不回传微信昵称 ——
+ * 故多账号消歧要靠 `phone`。
  */
 export async function fetchRaccoonUserInfo(
   product: RaccoonProduct,

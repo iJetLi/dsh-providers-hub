@@ -1068,7 +1068,7 @@ describe('expirySplitParts（三档带色分段）', () => {
     /** 从 `text`（形如 `永久 22000`）里取回数字。 */
     const numberOf = (text: string) => Number(/(\d+)/.exec(text)?.[1] ?? 'NaN')
 
-    /** 真实数据：`CODEARTS_ACCOUNT_A3294816` 实测（2026-10-21）。 */
+    /** 真实数据：`CODEARTS_ACCOUNT_00000000` 实测（2026-10-21；id 已脱敏，原为真实账号）。 */
     const codeArtsPackages = () => [
       // 基础积分包：有确切到期时刻（套餐 10-27 结束）
       pkg({ name: '基础积分包', remaining: 500, total: 500, deductionEndTime: NOW + 6 * DAY }),

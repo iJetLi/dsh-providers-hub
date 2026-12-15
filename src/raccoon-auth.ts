@@ -366,7 +366,8 @@ export class RaccoonAuth extends Service {
         ...info.officeIdentity !== undefined && credential.office_identity === undefined
           ? { office_identity: info.officeIdentity } : {},
         // ⚠️ 手机号专门为**多账号消歧**而存：远端的 `name` 是自动生成的默认名
-        //（实测 `RaccoonAva`），微信扫码不回传微信昵称，故多个账号会重名。
+        //（实测 `账号 A`；昵称已脱敏，原为真实账号），微信扫码不回传微信昵称，
+        // 故多个账号会重名。
         ...info.phone !== undefined && credential.phone === undefined ? { phone: info.phone } : {},
       }
     }
@@ -672,7 +673,8 @@ export class RaccoonAuth extends Service {
    *
    * 早期实现有两处不足，导致**已登录的账号不会自动更正**：
    *
-   * 1. 账号昵称直接用了服务端的 `name`（实测 `RaccoonAva` —— 它是服务端
+   * 1. 账号昵称直接用了服务端的 `name`（实测 `账号 A`，昵称已脱敏、原为真实账号
+   *    —— 它是服务端
    *    **自动生成的默认名**，注册第二个账号时会重名、无法区分）；
    * 2. 凭据里**没有存 `phone`**（后来才发现 `user_info.phone` 可用于消歧）。
    *

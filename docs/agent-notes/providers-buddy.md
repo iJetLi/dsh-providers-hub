@@ -156,8 +156,8 @@ UI 表现为 `TraeAdapter.reasoningFor` 返回 `undefined` → 不声明 `reason
 根因：`GetUserInfo` 的 **`ScreenName` 是字节 passport 按 uid 自动生成的默认名**
 （`用户` + uid 片段）。实测四个账号：
 
-形态完全雷同，一屏列出来认不出谁是谁 —— 与 Raccoon 的 `RaccoonAva`
-（`buildRaccoonNickname`）是**同一类问题**。
+形态完全雷同，一屏列出来认不出谁是谁 —— 与 Raccoon 的服务端默认名
+（`buildRaccoonNickname`；昵称已脱敏，原为真实账号）是**同一类问题**。
 
 实测可用字段（2026-09-27，四个真实账号逐个调 `GetUserInfo` 核对）：
 
@@ -1859,8 +1859,8 @@ UI 表现为 `TraeAdapter.reasoningFor` 返回 `undefined` → 不声明 `reason
 根因：`GetUserInfo` 的 **`ScreenName` 是字节 passport 按 uid 自动生成的默认名**
 （`用户` + uid 片段）。实测四个账号：
 
-形态完全雷同，一屏列出来认不出谁是谁 —— 与 Raccoon 的 `RaccoonAva`
-（`buildRaccoonNickname`）是**同一类问题**。
+形态完全雷同，一屏列出来认不出谁是谁 —— 与 Raccoon 的服务端默认名
+（`buildRaccoonNickname`；昵称已脱敏，原为真实账号）是**同一类问题**。
 
 实测可用字段（2026-09-27，四个真实账号逐个调 `GetUserInfo` 核对）：
 

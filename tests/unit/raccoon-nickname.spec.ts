@@ -5,31 +5,31 @@ import { buildRaccoonNickname } from '../../src/jet-hub-rpc.js'
  * Raccoon 账号展示名的构造。
  *
  * ⚠️ **为什么要追加手机号尾号**（真实情况，用户提出）：
- * 服务端的 `name` 是**自动生成的默认名**（实测 `RaccoonAva`，
- * 即「Raccoon」+ 随机串），且微信扫码**不回传微信昵称**
+ * 服务端的 `name` 是**自动生成的默认名**（实测其形状为「Raccoon」+ 随机串；
+ * 昵称已脱敏，原为真实账号），且微信扫码**不回传微信昵称**
  *（`wechat_bindings` 只有 `[{id, bound_at}]`）。它是账号的正式名字
  *（JWT payload 里也有 `name`，官方客户端就显示它），故**保留**；
  * 但注册第二个账号时服务端很可能又给相近的默认名 → 多账号重名、无法区分。
  *
- * 故形如 `RaccoonAva (1100)`：原名 + 手机号尾号。
+ * 故形如 `账号 A (1100)`：原名 + 手机号尾号。
  */
 describe('buildRaccoonNickname', () => {
   it('昵称 + 手机号尾号（典型情形）', () => {
     expect(buildRaccoonNickname(
-      { nickname: 'RaccoonAva', phone: '13999991100', user_id: '7445120' },
+      { nickname: '账号 A', phone: '13999991100', user_id: '7445120' },
       'RACCOON_ACCOUNT_ABD05EAC',
-    )).toBe('RaccoonAva (1100)')
+    )).toBe('账号 A (1100)')
   })
 
   it('无手机号时退化为用户 id', () => {
     expect(buildRaccoonNickname(
-      { nickname: 'RaccoonAva', user_id: '7445120' },
+      { nickname: '账号 A', user_id: '7445120' },
       'fallback',
-    )).toBe('RaccoonAva (7445120)')
+    )).toBe('账号 A (7445120)')
   })
 
   it('只有昵称时原样返回（不产出孤立括号）', () => {
-    expect(buildRaccoonNickname({ nickname: 'RaccoonAva' }, 'fallback')).toBe('RaccoonAva')
+    expect(buildRaccoonNickname({ nickname: '账号 A' }, 'fallback')).toBe('账号 A')
   })
 
   it('无昵称但有手机号时用 `Raccoon 尾号`（照 Loomy 形态）', () => {

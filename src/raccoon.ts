@@ -193,8 +193,8 @@ export interface RaccoonCredential {
   /**
    * 展示用昵称。
    *
-   * ⚠️ **服务端的 `name` 是自动生成的默认名**（实测本机账号为 `RaccoonAva`，
-   * 即「Raccoon」+ 随机串），微信扫码**不回传微信昵称**
+   * ⚠️ **服务端的 `name` 是自动生成的默认名**（实测本机账号的默认名形如
+   * 「Raccoon」+ 随机串；昵称已脱敏，原为真实账号），微信扫码**不回传微信昵称**
    *（`wechat_bindings` 只有绑定 id 与时间）。故它**不适合做多账号区分** ——
    * 详见 `src/jet-hub-rpc.ts` 的昵称回填逻辑。
    */

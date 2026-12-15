@@ -751,7 +751,8 @@ export function expirySplitParts(split, format, now, hints) {
        *
        * ## 那个 3000 是什么
        *
-       * 真实数据（`CODEARTS_ACCOUNT_A3294816`，`GET /snap-manager/v1/statistics/plugin`）：
+       * 真实数据（`CODEARTS_ACCOUNT_00000000`，`GET /snap-manager/v1/statistics/plugin`；
+       * 账号 id 已脱敏，原为真实账号）：
        *
        * | 包 | remaining | `deductionEndTime` | `expiringRemaining` |
        * |---|---|---|---|

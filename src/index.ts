@@ -5881,7 +5881,7 @@ export function apply(ctx: Context): void {
   // 一次性修复**老账号**的昵称与凭据字段（与上面 WorkBuddy 的启动清理同类）。
   //
   // 早期实现把服务端的 `name` 直接当昵称用，而实测它是**自动生成的默认名**
-  //（本机账号是 `RaccoonAva`），注册第二个账号时会重名、无法区分；
+  //（本机账号是 `账号 A`；昵称已脱敏，原为真实账号），注册第二个账号时会重名、无法区分；
   // 且凭据里没存 `phone`（后来才发现 `user_info.phone` 可用于消歧）。
   // 光改代码只影响新登录的账号，故这里主动补一次：
   // 拉 `user_info` 补 `phone`，并用 `buildRaccoonNickname` 重算昵称。

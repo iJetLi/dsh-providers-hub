@@ -61,12 +61,12 @@ function makePool(accounts: ProviderAccountStatus[]): {
 
 function accountOf(patch: Partial<ProviderAccountStatus> = {}): ProviderAccountStatus {
   return {
-    id: 'raccoon-b4c18de9',
+    id: 'raccoon-00000000',
     provider: 'raccoon',
     credentialRef: 'RACCOON_ACCOUNT_ABD05EAC',
     enabled: true,
     refreshable: true,
-    nickname: 'RaccoonAva',
+    nickname: '账号 A',
     createdAt: Date.now(),
     // ⚠️ `...patch` 必须放最后 —— 早期漏了这一行，导致 `accountOf({nickname})`
     // **静默忽略传入的覆盖值**，两个用例因此假失败（表现为「实现不幂等」，
@@ -81,7 +81,7 @@ function userInfoFetcher(overrides: Record<string, unknown> = {}): typeof fetch 
   return vi.fn(async () => new Response(JSON.stringify({
     code: 0,
     data: {
-      name: 'RaccoonAva',
+      name: '账号 A',
       id: '7445120',
       phone: '13999991100',
       office_identity: '',
@@ -100,7 +100,7 @@ describe('repairAccountNicknames', () => {
     const { ctx, credentials } = makeCtx()
     // 老凭据：有 nickname 但**没有 phone**（旧实现没提取它）
     credentials.store.set('RACCOON_ACCOUNT_ABD05EAC', JSON.stringify({
-      access_token: JWT, refresh_token: 'r', user_id: '7445120', nickname: 'RaccoonAva',
+      access_token: JWT, refresh_token: 'r', user_id: '7445120', nickname: '账号 A',
     }))
     const { pool, updates } = makePool([accountOf()])
     const auth = newService(ctx, userInfoFetcher())
@@ -108,8 +108,8 @@ describe('repairAccountNicknames', () => {
     const repaired = await auth.repairAccountNicknames(pool, buildRaccoonNickname)
 
     // 昵称被改为带尾号的形态
-    expect(repaired).toEqual(['raccoon-b4c18de9'])
-    expect(updates).toEqual([{ id: 'raccoon-b4c18de9', nickname: 'RaccoonAva (1100)' }])
+    expect(repaired).toEqual(['raccoon-00000000'])
+    expect(updates).toEqual([{ id: 'raccoon-00000000', nickname: '账号 A (1100)' }])
     // 凭据被补上 phone
     const saved = JSON.parse(credentials.store.get('RACCOON_ACCOUNT_ABD05EAC') ?? '{}') as { phone?: string }
     expect(saved.phone).toBe('13999991100')
@@ -119,10 +119,10 @@ describe('repairAccountNicknames', () => {
     const { ctx, credentials } = makeCtx()
     credentials.store.set('RACCOON_ACCOUNT_ABD05EAC', JSON.stringify({
       access_token: JWT, refresh_token: 'r', user_id: '7445120',
-      nickname: 'RaccoonAva', phone: '13999991100',
+      nickname: '账号 A', phone: '13999991100',
     }))
     // 账号池里的昵称已是目标值
-    const { pool, updates } = makePool([accountOf({ nickname: 'RaccoonAva (1100)' })])
+    const { pool, updates } = makePool([accountOf({ nickname: '账号 A (1100)' })])
     const auth = newService(ctx, userInfoFetcher())
 
     const repaired = await auth.repairAccountNicknames(pool, buildRaccoonNickname)
@@ -146,16 +146,16 @@ describe('repairAccountNicknames', () => {
   it('user_info 失败时仍能修复（退化为用户 id 后缀）', async () => {
     const { ctx, credentials } = makeCtx()
     credentials.store.set('RACCOON_ACCOUNT_ABD05EAC', JSON.stringify({
-      access_token: JWT, refresh_token: 'r', user_id: '7445120', nickname: 'RaccoonAva',
+      access_token: JWT, refresh_token: 'r', user_id: '7445120', nickname: '账号 A',
     }))
     const { pool, updates } = makePool([accountOf()])
     const fetcher = vi.fn(async () => { throw new Error('network down') }) as unknown as typeof fetch
     const auth = newService(ctx, fetcher)
 
     const repaired = await auth.repairAccountNicknames(pool, buildRaccoonNickname)
-    expect(repaired).toEqual(['raccoon-b4c18de9'])
+    expect(repaired).toEqual(['raccoon-00000000'])
     // 无 phone → 用 user_id 作后缀
-    expect(updates[0]?.nickname).toBe('RaccoonAva (7445120)')
+    expect(updates[0]?.nickname).toBe('账号 A (7445120)')
   })
 
   it('单个账号失败不影响其他账号', async () => {
@@ -196,13 +196,13 @@ describe('repairAccountNicknames', () => {
   it('不调用任何写端点（只读 user_info）', async () => {
     const { ctx, credentials } = makeCtx()
     credentials.store.set('RACCOON_ACCOUNT_ABD05EAC', JSON.stringify({
-      access_token: JWT, refresh_token: 'r', user_id: '7445120', nickname: 'RaccoonAva',
+      access_token: JWT, refresh_token: 'r', user_id: '7445120', nickname: '账号 A',
     }))
     const calls: string[] = []
     const fetcher = vi.fn(async (url: string) => {
       calls.push(String(url))
       return new Response(JSON.stringify({
-        code: 0, data: { name: 'RaccoonAva', id: '7445120', phone: '13999991100' },
+        code: 0, data: { name: '账号 A', id: '7445120', phone: '13999991100' },
       }), { status: 200 })
     }) as unknown as typeof fetch
     const { pool } = makePool([accountOf()])

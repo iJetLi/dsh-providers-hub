@@ -147,8 +147,8 @@ describe('账号维度（第 2 期）', () => {
  */
 describe('账号显示名 · nameMap 优先级与回落', () => {
   it('nameMap 命中 ⇒ 用映射里的名字（昵称）', () => {
-    const names = new Map([['qodercn-c5a414d5', 'M籾 959']])
-    expect(accountLabel('qodercn-c5a414d5', names)).toBe('M籾 959')
+    const names = new Map([['qodercn-00000000', '账号 B 959']])
+    expect(accountLabel('qodercn-00000000', names)).toBe('账号 B 959')
   })
 
   it('nameMap 未命中 ⇒ 回落 id（账号删了但账本还有历史，这是对的）', () => {
@@ -1021,7 +1021,7 @@ describe('单模型合并 · 实现唯一性（历史日树必须复用，不许
     // 空串仍是「未归属」（明细路径的形态，既有契约不许改）
     expect(accountLabel('')).toBe('未归属')
     // 正常 id 不受影响
-    expect(accountLabel('qodercn-c5a414d5')).toBe('qodercn-c5a414d5')
+    expect(accountLabel('qodercn-00000000')).toBe('qodercn-00000000')
     // nameMap 里若有 '-' 的映射也不该覆盖哨兵语义
     expect(accountLabel('-', new Map([['-', '不该显示']]))).toBe('（未知帐号）')
   })

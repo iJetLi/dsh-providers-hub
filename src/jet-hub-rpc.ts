@@ -777,21 +777,21 @@ function parseClineCredential(raw: string): ClineCredential | undefined {
 }
 
 /**
- * 构造 Raccoon 账号的**展示名**：`RaccoonAva (1100)`。
+ * 构造 Raccoon 账号的**展示名**：`账号 A (1100)`。
  *
  * ## 为什么要追加手机号尾号
  *
- * 服务端的 `name` 是**自动生成的默认名**（实测本机账号为 `RaccoonAva`，
- * 即「Raccoon」+ 随机串）。实证：
+ * 服务端的 `name` 是**自动生成的默认名**（实测本机账号的默认名形如
+ * 「Raccoon」+ 随机串；昵称已脱敏，原为真实账号）。实证：
  *
- * - `GET /user_info` 的 `data.name = "RaccoonAva"`；
- * - JWT payload 里同样带 `name: "RaccoonAva"`（官方客户端就是读这个：
+ * - `GET /user_info` 的 `data.name = "账号 A"`；
+ * - JWT payload 里同样带 `name: "账号 A"`（官方客户端就是读这个：
  *   `M = () => { ... userName: t.name, id: t.sid }`）；
  * - `wechat_bindings` 只有 `[{id, bound_at}]` —— **没有微信昵称/头像**。
  *   微信扫码走 `snsapi_login`（只给 openid），要昵称需额外申请
  *   `snsapi_userinfo`，这里显然没申请。
  *
- * 所以「显示 `RaccoonAva`」本身与官方一致、**不是取错字段**；但它是默认名，
+ * 所以「显示 `账号 A`」本身与官方一致、**不是取错字段**；但它是默认名，
  * 注册第二个账号时服务端很可能又给一个相近的名字 → 多账号重名、无法区分。
  *
  * 修法参考 Loomy（`Loomy 2222`）：这边有真实名字可用，故**保留原名再挂尾号**，
@@ -7641,14 +7641,15 @@ function registerJetHubEndpoints(
             const result = await raccoon.persistLogin(credential, { refName })
             const saved = JSON.parse(result.access) as RaccoonCredential
             await pool.updateAccount(id, {
-              // ⚠️ 服务端的 `name` 是**自动生成的默认名**（本机账号是
-              // `RaccoonAva`，即「Raccoon」+ 随机串），微信扫码**不回传微信昵称**
+              // ⚠️ 服务端的 `name` 是**自动生成的默认名**（本机账号是形如
+              // 「Raccoon」+ 随机串的默认名；昵称已脱敏，原为真实账号），
+              // 微信扫码**不回传微信昵称**
               //（`wechat_bindings` 只有绑定 id 与时间，无昵称/头像）。
               // 它是账号的**正式名字**（JWT payload 里也有 `name`，官方客户端
               // 就显示它），故**保留**；但若注册第二个账号，服务端很可能又给一个
               // 相近的默认名 → 多账号重名、无法区分。
               //
-              // 故追加**手机号尾号**消歧：`RaccoonAva (1100)`。
+              // 故追加**手机号尾号**消歧：`账号 A (1100)`。
               // 与 Loomy 的 `Loomy 2222` 同策略（那边没有真实名字可用，
               // 这边有，所以保留原名再挂尾号）。
               nickname: buildRaccoonNickname(saved, id),

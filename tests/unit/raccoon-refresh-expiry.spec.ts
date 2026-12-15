@@ -90,10 +90,10 @@ const NOW_SEC = Math.floor(Date.now() / 1000)
 
 /** 一个**已过期**的凭据（旧 token）。 */
 const EXPIRED_CREDENTIAL = JSON.stringify({
-  access_token: `${b64({ alg: 'HS256' })}.${b64({ exp: NOW_SEC - 3600, name: 'RaccoonAva' })}.sig`,
+  access_token: `${b64({ alg: 'HS256' })}.${b64({ exp: NOW_SEC - 3600, name: '账号 A' })}.sig`,
   refresh_token: 'old-refresh',
   user_id: '7445120',
-  nickname: 'RaccoonAva',
+  nickname: '账号 A',
   phone: '13999991100',
 })
 
@@ -105,7 +105,7 @@ function refreshFetcher(): typeof fetch {
       return new Response(JSON.stringify({
         code: 0,
         data: {
-          access_token: `${b64({ alg: 'HS256' })}.${b64({ exp: NEW_EXP_SEC, name: 'RaccoonAva' })}.sig`,
+          access_token: `${b64({ alg: 'HS256' })}.${b64({ exp: NEW_EXP_SEC, name: '账号 A' })}.sig`,
           refresh_token: 'new-refresh',
         },
       }), { status: 200 })
@@ -117,12 +117,12 @@ function refreshFetcher(): typeof fetch {
 
 function accountOf(patch: Partial<ProviderAccountStatus> = {}): ProviderAccountStatus {
   return {
-    id: 'raccoon-b4c18de9',
+    id: 'raccoon-00000000',
     provider: 'raccoon',
     credentialRef: 'RACCOON_ACCOUNT_ABD05EAC',
     enabled: true,
     refreshable: true,
-    nickname: 'RaccoonAva (1100)',
+    nickname: '账号 A (1100)',
     createdAt: Date.now(),
     // 账号池里是**续期前的旧值**（这正是 UI 显示「已过期」的来源）
     expiresAt: (NOW_SEC - 3600) * 1000,
@@ -179,7 +179,7 @@ describe('raccoon 续期后必须把新过期时间写回账号池', () => {
     const auth = newService(ctx, refreshFetcher())
 
     // 带 pool + accountId 调用（RPC 的 account.refresh 分支会传）
-    await auth.refreshAccountCredential('RACCOON_ACCOUNT_ABD05EAC', pool, 'raccoon-b4c18de9')
+    await auth.refreshAccountCredential('RACCOON_ACCOUNT_ABD05EAC', pool, 'raccoon-00000000')
 
     const expiresPatch = patches.find((p) => 'expiresAt' in p.patch)
     expect(expiresPatch?.patch.expiresAt).toBe(NEW_EXP_SEC * 1000)
@@ -195,7 +195,7 @@ describe('raccoon 续期后必须把新过期时间写回账号池', () => {
     ;(pool as unknown as Record<string, unknown>).findAccountIdByCredential =
       async (_provider: string, identity: string) => {
         seen.push(identity)
-        return 'raccoon-b4c18de9'
+        return 'raccoon-00000000'
       }
     const auth = newService(ctx, refreshFetcher())
 
@@ -219,7 +219,7 @@ describe('raccoon 续期后必须把新过期时间写回账号池', () => {
 
     // 不应抛错：凭据已续期成功，索引写失败只是展示层问题
     await expect(
-      auth.refreshAccountCredential('RACCOON_ACCOUNT_ABD05EAC', pool, 'raccoon-b4c18de9'),
+      auth.refreshAccountCredential('RACCOON_ACCOUNT_ABD05EAC', pool, 'raccoon-00000000'),
     ).resolves.toBeUndefined()
     // 凭据确实被更新了
     const saved = JSON.parse(credentials.store.get('RACCOON_ACCOUNT_ABD05EAC') ?? '{}') as {
