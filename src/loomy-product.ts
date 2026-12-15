@@ -376,7 +376,8 @@ export const LOOMY: LoomyProduct = {
   apiBase: LOOMY_API_BASE,
   accountBase: LOOMY_ACCOUNT_BASE,
   // 取自 `.env.prod`（VITE_XFYUN_ACCESS_KEY_ID / _SECRET / _APP_ID）。
-  accessKeyId: '2thryby66wxi53sk',
+  // ⚠️ accessKeyId 原值已清除（2026-12-15 同批）；Loomy 登录需自行配置 AK/SK。
+  accessKeyId: '0000000000000000',
   // ⚠️ 原值（从 Loomy 客户端 `resources/.env.prod` 解密提取）已于 2026-12-15
   //    从公开仓库清除（曾经的入库决定见 `docs/agent-notes/protocol-wire.md`
   //    的「凭据入库登记」）。若你曾复制过该凭据，请到上游吊销并重新签发。
