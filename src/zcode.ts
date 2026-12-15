@@ -91,7 +91,7 @@ export interface ZcodeCredential {
   /** 展示用标签（脱敏手机号 / 用户名）。 */
   account_label?: string
   /**
-   * 账号名（用户在智谱侧的用户名，如 `mylzscy4`）。
+   * 账号名（用户在智谱侧的用户名，如 `account-name-a`）。
    *
    * 与 `account_label` 分开存的理由：`account_label` 可能是兜底链的占位串，
    * 而 `account_name` 始终是真实用户名，供账号卡片展示。

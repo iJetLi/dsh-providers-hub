@@ -194,7 +194,7 @@ describe('账号显示名 · nameMap 优先级与回落', () => {
   it('★ buildAccountNameMap：nickname 优先于 accountName，都没有则不进映射', () => {
     const map = buildAccountNameMap([
       { id: 'a', nickname: '用户备注', accountName: 'upstream-name' },
-      { id: 'b', nickname: '', accountName: 'mylzscy4' },
+      { id: 'b', nickname: '', accountName: 'account-name-a' },
       { id: 'c', nickname: '', accountName: '' },
       { id: 'd' },
       { id: '', nickname: '没有 id' },
@@ -205,7 +205,7 @@ describe('账号显示名 · nameMap 优先级与回落', () => {
     ])
     expect(map.get('a')).toBe('用户备注')
     // nickname 空串**不是**名字 ⇒ 用 accountName（真实姓名）
-    expect(map.get('b')).toBe('mylzscy4')
+    expect(map.get('b')).toBe('account-name-a')
     // 两者都没有 ⇒ 不进映射（让 accountLabel 回落 id，而不是渲染空白）
     expect(map.has('c')).toBe(false)
     expect(map.has('d')).toBe(false)
@@ -219,11 +219,11 @@ describe('账号显示名 · nameMap 优先级与回落', () => {
     // `accountName`（宿主从凭据里读出的上游真实用户名）⇒ 账号列变成一片空白。
     const map = buildAccountNameMap([
       { id: 'a', nickname: '   ', accountName: 'upstream-name' },
-      { id: 'b', nickname: '\t\n ', accountName: 'mylzscy4' },
+      { id: 'b', nickname: '\t\n ', accountName: 'account-name-a' },
       { id: 'c', nickname: '   ', accountName: '   ' },
     ])
     expect(map.get('a')).toBe('upstream-name')
-    expect(map.get('b')).toBe('mylzscy4')
+    expect(map.get('b')).toBe('account-name-a')
     // 两者都是空白 ⇒ 不进映射（让 accountLabel 回落 id）
     expect(map.has('c')).toBe(false)
     expect(map.size).toBe(2)

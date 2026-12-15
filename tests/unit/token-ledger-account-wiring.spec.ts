@@ -171,7 +171,7 @@ const SNAPSHOT = {
               models: [{ model: 'dfmodel', requests: 1, totalTokens: 100 }],
             },
             {
-              accountId: 'qodercn-f01648a6',
+              accountId: 'qodercn-11111111',
               totals: { requests: 1, totalTokens: 100 },
               models: [{ model: 'qmodel_38max', requests: 1, totalTokens: 100 }],
             },
@@ -190,7 +190,7 @@ const SNAPSHOT = {
           totals: { requests: 2, totalTokens: 200 },
           accounts: [
             {
-              accountId: 'workbuddy-4c6e5683',
+              accountId: 'workbuddy-00000000',
               totals: { requests: 2, totalTokens: 200 },
               models: [
                 { model: 'deepseek-v4.1-flash', requests: 1, totalTokens: 100 },
@@ -205,8 +205,8 @@ const SNAPSHOT = {
   totals: { requests: 3, totalTokens: 300 },
   entries: [
     { ts: 1_794_284_557_890, channel: 'direct', provider: 'qodercn', model: 'dfmodel', accountId: 'qodercn-00000000', usageReported: true, inputTokens: 50, outputTokens: 50 },
-    { ts: 1_794_284_500_000, channel: 'direct', provider: 'qodercn', model: 'qmodel_38max', accountId: 'qodercn-f01648a6', usageReported: true, inputTokens: 50, outputTokens: 50 },
-    { ts: 1_794_284_400_000, channel: 'direct', provider: 'workbuddy', model: 'deepseek-v4.1-flash', accountId: 'workbuddy-4c6e5683', usageReported: true, inputTokens: 50, outputTokens: 50 },
+    { ts: 1_794_284_500_000, channel: 'direct', provider: 'qodercn', model: 'qmodel_38max', accountId: 'qodercn-11111111', usageReported: true, inputTokens: 50, outputTokens: 50 },
+    { ts: 1_794_284_400_000, channel: 'direct', provider: 'workbuddy', model: 'deepseek-v4.1-flash', accountId: 'workbuddy-00000000', usageReported: true, inputTokens: 50, outputTokens: 50 },
     // ⚠️ 这一笔**没有** accountId：账号列必须显示「未归属」，不许渲染空白格。
     { ts: 1_794_284_300_000, channel: 'direct', provider: 'workbuddy', model: 'deepseek-v4.1-flash', usageReported: true, inputTokens: 10, outputTokens: 10 },
   ],
@@ -220,12 +220,12 @@ const SNAPSHOT = {
 const ACCOUNTS: Record<string, Array<Record<string, unknown>>> = {
   qodercn: [
     // nickname 优先：用户自己填的备注名赢过上游用户名。
-    { id: 'qodercn-00000000', nickname: '账号 B 959', accountName: 'mylzscy4' },
+    { id: 'qodercn-00000000', nickname: '账号 B 959', accountName: 'account-name-a' },
     // nickname 是空串 ⇒ 用 accountName（上游真实用户名）。
-    { id: 'qodercn-f01648a6', nickname: '', accountName: 'upstream-016' },
+    { id: 'qodercn-11111111', nickname: '', accountName: 'upstream-016' },
   ],
   workbuddy: [
-    { id: 'workbuddy-4c6e5683', nickname: 'clover e', accountName: 'clover-upstream' },
+    { id: 'workbuddy-00000000', nickname: '账号 C', accountName: 'clover-upstream' },
   ],
 }
 
@@ -343,14 +343,14 @@ describe('★ Token 面板按账号归档 · 接线层行为守卫', () => {
     expect(labels).toContain('账号 B 959')
     // nickname 空串 ⇒ accountName
     expect(labels).toContain('upstream-016')
-    expect(labels).toContain('clover e')
+    expect(labels).toContain('账号 C')
     // 裸 id 一个都不该露在**文本**里（它们只允许出现在 title 悬停里）。
     expect(labels).not.toContain('qodercn-00000000')
-    expect(labels).not.toContain('workbuddy-4c6e5683')
+    expect(labels).not.toContain('workbuddy-00000000')
     // 完整 id 仍可从 title 悬停看到（决策 Q2-A）。
     const titles = accountHeads.map((node) => node.props?.title)
     expect(titles).toContain('qodercn-00000000')
-    expect(titles).toContain('workbuddy-4c6e5683')
+    expect(titles).toContain('workbuddy-00000000')
   })
 
   it('★★★ 单账号也分层（决策 Q3：不加开关，1 个账号同样渲染账号行）', async () => {
@@ -363,9 +363,9 @@ describe('★ Token 面板按账号归档 · 接线层行为守卫', () => {
     const heads = findAll((node) => node.props?.className === 'dim-jh-ledgerAccountName')
       .map((node) => textsIn([node]).join(''))
     // 单账号的 workbuddy 必须有自己的账号行（名字来自 nickname）。
-    expect(heads).toContain('clover e')
+    expect(heads).toContain('账号 C')
     // 且它**没有**兄弟账号行 —— 证明这是「单账号」那一格，不是多账号碰巧命中。
-    expect(heads.filter((t) => t === 'clover e')).toHaveLength(1)
+    expect(heads.filter((t) => t === '账号 C')).toHaveLength(1)
     // 账号行数量 = 4（qodercn 三个：两个真账号 + 一个空账号哨兵 -；workbuddy 一个），不多不少。
     expect(accountRows).toHaveLength(4)
   })
@@ -419,7 +419,7 @@ describe('★ Token 面板按账号归档 · 接线层行为守卫', () => {
     await renderPanel(rpcCall)
     // workbuddy 那个账号有 2 个模型 ⇒ 它的账号头里**不许**有箭头
     const heads = findAll((node) => node.props?.className === 'dim-jh-ledgerAccountHead')
-    const wbHead = heads.find((node) => textsIn([node]).join('').includes('clover e'))
+    const wbHead = heads.find((node) => textsIn([node]).join('').includes('账号 C'))
     expect(wbHead, '找不到 workbuddy 的账号头').toBeTruthy()
     expect(wbHead!.children.some((c) => (c as AnyNode)?.props?.className === 'dim-jh-ledgerAccountArrow'))
       .toBe(false)
@@ -515,7 +515,7 @@ describe('★ Token 面板按账号归档 · 接线层行为守卫', () => {
     const cellTexts = cells.map((node) => textsIn([node]).join(''))
     expect(cellTexts).toContain('账号 B 959')
     expect(cellTexts).toContain('upstream-016')
-    expect(cellTexts).toContain('clover e')
+    expect(cellTexts).toContain('账号 C')
     // 第四笔没有 accountId ⇒ 「未归属」（不是空白）。
     expect(cellTexts).toContain('未归属')
     // 裸 id 不许出现在单元格文本里。
@@ -568,7 +568,7 @@ describe('★ Token 面板按账号归档 · 接线层行为守卫', () => {
         .map((node) => textsIn([node]).join(''))
       // 账本主数据照常显示，名字回落**内部 id**（这是对的：账号可能真被删了）。
       expect(labels).toContain('qodercn-00000000')
-      expect(labels).toContain('workbuddy-4c6e5683')
+      expect(labels).toContain('workbuddy-00000000')
       // 面板本体没被顶掉。
       expect(findAll((node) => node.type === 'table').length).toBe(1)
       // ★ 诊断必须在（否则失败与「本来就没有名字」同形）。

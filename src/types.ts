@@ -247,7 +247,7 @@ export interface ProviderAccountStatus extends ProviderAccountEntry {
   /** 来源（env/file 等） */
   source?: string
   /**
-   * 账号名（用户名，如 `mylzscy4`）。
+   * 账号名（用户名，如 `account-name-a`）。
    *
    * ## 为什么不在 `ProviderAccountEntry` 上
    *

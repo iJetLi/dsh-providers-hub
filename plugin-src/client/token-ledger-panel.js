@@ -246,7 +246,7 @@ export function ledgerSubtitle() {
  * 账号显示名。
  *
  * 优先级：`nickname`（用户在 Jet Hub 面板自填的备注）→ `accountName`（上游真实
- * 用户名，如 `mylzscy4`）→ **内部 id**。`nameMap` 由调用方从 `account.list` 建好
+ * 用户名，如 `account-name-a`）→ **内部 id**。`nameMap` 由调用方从 `account.list` 建好
  * 再传进来 —— 账本（`src/token-ledger.ts`）本身只存 `accountId`，**不碰凭据**，
  * 拿不到 `accountName`。
  *
