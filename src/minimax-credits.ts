@@ -4,10 +4,17 @@
  * ## 端点（asar UI chunk 直读，实测通过）
  *
  * ```
- * GET  {host}/minimax-cloud/api/v1/signin/status?timezone_id=<IANA>
- * POST {host}/minimax-cloud/api/v1/signin/claim?timezone_id=<IANA>   body {}
+ * GET  {host}/minimax-cloud/api/v1/signin/status?timezone_id=<IANA>&<官方设备参数…>
+ * POST {host}/minimax-cloud/api/v1/signin/claim?timezone_id=<IANA>&<官方设备参数…>   body {}
  * GET  {host}/minimax-cloud/api/v1/credit/details
  * ```
+ *
+ * ## ⚠️ 签到两个端点必须带官方客户端签名（2026-12-16）
+ *
+ * 裸 `Authorization: Bearer` 请求在 2026-12-16 起会被上游「假成功」：HTTP 200 +
+ * `claim_result: 1` + `points: 400`，但积分不落账、`signin/status` 仍可领。
+ * 必须用 `minimax-signin.ts` 的官方形态（完整设备参数 + `yy` / `x-timestamp` /
+ * `x-signature` + `User-Agent: MiniMaxCode`）。详见 `src/minimax-signin.ts` 文件头。
  *
  * ## ⚠️ 四个必须记住的点
  *
@@ -33,6 +40,7 @@ import {
 import { describeMinimaxGeoRoute, minimaxFetch, minimaxHeadersFor, type MinimaxCredential } from './minimax.js'
 import { getChannelFetcher } from './channel-http-client.js'
 import { roundCredits, type CheckinStatus, type ClaimOutcome, type CreditBalance, type CreditPackage } from './credits.js'
+import { buildMinimaxSignedSigninRequest, MINIMAX_CHECKIN_UNAVAILABLE_CODE } from './minimax-signin.js'
 
 /** 单日状态（asar `SigninDayStatus`）。 */
 export const MINIMAX_SIGNIN_STATUS = Object.freeze({
@@ -268,6 +276,30 @@ function unwrapEnvelopeData(payload: Record<string, unknown>): Record<string, un
 }
 
 /**
+ * 若该 URL 是签到端点，返回官方签名形态的请求；其余端点（`credit/details` 等）
+ * 返回 `undefined`，保持原来的 Bearer 请求逐字节不变。
+ */
+function signedSigninRequestFor(
+  url: string,
+  credential: MinimaxCredential,
+  init: { method: string; body?: string },
+  product: MinimaxProduct,
+): { url: string; headers: Headers } | undefined {
+  let pathName: string
+  try {
+    pathName = new URL(url).pathname
+  } catch {
+    return undefined
+  }
+  if (pathName !== MINIMAX_SIGNIN_STATUS_PATH && pathName !== MINIMAX_SIGNIN_CLAIM_PATH) return undefined
+  try {
+    return buildMinimaxSignedSigninRequest(product, credential, pathName, init.method, init.body)
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * 发一次请求并拆信封。
  *
  * ⚠️ **业务码在 `base_resp.status_code`**，且 `invalid timezone_id` 也是 HTTP 200
@@ -284,6 +316,10 @@ async function requestEnvelope(
   xff: string | undefined,
 ): Promise<EnvelopeResult> {
   try {
+    // ⚠️ 签到两个端点必须发官方客户端签名形态（2026-12-16 实测：裸请求假成功、
+    // 积分不落账）。其余端点 `signedSigninRequestFor` 返回 undefined，行为不变。
+    const signedSignin = signedSigninRequestFor(url, credential, init, product)
+    const requestUrl = signedSignin?.url ?? url
     // ⚠️ 必须传**真正的 `Headers` 实例**，不能 `{...headers}` 摊平成普通对象 ——
     // 后者会被 fetch 正常接受（看不出问题），但调用方拿到的 `.headers` 不再有
     // `.get()`，任何「断言某个头没被误设」的检查都会崩（写用例时实测到了）。
@@ -294,7 +330,17 @@ async function requestEnvelope(
       // ⚠️ 走 `minimaxHeadersFor`：国际站会附上用户设置的 `X-Forwarded-For`
       //（绕开 Akamai 按出口 IP 的地理分流，见 `src/minimax.ts` 的 `withMinimaxXff`）。
       const headers = minimaxHeadersFor(credential, xff, product.id)
-      if (init.body !== undefined) headers.set('Content-Type', 'application/json')
+      if (signedSignin !== undefined) {
+        // 官方签名头：yy / x-timestamp / x-signature / User-Agent: MiniMaxCode。
+        // Authorization 与 Accept 已由 minimaxHeadersFor 设置，这里只补官方头；
+        // 国际站的 X-Forwarded-For 仍保留。
+        for (const name of ['Accept', 'Content-Type', 'User-Agent', 'yy', 'x-timestamp', 'x-signature']) {
+          const value = signedSignin.headers.get(name)
+          if (value !== null) headers.set(name, value)
+        }
+      } else if (init.body !== undefined) {
+        headers.set('Content-Type', 'application/json')
+      }
       return {
         method: init.method,
         headers,
@@ -319,7 +365,7 @@ async function requestEnvelope(
      * 「凭据失效」逐字同形，事后无法区分）。
      */
     let geoRouted = false
-    const response = await minimaxFetch(url, buildInit, {
+    const response = await minimaxFetch(requestUrl, buildInit, {
       fetcher,
       onGeoRoute: () => { geoRouted = true },
     })
@@ -420,6 +466,17 @@ async function requestEnvelope(
       : {}
     const statusCode = finiteNumber(baseResp.status_code)
     const statusMsg = typeof baseResp.status_msg === 'string' ? baseResp.status_msg : ''
+    if (statusCode === MINIMAX_CHECKIN_UNAVAILABLE_CODE) {
+      // 上游对该账号不开放每日签到积分领取（HTTP 200 + 业务码 1406010471）。
+      // 2026-12-16 实测：国际版账号 9m8y1 的 signin/status 与 signin/claim 无论
+      // 插件请求还是官方 CLI 0.8.8 签名形态都返回该码，而同账号 credit/details 正常。
+      // 这是上游账号资格限制，不是凭据失效、代理或插件故障；仍按失败返回，只把原因讲清楚。
+      return {
+        ok: false,
+        code: statusCode,
+        message: `上游未对该账号开放每日签到积分（${statusCode}）：${statusMsg || 'Daily check-in Credits are currently unavailable for this account.'}`,
+      }
+    }
     if (statusCode !== undefined && statusCode !== 0) {
       return { ok: false, code: statusCode, message: statusMsg || `业务错误 ${statusCode}` }
     }

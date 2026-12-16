@@ -17,7 +17,8 @@
  * Authorization: Bearer <access_token>
  * ```
  *
- * 只需 Bearer —— **不需要**官方客户端那套 `yy` / `x-timestamp` / `x-signature` 签名头。
+ * 只需 Bearer —— **不需要**官方客户端那套 `yy` / `x-timestamp` / `x-signature` 签名头
+ * （该签名只用于每日签到端点，见 `src/minimax-signin.ts`）。
  *
  * ## ⚠️⚠️ 判据为什么落在 `name` 非空，而不是 `statusInfo` 无错码
  *

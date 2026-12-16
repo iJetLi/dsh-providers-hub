@@ -2030,14 +2030,51 @@ token 都返回 200，与国内站不同）⇒ **「模型目录能读到」不�
 
 ### 4. ⚠️ `timezone_id` 是 **query 参数**，且放错位置**也是 HTTP 200**
 
-签到端点：
+签到端点（2026-12-16 起**必须带官方客户端签名**，见 §4.1）：
 ```
-GET  /minimax-cloud/api/v1/signin/status?timezone_id=<IANA>
-POST /minimax-cloud/api/v1/signin/claim?timezone_id=<IANA>   # body {}
+GET  /minimax-cloud/api/v1/signin/status?timezone_id=<IANA>&<官方设备参数…>
+POST /minimax-cloud/api/v1/signin/claim?timezone_id=<IANA>&<官方设备参数…>   # body {}
 ```
 ⚠️ 放到**请求头**会回 `1406010011 invalid timezone_id` —— 而且**那也是 HTTP 200**。
 故「HTTP 200 = 成功」在这里**不成立**，必须查业务码
 （`base_resp.status_code`，**不是** `code`）。
+
+### 4.1 ⚠️⚠️ 签到端点必须发官方客户端签名形态（2026-12-16 真机取证）
+
+**症状**：中国版两个账号的 `POST signin/claim` 返回 HTTP 200 + `claim_result: 1` +
+`points: 400` + 响应内 `panel` 今天 `status: 3`，但 `signin/status` 今天仍是
+`status: 2`（可领）、`credit/details` 不出现新积分包、余额不涨；再次请求仍返回
+`claim_result: 1` 且每次换一个新 `claim_id`。界面显示「领取成功 +400」但积分不到账。
+
+**根因**：`requestEnvelope()` 对签到端点只发 `Authorization: Bearer` 裸请求，
+没有官方 CLI 那套设备/版本参数与 `yy` / `x-timestamp` / `x-signature` 签名头。
+
+**修法**：`src/minimax-signin.ts` 的 `buildMinimaxSignedSigninRequest()` 逐字复刻
+官方 CLI `@minimax-ai/code@0.8.8` 的 `bQe()`：完整 query（`device_platform` /
+`biz_id` / `app_id` / `version_code` / `is_desktop` / `desktop_version=0.8.8` /
+`unix` / `timezone_offset` / `sys_language` / `lang` / `device_id` / `os_name` /
+`browser_name=mcode` / `user_id` / `client=mcode`，并保留 `timezone_id`）+
+`User-Agent: MiniMaxCode` + 三个签名头：
+
+```
+yy          = md5(encodeURIComponent(pathname + search) + "_" + "{}" + md5(String(nowMs)) + "ooui")
+x-timestamp = String(Math.floor(nowMs / 1000))
+x-signature = md5(String(Math.floor(nowMs / 1000)) + "I*7Cf%WZ#S&%1RlZJ&C2" + rawBody)
+```
+
+`requestEnvelope()` 只对 `signin/status` 与 `signin/claim` 走签名形态；`credit/details`
+等其余端点逐字保持原 Bearer 请求。国际站 `X-Forwarded-For` 照旧保留。
+
+**真机对照（2026-12-16）**：同样两个账号，裸请求两次 `claim_result: 1` 均不到账；
+官方签名形态 POST 后 `credit/details` 立刻新增 400.00 积分包（29→30 个，到期
+2027-01-15 00:00），`signin/status` 今天 `status: 3`，再次签名请求返回
+`claim_result: 2`（幂等）。见 `tests/unit/minimax-signin.spec.ts`。
+
+**国际版 1406010471**：`base_resp.status_code = 1406010471`（`Daily check-in Credits
+are currently unavailable for this account.`）是上游对该账号不开放签到积分领取。
+实测官方签名形态、直连、经海外代理出口均返回同一业务码，而同账号 `credit/details`
+正常 —— 属账号资格限制，不是插件故障，不要用改请求形态或换代理去「绕」。
+实现只把该业务码翻成可读中文原因，仍按 `failed` 返回。
 
 ### 5. ⚠️ `points` 是**总数**，`bonus_points` **含在其中**，**不得相加**
 
