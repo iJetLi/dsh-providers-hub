@@ -3554,6 +3554,12 @@ export class QoderAdapter extends LlmAdapter {
           'TRANSPORT', { cause: error as Error })
       }
       throw error
+    } finally {
+      // ⚠️ 必须放在 `finally`（issue #250）：undici 把请求 signal 也绑到了响应体上，
+      // 若拿到响应头后不立刻停掉这个头阶段定时器，预算到点时 `headerController.abort()`
+      // 会把**正在读取的响应体**掐断（表现为流到一半 `This operation was aborted`）。
+      // 所有 return/throw 路径都要经过这里；正常拿到响应头后该 controller 永不再 abort。
+      clearTimeout(headerTimer)
     }
   }
 }

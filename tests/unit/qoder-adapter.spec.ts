@@ -3980,3 +3980,112 @@ describe('★★★ 响应头阶段超时必须生效（issue #191）', () => {
     expect(Date.now() - startedAt).toBeLessThan(5_000)
   })
 })
+
+/**
+ * ★★★ **响应头阶段定时器必须在拿到响应头后清掉**（issue #250）。
+ *
+ * 缺陷：`sendEncrypted` 用独立 `AbortController` + `setTimeout` 给「等响应头」
+ * 设了预算，却**没在 `finally` 里 `clearTimeout`**。undici 会把请求的 signal
+ * 也绑到响应体上 ⇒ 响应头早就到了，预算到点仍会 `abort()` ⇒ **正在流的响应体**
+ * 被掐断（实测 16/16 次 `This operation was aborted`，耗时正好等于默认 120s 预算）。
+ *
+ * 既有 `#191` 的用例只覆盖「响应头真的不回」；这组用例锁住反面：
+ * ① 响应体在预算**之后**才吐完仍能完整消费；
+ * ② 正常拿到响应头后头阶段的 signal 在预算过后仍不 abort（= 定时器已清）；
+ * ③ `fetch` 抛错的异常路径也必须清（`clearTimeout` 只能放 `finally`）。
+ */
+describe('★★★ 响应头阶段定时器拿到响应头后必须 clearTimeout（issue #250）', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
+  type QoderSendEncrypted = (
+    request: { url: string; headers: Record<string, string>; body: string },
+    options: { signal?: AbortSignal },
+    fetcher: typeof fetch,
+  ) => Promise<Response>
+
+  /** 直接取私有 `sendEncrypted`（绕开外层换号/重试循环，精确锁「头阶段」）。 */
+  function sendEncryptedOf(adapter: QoderAdapter): QoderSendEncrypted {
+    return (adapter as unknown as { sendEncrypted: QoderSendEncrypted }).sendEncrypted.bind(adapter)
+  }
+
+  const request = { url: 'https://qoder.test/api/v1/agent_chat_generation', headers: {}, body: '{}' }
+
+  it('★★★ 响应体在头阶段预算过后才吐完 ⇒ 仍完整消费，不被 headerTimer 掐断', async () => {
+    // 同时是「等响应头」与「等首 token」的预算（同一环境变量）；首帧在预算内
+    // 到达以避开首 token 超时，剩余帧在预算**之后**到达 —— 只有清掉头阶段定时器
+    // 才能读完。`chunkTimeoutMs` 不 stub（默认 120s），不干扰这条断言。
+    vi.stubEnv('DSH_QODER_SSE_FIRST_TOKEN_TIMEOUT_MS', '120')
+    let headerSignal: AbortSignal | undefined
+    const encoder = new TextEncoder()
+    const fetchImpl = vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
+      headerSignal = init?.signal
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          /**
+           * 忠实模拟 undici：请求 signal **同时绑到响应体**上，abort ⇒ 正在读的
+           * 流以 `AbortError` 失败。若这里不联动 signal，假 `Response` 的自建流
+           * 根本感受不到 abort，用例就无法复现 #250（M1 会恒绿）。
+           */
+          const first = setTimeout(() => {
+            controller.enqueue(encoder.encode(`data: ${textFrame('你好')}\n\n`))
+          }, 10)
+          const rest = setTimeout(() => {
+            controller.enqueue(encoder.encode(`data: ${finishFrame}\n\n`))
+            controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+            controller.close()
+          }, 350) // 远大于 120ms 预算
+          headerSignal?.addEventListener('abort', () => {
+            clearTimeout(first)
+            clearTimeout(rest)
+            controller.error(new DOMException('This operation was aborted', 'AbortError'))
+          }, { once: true })
+        },
+      })
+      return Promise.resolve(new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      }))
+    }) as unknown as typeof fetch
+
+    const chunks = await collect(makeAdapter({ fetchImpl }))
+    expect(chunks.some((c) => c.type === 'text-delta')).toBe(true)
+    expect(JSON.stringify(chunks)).toContain('你好')
+    expect(chunks.some((c) => c.type === 'finish')).toBe(true)
+    expect(headerSignal?.aborted).toBe(false)
+  })
+
+  it('★★ 正常拿到响应头后，头阶段独立 signal 在预算过后仍未 abort（定时器已清）', async () => {
+    vi.stubEnv('DSH_QODER_SSE_FIRST_TOKEN_TIMEOUT_MS', '60')
+    let headerSignal: AbortSignal | undefined
+    const fetchImpl = vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
+      headerSignal = init?.signal
+      return Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start() {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      }))
+    }) as unknown as typeof fetch
+
+    const response = await sendEncryptedOf(makeAdapter())(request, {}, fetchImpl)
+    expect(headerSignal?.aborted).toBe(false)
+    // 睡过预算：若 `clearTimeout` 没执行，`headerController.abort()` 会在此刻触发。
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(headerSignal?.aborted).toBe(false)
+    await response.body?.cancel()
+  })
+
+  it('★★ fetch 抛错的异常路径也会清掉 headerTimer（清必须放在 finally）', async () => {
+    vi.stubEnv('DSH_QODER_SSE_FIRST_TOKEN_TIMEOUT_MS', '60')
+    let headerSignal: AbortSignal | undefined
+    const fetchImpl = vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
+      headerSignal = init?.signal
+      return Promise.reject(new Error('boom'))
+    }) as unknown as typeof fetch
+
+    await expect(sendEncryptedOf(makeAdapter())(request, {}, fetchImpl)).rejects.toThrow()
+    expect(headerSignal?.aborted).toBe(false)
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(headerSignal?.aborted).toBe(false)
+  })
+})
