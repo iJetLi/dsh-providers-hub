@@ -45,11 +45,14 @@ const CREDENTIAL = {
 } as unknown as BuddyCredential
 
 /** 造一个只回一种响应的 fetcher，并记录收到的请求。 */
-function fakeFetcher(body: string, status = 200) {
+function fakeFetcher(body: string, status = 200, extraHeaders: Record<string, string> = {}) {
   const calls: Array<{ url: string; init: RequestInit }> = []
   const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
     calls.push({ url: String(url), init: init ?? {} })
-    return new Response(body, { status, headers: { 'content-type': 'application/json' } })
+    return new Response(body, {
+      status,
+      headers: { 'content-type': 'application/json', ...extraHeaders },
+    })
   }) as unknown as typeof fetch
   return { fetcher, calls }
 }
@@ -147,7 +150,73 @@ describe('buddy-compensation：失败分类（三层不合并）', () => {
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.failure.kind).toBe('network')
-    expect(describeCompensationFailure(result.failure)).toContain('502')
+    const text = describeCompensationFailure(result.failure)
+    expect(text).toContain('502')
+    // 其它状态仍保留响应体摘要（排障线索），不得为了 401 的改法把它删掉。
+    expect(text).toContain('Bad Gateway')
+    expect(text).toContain('响应不是 JSON')
+  })
+
+  /**
+   * ⚠️ 真实报障：CodeBuddy 账号积分查询/补偿全失败，真因是**服务端撤销了会话**
+   * （不是过期）。网关（APISIX）回的是 HTML 401 页，真因只在
+   * `WWW-Authenticate` 的 `error_description` 里：
+   * `Session has been revoked, please login again`。
+   *
+   * 旧实现把 HTML 片段直接吐给用户（`响应不是 JSON（HTTP 401）：<html>…`），
+   * 且丢掉了「会话已撤销」。这里锁住可行动文案与上游原文。
+   */
+  it('★ 401 + WWW-Authenticate：凭据已失效/会话已撤销/请重新登录，不吐 HTML 片段', async () => {
+    const wwwAuthenticate = 'Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked, please login again"'
+    const { fetcher } = fakeFetcher(
+      '<html><head><title>401 Authorization Required</title></head><body>...</body></html>',
+      401,
+      { 'content-type': 'text/html', 'WWW-Authenticate': wwwAuthenticate },
+    )
+    const result = await fetchCompensationStatus(CREDENTIAL, CODEBUDDY, fetcher)
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.failure.kind).toBe('network')
+    const text = describeCompensationFailure(result.failure)
+    expect(text).toContain('凭据已失效')
+    expect(text).toContain('会话已撤销')
+    expect(text).toContain('重新登录')
+    // 上游原文是排障唯一线索，必须保留
+    expect(text).toContain('Session has been revoked, please login again')
+    // 不再把 HTML 页片段当作用户可见原因
+    expect(text).not.toContain('<html>')
+    expect(text).not.toContain('响应不是 JSON')
+    // 只改文案：401 不是终态，结果里不得出现 refreshable 之类的终态标记
+    expect(result.failure).not.toHaveProperty('refreshable')
+  })
+
+  it('★ 403 + WWW-Authenticate：同样走凭据文案（属性名大小写不敏感、引号内逗号不切分）', async () => {
+    const wwwAuthenticate = 'Bearer realm="copilot", ERROR="invalid_token", Error_Description="Session has been revoked, retry after login"'
+    const { fetcher } = fakeFetcher(
+      '<html><head><title>403 Forbidden</title></head><body>...</body></html>',
+      403,
+      { 'content-type': 'text/html', 'WWW-Authenticate': wwwAuthenticate },
+    )
+    const result = await fetchCompensationStatus(CREDENTIAL, CODEBUDDY, fetcher)
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    const text = describeCompensationFailure(result.failure)
+    expect(text).toContain('凭据已失效')
+    expect(text).toContain('重新登录')
+    expect(text).toContain('HTTP 403')
+    expect(text).toContain('Session has been revoked, retry after login')
+    expect(text).not.toContain('<html>')
+  })
+
+  it('401 无 WWW-Authenticate ⇒ 通用凭据文案（仍不吐 HTML）', async () => {
+    const { fetcher } = fakeFetcher('<html><body>401</body></html>', 401, { 'content-type': 'text/html' })
+    const result = await fetchCompensationStatus(CREDENTIAL, CODEBUDDY, fetcher)
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    const text = describeCompensationFailure(result.failure)
+    expect(text).toContain('凭据已失效')
+    expect(text).toContain('重新登录')
+    expect(text).not.toContain('<html>')
   })
 
   it('fetch 抛错（超时/断连）⇒ network，不冒泡', async () => {
@@ -183,6 +252,23 @@ describe('buddy-compensation：领取（写操作）', () => {
     const { fetcher, calls } = fakeFetcher(JSON.stringify({ code: 500, msg: 'boom' }), 500)
     await claimCompensation(CREDENTIAL, CODEBUDDY, fetcher)
     expect(calls).toHaveLength(1)
+  })
+
+  it('★ 领取遇 401 HTML：同样给出凭据文案（两个调用点都传了响应头）', async () => {
+    const wwwAuthenticate = 'Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked, please login again"'
+    const { fetcher } = fakeFetcher(
+      '<html><head><title>401 Authorization Required</title></head><body>...</body></html>',
+      401,
+      { 'content-type': 'text/html', 'WWW-Authenticate': wwwAuthenticate },
+    )
+    const result = await claimCompensation(CREDENTIAL, CODEBUDDY, fetcher)
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    const text = describeCompensationFailure(result.failure)
+    expect(text).toContain('凭据已失效')
+    expect(text).toContain('会话已撤销')
+    expect(text).toContain('重新登录')
+    expect(text).not.toContain('<html>')
   })
 
   it('业务码非 0 ⇒ 失败且带原文（"已领取"不能被误报成成功）', async () => {

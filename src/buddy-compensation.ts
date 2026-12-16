@@ -97,6 +97,7 @@ import {
   type BuddyCredential,
 } from './buddy.js'
 import type { BuddyProduct } from './product.js'
+import { describeCredentialFailure } from './www-authenticate.js'
 
 /** 补偿状态查询路径。⚠️ 无 `/v2` 前缀（见模块头）。 */
 export const COMPENSATION_STATUS_PATH = '/billing/meter/compensation-status'
@@ -193,8 +194,18 @@ function compensationHeaders(credential: BuddyCredential, product: BuddyProduct)
   return headers
 }
 
-/** 把「响应不是 JSON」整理成可读原因（凭据过期时网关会回 HTML 错误页）。 */
-function describeNonJsonResponse(status: number, text: string): string {
+/**
+ * 把「响应不是 JSON」整理成可读原因（凭据失效时网关会回 HTML 错误页）。
+ *
+ * ⚠️ 401/403 时**不再把 HTML 片段吐给用户**：改说「凭据已失效，请重新登录」，
+ * 并读 `WWW-Authenticate` 的 `error_description`（会话被撤销时那句
+ * 「Session has been revoked」只在这个响应头里，响应体是个 HTML 页）。
+ * 其它状态仍保留响应体摘要 —— 那是排障线索。
+ */
+function describeNonJsonResponse(status: number, text: string, headers?: Headers): string {
+  if (status === 401 || status === 403) {
+    return describeCredentialFailure(status, headers)
+  }
   const snippet = text.trim().slice(0, 80).replace(/\s+/g, ' ')
   return snippet.length > 0
     ? `响应不是 JSON（HTTP ${status}）：${snippet}`
@@ -246,13 +257,16 @@ function readStr(source: Record<string, unknown>, key: string): string | undefin
 function parseEnvelope(
   text: string,
   status: number,
-  options: { requireData?: boolean } = {},
+  options: { requireData?: boolean; headers?: Headers } = {},
 ): { ok: true; data: Record<string, unknown> } | { ok: false; failure: CompensationFailure } {
   let parsed: unknown
   try {
     parsed = JSON.parse(text)
   } catch {
-    return { ok: false, failure: { kind: 'network', message: describeNonJsonResponse(status, text) } }
+    return {
+      ok: false,
+      failure: { kind: 'network', message: describeNonJsonResponse(status, text, options.headers) },
+    }
   }
   if (typeof parsed !== 'object' || parsed === null) {
     return { ok: false, failure: { kind: 'shape', message: '响应顶层不是对象' } }
@@ -320,7 +334,7 @@ export async function fetchCompensationStatus(
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     })
     const text = await response.text()
-    const env = parseEnvelope(text, response.status)
+    const env = parseEnvelope(text, response.status, { headers: response.headers })
     if (!env.ok) return { ok: false, failure: env.failure }
     return {
       ok: true,
@@ -369,7 +383,7 @@ export async function claimCompensation(
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     })
     const text = await response.text()
-    const env = parseEnvelope(text, response.status, { requireData: false })
+    const env = parseEnvelope(text, response.status, { requireData: false, headers: response.headers })
     if (!env.ok) return { ok: false, failure: env.failure }
     return { ok: true }
   } catch (error) {
