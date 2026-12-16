@@ -1207,7 +1207,7 @@ describe('LoomyAdapter 额度冷却的终点（IKL80H：自然日 vs +24h）', (
     expect(loomyCooldownResetAtMs('quota', midnight) - midnight).toBe(24 * 3_600_000)
   })
 
-  it('rate 是撞墙时刻 + 5 分钟（issue #249 修订：原为 1 小时，实测约 2 分钟恢复）', () => {
+  it('rate 是撞墙时刻 + 5 分钟（issue #249 修订：原为 1 小时；5 分钟是保守上界，恢复窗口不稳定）', () => {
     expect(loomyCooldownResetAtMs('rate', T_EXHAUST) - T_EXHAUST).toBe(5 * 60_000)
     expect(loomyCooldownResetAtMs('rate', T_EXHAUST) - T_EXHAUST).not.toBe(3_600_000)
   })
@@ -2014,12 +2014,14 @@ describe('★★★ mergeLoomyRemoteCatalogs：多账号目录并集（issue #20
 /**
  * ## 报障者取证（本轮独立复核的对象，不是照抄的结论）
  *
- * - 同一账号、同一模型，**8 秒间隔连发 → 第 3 发即 429**；429 后**约 2 分钟**
- *   恢复 200（两轮独立复现）。
- * - 报文逐字（`metadata.provider_name` 是关键：说明是**上游集群繁忙**）：
+ * - 报文逐字（`metadata.provider_name` 是关键：说明是**上游集群繁忙**，非账号配额）：
  *   `{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error",
  *   "param":null,"code":429,"metadata":{"provider_name":"iflytek-spark-loomy-2"}}}`
  * - 旧代码：`LOOMY_RATE_LIMIT_COOLDOWN_MS = 3_600_000` ⇒ 撞一次 429 白丢约 58 分钟。
+ * - ⚠️ **恢复窗口不稳定**（2026-12-16 报障者复测）：既观测到约 8 秒即恢复、也观测到
+ *   约 2 分钟，且与请求频率无稳定对应（零间隔 8 发零 429，8 秒间隔第 1 发就撞上）
+ *   ⇒ 5 分钟是**保守上界**，不是「实测恢复时间」。本文件里 `T_HIT + 2 * 60_000`
+ *   只是**冷却期内的取样时刻**（2 < 5），不是在断言「2 分钟就恢复」。
  *
  * ## 本轮复核到的事实
  *
