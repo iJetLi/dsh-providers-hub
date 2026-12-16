@@ -96,6 +96,23 @@ describe('Loomy 在 index.ts 的接线', () => {
   })
 
   /**
+   * ⚠️ **选号按账号目录「优先」的接线不能断**（issue #249）。
+   *
+   * 三条缺一不可：
+   * ① 逐账号目录拉取时写进 `LoomyAccountCatalogStore`；
+   * ② 选号器拿到该 store 的 lookup；
+   * ③ 真正在请求路径上生效（`modelId` 透传由
+   *   `loomy-account-catalog-priority.spec.ts` 用真实 `createCredentialResolver` 守）。
+   */
+  it('选号接入按账号目录优先（issue #249）', () => {
+    expect(indexSource, '必须实例化按账号目录表').toContain('new LoomyAccountCatalogStore()')
+    expect(indexSource, '选号器必须接上目录 lookup')
+      .toContain('accountCatalogLookup: (modelId) => loomyAccountCatalogs.lookup(modelId)')
+    expect(indexSource, '逐账号目录拉取后必须写入按账号表')
+      .toMatch(/loomyAccountCatalogs\.replace\(/)
+  })
+
+  /**
    * ⚠️ **模型 id 必须透传给选号器**：限流是**按模型**记的，
    * 传空串等于「不按模型过滤」，会让模型级限流失效（原实现的疏漏）。
    *

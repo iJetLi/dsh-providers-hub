@@ -31,6 +31,10 @@ import {
   type LoomyAccountBalance,
   type LoomyTierOptions,
 } from './loomy-balance-rank.js'
+import {
+  preferLoomyAccountsByCatalog,
+  type LoomyModelCatalogLookup,
+} from './loomy-account-catalog.js'
 
 /** 余额缓存 TTL（毫秒）。用户指定 60 秒。 */
 export const LOOMY_BALANCE_CACHE_TTL_MS = 60_000
@@ -126,6 +130,27 @@ export interface LoomySelectionDeps {
     accountId: string,
     credentialRef: string,
   ) => Promise<{ daily?: number; permanent?: number; stale: boolean; at: number; error?: string } | undefined>
+  /**
+   * ★ **按账号目录「优先」**的数据源（issue #249，可选）。
+   *
+   * 返回 `undefined` / 抛错 / 目录覆盖不全 ⇒ **不做优先**，按原排序选号
+   *（「未知」绝不能当成「目录不含」去降级账号）。命中时只把目录含所请求模型
+   * 的账号排到前面，**其余账号仍兜底，不做严格过滤**。
+   */
+  accountCatalogLookup?: (modelId: string) => LoomyModelCatalogLookup | undefined
+}
+
+/**
+ * `select()` 的选项：既有分档选项 + 本次请求的模型 id（供按目录优先）。
+ */
+export interface LoomySelectionOptions extends LoomyTierOptions {
+  /**
+   * 本次请求的模型 id。
+   *
+   * 提供且目录覆盖全部候选时，目录含该模型的账号排在前面（其余兜底）；
+   * 缺省 / 空串 / 无目录数据 ⇒ 保持原排序。
+   */
+  modelId?: string
 }
 
 /** 一个账号的缓存条目。 */
@@ -245,12 +270,18 @@ export class LoomyBalanceSelector {
    * 落入 `none` 档（不可用）。若**全部候选都不可用**，返回 `ok: false` 并带上
    * 原因 —— 调用方据此报明确错误（用户要求），而不是硬着头皮用永久积分。
    *
+   * ★ **「按目录优先」**（issue #249）：`options.modelId` 给出时，在既有排序之后
+   * 再按「目录是否含该模型」做**顶层**分组 —— 命中组在前、其余组在后，两组内部
+   * 都保持既有顺序（余额分档与手动顺序不被组内重排打乱）。它**不是过滤**：
+   * 目录不含该模型的账号仍留在候选里兜底。
+   *
    * @param candidates - 已按 `enabled` 与模型限流过滤过的候选（顺序即手动优先级）。
-   * @param options - `allowPermanent` 为 false 时禁止消耗永久积分。
+   * @param options - `allowPermanent` 为 false 时禁止消耗永久积分；
+   *   `modelId` 供按目录优先（缺省/无数据 ⇒ 原排序）。
    */
   async select(
     candidates: readonly LoomyCandidateAccount[],
-    options: LoomyTierOptions = {},
+    options: LoomySelectionOptions = {},
   ): Promise<LoomySelectionResult> {
     if (candidates.length === 0) {
       return { ok: false, reason: { kind: 'exhausted' } }
@@ -268,23 +299,46 @@ export class LoomyBalanceSelector {
       balances.map((b) => ({ ...b, id: b.id })),
       options,
     )
-    const first = ranked[0]
-    if (first === undefined) {
-      return { ok: false, reason: this.noAccountReason(balances) }
-    }
-
+    // ★ 按目录「优先」：在既有排序之后叠加，只重排不删候选。
+    // 目录查询失败/无数据/覆盖不全 ⇒ 原排序（绝不能让一次目录查询失败影响选号）。
+    const ordered = preferLoomyAccountsByCatalog(ranked, this.catalogLookupFor(options.modelId))
     // ⚠️ 排序只保证「可用的在前」，**不保证第一个可用**。
     //
     // 仅在**锁定永久积分**时才把「全部不可用」判成无可用账号：解锁时
     // 「所有号的余额都是 0」仍返回第一个候选 —— 那是**既有行为**（让上游
     // 去报余额不足，错误信息更准确），不能因为本次改动而变化。
-    if (options.allowPermanent === false && !loomyTierUsable(loomyBalanceTier(first, options))) {
+    //
+    // ⚠️ 锁定时「目录优先」**只能在可用候选之间重排**：不能让一个只剩永久
+    // 积分（= `none` 档不可用）的命中账号越过一个有今日额度的未命中账号 ——
+    // 那会让本来有可用账号可选的请求直接报「没有可用账号」，破坏锁定语义。
+    const first = options.allowPermanent === false
+      ? ordered.find((account) => loomyTierUsable(loomyBalanceTier(account, options)))
+      : ordered[0]
+    if (first === undefined) {
       return { ok: false, reason: this.noAccountReason(balances) }
     }
 
     const picked = byId.get(first.id)
     if (picked === undefined) return { ok: false, reason: { kind: 'exhausted' } }
     return { ok: true, account: picked.account, balance: picked.balance }
+  }
+
+  /**
+   * 安全地查一次按账号目录的偏好。
+   *
+   * 目录只是「优先」的增强，不是可用性判据：未注入 / 无 modelId / 抛错 ⇒
+   * 一律返回 `undefined`（调用方退回原排序），绝不把选号打成异常。
+   */
+  private catalogLookupFor(modelId: string | undefined): LoomyModelCatalogLookup | undefined {
+    if (modelId === undefined || modelId.length === 0) return undefined
+    const lookup = this.deps.accountCatalogLookup
+    if (lookup === undefined) return undefined
+    try {
+      return lookup(modelId)
+    } catch {
+      // 目录查询失败只意味着「不知道谁含该模型」，不是「谁都不含」。
+      return undefined
+    }
   }
 
   /**

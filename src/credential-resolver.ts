@@ -132,9 +132,9 @@ import { isPolicyBlockedAccount } from './account-pool.js'
 import type {
   LoomyCandidateAccount,
   LoomyNoAccountReason,
+  LoomySelectionOptions,
   LoomySelectionResult,
 } from './loomy-balance-selector.js'
-import type { LoomyTierOptions } from './loomy-balance-rank.js'
 
 /**
  * 编排用到的那部分账号池（**结构化**，便于单测注入替身）。
@@ -427,7 +427,11 @@ export interface CredentialPick {
 export interface LoomySelectorLike {
   select(
     candidates: readonly LoomyCandidateAccount[],
-    options?: LoomyTierOptions,
+    /**
+     * ⚠️ 含 `modelId`（issue #249）：loomy 选号器据此做**按账号目录优先**
+     *（只重排、不过滤）。缺省时行为与旧版一致。
+     */
+    options?: LoomySelectionOptions,
   ): Promise<LoomySelectionResult>
 }
 
@@ -1293,6 +1297,9 @@ export function createCredentialResolver<TCredential>(
         const picked = await plan.selector.select(candidates, {
           allowPermanent,
           ...(deps.pool.strictManualOrder?.(providerId) === true ? { strictManualOrder: true } : {}),
+          // ★ issue #249：把本次请求的模型 id 交给选号器做「按账号目录优先」
+          //（非严格过滤；目录查询失败/无数据时选号器自己退回原排序）。
+          ...(modelId !== undefined && modelId.length > 0 ? { modelId } : {}),
         })
         if (picked.ok) {
           const credential = await config.readCredential(picked.account.credentialRef)

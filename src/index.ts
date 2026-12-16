@@ -16,7 +16,7 @@ import { registerLobsteraiLlm } from './lobsterai-adapter.js'
 import { registerQoderLlm } from './qoder-adapter.js'
 import { registerTraeLlm } from './trae-adapter.js'
 import { registerClineLlm } from './cline-adapter.js'
-import { registerLoomyLlm, mergeLoomyRemoteCatalogs, parseLoomyRemoteModels } from './loomy-adapter.js'
+import { registerLoomyLlm, mergeLoomyRemoteCatalogs, parseLoomyRemoteModels, type LoomyRemoteModel } from './loomy-adapter.js'
 import { registerRaccoonLlm } from './raccoon-adapter.js'
 import { CODEARTS_CREDENTIAL_REF, CodeArtsAuth } from './service.js'
 import { isRemoteCatalogComplete } from './models.js'
@@ -30,6 +30,7 @@ import { LoomyAuth } from './loomy-auth.js'
 import { RaccoonAuth } from './raccoon-auth.js'
 import { LOOMY } from './loomy-product.js'
 import { LoomyBalanceSelector } from './loomy-balance-selector.js'
+import { LoomyAccountCatalogStore } from './loomy-account-catalog.js'
 import { RACCOON } from './raccoon-product.js'
 import { ZcodeAuth } from './zcode-auth.js'
 import { registerZcodeLlm } from './zcode-adapter.js'
@@ -3738,10 +3739,17 @@ export function apply(ctx: Context): void {
    *
    * 策略：优先有今日额度的号 → 其次有永久积分的号 → 都无/查不到排最后。
    * 档内保持手动拖拽顺序（详见 `loomy-balance-rank.ts`）。
+   *
+   * ★ **按账号目录「优先」**（issue #249）：在既有分档排序之上，目录含所请求
+   * 模型的账号排在前面，其余账号兜底（**不是严格过滤**）。数据由下面
+   * `fetchRemoteModels` 逐账号拉目录时写入，见 `loomy-account-catalog.ts`。
    */
+  const loomyAccountCatalogs = new LoomyAccountCatalogStore()
   const loomyBalanceSelector = new LoomyBalanceSelector({
     product: LOOMY,
     resolveCredential: resolveLoomyCredentialByRef,
+    // 目录数据缺席 / 覆盖不全 ⇒ 查询返回 undefined 或抛错 ⇒ 选号器自行退回原排序。
+    accountCatalogLookup: (modelId) => loomyAccountCatalogs.lookup(modelId),
     /**
      * ★ 吃**共享余额读数**（2026-10-16，issue IKMCOO 缺陷 1）。
      *
@@ -3876,40 +3884,55 @@ export function apply(ctx: Context): void {
         .listAccountsByProvider(LOOMY.id)
         // 只取启用中的账号：停用号不该把模型塞进选择器（但凭据仍参与续期，别在这里动 enabled）
         .filter((entry) => entry.enabled !== false)
-      const credentials: LoomyCredential[] = []
+      // 账号池里的账号带 `accountId`（供下面写入**按账号**目录）；
+      // 单凭据兜底那一份没有账号 id，只参与并集、不记入按账号表。
+      const sources: Array<{ accountId?: string; credential: LoomyCredential }> = []
       for (const entry of entries) {
         const resolved = await ctx.credentials.resolve(credentialRef(entry.credentialRef)).catch(() => undefined)
         if (resolved === undefined) continue
         try {
-          credentials.push(JSON.parse(resolved.value) as LoomyCredential)
+          sources.push({ accountId: entry.id, credential: JSON.parse(resolved.value) as LoomyCredential })
         } catch {
           // 单条凭据坏掉只跳过它，不影响其它账号
         }
       }
       // 一个账号都没解析出来时退回原路径（`defaultCredentialRef`），保持老行为可用
-      if (credentials.length === 0) {
+      if (sources.length === 0) {
         const resolved = await ctx.credentials.resolve(credentialRef(LOOMY.defaultCredentialRef))
-        if (resolved === undefined) return []
+        if (resolved === undefined) {
+          // 本轮没有任何账号目录：清空旧数据，选号退回原排序（不把旧目录当现值）。
+          loomyAccountCatalogs.replace([])
+          return []
+        }
         try {
-          credentials.push(JSON.parse(resolved.value) as LoomyCredential)
+          sources.push({ credential: JSON.parse(resolved.value) as LoomyCredential })
         } catch {
+          loomyAccountCatalogs.replace([])
           return []
         }
       }
-      const catalogs = await Promise.all(credentials.map(async (credential) => {
+      /** 每个来源的拉取结果；`models === undefined` 表示**没拿到**（失败，不是「空目录」）。 */
+      const fetched = await Promise.all(sources.map(async ({ accountId, credential }) => {
         try {
           const response = await fetch(`${LOOMY.apiBase}/models`, {
             headers: { Accept: 'application/json', token: credential.access_token },
             signal: AbortSignal.timeout(30_000),
           })
-          if (!response.ok) return []
-          return parseLoomyRemoteModels(await response.json())
+          if (!response.ok) return { accountId, models: undefined as LoomyRemoteModel[] | undefined }
+          return { accountId, models: parseLoomyRemoteModels(await response.json()) }
         } catch {
           // 单账号网络失败不影响其它账号的目录
-          return []
+          return { accountId, models: undefined as LoomyRemoteModel[] | undefined }
         }
       }))
-      return mergeLoomyRemoteCatalogs(catalogs)
+      // ★ 按账号记目录（只记**成功拿到**的账号）。失败的账号保持「未知」——
+      // 不能塞空数组冒充「目录不含」，否则选号会把一次抖动当成该号不含该模型。
+      loomyAccountCatalogs.replace(fetched.flatMap(({ accountId, models }) =>
+        accountId !== undefined && models !== undefined
+          ? [{ accountId, modelIds: models.map((model) => model.id) }]
+          : [],
+      ))
+      return mergeLoomyRemoteCatalogs(fetched.map(({ models }) => models ?? []))
     },
     // 图片字节桥接：按模型能力判定（远端 capabilities.input_modalities 含 image）。
     readImage: makeReadImage(ctx),

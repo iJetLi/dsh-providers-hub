@@ -1433,6 +1433,24 @@ Cline 用同一个口子取网关路由元数据）—— 因为 loomy chat 恒 
 | 两处 `onFrame: guardModelRewrite` 删掉（= 不校验） | **2 红**（「不一致有 warning」、「多帧只告警一次」） |
 | 恢复后 | **108/108 绿** |
 
+### 选号按账号目录「优先」（issue #249 遗留 3）
+
+目录本就按账号逐个拉取（`src/index.ts` 的 loomy `fetchRemoteModels`），此前只取并集、
+逐账号结果被丢弃 ⇒ 选号不知道「谁的目录里有这个模型」。现新增
+`src/loomy-account-catalog.ts` 的 `LoomyAccountCatalogStore`（**内存**表，随每轮目录
+刷新整表替换）与 `preferLoomyAccountsByCatalog`；`fetchRemoteModels` 只记**成功拿到**
+的账号，拉取失败保持「未知」。
+
+选号（`LoomyBalanceSelector.select`）在既有余额分档排序**之后**叠加顶层分组：
+目录含所请求模型的账号在前、其余在后，**两组内保持原顺序**；目录不含的账号**仍兜底**
+（不是严格过滤）。目录无数据 / 覆盖不全 / 查询抛错 ⇒ 原排序（未知不等于不含）。
+锁定永久积分时只在**可用候选**之间应用该优先，避免只剩永久积分的命中号越过有今日
+额度的未命中号。`createCredentialResolver` 的 loomy 分支把 `modelId` 传给选择器。
+
+守卫：`tests/unit/loomy-account-catalog-priority.spec.ts`（4 条基本守卫 + 顶层维度 +
+锁永久 + modelId 接线；变异 M1 改成严格过滤 → 2 红、M2 去掉优先 → 2 红、M3 目录查询
+抛错 → 1 红，恢复后 11/11 绿）。
+
 ### ⚠️ 401 续期后必须**重新反查账号 id**（loomy 与 raccoon 同款，2026-10-06）
 
 `options.resolveCredential` 是**池优先**的（loomy 还叠加余额分档：
