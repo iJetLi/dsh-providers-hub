@@ -6,6 +6,7 @@ import {
   claimDailyCheckin,
   fetchCheckinStatus,
   fetchCreditBalance,
+  fetchCreditBalanceDetailed,
 } from '../../src/credits.js'
 import { CODEBUDDY, WORKBUDDY } from '../../src/product.js'
 import type { BuddyCredential } from '../../src/buddy.js'
@@ -155,6 +156,69 @@ describe('积分签到模块', () => {
 
   it('余额查询遇 HTML 错误页返回 null', async () => {
     const fetcher = stubFetch(() => new Response('<html>500</html>', { status: 500 }))
+    await expect(fetchCreditBalance(makeCredential(), CODEBUDDY, fetcher)).resolves.toBeNull()
+  })
+
+  /**
+   * ⚠️ 真实报障（用户点名要修）：余额卡片显示「余额查询失败（余额查询失败）」。
+   * 真因是**服务端撤销了会话**，网关回 HTML 401，真因在 `WWW-Authenticate` 的
+   * `error_description` 里。`fetchCreditBalance` 必须保持 `null` 语义（其它
+   * 调用方依赖），故另开 `fetchCreditBalanceDetailed` 把真实原因透出。
+   *
+   * ⚠️ **绝不允许把「查不到」写成 0** —— 失败时 `balance` 必须仍是 `null`。
+   */
+  it('★ fetchCreditBalanceDetailed：401 撤销会话 ⇒ balance null + 可行动 error（不吐 HTML）', async () => {
+    const wwwAuthenticate = 'Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked, please login again"'
+    const fetcher = stubFetch(() => new Response(
+      '<html><head><title>401 Authorization Required</title></head><body>...</body></html>',
+      { status: 401, headers: { 'content-type': 'text/html', 'WWW-Authenticate': wwwAuthenticate } },
+    ))
+    const result = await fetchCreditBalanceDetailed(makeCredential(), CODEBUDDY, fetcher)
+    expect(result.balance).toBeNull()
+    expect(result.error).toContain('凭据已失效')
+    expect(result.error).toContain('会话已撤销')
+    expect(result.error).toContain('重新登录')
+    expect(result.error).toContain('Session has been revoked, please login again')
+    expect(result.error).not.toContain('<html>')
+    // 401 只是文案：结果不得带任何终态/不可续期标记
+    expect(result).not.toHaveProperty('refreshable')
+  })
+
+  it('★ fetchCreditBalanceDetailed：非鉴权状态的 HTML 错误仍保留状态码与响应片段', async () => {
+    const fetcher = stubFetch(() => new Response('<html>Bad Gateway</html>', { status: 502 }))
+    const result = await fetchCreditBalanceDetailed(makeCredential(), CODEBUDDY, fetcher)
+    expect(result.balance).toBeNull()
+    expect(result.error).toContain('502')
+    expect(result.error).toContain('Bad Gateway')
+    expect(result.error).toContain('非 JSON')
+  })
+
+  it('★ fetchCreditBalanceDetailed：业务码非 0 ⇒ balance null + 上游 code/msg', async () => {
+    const fetcher = stubFetch(() => new Response(
+      JSON.stringify({ code: 12345, msg: '活动已结束' }),
+      { status: 200 },
+    ))
+    const result = await fetchCreditBalanceDetailed(makeCredential(), CODEBUDDY, fetcher)
+    expect(result.balance).toBeNull()
+    expect(result.error).toContain('12345')
+    expect(result.error).toContain('活动已结束')
+  })
+
+  it('★ fetchCreditBalanceDetailed：结构不可解析 ⇒ balance null + 结构原因', async () => {
+    const fetcher = stubFetch(() => new Response(
+      JSON.stringify({ code: 0, data: {} }),
+      { status: 200 },
+    ))
+    const result = await fetchCreditBalanceDetailed(makeCredential(), CODEBUDDY, fetcher)
+    expect(result.balance).toBeNull()
+    expect(result.error).toContain('结构不认识')
+  })
+
+  it('fetchCreditBalance 的 null 语义保持不变（即使带原因的版本存在）', async () => {
+    const fetcher = stubFetch(() => new Response(
+      '<html>401</html>',
+      { status: 401, headers: { 'WWW-Authenticate': 'Bearer error_description="Session has been revoked"' } },
+    ))
     await expect(fetchCreditBalance(makeCredential(), CODEBUDDY, fetcher)).resolves.toBeNull()
   })
 

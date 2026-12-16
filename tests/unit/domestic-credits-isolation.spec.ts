@@ -89,7 +89,7 @@ describe('国内渠道额度与折算隔离守卫', () => {
     await credits.minimax.fetchBalanceDetailed!(mmCred, callCtx)
     await credits.minimax.fetchStatus!(mmCred, callCtx)
     await credits.minimax.claim!(mmCred, { ...entry, provider: 'minimax' }, callCtx)
-    await credits.buddy.fetchBalance!(buddyCred, callCtx)
+    await credits.buddy.fetchBalanceDetailed!(buddyCred, callCtx)
     await credits.buddy.fetchStatus!(buddyCred, callCtx)
     await credits.buddy.claim!(buddyCred, { ...entry, provider: 'buddy' }, callCtx)
     await credits.magicrew.fetchBalanceDetailed!(magicCred, callCtx)

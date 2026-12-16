@@ -29,6 +29,7 @@ import {
 import { getChannelFetcher } from './channel-http-client.js'
 import type { BuddyCredential } from './buddy.js'
 import type { BuddyProduct } from './product.js'
+import { describeCredentialFailure } from './www-authenticate.js'
 
 /** 签到状态查询端点（权威状态源）。 */
 export const CHECKIN_ACTIVITY_STATUS_PATH = '/v2/billing/meter/checkin-activity-status'
@@ -539,6 +540,17 @@ export interface CreditBalance {
 }
 
 /**
+ * 带原因的余额查询结果（与 `ProviderBalanceDetail` 同形）。
+ *
+ * ⚠️ `balance === null` 时 `error` 是**可读原因**（可能来自网关的
+ * `WWW-Authenticate`）；绝不能用 `balance: { total: 0, … }` 表达「查不到」。
+ */
+export interface CreditBalanceDetail {
+  balance: CreditBalance | null
+  error?: string
+}
+
+/**
  * 构造签到/余额请求头。不含 X-Device-Token（实测非必需）。
  *
  * `X-Domain` **以产品配置为准**，而不是优先用凭据里的 `credential.domain`：
@@ -634,7 +646,7 @@ async function postJson(
     } catch {
       // 非 JSON：多半是网关 HTML 错误页（凭据失效的典型表现）。
       // 如实带上状态码，让「HTTP 401/403 → 凭据问题」这条线索浮出来。
-      return { ok: false, message: describeNonJsonResponse(response.status, text) }
+      return { ok: false, message: describeNonJsonResponse(response.status, text, response.headers) }
     }
     if (typeof parsed !== 'object' || parsed === null) {
       return { ok: false, message: UNPARSABLE_RESPONSE_MESSAGE }
@@ -649,14 +661,18 @@ async function postJson(
 /**
  * 把「响应不是 JSON」整理成可读原因。
  *
- * 凭据过期时腾讯网关返回 HTML 错误页，原始报错是
+ * 凭据失效时腾讯网关返回 HTML 错误页，原始报错是
  * `Unexpected token '<', "<html> <h"... is not valid JSON` —— 用户既不知道
  * 发生了什么，也看不出该重新登录。这里改为明确指向凭据问题并附状态码。
+ *
+ * ⚠️ 401/403 还读 `WWW-Authenticate` 的 `error_description`（会话被撤销时
+ * 那句「Session has been revoked」只在这个响应头里）—— 解析与文案由
+ * `www-authenticate.ts` 统一提供，与补偿积分模块共用同一份实现。
  */
-function describeNonJsonResponse(status: number, text: string): string {
+function describeNonJsonResponse(status: number, text: string, headers?: Headers): string {
   // 401/403 基本就是凭据失效；其余状态也一并如实给出，不做过度推断。
   if (status === 401 || status === 403) {
-    return `凭据已失效（HTTP ${status}），请重新登录该账号`
+    return describeCredentialFailure(status, headers)
   }
   const snippet = text.trim().slice(0, 80).replace(/\s+/g, ' ')
   return `服务端返回了非 JSON 响应（HTTP ${status}）：${snippet}`
@@ -818,23 +834,14 @@ function parseCreditPackage(entry: Record<string, unknown>): CreditPackage {
 }
 
 /**
- * 查询账号的积分余额（剩余 credits）。
+ * 解析 `get-user-resource` 的响应体为 {@link CreditBalance}。
  *
- * 两个产品通用（见 {@link USER_RESOURCE_PATH} 的说明）。网络失败、响应非法或
- * 业务码非 0 时返回 null —— 与 {@link fetchCheckinStatus} 同款语义，让调用方
- * 能把「查不到」与「余额为 0」区分开，不要把网络故障显示成 0 积分。
- *
- * 注意 `data` 是**双层嵌套**：`data.Response.Data.Accounts[]`。这与签到端点的
- * 单层 `data` 结构不同，是本接口最容易解析错的地方。
+ * 业务码非 0 / 任一层结构缺失 / `Accounts` 不是数组时返回 `null` ——
+ * 与 {@link fetchCreditBalance} 的「查不到」语义一致（**不是 0**）。
+ * 抽出来让 `fetchCreditBalance` 与 `fetchCreditBalanceDetailed` 共用同一份
+ * 判据，避免「详细版」另写一套解析而分叉。
  */
-export async function fetchCreditBalance(
-  credential: BuddyCredential,
-  product: BuddyProduct,
-  fetcher: typeof fetch = getChannelFetcher(product.id),
-): Promise<CreditBalance | null> {
-  const result = await postJson(USER_RESOURCE_PATH, credential, product, fetcher)
-  if (!result.ok) return null
-  const body = result.body
+function parseCreditBalanceBody(body: Record<string, unknown>): CreditBalance | null {
   if (body.code !== 0) return null
   // data.Response.Data —— 两层嵌套，逐层校验，任一层缺失即视为不可解析
   const outer = body.data
@@ -864,6 +871,75 @@ export async function fetchCreditBalance(
     packages.reduce((sum, pkg) => sum + (pkg.active ? 0 : pkg.remaining), 0),
   )
   return { total, packages, expiredTotal }
+}
+
+/**
+ * 余额响应不可用时的可读原因（业务码非 0 / 结构不认识）。
+ *
+ * ⚠️ 保留上游 `msg` 原文（排障线索）；**不把「查不到」写成 0** —— 调用方拿到的
+ * 仍是 `balance: null`，只是多了一句能行动的原因。
+ */
+function describeCreditBalanceFailure(body: Record<string, unknown>): string {
+  const code = body.code
+  if (code !== 0) {
+    const codeText = typeof code === 'number' || typeof code === 'string'
+      ? String(code)
+      : '缺失'
+    const msg = readString(body, 'msg')
+    return msg.length > 0
+      ? `上游拒绝（业务码 ${codeText}）：${msg}`
+      : `上游拒绝（业务码 ${codeText}）`
+  }
+  return '余额响应结构不认识（缺少 data.Response.Data.Accounts）'
+}
+
+/**
+ * 查询账号的积分余额（剩余 credits），**带真实失败原因**。
+ *
+ * 与 {@link fetchCreditBalance} 打同一个端点、同一份解析；区别只在失败时不再
+ * 只回 `null`（共享骨架会给它统一补一句写死的「余额查询失败」，把 401 被撤销 /
+ * 业务码拒绝的真实原因吞掉），而是把原因交给调用方透出到面板。
+ *
+ * ⚠️ 失败时 `balance` 恒为 `null`（**绝不允许写成 0** —— 0 是「已用光」的语义）。
+ *
+ * 注意 `data` 是**双层嵌套**：`data.Response.Data.Accounts[]`。
+ */
+export async function fetchCreditBalanceDetailed(
+  credential: BuddyCredential,
+  product: BuddyProduct,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
+): Promise<CreditBalanceDetail> {
+  const result = await postJson(USER_RESOURCE_PATH, credential, product, fetcher)
+  // postJson 的 message 已含可读原因（401/403 还带 WWW-Authenticate 的说明）。
+  if (!result.ok) return { balance: null, error: result.message }
+  const balance = parseCreditBalanceBody(result.body)
+  if (balance === null) {
+    return { balance: null, error: describeCreditBalanceFailure(result.body) }
+  }
+  return { balance }
+}
+
+/**
+ * 查询账号的积分余额（剩余 credits）。
+ *
+ * 两个产品通用（见 {@link USER_RESOURCE_PATH} 的说明）。网络失败、响应非法或
+ * 业务码非 0 时返回 null —— 与 {@link fetchCheckinStatus} 同款语义，让调用方
+ * 能把「查不到」与「余额为 0」区分开，不要把网络故障显示成 0 积分。
+ *
+ * ⚠️ 本函数**保持返回 `null` 的语义不变**（其它调用方依赖它）。需要真实失败
+ * 原因时用 {@link fetchCreditBalanceDetailed}。
+ *
+ * 注意 `data` 是**双层嵌套**：`data.Response.Data.Accounts[]`。这与签到端点的
+ * 单层 `data` 结构不同，是本接口最容易解析错的地方。
+ */
+export async function fetchCreditBalance(
+  credential: BuddyCredential,
+  product: BuddyProduct,
+  fetcher: typeof fetch = getChannelFetcher(product.id),
+): Promise<CreditBalance | null> {
+  const result = await postJson(USER_RESOURCE_PATH, credential, product, fetcher)
+  if (!result.ok) return null
+  return parseCreditBalanceBody(result.body)
 }
 
 /**

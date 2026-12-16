@@ -36,6 +36,10 @@
  *  （含 HTTP 状态码与错误体摘要），压成笼统一句会丢掉唯一有用的线索。
  * - `accio`：三条失败路径的**用户动作完全不同**（未登录 / 一般查询失败 /
  *   响应里没有余额字段），而 `fetchAccioBalanceDetailed` 自己给得出这三句。
+ * - `buddy` / `workbuddy`：401/403 往往是**服务端撤销了会话**（网关回 HTML
+ *   错误页，真因在 `WWW-Authenticate` 的 `error_description` 里）—— 必须
+ *   提示「凭据已失效，请重新登录」，笼统一句「余额查询失败」会让用户反复
+ *   刷新而不知道该重登。
  *
  * 故这些渠道给 `fetchBalanceDetailed`，文案由实现自己负责。
  * **绝不允许把「查不到」写成 0**（0 是「已用光」的语义）。
@@ -108,7 +112,7 @@ import { fetchZcodeBalance, type ZcodeBalanceResult } from './zcode-upstream.js'
 import {
   claimDailyCheckin,
   fetchCheckinStatus,
-  fetchCreditBalance,
+  fetchCreditBalanceDetailed,
   type CheckinStatus,
   type ClaimOutcome,
   type CreditBalance,
@@ -1092,8 +1096,15 @@ export function createProviderCredits(
     },
 
     buddy: {
-      fetchBalance: (credential, call) =>
-        fetchCreditBalance(
+      /**
+       * ⚠️ 用 `fetchBalanceDetailed`：`fetchBalance` 的 `null` 会被共享骨架统一
+       * 补一句「余额查询失败（余额查询失败）」，把真实原因吞掉。本家的 401/403
+       * 是**服务端撤销了会话**（`WWW-Authenticate` 的 `error_description` 里写着
+       * 「Session has been revoked, please login again」），必须让用户看到
+       * 「凭据已失效、请重新登录」而不是一句泛化失败。
+       */
+      fetchBalanceDetailed: async (credential, call) =>
+        fetchCreditBalanceDetailed(
           credential as BuddyCredential,
           CODEBUDDY,
           getChannelFetcher(CODEBUDDY.id, call?.accountId ?? ''),
@@ -1156,8 +1167,12 @@ export function createProviderCredits(
      * 悬空不动的话，「领取失败却建了会话」这条副作用链没有任何守卫钉住。
      */
     workbuddy: {
-      fetchBalance: (credential, call) =>
-        fetchCreditBalance(
+      /**
+       * 与 buddy 同款用 `fetchBalanceDetailed`：两站共用 `credits.ts` 的同一份
+       * 原语与网关形态，401/403 的真实原因（`WWW-Authenticate` 的说明）要透出。
+       */
+      fetchBalanceDetailed: async (credential, call) =>
+        fetchCreditBalanceDetailed(
           credential as BuddyCredential,
           WORKBUDDY,
           getChannelFetcher(WORKBUDDY.id, call?.accountId ?? ''),

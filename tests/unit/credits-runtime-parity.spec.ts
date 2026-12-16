@@ -1017,6 +1017,19 @@ describe('★★ 生产积分表的内容（源码文本断言的行为替代）
     }
   })
 
+  /**
+   * ⚠️ buddy / workbuddy 必须用 `fetchBalanceDetailed`：`fetchBalance` 的 `null`
+   * 会被共享骨架统一补一句写死的「余额查询失败」，把 401 被撤销会话的真实原因
+   * 吞掉（用户当时看到「余额查询失败（余额查询失败）」）。
+   */
+  it('★ buddy / workbuddy 用 fetchBalanceDetailed（不回落笼统的「余额查询失败」）', () => {
+    const table = createProviderCredits()
+    for (const id of ['buddy', 'workbuddy'] as const) {
+      expect(table[id]?.fetchBalanceDetailed, `${id} 缺少 fetchBalanceDetailed`).toBeTypeOf('function')
+      expect(table[id]?.fetchBalance, `${id} 仍用 fetchBalance：失败原因会被吞成笼统一句`).toBeUndefined()
+    }
+  })
+
   it('★ fetchStatus 只登记在**真有**同构状态端点的渠道上（buddy 系 + minimax 两站）', () => {
     // ⚠️ 写死这几家是**有意**的：其余渠道（codearts / lobsterai / trae / cline /
     //    loomy）**没有**与 `CheckinStatus` 同构的状态端点 —— 给它们补一个
