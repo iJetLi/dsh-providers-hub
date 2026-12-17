@@ -56,6 +56,7 @@ import { bindAggregateDispatch } from './aggregate-dispatch-context.js'
 import {
   NEVER,
   UNUSABLE,
+  interleaveByProvider,
   pickDiversified,
   rankCandidates,
   resolveCandidateGate,
@@ -2500,7 +2501,14 @@ export class AggregateAdapter extends LlmAdapter {
     //   `src/aggregate-catalog.ts` 的 `buildVirtualModels` 明文保留同渠道的重复候选；
     //   真正的原因是**候选数本来就不超过名额**（`limit = maxAttemptsFor(catalog)` 是
     //   「最长候选表的长度」）⇒ `slice` 一个都不截断，两条分支逐字节等价。
-    const picked = model === AGGREGATE_AUTO_MODEL ? pickDiversified(ranked, limit) : ranked.slice(0, limit)
+    // ⚠️ **具名模型也交错**（真实报障：池里有别的可用渠道，却只盯着同一家的模型轮询）。
+    //    原 `ranked.slice(0, limit)` 只按临期/价格排序，同一家会连续出现 ⇒ `dispatch`
+    //    的前几次切换全在同一家内部打转，别的可用渠道一个都没轮到。
+    //    `interleaveByProvider` 让不同渠道交叉排布（组内保序、纯函数、一家时退化为原序）。
+    //    `auto` 仍走 `pickDiversified`（名额配额：一家最多 `quota` 个、给别家留名额）。
+    const picked = model === AGGREGATE_AUTO_MODEL
+      ? pickDiversified(ranked, limit)
+      : interleaveByProvider(ranked).slice(0, limit)
     const capabilities = await Promise.all(
       picked.map((candidate) => this.capabilityOf(candidate.provider, candidate.realId, signal)),
     )
@@ -2691,6 +2699,42 @@ export class AggregateAdapter extends LlmAdapter {
       }
     }
     return out
+  }
+
+  /**
+   * **请求期间**重查单个候选当前是否还有可用账号。
+   *
+   * ## 为什么需要（真实报障：傻傻轮询所有提供商不管可用不可用）
+   *
+   * `candidatesFor` 的可用性是**建池那一刻**判定的（`availableByModel`），之后
+   * 候选被缓存进 `choiceCache`（TTL 默认 60s）。但**请求进行中**某个候选可能已经
+   * 变得不可用（该账号的该模型被限流 / 额度耗尽，或账号被封）—— 而 `dispatch`
+   * 的切换循环**从不重查**，于是失败后仍会把它当有效候选逐个试，直到全部失败。
+   *
+   * ## 口径与 {@link availableByModel} **逐字同构**（同一份判据，不另开一套）
+   *
+   * - 池未实现 `getAvailableAccount` ⇒ 视为可用（保留，不误剔）；
+   * - 查询抛错（非中止）⇒ 视为可用（一次查询异常不该让渠道消失）；
+   * - **中止必须原样逃逸**（本仓该缺陷已复发三次）。
+   *
+   * ⚠️ 与 `availableByModel` 一样走 `getAvailableAccount`（会触发选号与负载记账），
+   *    这是**既有口径**：建池与请求期间用同一条判据，避免两套时序分叉。
+   */
+  private async targetAvailableNow(
+    target: DispatchTarget,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const accountPool = this.options.accountPool as unknown as {
+      getAvailableAccount?: (provider: string, modelId: string) => Promise<unknown>
+    }
+    if (typeof accountPool.getAvailableAccount !== 'function') return true
+    try {
+      const available = await accountPool.getAvailableAccount(target.provider, target.realId)
+      return available !== null && available !== undefined
+    } catch (error) {
+      if (isAbortLike(error, signal)) throw error
+      return true
+    }
   }
 
   /**
@@ -3128,6 +3172,20 @@ export class AggregateAdapter extends LlmAdapter {
       const openedBlocks = new Map<number, string>()
       for (let index = 0; index < targets.length; index += 1) {
         const target = targets[index]!
+        // ⚠️ **请求期间重查当前候选是否还可用**（真实报障：傻傻轮询所有提供商不管可用不可用）。
+        //
+        // `candidatesFor` 的可用性是**建池那一刻**的快照，且候选被 `choiceCache` 缓存
+        // （TTL 默认 60s）。但**请求进行中**该候选可能已经变得不可用（账号的该模型被
+        // 限流 / 额度耗尽 / 账号被封）—— 不重查就会把它当有效候选继续试，直到全部失败。
+        //
+        // ⚠️ 重查与建池**同口径**（`targetAvailableNow`，见其注释的三档取舍与中止逃逸）；
+        //    不可用则**跳过、不消耗一次上游尝试**，直接进入下一个候选。
+        if (!(await self.targetAvailableNow(target, options.signal))) {
+          self.ctx.logger?.warn?.(
+            `[aggregate] ${target.provider}（${target.realId}）在尝试前已无可用账号，跳过该候选`,
+          )
+          continue
+        }
         // 该候选是否已经产出过内容（决定失败时能否安全切换，见上方长注释）。
         let emitted = false
         let pendingUsage: Extract<StreamChunk, { type: 'usage' }> | undefined

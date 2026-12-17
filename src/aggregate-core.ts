@@ -291,3 +291,49 @@ export function pickDiversified<T extends { provider: string }>(
   }
   return picked
 }
+
+/**
+ * 把已排序的候选**按 provider 交错**，让不同渠道的候选交叉排布。
+ *
+ * ## 为什么需要（真实报障：池里有别的可用渠道，却只盯着同一家的模型轮询）
+ *
+ * 排序只保证「临期最早 / 价格最低」的**整体倾向**，**不保证跨渠道分散**：
+ * 某一家若挂了同一模型的多个候选（或多家都 `NEVER` 而价格接近），排序后
+ * **同一家会连续出现**，于是 `dispatch` 的前几次切换全在**这一家内部打转**，
+ * 池里明明有别的可用渠道却一个都没轮到 —— 与「加渠道却没生效」同形。
+ *
+ * ## 口径
+ *
+ * - **组内保序**：每个 provider 内部仍按传入的原序（临期升序）—— 交错只改变
+ *   **跨 provider 的相对位置**，不重排同一家的候选（否则「临期最早优先」失真）；
+ * - **跨家轮流取**：每轮从每个还有候选的组各取一个，取完一轮再进入下一轮；
+ * - **退化安全**：只有一家时结果与原序**逐字节相同**（不引入任何行为变更）；
+ * - **纯函数**：不改传入数组。
+ *
+ * ⚠️ 与 {@link pickDiversified} 的分工：后者是 `auto` 的**名额配额**（一家最多
+ * `quota` 个、保证别家留名额），本函数是**跨家交错**（让别家提前出现）。
+ * `auto` 用配额、具名模型用本函数，两者不互相替代。
+ */
+export function interleaveByProvider<T extends { provider: string }>(
+  ranked: readonly T[],
+): T[] {
+  const groups = new Map<string, T[]>()
+  for (const candidate of ranked) {
+    const group = groups.get(candidate.provider)
+    if (group === undefined) groups.set(candidate.provider, [candidate])
+    else group.push(candidate)
+  }
+  if (groups.size <= 1) return [...ranked]
+  const queues = [...groups.values()]
+  const out: T[] = []
+  for (;;) {
+    let advanced = false
+    for (const queue of queues) {
+      if (queue.length === 0) continue
+      out.push(queue.shift()!)
+      advanced = true
+    }
+    if (!advanced) break
+  }
+  return out
+}
