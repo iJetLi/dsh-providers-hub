@@ -80,6 +80,8 @@ function credential(): MinimaxCredential {
     token_type: 'Bearer',
     expires_at: String(Date.now() + 3_600_000),
     scope: 'agent.default',
+    // ⚠️ 2026-12-17 起签到签名要求凭据带 `user_id`（缺则 fail-closed）。
+    user_id: 'test-user',
   }
 }
 

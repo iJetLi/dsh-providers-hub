@@ -2032,9 +2032,12 @@ token 都返回 200，与国内站不同）⇒ **「模型目录能读到」不�
 
 签到端点（2026-12-16 起**必须带官方客户端签名**，见 §4.1）：
 ```
-GET  /minimax-cloud/api/v1/signin/status?timezone_id=<IANA>&<官方设备参数…>
-POST /minimax-cloud/api/v1/signin/claim?timezone_id=<IANA>&<官方设备参数…>   # body {}
+GET  /minimax-cloud/api/v1/signin/status?<官方设备参数…>&timezone_id=<IANA>
+POST /minimax-cloud/api/v1/signin/claim?<官方设备参数…>&timezone_id=<IANA>   # body {}
 ```
+⚠️ **query 顺序**：实现是**官方设备参数在前、`timezone_id` 在最后**（`yy` 对
+`pathname + search` 整体做摘要，顺序错一个字节签名就变）。本节初版写成
+`timezone_id` 在前，已按实现改正（2026-12-17 审计跟进）。
 ⚠️ 放到**请求头**会回 `1406010011 invalid timezone_id` —— 而且**那也是 HTTP 200**。
 故「HTTP 200 = 成功」在这里**不成立**，必须查业务码
 （`base_resp.status_code`，**不是** `code`）。
@@ -2064,6 +2067,26 @@ x-signature = md5(String(Math.floor(nowMs / 1000)) + "I*7Cf%WZ#S&%1RlZJ&C2" + ra
 
 `requestEnvelope()` 只对 `signin/status` 与 `signin/claim` 走签名形态；`credit/details`
 等其余端点逐字保持原 Bearer 请求。国际站 `X-Forwarded-For` 照旧保留。
+
+**2026-12-17 审计跟进（已修）**：
+
+- **`user_id` 语义**：官方 `bQe()` 取的是 `userInfo.realUserID`，而非 `userID`。
+  `credential.user_id` 仍是同账号去重判据（`userID`，语义不动），新增
+  `credential.real_user_id`（`realUserID`）并**在签到时优先使用**；存量凭据
+  只有 `user_id` 时回退它（真机已证明服务端接受）。两者都缺失时**拒绝构造请求**
+  （fail-closed），`requestEnvelope` 返回可操作错误，绝不退回裸 Bearer 的「假成功」。
+  身份读取（`parseMinimaxUserIdentity`）、登录落盘（`persistLogin`）与启动自愈
+  （`repairAccountNicknames`）三处都同步写入 `real_user_id`。
+- **`signedSigninRequestFor` 不再 fail-open**：初版 `catch { return undefined }`
+  会静默退回裸 Bearer；现改为返回 `{ kind: 'error' }` 并由 `requestEnvelope` 判失败。
+- **`timezone_offset` 守卫 hermetic**：builder 新增可选 `timezoneOffsetSeconds`，
+  测试注入固定值（+28800）并独立断言，不再依赖运行机器 `TZ`。
+- **GET `Content-Type: application/json` 有断言**：`minimax-signin.spec.ts` 锁住
+  GET 也带该头（与官方 `bQe()` 一致）。
+- **docs query 顺序已改正**：官方设备参数在前、`timezone_id` 在最后。
+- 真机复核（2026-12-17，两账号当天均已领）：`realUserID` / `userID` / 空串三种
+  `user_id` 的签名 GET 都返回 `code=0`、今日 `status=3`；`userID` 形态 POST 返回
+  `claim_result=2`（幂等），说明服务端当前不校验该字段的具体取值，但官方形态仍是首选。
 
 **真机对照（2026-12-16）**：同样两个账号，裸请求两次 `claim_result: 1` 均不到账；
 官方签名形态 POST 后 `credit/details` 立刻新增 400.00 积分包（29→30 个，到期

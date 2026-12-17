@@ -19,7 +19,7 @@
  * - query：`device_platform=web&biz_id=3&app_id=3001&version_code=22201&is_desktop=1
  *   &desktop_version=0.8.8&unix=<nowMs>&timezone_offset=<秒>&sys_language=zh|en
  *   &lang=zh|en&device_id=0&os_name=<process.platform>&browser_name=mcode
- *   &user_id=<credential.user_id>&client=mcode`
+ *   &user_id=<real_user_id 优先，缺失回退 user_id>&client=mcode`
  * - `yy`：`md5(encodeURIComponent(pathname + search) + '_' + '{}' + md5(String(nowMs)) + 'ooui')`
  * - `x-timestamp`：`String(Math.floor(nowMs / 1000))`
  * - `x-signature`：`md5(String(Math.floor(nowMs / 1000)) + 'I*7Cf%WZ#S&%1RlZJ&C2' + rawBody)`
@@ -29,6 +29,12 @@
  * ⚠️ 官方 CLI 不发送 `timezone_id`；这里保留它（放在 query 末尾），既兼容既有测试与
  *    `resolveMinimaxTimezoneId()`，也经 2026-12-16 真机验证：官方 query + `timezone_id`
  *    的签名请求在已领账号上返回 `claim_result: 2`，服务端接受。
+ *
+ * ⚠️ **`user_id` 语义（2026-12-17 审计跟进）**：官方 `bQe()` 取的是
+ *    `userInfo.realUserID`，而不是 `userID`。凭据里的 `user_id` 是 `userID`
+ *    （同账号去重判据，不能改语义），故另存 `real_user_id` 并在签到时优先使用；
+ *    存量凭据只有 `user_id` 时回退它（真机已证明服务端接受）。两者都缺失时
+ *    **拒绝构造请求**（fail-closed），绝不回退到裸 Bearer 的「假成功」形态。
  */
 
 import { createHash } from 'node:crypto'
@@ -44,12 +50,23 @@ export const MINIMAX_SIGNIN_DESKTOP_VERSION = '0.8.8'
 /** 官方 `x-signature` 计算式里固定拼接的盐。 */
 const MINIMAX_SIGNIN_SIGNATURE_SALT = 'I*7Cf%WZ#S&%1RlZJ&C2'
 
+/** 凭据缺少 `user_id` / `real_user_id` 时的可操作错误文案（签到签名必需）。 */
+export const MINIMAX_SIGNIN_USER_ID_MISSING_MESSAGE =
+  '凭据缺少 user_id / real_user_id（官方签到签名必需）：请重启插件让启动自愈补写身份，或重新登录该账号'
+
 /** 构造官方形态请求所需的可变输入（测试可注入固定时间与时区）。 */
 export interface MinimaxSignedSigninOptions {
   /** IANA 时区名；默认取本机 `Intl` 时区（与 `resolveMinimaxTimezoneId` 同口径）。 */
   timezoneId?: string
   /** 毫秒时间戳；默认 `Date.now()`。 */
   nowMs?: number
+  /**
+   * `timezone_offset` 的秒数（东八区为 `28800`）。
+   *
+   * 默认由 `nowMs` 在本机时区下算出（`-getTimezoneOffset() * 60`）；测试可显式注入，
+   * 避免期望值依赖运行机器的 `TZ`（UTC 机器上符号翻转变异会逃过守卫）。
+   */
+  timezoneOffsetSeconds?: number
 }
 
 /** 官方形态的签到请求。 */
@@ -76,7 +93,7 @@ function resolveTimezoneId(): string {
  * 构造官方形态的签到请求（`signin/status` 或 `signin/claim`）。
  *
  * @param product 产品配置（决定主机、区域与语言）
- * @param credential 已解析的凭据（`access_token` 与 `user_id`）
+ * @param credential 已解析的凭据（`access_token` 与 `real_user_id` / `user_id`）
  * @param pathName 端点路径（`/minimax-cloud/api/v1/signin/status` 或 `.../claim`）
  * @param method HTTP 方法
  * @param body 请求体原文；POST 传 `'{}'`，GET 不传
@@ -94,7 +111,13 @@ export function buildMinimaxSignedSigninRequest(
   const timezoneId = options.timezoneId ?? resolveTimezoneId()
   const region = product.id === 'minimaxintl' || product.region === 'en' ? 'en' : 'cn'
   const lang = region === 'cn' ? 'zh' : 'en'
-  const userId = typeof credential.user_id === 'string' ? credential.user_id.trim() : ''
+  // ⚠️ 官方 `bQe()` 取 `realUserID`；存量凭据只有 `userID`（`user_id`）时回退它。
+  const realUserId = typeof credential.real_user_id === 'string' ? credential.real_user_id.trim() : ''
+  const fallbackUserId = typeof credential.user_id === 'string' ? credential.user_id.trim() : ''
+  const userId = realUserId !== '' ? realUserId : fallbackUserId
+  if (userId === '') throw new Error(MINIMAX_SIGNIN_USER_ID_MISSING_MESSAGE)
+  const timezoneOffsetSeconds = options.timezoneOffsetSeconds
+    ?? -new Date(nowMs).getTimezoneOffset() * 60
 
   const url = new URL(`${product.apiHost}${pathName}`)
   url.search = new URLSearchParams({
@@ -105,7 +128,7 @@ export function buildMinimaxSignedSigninRequest(
     is_desktop: '1',
     desktop_version: MINIMAX_SIGNIN_DESKTOP_VERSION,
     unix: String(nowMs),
-    timezone_offset: String(-new Date(nowMs).getTimezoneOffset() * 60),
+    timezone_offset: String(timezoneOffsetSeconds),
     sys_language: lang,
     lang,
     device_id: '0',

@@ -15,6 +15,9 @@
  * 3. `credit/details` 等非签到端点**逐字节不变**（不带签到签名头）；
  * 4. 国际站 `X-Forwarded-For` 仍保留；
  * 5. 业务码 `1406010471` 翻成可读中文原因，但仍判失败（不虚报成功）。
+ * 6. 签名的 `user_id` 优先取 `real_user_id`（官方 `bQe()` 用 `realUserID`），
+ *    缺失才回退 `user_id`；两者都缺失时 **fail-closed**（绝不退回裸 Bearer）；
+ * 7. `timezone_offset` 期望值由固定输入独立计算（不依赖运行机器 `TZ`）。
  */
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
@@ -22,6 +25,7 @@ import {
   buildMinimaxSignedSigninRequest,
   MINIMAX_CHECKIN_UNAVAILABLE_CODE,
   MINIMAX_SIGNIN_DESKTOP_VERSION,
+  MINIMAX_SIGNIN_USER_ID_MISSING_MESSAGE,
 } from '../../src/minimax-signin.js'
 import {
   claimMinimaxDailyCheckin,
@@ -34,6 +38,7 @@ import type { MinimaxCredential } from '../../src/minimax.js'
 
 const md5 = (s: string): string => createHash('md5').update(s).digest('hex')
 const CRED: MinimaxCredential = { access_token: 'a'.repeat(60), user_id: 'user-xyz', token_type: 'Bearer' }
+const CRED_WITH_REAL: MinimaxCredential = { ...CRED, real_user_id: 'real-123456' }
 const SALT = 'I*7Cf%WZ#S&%1RlZJ&C2'
 
 const json = (body: unknown, status = 200): Response =>
@@ -74,9 +79,12 @@ function recorder(responder: () => Response): { seen: Array<{ url: string; heade
 describe('buildMinimaxSignedSigninRequest：逐字复刻官方 CLI 0.8.8 bQe()', () => {
   const nowMs = 1_797_428_000_123
   const sec = String(Math.floor(nowMs / 1000))
+  // ⚠️ 显式注入东八区偏移（+28800 秒）：期望值不依赖运行机器 TZ，
+  //    否则 UTC 机器上「符号翻转」变异（-28800 → 0）会被两侧都是 0 的等式逃过。
+  const offsetSeconds = 28800
 
   it('中国版：主机、路径、设备参数、语言与签名头', () => {
-    const r = buildMinimaxSignedSigninRequest(MINIMAX, CRED, '/minimax-cloud/api/v1/signin/claim', 'POST', '{}', { nowMs, timezoneId: 'Asia/Shanghai' })
+    const r = buildMinimaxSignedSigninRequest(MINIMAX, CRED, '/minimax-cloud/api/v1/signin/claim', 'POST', '{}', { nowMs, timezoneId: 'Asia/Shanghai', timezoneOffsetSeconds: offsetSeconds })
     const u = new URL(r.url)
     expect(u.origin).toBe('https://agent.minimax.cn')
     expect(u.pathname).toBe('/minimax-cloud/api/v1/signin/claim')
@@ -88,7 +96,7 @@ describe('buildMinimaxSignedSigninRequest：逐字复刻官方 CLI 0.8.8 bQe()',
       is_desktop: '1',
       desktop_version: MINIMAX_SIGNIN_DESKTOP_VERSION,
       unix: String(nowMs),
-      timezone_offset: String(-new Date(nowMs).getTimezoneOffset() * 60),
+      timezone_offset: String(offsetSeconds),
       sys_language: 'zh',
       lang: 'zh',
       device_id: '0',
@@ -111,7 +119,7 @@ describe('buildMinimaxSignedSigninRequest：逐字复刻官方 CLI 0.8.8 bQe()',
   })
 
   it('GET 状态：x-signature 的原文为空串，yy 仍固定用 "{}"', () => {
-    const r = buildMinimaxSignedSigninRequest(MINIMAX, CRED, '/minimax-cloud/api/v1/signin/status', 'GET', undefined, { nowMs, timezoneId: 'Asia/Shanghai' })
+    const r = buildMinimaxSignedSigninRequest(MINIMAX, CRED, '/minimax-cloud/api/v1/signin/status', 'GET', undefined, { nowMs, timezoneId: 'Asia/Shanghai', timezoneOffsetSeconds: offsetSeconds })
     const u = new URL(r.url)
     expect(r.body).toBeUndefined()
     expect(r.headers.get('x-signature')).toBe(md5(`${sec}${SALT}`))
@@ -119,7 +127,7 @@ describe('buildMinimaxSignedSigninRequest：逐字复刻官方 CLI 0.8.8 bQe()',
   })
 
   it('国际版：主机 .io、语言 en；保留 timezone_id', () => {
-    const r = buildMinimaxSignedSigninRequest(MINIMAX_INTL, CRED, '/minimax-cloud/api/v1/signin/status', 'GET', undefined, { nowMs, timezoneId: 'Asia/Shanghai' })
+    const r = buildMinimaxSignedSigninRequest(MINIMAX_INTL, CRED, '/minimax-cloud/api/v1/signin/status', 'GET', undefined, { nowMs, timezoneId: 'Asia/Shanghai', timezoneOffsetSeconds: offsetSeconds })
     const u = new URL(r.url)
     expect(u.origin).toBe('https://agent.minimax.io')
     expect(u.searchParams.get('sys_language')).toBe('en')
@@ -128,9 +136,24 @@ describe('buildMinimaxSignedSigninRequest：逐字复刻官方 CLI 0.8.8 bQe()',
     expect(r.headers.get('yy')).toMatch(/^[0-9a-f]{32}$/)
   })
 
-  it('凭据没有 user_id 时 user_id 为空串（不编造）', () => {
-    const r = buildMinimaxSignedSigninRequest(MINIMAX, { access_token: 't' }, '/minimax-cloud/api/v1/signin/status', 'GET', undefined, { nowMs, timezoneId: 'UTC' })
-    expect(new URL(r.url).searchParams.get('user_id')).toBe('')
+  it('★★ 签名的 user_id 优先取 real_user_id（官方 bQe() 用 realUserID），而不是 user_id', () => {
+    const r = buildMinimaxSignedSigninRequest(MINIMAX, CRED_WITH_REAL, '/minimax-cloud/api/v1/signin/status', 'GET', undefined, { nowMs, timezoneId: 'Asia/Shanghai', timezoneOffsetSeconds: offsetSeconds })
+    expect(new URL(r.url).searchParams.get('user_id')).toBe('real-123456')
+  })
+
+  it('★ 只有 user_id（存量凭据形态）时回退它（真机已证明服务端接受）', () => {
+    const r = buildMinimaxSignedSigninRequest(MINIMAX, CRED, '/minimax-cloud/api/v1/signin/status', 'GET', undefined, { nowMs, timezoneId: 'Asia/Shanghai', timezoneOffsetSeconds: offsetSeconds })
+    expect(new URL(r.url).searchParams.get('user_id')).toBe('user-xyz')
+  })
+
+  it('★★ real_user_id 为空串 / 纯空白时回退 user_id（不把空串签进请求）', () => {
+    const r = buildMinimaxSignedSigninRequest(MINIMAX, { ...CRED, real_user_id: '   ' }, '/minimax-cloud/api/v1/signin/status', 'GET', undefined, { nowMs, timezoneId: 'Asia/Shanghai', timezoneOffsetSeconds: offsetSeconds })
+    expect(new URL(r.url).searchParams.get('user_id')).toBe('user-xyz')
+  })
+
+  it('★★ 两者都缺失 ⇒ 拒绝构造请求（fail-closed，不回退裸 Bearer）', () => {
+    expect(() => buildMinimaxSignedSigninRequest(MINIMAX, { access_token: 't' }, '/minimax-cloud/api/v1/signin/status', 'GET', undefined, { nowMs, timezoneId: 'UTC' }))
+      .toThrow(MINIMAX_SIGNIN_USER_ID_MISSING_MESSAGE)
   })
 })
 
@@ -199,6 +222,24 @@ describe('接线：业务入口真的发出官方签名请求', () => {
     expect(headers.get('x-timestamp')).toBeNull()
     expect(headers.get('user-agent')).toBeNull()
     expect(headers.get('content-type')).toBeNull()
+  })
+
+  it('★★ fail-closed：凭据缺 user_id/real_user_id 时签到入口直接失败且给出可操作文案（不退回裸请求）', async () => {
+    const { seen, fetcher } = recorder(() => json(makePanel()))
+    const status = await fetchMinimaxSigninStatus({ access_token: 't' }, fetcher, MINIMAX)
+    expect(status).toBeNull()
+    const outcome = await claimMinimaxDailyCheckin({ access_token: 't' }, fetcher, MINIMAX)
+    expect(outcome.kind).toBe('failed')
+    if (outcome.kind === 'failed') {
+      expect(outcome.message).toContain(MINIMAX_SIGNIN_USER_ID_MISSING_MESSAGE)
+    }
+    expect(seen.length, '★★ 缺 user_id 时绝不能发出裸 Bearer 请求').toBe(0)
+  })
+
+  it('★ GET signin/status 也带 Content-Type: application/json（与官方 bQe() 一致）', async () => {
+    const { seen, fetcher } = recorder(() => json(makePanel()))
+    await fetchMinimaxSigninStatus(CRED, fetcher, MINIMAX)
+    expect(seen[0]?.headers.get('content-type')).toBe('application/json')
   })
 })
 

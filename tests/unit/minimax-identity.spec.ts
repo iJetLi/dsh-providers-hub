@@ -191,6 +191,31 @@ describe('★★ MiniMax 账号身份读取（issue IKP8UA）', () => {
     const identity = await fetchMinimaxUserIdentity(CRED, fetcher as never, MINIMAX)
     expect(identity?.userId).toBe('ZDxY6oEjmoaX')
   })
+
+  /**
+   * ★★ **`realUserID` 也要返回**（2026-12-17 审计跟进）。
+   *
+   * 官方 CLI `bQe()` 签到签名里 `user_id` query 取的是 `realUserID`，而不是
+   * `userID`（同账号去重判据）。真机实测两者明显不同：`userID=a57LpZNNyMVE`
+   * vs `realUserID=572901037472174089`。
+   */
+  it('★★ 响应里的 realUserID 也一并返回（签到签名用，与去重判据 userID 不同）', async () => {
+    const fetcher = vi.fn(async () => jsonResponse(CN_OK))
+    const identity = await fetchMinimaxUserIdentity(CRED, fetcher as never, MINIMAX)
+    expect(identity?.userId).toBe('ZDxY6oEjmoaX')
+    expect(identity?.realUserId).toBe('560979762519912454')
+  })
+
+  it('★ realUserID 缺失 / 空串时不编造字段（只返回已有的 userId）', async () => {
+    const fetcher = vi.fn(async () => jsonResponse({
+      statusInfo: { code: 0 },
+      data: { userInfo: { name: 'N', userID: 'UID', realUserID: '' } },
+    }))
+    const identity = await fetchMinimaxUserIdentity(CRED, fetcher as never, MINIMAX)
+    expect(identity?.userId).toBe('UID')
+    expect(identity?.realUserId).toBeUndefined()
+    expect('realUserId' in (identity ?? {})).toBe(false)
+  })
 })
 /**
  * ★★ **登录回填**：`persistLogin` 必须把读到的身份写进凭据与昵称（issue 修法 ②）。
@@ -249,8 +274,13 @@ describe('★★ MinimaxAuth.persistLogin 回填身份（登录路径）', () =>
     const { auth, written } = await makeAuth()
     const result = await auth.persistLogin(CRED, { refName: 'MINIMAX_ACCOUNT_X' })
     expect(result.nickname, '★★ 查到了却没回填 ⇒ 账号卡片仍显示内部 id').toBe('MiniMax000001')
-    const payload = JSON.parse(written[0]!.value) as { nickname?: string }
+    const payload = JSON.parse(written[0]!.value) as { nickname?: string; user_id?: string; real_user_id?: string }
     expect(payload.nickname, '凭据里也要写（自愈路径读它）').toBe('MiniMax000001')
+    // ⚠️ 2026-12-17：去重判据 `user_id`（userID）与签到签名用的 `real_user_id`（realUserID）
+    // 不是同一个值，两者都必须落盘（真机实测：ZDxY6oEjmoaX vs 560979762519912454）。
+    expect(payload.user_id, '去重判据 userID').toBe('ZDxY6oEjmoaX')
+    expect(payload.real_user_id, '官方签到签名用 realUserID').toBe('560979762519912454')
+    expect((result as { realUserId?: string }).realUserId).toBe('560979762519912454')
   })
 
   it('★ 查不到 ⇒ 不带 nickname，但凭据照常落盘（不得阻塞登录）', async () => {
@@ -424,5 +454,58 @@ describe('★★ MinimaxAuth.repairAccountNicknames（存量自愈）', () => {
       updateAccount: async () => {},
     })
     expect(seen[0], '★★ 国际站自愈漏 XFF ⇒ 恒 401 ⇒ 昵称永远修不好').toBe('8.8.8.8')
+  })
+
+  /**
+   * ★★ **存量凭据的 `real_user_id` 自愈**（2026-12-17 审计跟进）。
+   *
+   * 存量凭据只有 `user_id`（= `userID`），没有官方签到签名所需的 `realUserID`。
+   * 启动自愈 `repairAccountNicknames` 本来就会拉身份，必须把 `real_user_id`
+   * 一并补写进凭据（与 `user_id` 补写同一处、同一条 CAS 纪律）。
+   */
+  it('★★ 存量凭据没有 real_user_id ⇒ 自愈必须补写（且不覆盖他处刚轮换的令牌）', async () => {
+    const { Context } = await import('@deepseek-ai/cordis')
+    const { MinimaxAuth } = await import('../../src/minimax-auth.js')
+    const store = new Map<string, string>()
+    store.set('MINIMAX_ACCOUNT_OLD', JSON.stringify({
+      access_token: 'old-at',
+      refresh_token: 'old-rt',
+      token_type: 'Bearer',
+      nickname: 'MiniMax000001',
+      user_id: 'ZDxY6oEjmoaX',
+    }))
+    let writes = 0
+    const ctx = new Context() as never as { provide: (n: string, v: unknown) => void }
+    ctx.provide('credentials', {
+      resolve: async (ref: unknown) => {
+        const name = typeof ref === 'string' ? ref : String((ref as { name?: unknown })?.name ?? '')
+        const value = store.get(name)
+        return value === undefined ? undefined : { value }
+      },
+      set: async (ref: unknown, value: string) => {
+        writes += 1
+        const name = typeof ref === 'string' ? ref : String((ref as { name?: unknown })?.name ?? '')
+        // ⚠️ 模拟「读身份期间他处刚轮换了令牌」：写盘前重读拿到的是新令牌。
+        store.set(name, JSON.stringify({ ...JSON.parse(value), refresh_token: 'rotated-rt' }))
+      },
+    })
+    ctx.provide('logger', { warn: () => {}, info: () => {}, debug: () => {} })
+    const auth = new (MinimaxAuth as never as new (c: unknown, o: unknown) => {
+      repairAccountNicknames: (p: unknown) => Promise<string[]>
+    })(ctx, {
+      fetchImpl: async () => jsonResponse(CN_OK),
+    })
+    await auth.repairAccountNicknames({
+      listAccounts: async () => [{ id: 'minimax-old', credentialRef: 'MINIMAX_ACCOUNT_OLD', nickname: 'MiniMax000001' }],
+      updateAccount: async () => {},
+    })
+    expect(writes, '只补 real_user_id 也要写一次').toBe(1)
+    const after = JSON.parse(store.get('MINIMAX_ACCOUNT_OLD') as string) as {
+      user_id?: string; real_user_id?: string; nickname?: string; access_token?: string
+    }
+    expect(after.real_user_id, '★★ 自愈没补 real_user_id ⇒ 签到签名只能用回退值').toBe('560979762519912454')
+    expect(after.user_id, '去重判据不能被覆盖成 realUserID').toBe('ZDxY6oEjmoaX')
+    expect(after.nickname).toBe('MiniMax000001')
+    expect(after.access_token, '自愈只补身份，绝不能动令牌').toBe('old-at')
   })
 })

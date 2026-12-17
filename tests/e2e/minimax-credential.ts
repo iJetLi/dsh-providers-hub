@@ -31,6 +31,8 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { MinimaxCredential } from '../../src/minimax.js'
+import { fetchMinimaxUserIdentity } from '../../src/minimax-identity.js'
+import type { MinimaxProduct } from '../../src/minimax-product.js'
 import {
   CREDENTIALS_PATH,
   extractYamlScalar,
@@ -57,6 +59,33 @@ export interface MinimaxProbeCredential {
   expired: boolean
   /** 供日志使用的可读状态（**不含 token**）。 */
   describe: string
+}
+
+/**
+ * 给探针凭据补上身份字段（`user_id` / `real_user_id`）。
+ *
+ * ⚠️ 2026-12-17 起签到签名要求凭据带 `user_id`（缺则 fail-closed）。客户端
+ * `auth.json` 只存令牌，不存身份，故探针在调签到前用同一个只读 `user/info`
+ * 补一次；补不到就原样返回（由签到入口给出可操作错误）。
+ */
+export async function fillMinimaxProbeIdentity(
+  credential: MinimaxCredential,
+  product: MinimaxProduct,
+  xff?: string,
+): Promise<MinimaxCredential> {
+  if (
+    typeof credential.user_id === 'string' && credential.user_id.trim() !== ''
+    && typeof credential.real_user_id === 'string' && credential.real_user_id.trim() !== ''
+  ) {
+    return credential
+  }
+  const identity = await fetchMinimaxUserIdentity(credential, undefined, product, xff)
+  if (identity === undefined) return credential
+  return {
+    ...credential,
+    ...identity.userId === undefined ? {} : { user_id: identity.userId },
+    ...identity.realUserId === undefined ? {} : { real_user_id: identity.realUserId },
+  }
 }
 
 /**

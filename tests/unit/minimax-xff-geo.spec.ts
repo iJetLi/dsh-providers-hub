@@ -42,7 +42,8 @@ import {
 import { MINIMAX_INTL } from '../../src/minimax-product.js'
 import type { MinimaxCredential } from '../../src/minimax.js'
 
-const CRED: MinimaxCredential = { access_token: 'a'.repeat(60), token_type: 'Bearer' }
+// ⚠️ 2026-12-17 起签到签名要求凭据带 `user_id`（缺则 fail-closed），测试凭据必须给出。
+const CRED: MinimaxCredential = { access_token: 'a'.repeat(60), user_id: 'test-user', token_type: 'Bearer' }
 
 describe('sanitizeMinimaxXff：只放行 IP 字面量（头注入防线）', () => {
   it('★ 接受合法 IPv4 / IPv6', () => {

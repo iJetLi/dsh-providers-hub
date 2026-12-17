@@ -30,7 +30,7 @@ import {
   fetchMinimaxSigninStatus,
 } from '../../src/minimax-credits.js'
 import { MINIMAX_INTL } from '../../src/minimax-product.js'
-import { readMinimaxPluginCredential } from './minimax-credential.js'
+import { fillMinimaxProbeIdentity, readMinimaxPluginCredential } from './minimax-credential.js'
 
 const enabled = process.env.DSH_MINIMAXINTL_E2E === '1'
   && process.env.DSH_MINIMAXINTL_CLAIM_E2E_CONFIRM === 'yes'
@@ -56,7 +56,9 @@ describeIf('MiniMax 国际版领取探针（⚠️ 真实领取，消耗当天�
         + '（请在 Jet Hub 面板点该账号的「刷新」续期后重跑）。')
       ctx.skip()
     }
-    const before = await fetchMinimaxSigninStatus(credential!, undefined, MINIMAX_INTL)
+    // ⚠️ 2026-12-17 起签到签名要求 `user_id`；探针先补一次身份（只读 user/info）。
+    const credentialWithIdentity = await fillMinimaxProbeIdentity(credential!, MINIMAX_INTL)
+    const before = await fetchMinimaxSigninStatus(credentialWithIdentity, undefined, MINIMAX_INTL)
     if (before === null) {
       console.log('[minimaxintl-claim] ⚠️ 签到状态读到 null —— 请先确认凭据有效；'
         + '该端点形态**已实测可用**（2026-10-15 真机验证），读到 null 多半是凭据失效'
@@ -70,10 +72,10 @@ describeIf('MiniMax 国际版领取探针（⚠️ 真实领取，消耗当天�
       return
     }
 
-    const balanceBefore = await fetchMinimaxCreditBalance(credential!, undefined, MINIMAX_INTL)
+    const balanceBefore = await fetchMinimaxCreditBalance(credentialWithIdentity, undefined, MINIMAX_INTL)
     console.log(`[minimaxintl-claim] 领取前余额：${balanceBefore?.total ?? 'null'}`)
 
-    const outcome = await claimMinimaxDailyCheckin(credential!, undefined, MINIMAX_INTL)
+    const outcome = await claimMinimaxDailyCheckin(credentialWithIdentity, undefined, MINIMAX_INTL)
     switch (outcome.kind) {
       case 'claimed':
         console.log(`[minimaxintl-claim] claimed — +${outcome.credit} 积分`
@@ -93,9 +95,9 @@ describeIf('MiniMax 国际版领取探针（⚠️ 真实领取，消耗当天�
     //    已领 / 活动未开都是**合法结果**。真正的失败（failed）已打印原因。
     expect(['claimed', 'already-claimed', 'inactive']).toContain(outcome.kind)
 
-    const after = await fetchMinimaxSigninStatus(credential!, undefined, MINIMAX_INTL)
+    const after = await fetchMinimaxSigninStatus(credentialWithIdentity, undefined, MINIMAX_INTL)
     console.log(`[minimaxintl-claim] 领取后：今日已领=${after?.todayCheckedIn}`)
-    const balanceAfter = await fetchMinimaxCreditBalance(credential!, undefined, MINIMAX_INTL)
+    const balanceAfter = await fetchMinimaxCreditBalance(credentialWithIdentity, undefined, MINIMAX_INTL)
     console.log(`[minimaxintl-claim] 领取后余额：${balanceAfter?.total ?? 'null'}`)
   })
 })

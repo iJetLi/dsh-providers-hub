@@ -50,7 +50,7 @@ import { describe, expect, it } from 'vitest'
 import { fetchMinimaxCreditBalance, fetchMinimaxSigninStatus } from '../../src/minimax-credits.js'
 import { parseMinimaxModelsPayload } from '../../src/minimax-auth.js'
 import { MINIMAX_INTL, MINIMAX_MODELS_PATH } from '../../src/minimax-product.js'
-import { readMinimaxPluginCredential } from './minimax-credential.js'
+import { fillMinimaxProbeIdentity, readMinimaxPluginCredential } from './minimax-credential.js'
 
 const enabled = process.env.DSH_MINIMAXINTL_E2E === '1'
 const describeIf = enabled ? describe : describe.skip
@@ -110,7 +110,9 @@ describeIf('MiniMax 国际版只读探针（不领取、不写任何状态）', 
       console.log('[minimaxintl] 凭据已过期，跳过签到状态验证。')
       ctx.skip()
     }
-    const status = await fetchMinimaxSigninStatus(credential!, undefined, MINIMAX_INTL)
+    // ⚠️ 2026-12-17 起签到签名要求 `user_id`；探针先补一次身份（只读 user/info）。
+    const credentialWithIdentity = await fillMinimaxProbeIdentity(credential!, MINIMAX_INTL)
+    const status = await fetchMinimaxSigninStatus(credentialWithIdentity, undefined, MINIMAX_INTL)
     if (status === null) {
       // ⚠️ 2026-10-15 真机实测**已通**（返回真实面板）。若读到 null，多半是
       // 凭据失效 / 上游故障，而不是「端点形状不同」—— 早先那次误判为后者的

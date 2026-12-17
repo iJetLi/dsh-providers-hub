@@ -22,7 +22,7 @@ import { describe, expect, it } from 'vitest'
 import { fetchMinimaxCreditBalance, fetchMinimaxSigninStatus } from '../../src/minimax-credits.js'
 import { parseMinimaxModelsPayload } from '../../src/minimax-auth.js'
 import { MINIMAX, MINIMAX_MODELS_PATH } from '../../src/minimax-product.js'
-import { readMinimaxProbeCredential } from './minimax-credential.js'
+import { fillMinimaxProbeIdentity, readMinimaxProbeCredential } from './minimax-credential.js'
 
 const enabled = process.env.DSH_MINIMAX_E2E === '1'
 const describeIf = enabled ? describe : describe.skip
@@ -73,7 +73,9 @@ describeIf('MiniMax 只读探针（不领取、不写任何状态）', () => {
       console.log('[minimax] access token 已过期，跳过签到状态验证。')
       ctx.skip()
     }
-    const status = await fetchMinimaxSigninStatus(credential!)
+    // ⚠️ 2026-12-17 起签到签名要求 `user_id`；客户端 auth.json 不含身份，探针先补一次。
+    const credentialWithIdentity = await fillMinimaxProbeIdentity(credential!, MINIMAX)
+    const status = await fetchMinimaxSigninStatus(credentialWithIdentity)
     expect(status).not.toBeNull()
     // ⚠️ `active` 恒 true（拿到响应即 true）—— 不按「列表非空」判。
     expect(status?.active).toBe(true)
