@@ -317,6 +317,20 @@ describe('失败分类矩阵：换号 / 写冷却 / 直接抛', () => {
     expect(classifyBaizhiError(503, '').kind).toBe('server')
   })
 
+  it('★ 400 带额度文案（余额不足等）⇒ quota，而非 invalid_request（2026-12-17 真实报障）', () => {
+    // 真实报文：`{"type":"error","error":{"type":"invalid_request_error","message":"余额不足"}}`
+    expect(classifyBaizhiError(400, '{"type":"error","error":{"type":"invalid_request_error","message":"余额不足"}}').kind).toBe('quota')
+    expect(classifyBaizhiError(422, '余额不足').kind).toBe('quota')
+    expect(classifyBaizhiError(400, '积分耗尽').kind).toBe('quota')
+    expect(classifyBaizhiError(400, 'quota exceeded').kind).toBe('quota')
+    // 「insufficient 必须与钱义词共现」——单独的 insufficient 不算额度（同 minimax/loomy）
+    expect(classifyBaizhiError(400, 'insufficient').kind).toBe('invalid_request')
+    // `max_tokens` 是参数字段名，不是钱义词 ⇒ 不能误判 quota
+    expect(classifyBaizhiError(400, 'insufficient max_tokens for the requested thinking budget').kind).toBe('invalid_request')
+    // 上下文超限必须仍归 invalid_request（换号无用）
+    expect(classifyBaizhiError(400, "This model's maximum context length is 1048576 tokens").kind).toBe('invalid_request')
+  })
+
   it('★ 状态 0（fetch 抛错）⇒ transport', () => {
     expect(classifyBaizhiError(0, 'fetch failed').kind).toBe('transport')
   })
