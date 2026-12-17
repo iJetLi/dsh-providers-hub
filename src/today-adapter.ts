@@ -6,7 +6,7 @@
  * @module src/today-adapter.ts
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { LlmError } from './llm-error-compat.js'
 import type { Context } from '@deepseek-ai/cordis'
 import {
@@ -25,7 +25,13 @@ import { buildDsmlSystemPrompt, DsmlContentExtractor, type DsmlToolSpec } from '
 import { registerAdapterIdempotent } from './llm-register-compat.js'
 import { createModelCatalog, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { collectImages, serializeMessages } from './openai-compat.js'
-import { fixDsmlMarkers, hasUsableToolName, normalizeToolArguments, resolveEmptyResponseReason } from './sse.js'
+import {
+  createDsmlMarkerNormalizer,
+  fixDsmlMarkers,
+  hasUsableToolName,
+  normalizeToolArguments,
+  resolveEmptyResponseReason,
+} from './sse.js'
 import { reportLedgerAccount } from './token-ledger.js'
 import {
   TODAY,
@@ -667,34 +673,84 @@ export class TodayAdapter extends LlmAdapter {
       },
     )
 
-    // DSML 提取器：把模型按注入提示词输出的 `<invoke>` 块解析成结构化 tool-call。
-    // Today 上游是纯文本轮询、无独立 reasoning 通道，故 reasoning 与正文合并输出；
-    // 工具调用单独建块，让 harness 真正执行它们（此前整段 DSML 都只当正文吐出）。
+    // DSML 提取器：把模型按注入提示词输出的 `<invoke>` 块解析成结构化 tool-call，
+    // 让 harness 真正执行它们（接入前整段 DSML 都只当正文吐出，模型「停住不动」）。
+    //
+    // Today 上游是纯文本轮询、无独立 reasoning 通道，模型把思考写在 `<thought>` 里；
+    // 提取器把两种内容**分别**交回（`reasoning` / `text`）⇒ 本适配器也**分别**建块：
+    //   - `<thought>` 内容 → 独立 `reasoning` 块（`reasoning-delta`，UI 的 Think 区）
+    //   - 其余正文        → `text` 块
+    // ⚠️ **绝不能把两者拼成 `reasoning + text` 一起发 `text-delta`**（PR #253 双审
+    //    B2 实测）：`正文甲<thought>内部推理</thought>正文乙` 会被重排成
+    //    「内部推理正文甲正文乙」—— 推理跑到正文前面，用户看到的回答顺序错乱。
+    //    两路分块后 text 恰好是「正文甲正文乙」、reasoning 恰好是「内部推理」。
     const dsmlExtractor = new DsmlContentExtractor()
+    // ⚠️ 第二道防线：`createDsmlMarkerNormalizer`（流式安全版 `fixDsmlMarkers`）。
+    //
+    // 提取器内部已对**整段累积缓冲**跑过 `normalizeDsmlText`（协议级归一），所以这
+    // 一层在正常路径上是**幂等的**（规范形再过一遍逐字节不变）；它真正的价值是兜住
+    // 「坏标记被上游切成多帧」这一类 —— `push()` 会把可能构成模式前缀的尾部**扣住**
+    // 不发，等拼齐再判，逐帧出口自己做不到这件事（见 `createDsmlMarkerNormalizer`
+    // 的注释）。同时本文件是正文出口之一，`dsml-normalizer-coverage.spec.ts` 的
+    // ②③ 两条守卫按标识符判据要求每个出口都调用 `dsmlFix` 与 `dsmlFix.flush()`。
+    const dsmlFix = createDsmlMarkerNormalizer()
     let nextIndex = 0
     let textStarted = false
     let textIndex = -1
     let textBody = ''
+    let reasoningStarted = false
+    let reasoningIndex = -1
+    let reasoningBody = ''
     const toolBlocks: Array<{ index: number; id: string; name: string; arguments: string }> = []
+    /** 解析到了但被 `hasUsableToolName` 过滤掉的调用数（见下方 finish 判据）。 */
+    let droppedUnnamed = 0
 
     for (;;) {
       while (queue.length > 0) {
         const delta = queue.shift()!
         const extracted = dsmlExtractor.feed(delta)
-        const visible = extracted.reasoning + extracted.text
-        if (visible.length > 0) {
-          if (!textStarted) {
-            textStarted = true
-            textIndex = nextIndex++
-            yield { type: 'block-start', index: textIndex, blockType: 'text' }
+        // 推理出口：独立的 `reasoning` 块（与 `llm-adapter.ts` 的 reasoning 出口同形）。
+        // 提取器已对缓冲做过协议级归一，推理侧不再串 `dsmlFix`（那是正文出口的防线，
+        // 两个流共用同一个实例会让各自的待定缓冲互相污染）。
+        if (extracted.reasoning.length > 0) {
+          if (!reasoningStarted) {
+            reasoningStarted = true
+            reasoningIndex = nextIndex++
+            yield { type: 'block-start', index: reasoningIndex, blockType: 'reasoning' }
           }
-          textBody += visible
-          yield { type: 'text-delta', index: textIndex, text: visible }
+          reasoningBody += extracted.reasoning
+          yield { type: 'reasoning-delta', index: reasoningIndex, text: extracted.reasoning }
+        }
+        // 正文出口：先过第二道防线。`push()` 返回的才是「可安全下发」的部分 ——
+        // 它可能为空串（尾部被扣住等下一帧），此时**不能**建块也不能发 delta。
+        if (extracted.text.length > 0) {
+          const visible = dsmlFix.push(extracted.text)
+          if (visible.length > 0) {
+            if (!textStarted) {
+              textStarted = true
+              textIndex = nextIndex++
+              yield { type: 'block-start', index: textIndex, blockType: 'text' }
+            }
+            textBody += visible
+            yield { type: 'text-delta', index: textIndex, text: visible }
+          }
         }
         for (const call of extracted.toolCalls) {
-          if (!hasUsableToolName(call.name)) continue
+          // 名字不可用的调用**一个 chunk 都不发**（否则 `BlockAssembler` 会组装出
+          // `name:''` 的块污染会话，上游 400 code 11133 会拒绝之后每一次请求），
+          // 但**必须计数**：若整轮别无可用的调用，finish 判据要靠它（见流尾）。
+          if (!hasUsableToolName(call.name)) {
+            droppedUnnamed += 1
+            continue
+          }
           const index = nextIndex++
-          const id = `dsml_${index}`
+          // DSML 语法没有 provider 签发的 call id，必须自己生成**唯一** id：
+          // harness 的 tool/call ↔ tool/result 配对与 web UI 的工具行渲染都以
+          // callId 为 key。早期实现用 `dsml_${index}`（index 每轮从 0 起）⇒ 跨轮
+          // 重复，`resolveToolPairing` 的 `allResultIds` 是**整批 messages 的全局
+          // Set**，上一轮悬空 call 会被本轮同名结果「认领」（PR #253 双审 C5）。
+          // 沿用 `llm-adapter.ts` 的 `dsml-${randomUUID()}` 先例。
+          const id = `dsml-${randomUUID()}`
           toolBlocks.push({ index, id, name: call.name, arguments: call.arguments })
           yield { type: 'block-start', index, blockType: 'tool-call' }
           yield { type: 'tool-call-delta', index, id: ToolCallId(id), name: call.name, argumentsDelta: call.arguments }
@@ -711,20 +767,41 @@ export class TodayAdapter extends LlmAdapter {
     let authoritativeText: string | undefined
     if (!result.rewritten) {
       const flushed = dsmlExtractor.flush()
-      const visibleTail = flushed.reasoning + flushed.text
-      if (visibleTail.length > 0) {
+      // 推理残余同样走 reasoning 块（`<thought>` 恰好被流尾截断时）。
+      if (flushed.reasoning.length > 0) {
+        if (!reasoningStarted) {
+          reasoningStarted = true
+          reasoningIndex = nextIndex++
+          yield { type: 'block-start', index: reasoningIndex, blockType: 'reasoning' }
+        }
+        reasoningBody += flushed.reasoning
+        yield { type: 'reasoning-delta', index: reasoningIndex, text: flushed.reasoning }
+      }
+      // 正文残余：`push()` 交出归一化后的文本，再 `flush()` 把归一化器**自己**扣住的
+      // 尾部一并放行 —— 少了 `flush()`，恰好以 `<`、`<｜`、`DSML｜` 结尾的正文
+      // 会永久卡在待定缓冲里（守卫 ③ 锁的就是这件事）。
+      const tail = dsmlFix.push(flushed.text) + dsmlFix.flush()
+      if (tail.length > 0) {
         if (!textStarted) {
           textStarted = true
           textIndex = nextIndex++
           yield { type: 'block-start', index: textIndex, blockType: 'text' }
         }
-        textBody += visibleTail
-        yield { type: 'text-delta', index: textIndex, text: visibleTail }
+        textBody += tail
+        yield { type: 'text-delta', index: textIndex, text: tail }
       }
     } else {
       // 上游发生了非前缀改写：丢弃旧缓冲、绝不再切片追加错串；以终态权威全文收尾。
       // 工具块基于流式 delta 已发出，无法撤回，维持原样；正文以权威全文覆盖。
+      //
+      // ⚠️ 本分支的正文**刻意不走提取器**：`result.text` 是上游的**终态权威全文**，
+      //    与提取器手里那份流式增量无关（再喂一遍会重复解析、并可能吐出半个块）。
+      //    `fixDsmlMarkers` 已在下面整串归一化，故正文侧不需要流式归一化器参与。
+      //    但归一化器**仍须 flush**（守卫 ③、以及「任何出口都不许丢尾部」的契约）：
+      //    它扣住的待定缓冲来自**已作废的旧增量**，权威全文会整体覆盖正文，
+      //    故这些字符直接丢弃、不再并入正文（并入会与权威全文重复）。
       dsmlExtractor.flush()
+      dsmlFix.flush()
       authoritativeText = fixDsmlMarkers(result.text)
       if (!textStarted && authoritativeText.length > 0) {
         textStarted = true
@@ -734,6 +811,9 @@ export class TodayAdapter extends LlmAdapter {
       }
     }
 
+    if (reasoningStarted) {
+      yield { type: 'block-end', index: reasoningIndex, block: { type: 'reasoning', text: reasoningBody } }
+    }
     if (textStarted) {
       yield { type: 'block-end', index: textIndex, block: { type: 'text', text: authoritativeText ?? textBody } }
     }
@@ -754,10 +834,29 @@ export class TodayAdapter extends LlmAdapter {
       rememberThreadSession(nextKey, sent.threadId, cachedSession?.assistantIds, result.messageId)
     }
 
-    const blockCount = (textStarted ? 1 : 0) + toolBlocks.length
+    const blockCount = (textStarted ? 1 : 0) + (reasoningStarted ? 1 : 0) + toolBlocks.length
+    // ⚠️ **空名调用不得静默消失**（PR #253 双审 B3 / M6）。
+    //
+    // 名字不可用的调用一个 chunk 都不发（理由见流内过滤处），但这带来一个坑：
+    // 若整轮**只有**这种调用，harness 收到的是「有正文 + finish=stop」⇒ 以为模型
+    // 正常答完了、本轮结束（无正文时更会落到 `error/EMPTY_RESPONSE`）—— 模型本意
+    // 明明是调工具，用户看到的却是「无报错中断」或「整块内容凭空消失」。这违反
+    // `dsml.ts` 的元规则「宁可漏判不可误伤」。
+    //
+    // 修法照 `llm-adapter.ts` 的 `droppedUnnamedCalls` 先例：报 `max-tokens`
+    // （可重试），harness 会重试本轮而不是把它当成终态。
+    // ⚠️ 必须在 `resolveEmptyResponseReason` **之前**判定 —— 那个 helper 只在
+    //    `kind === 'stop'` 时改写，先算 stop 会让它把这条判据吃掉。
+    if (droppedUnnamed > 0 && toolBlocks.length === 0) {
+      this.options.warn?.(
+        `${this.product.id}: 模型输出了 ${droppedUnnamed} 个无工具名的调用，已丢弃并改报 max-tokens 以便重试`,
+      )
+    }
     const reason = toolBlocks.length > 0
       ? { kind: 'tool-calls' as const }
-      : resolveEmptyResponseReason({ kind: 'stop' as const }, blockCount)
+      : droppedUnnamed > 0
+        ? { kind: 'max-tokens' as const }
+        : resolveEmptyResponseReason({ kind: 'stop' as const }, blockCount)
     yield { type: 'usage', usage: { inputTokens: 0, outputTokens: 0 } }
     yield { type: 'finish', reason }
   }

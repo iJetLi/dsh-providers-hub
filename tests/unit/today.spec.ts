@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { LlmError, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { DSML_INVOKE_CLOSE, DSML_INVOKE_OPEN_PREFIX, DSML_PARAM_CLOSE, DSML_PARAM_OPEN_PREFIX, DSML_TOOL_CALLS_CLOSE, DSML_TOOL_CALLS_OPEN } from '../../src/dsml.js'
 import { NEVER, UNUSABLE } from '../../src/aggregate-core.js'
 import { buildVirtualModels } from '../../src/aggregate-catalog.js'
@@ -27,6 +27,7 @@ import {
 import {
   TodayAdapter,
   buildTodayPrompt,
+  clearTodayThreadCache,
   selectUsableTodaySlots,
 } from '../../src/today-adapter.js'
 import { handleTodayRpc, todaySlotNamesOf } from '../../src/today-rpc.js'
@@ -1196,5 +1197,325 @@ describe('sendTodayMessage 基础发送契约', () => {
     expect(res.threadId).toBe('th-prev')
     expect(res.messageId).toBe('m-u-9')
     expect(res.clientMessageId).toMatch(/^msg_/)
+  })
+})
+
+// ── 组 G：DSML 结构化输出的**协议契约**（PR #253 双审补）──
+//
+// ## 为什么单独补这一组（2026-12-17 双审实测）
+//
+// PR #253 把模型正文里的 DSML 解析成结构化 `tool-call` 块，但**协议结构层零覆盖**：
+// 对抗审计的 25 条变异里有 9 条**全绿**（删 tool/text 的 `block-start`、把
+// `tool-call-delta` 的 `name`/`argumentsDelta`/`index` 改死、text 块每次新开、
+// `nextIndex` 恒 0、`id` 固定、丢 reasoning、只处理第一个调用、不调 `flush()`）。
+// 现有用例只断言「整段拼起来的正文」与「tool-call 块数量」，**看不到帧结构**，
+// 于是上面每一条都被完整放过。
+//
+// 本组按「一次流跑完 → 逐帧断言」的方式补：块的开闭、index、id、name、
+// argumentsDelta、reasoning 与正文的分块、跨帧切标签与流尾 flush。
+
+/** DSML 单次 invoke（参数一律标 string="true"，与注入提示词一致）。 */
+function dsmlInvoke(name: string, params: Record<string, string> = {}): string {
+  const inner = Object.entries(params)
+    .map(([k, v]) => `${DSML_PARAM_OPEN_PREFIX} name="${k}" string="true">${v}${DSML_PARAM_CLOSE}`)
+    .join('')
+  return `${DSML_INVOKE_OPEN_PREFIX} name="${name}">${inner}${DSML_INVOKE_CLOSE}`
+}
+
+/** 单个 `<｜DSML｜tool_calls>` 块，可含多个 invoke。 */
+function dsmlBlock(...invokes: string[]): string {
+  return `${DSML_TOOL_CALLS_OPEN}${invokes.join('')}${DSML_TOOL_CALLS_CLOSE}`
+}
+
+interface TodayDsmlRun {
+  readonly blockStarts: ReadonlyArray<{ index: number; blockType: string }>
+  readonly textDeltas: readonly string[]
+  readonly reasoningDeltas: readonly string[]
+  readonly toolDeltas: ReadonlyArray<{ index: number; id: string; name?: string; argumentsDelta: string }>
+  readonly finish: unknown
+  /** 所有 `text-delta` 拼起来的正文。 */
+  readonly text: string
+  /** 所有 `reasoning-delta` 拼起来的推理。 */
+  readonly reasoning: string
+  readonly textEnds: ReadonlyArray<{ index: number; text: string }>
+  readonly reasoningEnds: ReadonlyArray<{ index: number; text: string }>
+  readonly toolCalls: ReadonlyArray<{ id: string; name: unknown; arguments: unknown }>
+}
+
+/** 把一条 chunk 流压成「可直接断言的结构」。 */
+function summarizeDsmlStream(chunks: readonly StreamChunk[]): TodayDsmlRun {
+  const blockStarts: Array<{ index: number; blockType: string }> = []
+  const textDeltas: string[] = []
+  const reasoningDeltas: string[] = []
+  const toolDeltas: Array<{ index: number; id: string; name?: string; argumentsDelta: string }> = []
+  const textEnds: Array<{ index: number; text: string }> = []
+  const reasoningEnds: Array<{ index: number; text: string }> = []
+  const toolCalls: Array<{ id: string; name: unknown; arguments: unknown }> = []
+  let finish: unknown
+  for (const c of chunks) {
+    if (c.type === 'block-start') {
+      blockStarts.push({ index: c.index, blockType: String(c.blockType) })
+    } else if (c.type === 'block-end') {
+      if (c.block.type === 'text') textEnds.push({ index: c.index, text: c.block.text })
+      else if (c.block.type === 'reasoning') reasoningEnds.push({ index: c.index, text: c.block.text })
+      else if (c.block.type === 'tool-call') {
+        toolCalls.push({ id: String(c.block.id), name: c.block.name, arguments: c.block.arguments })
+      }
+    } else if (c.type === 'text-delta') {
+      textDeltas.push(c.text)
+    } else if (c.type === 'reasoning-delta') {
+      reasoningDeltas.push(c.text)
+    } else if (c.type === 'tool-call-delta') {
+      toolDeltas.push({
+        index: c.index,
+        id: String(c.id),
+        ...(c.name !== undefined ? { name: c.name } : {}),
+        argumentsDelta: c.argumentsDelta,
+      })
+    } else if (c.type === 'finish') {
+      finish = c.reason
+    }
+  }
+  return {
+    blockStarts,
+    textDeltas,
+    reasoningDeltas,
+    toolDeltas,
+    finish,
+    text: textDeltas.join(''),
+    reasoning: reasoningDeltas.join(''),
+    textEnds,
+    reasoningEnds,
+    toolCalls,
+  }
+}
+
+/**
+ * 跑一次 Today 流：`snapshots` 是**逐次轮询返回的累积快照**（最后一项即终态），
+ * 上游据此算出增量 delta —— 这正是生产接线的形态（`pollTodayReply` 的
+ * `onDelta` 只给「本次新增的那几个字符」）。
+ */
+async function runTodayDsmlStream(config: {
+  snapshots: readonly string[]
+  tools?: readonly string[]
+  product?: TodayProduct
+  warn?: (message: string) => void
+}): Promise<TodayDsmlRun> {
+  // 多轮 threadId 缓存必须在每次运行前清掉：否则第二次运行会带上上一轮的
+  // `excludeAssistantIds`，本轮那条 assistant 回复被排除 ⇒ 轮询一直等不到。
+  clearTodayThreadCache()
+  const product = config.product ?? TODAY
+  const toolNames = config.tools ?? ['bash']
+  const threadId = 'th-dsml'
+  let pollStep = 0
+  const adapter = new TodayAdapter({
+    product: { ...product, initialPollIntervalMs: 1, maxPollIntervalMs: 1 },
+    slots: async () => [{ accountId: 'acc1', credential: makeCred(`dsml${product.realm}.sig`, product.realm) }],
+    ...(config.warn !== undefined ? { warn: config.warn } : {}),
+    fetchImpl: async (input, init) => {
+      const u = String(input)
+      if (u.endsWith('/api/token')) return okJson({ token: `jwt-${product.id}`, expiresIn: 3600 })
+      if (u.endsWith('/v1/pricing/status')) {
+        return okJson({ data: { status: { modelOptions: { selectedOptionId: 'model.deepseek-v4.1-flash' } } } })
+      }
+      if (u.endsWith('/v1/messages')) {
+        return okJson({ threadId, messageId: 'u-dsml' }, 202)
+      }
+      if (u.includes('/v1/conversations/messages')) {
+        const index = Math.min(pollStep, config.snapshots.length - 1)
+        pollStep += 1
+        const isLast = index >= config.snapshots.length - 1
+        return okJson({
+          data: {
+            items: [{
+              id: 'a-dsml',
+              threadId,
+              role: 'assistant',
+              state: isLast ? 'completed' : 'pending',
+              isFinal: isLast,
+              body: { parts: [{ messageType: 'text', content: { text: config.snapshots[index] ?? '' } }] },
+            }],
+          },
+        })
+      }
+      return new Response('not found', { status: 404 })
+    },
+  })
+
+  const chunks: StreamChunk[] = []
+  for await (const c of adapter.stream({
+    provider: product.id,
+    model: 'deepseek-v4.1-flash',
+    tools: toolNames.map((name) => ({ name, description: `${name} tool`, parameters: { type: 'object' } })),
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'check' }] }],
+  })) chunks.push(c)
+  return summarizeDsmlStream(chunks)
+}
+
+describe('Today DSML 结构化输出契约（PR #253 双审补）', () => {
+  it('① 结构契约：text / tool-call 各自 block-start + delta + block-end，index 递增、id 非空（覆盖 E10/E11）', async () => {
+    const block = dsmlBlock(dsmlInvoke('bash', { command: 'ls' }))
+    const run = await runTodayDsmlStream({ snapshots: ['我先看看。', `我先看看。${block}`] })
+
+    // ── text 块：必须有 block-start（E11 删掉它 ⇒ 全绿）。──
+    const textStarts = run.blockStarts.filter((s) => s.blockType === 'text')
+    expect(textStarts).toHaveLength(1)
+    expect(run.textEnds).toHaveLength(1)
+    expect(run.textEnds[0]!.index).toBe(textStarts[0]!.index)
+    expect(run.text).toBe('我先看看。')
+
+    // ── tool-call 块：必须有 block-start + tool-call-delta + block-end（E10）。──
+    const toolStarts = run.blockStarts.filter((s) => s.blockType === 'tool-call')
+    expect(toolStarts).toHaveLength(1)
+    expect(run.toolCalls).toHaveLength(1)
+    expect(run.toolDeltas).toHaveLength(1)
+    expect(run.toolDeltas[0]!.index).toBe(toolStarts[0]!.index)
+
+    // ── delta 三件套必须是真的：id 非空（C5）、name 来自解析（M7）、
+    //    argumentsDelta 是真实参数 JSON（M8）。──
+    const delta = run.toolDeltas[0]!
+    expect(delta.id.length).toBeGreaterThan(0)
+    expect(delta.name).toBe('bash')
+    expect(JSON.parse(delta.argumentsDelta)).toEqual({ command: 'ls' })
+
+    // ── index 严格递增、互不重叠（M12 `nextIndex` 恒 0 会撞在这里）。──
+    const indices = run.blockStarts.map((s) => s.index)
+    expect(indices).toEqual([...indices].sort((a, b) => a - b))
+    expect(new Set(indices).size).toBe(indices.length)
+    expect(indices).toHaveLength(2)
+
+    expect(run.finish).toEqual({ kind: 'tool-calls' })
+  })
+
+  it('② 多调用：两个 invoke ⇒ 两个 tool 块，index 与 id 各自不同（覆盖 E5/M10/M12）', async () => {
+    const block = dsmlBlock(
+      dsmlInvoke('bash', { command: 'ls' }),
+      dsmlInvoke('read', { path: 'a.txt' }),
+    )
+    const run = await runTodayDsmlStream({ snapshots: [block], tools: ['bash', 'read'] })
+
+    // E5「只处理第一个 tool call」⇒ 这里只剩 1 个块。
+    expect(run.toolCalls).toHaveLength(2)
+    expect(run.toolCalls.map((c) => c.name)).toEqual(['bash', 'read'])
+    expect(run.blockStarts.filter((s) => s.blockType === 'tool-call')).toHaveLength(2)
+
+    const [first, second] = run.toolDeltas
+    expect(run.toolDeltas).toHaveLength(2)
+    // M7「name 改固定」⇒ 两帧 delta 的名字会被写死成同一个。
+    // ⚠️ 必须断言 **delta** 上的 name（不是只断言 block-end 的 name）：
+    //    双审的 M7 变异改的正是 `tool-call-delta` 那一帧，只查 block-end 会漏。
+    expect(run.toolDeltas.map((d) => d.name)).toEqual(['bash', 'read'])
+    // M10「id 固定」⇒ 两次调用同 id；M12「index 恒 0」⇒ 两个块同 index。
+    expect(first!.id).not.toBe(second!.id)
+    expect(first!.index).not.toBe(second!.index)
+    expect(JSON.parse(first!.argumentsDelta)).toEqual({ command: 'ls' })
+    expect(JSON.parse(second!.argumentsDelta)).toEqual({ path: 'a.txt' })
+    expect(run.finish).toEqual({ kind: 'tool-calls' })
+  })
+
+  it('③ `<thought>` 不与正文拼接：text=正文甲正文乙、reasoning=内部推理（覆盖 B2/M11/E4）', async () => {
+    const run = await runTodayDsmlStream({
+      snapshots: [
+        '正文甲',
+        '正文甲<thought>内部推理',
+        '正文甲<thought>内部推理</thought>正文乙',
+      ],
+    })
+
+    // B2：旧实现 `visible = reasoning + text` ⇒ 这里会是「内部推理正文甲正文乙」。
+    expect(run.text).toBe('正文甲正文乙')
+    // M11「丢 reasoning」/ E4「reasoning 反序」⇒ reasoning 为空或字序错。
+    expect(run.reasoning).toBe('内部推理')
+
+    // reasoning 必须**独立成块**（有自己的 block-start / block-end / index）。
+    const reasoningStarts = run.blockStarts.filter((s) => s.blockType === 'reasoning')
+    expect(reasoningStarts).toHaveLength(1)
+    expect(run.reasoningEnds).toHaveLength(1)
+    expect(run.reasoningEnds[0]!.index).toBe(reasoningStarts[0]!.index)
+    expect(run.reasoningEnds[0]!.text).toBe('内部推理')
+    // 推理块与正文块必须是**不同**的 index（拼在同一块里正是 B2 的形态）。
+    expect(run.blockStarts.filter((s) => s.blockType === 'text')).toHaveLength(1)
+    expect(reasoningStarts[0]!.index).not.toBe(
+      run.blockStarts.find((s) => s.blockType === 'text')!.index,
+    )
+    expect(run.finish).toEqual({ kind: 'stop' })
+  })
+
+  it('④ 空名调用不得静默消失：有正文/无正文都报 max-tokens 且留 warn（覆盖 B3/M6）', async () => {
+    const block = dsmlBlock(dsmlInvoke('', { command: 'ls' }))
+
+    const warnings: string[] = []
+    const withBody = await runTodayDsmlStream({
+      snapshots: [`正文。${block}`],
+      warn: (message) => warnings.push(message),
+    })
+    // 空名块一个 chunk 都不许发（否则会话被 name:'' 污染）。
+    expect(withBody.toolCalls).toEqual([])
+    expect(withBody.toolDeltas).toEqual([])
+    // B3：旧实现 `finish=stop` ⇒ harness 以为「正常答完了」，无报错中断。
+    expect(withBody.finish).toEqual({ kind: 'max-tokens' })
+    expect(warnings.length).toBeGreaterThan(0)
+    expect(warnings[0]).toContain('无工具名')
+
+    // 无正文时更糟：旧实现落 `error/EMPTY_RESPONSE`，整轮内容凭空消失。
+    const empty = await runTodayDsmlStream({ snapshots: [block] })
+    expect(empty.toolCalls).toEqual([])
+    expect(empty.text).toBe('')
+    expect(empty.finish).toEqual({ kind: 'max-tokens' })
+  })
+
+  it('⑤ 跨帧切标签 + 流尾半截前缀：仍解析出 tool-call，正文不含标签（补回净失覆盖，覆盖 M4）', async () => {
+    const block = dsmlBlock(dsmlInvoke('bash', { command: 'ls' }))
+    // 流尾刻意留一个**归一化器前缀**（`<｜｜D` 是 `<｜｜DSML` 的真前缀）：
+    // 少一次 `flush()` 这几个字符就永久卡在待定缓冲里（M4 变红靠的就是它）。
+    const full = `正文${block}尾巴<｜｜D`
+    // 每帧 1~2 字符喂完整个 DSML —— 生产上 poll 快照就是这样把标签切碎的。
+    const snapshots: string[] = []
+    for (let i = 1; i <= full.length; i += 2) snapshots.push(full.slice(0, i))
+    if (snapshots[snapshots.length - 1] !== full) snapshots.push(full)
+
+    const run = await runTodayDsmlStream({ snapshots })
+    expect(snapshots.length).toBeGreaterThan(20)
+    expect(run.toolCalls).toHaveLength(1)
+    expect(run.toolCalls[0]!.name).toBe('bash')
+    expect(JSON.parse(String(run.toolCalls[0]!.arguments))).toEqual({ command: 'ls' })
+    // 正文：标签被吃掉、流尾半截前缀**不丢**（flush 的职责）。
+    expect(run.text).toBe('正文尾巴<｜｜D')
+    expect(run.text).not.toContain(DSML_TOOL_CALLS_OPEN)
+    expect(run.text).not.toContain(DSML_INVOKE_OPEN_PREFIX)
+    expect(run.finish).toEqual({ kind: 'tool-calls' })
+  })
+
+  it('⑥ 流在 in-dsml 结束：锁住当前行为（正文含开标签 + finish=stop）—— 共享 flush 的既有行为，非本适配器承诺', async () => {
+    // ⚠️ 这条**不是**在承诺「截断时把开标签当正文吐出」是对的。它是
+    //    `dsml.ts` 共享 `flush()` 的既有行为（`in-dsml` 状态把
+    //    `DSML_TOOL_CALLS_OPEN + 剩余` 当正文放行，方向遵循「宁可漏判不可误伤」：
+    //    宁可让坏 DSML 以原文可见，也不让内容凭空消失）。本适配器**不改共享层**，
+    //    故用用例把现状钉住：将来若有人改了共享 flush 的语义，这里会红一次、
+    //    逼他确认那是不是有意的行为变更。
+    const truncated = `正文${DSML_TOOL_CALLS_OPEN}${DSML_INVOKE_OPEN_PREFIX} name="bash">`
+      + `${DSML_PARAM_OPEN_PREFIX} name="command" string="true">ls`
+    const run = await runTodayDsmlStream({ snapshots: ['正文', truncated] })
+
+    expect(run.toolCalls).toEqual([])
+    expect(run.toolDeltas).toEqual([])
+    // 现状：开标签 + 半截内容作为**正文**出现（可见、可诊断）。
+    expect(run.text.startsWith('正文')).toBe(true)
+    expect(run.text).toContain(DSML_TOOL_CALLS_OPEN)
+    // 且**绝不能**声称有工具调用（那会让 harness 执行一个残缺参数）。
+    expect(run.finish).toEqual({ kind: 'stop' })
+  })
+
+  it.each([TODAY, TODAY_INTL])('⑦ 双站语义一致（$id）：正文不泄漏标签 + 解析出 tool-call', async (product) => {
+    const block = dsmlBlock(dsmlInvoke('bash', { command: 'uname -a' }))
+    const run = await runTodayDsmlStream({
+      snapshots: ['好的。', `好的。${block}`],
+      product,
+    })
+    expect(run.text).toBe('好的。')
+    expect(run.toolCalls).toHaveLength(1)
+    expect(run.toolCalls[0]!.name).toBe('bash')
+    expect(JSON.parse(String(run.toolCalls[0]!.arguments))).toEqual({ command: 'uname -a' })
+    expect(run.finish).toEqual({ kind: 'tool-calls' })
   })
 })
