@@ -358,6 +358,7 @@ import {
   registerChannelAccountProxyLookup,
 } from './channel-http-client.js'
 import { execFile } from 'node:child_process'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /**
  * 懒加载的 OpenCode UA：首个请求要发时才探测本机 opencode 版本，探测一次即缓存。
@@ -8357,11 +8358,11 @@ async function fetchBalanceReading(
     },
     () => pool.nativeWebSearchEnabled(),
   )
-  ctx.provide('accountPool', pool)
+  ctx.provide(resolveServiceName(ctx, 'accountPool'), pool)
   // ⚠️ 与 `registerJetHubRpc` 的 `auths.officeace` 是**同一个对象**
   //（理由见上面 `officeaceAuthService` 的注释：两处各建一个会让守卫用例的
   //  spy 收不到调用）。
-  ctx.provide('officeaceAuth', officeaceAuthService as never)
+  ctx.provide(resolveServiceName(ctx, 'officeaceAuth'), officeaceAuthService as never)
   // ⚠️ **本 fork 独有**（modelscope）：`ModelscopeAuth extends Service`，
   //    构造时已由 cordis 自动注册为 `ctx.modelscopeAuth`（`super(ctx, `${product.id}Auth`)`），
   //    故这里**不需要**再 provide —— 与 accio 同款（它也没有 provide 行）。

@@ -43,6 +43,7 @@ import {
 } from './loomy-onboarding.js'
 import { AccountPool } from './account-pool.js'
 import { syncAccountExpiry, type ExpiryAccessors } from './expiry-sync.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /**
  * Loomy 凭据 → 账号池有效期的提取器。
@@ -159,7 +160,7 @@ export class LoomyAuth extends Service {
 
   constructor(ctx: Context, private readonly options: LoomyAuthOptions = {}) {
     const product = options.product ?? LOOMY
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = this.product.defaultCredentialRef
   }

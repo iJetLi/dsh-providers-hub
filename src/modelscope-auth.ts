@@ -41,6 +41,7 @@ import {
 import { MODELSCOPE, type ModelscopeProduct } from './modelscope-product.js'
 import { AccountPool } from './account-pool.js'
 import { syncAccountExpiry, type ExpiryAccessors } from './expiry-sync.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /**
  * 魔搭凭据 → 账号池有效期的提取器。
@@ -110,7 +111,7 @@ export class ModelscopeAuth extends Service {
 
   constructor(ctx: Context, options: ModelscopeAuthOptions = {}) {
     const product = options.product ?? MODELSCOPE
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = product.defaultCredentialRef
   }

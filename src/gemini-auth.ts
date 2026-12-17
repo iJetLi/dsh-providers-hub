@@ -45,6 +45,7 @@ import {
 } from './gemini-oauth.js'
 import { getChannelFetcher } from './channel-http-client.js'
 import { geminiNetworkHint } from './gemini-proxy.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /**
  * 把诊断提示接在一段文案后面（`undefined` 时不加任何东西）。
@@ -145,7 +146,7 @@ export class GeminiAuth extends Service {
 
   constructor(ctx: Context, private readonly options: GeminiAuthOptions = {}) {
     const product = options.product ?? GEMINI
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = product.defaultCredentialRef
   }

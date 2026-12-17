@@ -41,6 +41,7 @@ import {
 import { QINIU, type QiniuProduct } from './qiniu-product.js'
 import { AccountPool } from './account-pool.js'
 import { syncAccountExpiry, type ExpiryAccessors } from './expiry-sync.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /**
  * 七牛云凭据 → 账号池有效期的提取器。
@@ -110,7 +111,7 @@ export class QiniuAuth extends Service {
 
   constructor(ctx: Context, options: QiniuAuthOptions = {}) {
     const product = options.product ?? QINIU
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = product.defaultCredentialRef
   }

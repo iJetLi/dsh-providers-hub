@@ -81,6 +81,7 @@ import {
   type AstudioSessionFile,
 } from './astudio.js'
 import type { AccountPool } from './account-pool.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /**
  * 「需要人工重新登录」的终态错误。
@@ -433,7 +434,7 @@ export class AstudioAuth extends Service {
   constructor(ctx: Context, private readonly options: AstudioAuthOptions = {}) {
     const product = options.product ?? ASTUDIO
     // 服务名 = `${product.id}Auth`（文档「路径 B」硬要求：id 同时是 cordis 服务名）。
-    super(ctx, `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, `${product.id}Auth`))
     this.product = product
     this.credentialRefName = product.defaultCredentialRef
   }

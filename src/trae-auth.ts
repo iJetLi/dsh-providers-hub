@@ -53,6 +53,7 @@ import {
   syncAccountExpiry,
   type ExpiryAccessors,
 } from './expiry-sync.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /**
  * TRAE 凭据 → 账号池有效期所需的提取器（`refreshAll` 与按需续期共用一份）。
@@ -184,7 +185,7 @@ export class TraeAuth extends Service {
 
   constructor(ctx: Context, private readonly options: TraeAuthOptions = {}) {
     const product = options.product ?? TRAE
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = this.product.defaultCredentialRef
   }

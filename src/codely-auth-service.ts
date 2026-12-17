@@ -29,6 +29,7 @@ import {
   readCodelyCredential,
   type CodelyCredential,
 } from './codely-auth.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /** 凭据库最小接口（与 `readCodelyCredential` 同形）。 */
 interface CredentialStoreLike {
@@ -106,7 +107,7 @@ export class CodelyAuth extends Service {
       writebackExpiry?: (accountId: string, expiresAtMs: number | undefined) => Promise<void>
     } = {},
   ) {
-    super(ctx, 'codelyAuth')
+    super(ctx, resolveServiceName(ctx, 'codelyAuth'))
   }
 
   /**

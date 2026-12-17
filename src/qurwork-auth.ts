@@ -30,6 +30,7 @@ import {
   startQurworkBrowserLogin,
   type QurworkBrowserLogin,
 } from './qurwork-browser-login.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /** 面板只读登录状态。 */
 export interface QurworkLoginStatus {
@@ -72,7 +73,7 @@ export class QurworkAuth extends Service {
 
   constructor(ctx: Context, options: QurworkAuthOptions = {}) {
     const product = options.product ?? QURWORK
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = product.defaultCredentialRef
     this.browserLoginFactory = options.browserLoginFactory ?? startQurworkBrowserLogin

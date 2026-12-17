@@ -64,6 +64,7 @@ import {
 import { syncAccountExpiry, type ExpiryAccessors } from './expiry-sync.js'
 import { isTerminalRefreshFailure, refreshFailureFromResponse } from './refresh-failure.js'
 import type { RemoteModel } from './models.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /**
  * 单次续期请求的超时（毫秒）。
@@ -245,7 +246,7 @@ export class DevecoAuth extends Service {
 
   constructor(ctx: Context, options: DevecoAuthOptions = {}) {
     const product = options.product ?? DEVECO
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = product.defaultCredentialRef
     this.options = options

@@ -46,6 +46,7 @@ import {
   parseMarvisCredential,
   type MarvisCredential,
 } from './marvis.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /** 凭据库的最小接口（与宿主 `ctx.credentials` 同形，值恒为字符串）。 */
 /**
@@ -287,7 +288,7 @@ export class MarvisAuth extends Service {
 
   constructor(ctx: Context, options: MarvisAuthOptions = {}) {
     const product = options.product ?? MARVIS
-    super(ctx, `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, `${product.id}Auth`))
     this.product = product
     this.fetchImpl = options.fetchImpl ?? fetch
     this.warnImpl = options.warn

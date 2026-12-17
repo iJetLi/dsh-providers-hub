@@ -42,6 +42,7 @@ import {
   type ExpiryAccessors,
 } from './expiry-sync.js'
 import { isTerminalRefreshFailure, refreshFailureFromResponse } from './refresh-failure.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /**
  * 计算一条凭据的**账号身份**（同账号判据）。
@@ -185,7 +186,7 @@ export class AutoclawAuth extends Service {
 
   constructor(ctx: Context, private readonly options: AutoclawAuthOptions = {}) {
     const product = options.product ?? AUTOCLAW
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = this.product.defaultCredentialRef
   }

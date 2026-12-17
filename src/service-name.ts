@@ -1,0 +1,51 @@
+import type { Context } from '@deepseek-ai/cordis'
+
+/**
+ * 本插件的 cordis 服务命名空间前缀（与 profile 条目 id 一致，见 AGENTS.md）。
+ */
+const NAMESPACE = 'codearts-auth'
+
+/**
+ * 解析要注册的服务名：同名服务已被其他插件先注册时（cordis 先到先得、
+ * 重复注册会抛 `service "<name>" has been registered at <fiber>` 并打断
+ * 整个 apply()），让位到本插件命名空间名 `codearts-auth:<name>`；
+ * 名字空闲时原样返回 —— 无冲突路径行为与改动前逐字节一致。
+ *
+ * 判据用 `ctx.get(name, false)`（strict=false）：与 provide() 的抛错条件
+ * 对齐（store 中已存在键即冲突，不论注册方 fiber 是否 active）。
+ * 返回值恒为已注册的 Service 实例或池对象（provide 不带 value 的极端情形
+ * 无法用 get 探测，但本插件与 channel-pack 的冲突集均带 value）。
+ *
+ * ctx 没有 get（单测里的裸对象替身）时按空闲处理，保持旧行为。
+ */
+export function resolveServiceName(ctx: Context, desired: string): string {
+  if (!serviceTaken(ctx, desired)) return desired
+  return `${NAMESPACE}:${desired}`
+}
+
+/**
+ * 取本插件自己的 accountPool：优先本插件命名空间名（冲突让位后的注册位），
+ * 回退裸名 `accountPool`（无冲突时的常规注册位，也是单测直接 provide 的位）。
+ *
+ * 不能反过来「裸名优先」：冲突场景下裸名属于对方插件，两个池是不同
+ * 存储文件（jet-hub/state.json vs channel-pack/state.json），读错池会
+ * 串账号与开关状态。
+ */
+export function ownAccountPool<T = unknown>(ctx: Context): T | undefined {
+  return (readService(ctx, `${NAMESPACE}:accountPool`) ?? readService(ctx, 'accountPool')) as T | undefined
+}
+
+function serviceTaken(ctx: Context, name: string): boolean {
+  return readService(ctx, name) !== undefined
+}
+
+function readService(ctx: Context, name: string): unknown {
+  try {
+    const get = (ctx as { get?: (n: string, strict?: boolean) => unknown }).get
+    if (typeof get !== 'function') return undefined
+    // strict=false：与 provide() 的抛错条件对齐（store 有键即算占用）。
+    return get.call(ctx, name, false)
+  } catch {
+    return undefined
+  }
+}
