@@ -21,6 +21,7 @@
 | `accio-chat-probe.e2e.spec.ts` | `DSH_ACCIO_CHAT_E2E=1` + `DSH_ACCIO_CHAT_E2E_CONFIRM=yes` | 发一条极小请求。**默认用全目录最低倍率模型** `1Drift-N8kP2Q7wR5mX`（x0.013，实测最低）。可用 `ACCIO_PROBE_MODEL` 覆盖，⚠️ **未知 id 直接拒绝**、倍率超 x0.2 需 `ACCIO_PROBE_ALLOW_EXPENSIVE=1` |
 | `accio-tools-probe.e2e.spec.ts` | `DSH_ACCIO_TOOLS_E2E=1` + `DSH_ACCIO_TOOLS_E2E_CONFIRM=yes` | 工具调用**往返**（带 tools → 结构化 `tool-call` → 回传结果 → 最终正文）+ **思考链分离逐字对账**。⚠️ 另断言 `accioToolCallMergeTransform` 真的生效：同一个 id **恰好一个块**且参数**非空**（未合并会变成「N 个块 + 首块 `{}`」⇒ harness 把同一工具执行 N 次） |
 | `accio-image-probe.e2e.spec.ts`（`pnpm test:e2e:accio-image`） | `DSH_ACCIO_IMAGE_E2E=1` + `DSH_ACCIO_IMAGE_E2E_CONFIRM=yes` | **图片通路**（issue IKLR7V 的验收与**证据留存**，见下）。经**生产适配器全链路**发一张**现场生成**的 16×16 四象限纯色 PNG（左上红/右上绿/左下蓝/右下白），判据三条同时成立：**没抛错 + 字节桥接真被调用 + 四色全对**。另含纯文本对照，以及 ⚠️⚠️ 「`multimodal:false` 的模型带图必须被**本地拒绝**」——实测上游对它是**静默忽略图片**（GLM 5.1 会据此**幻觉**出四个颜色），这条是本家 `inputModalities` 写 `['text']` 的**唯一依据**，单测锁不住 |
+| `doubao-image-probe.e2e.spec.ts`（`pnpm test:e2e:doubao-image`） | `DSH_DOUBAO_IMAGE_E2E=1` + `DSH_DOUBAO_IMAGE_E2E_CONFIRM=yes` | **豆包真实上传 + 识图**。逐个验证 `0` / `3` / `9` / `seed-lite-7b` / `person-minimax-m4` 的**本仓当前路由**：一次性 Chromium 注入当前账号 Cookie、官方页面拖放上传、等待对象存储成功响应与完成事件、释放浏览器，再由生产适配器发 `10052` 附件块。判据是读图桥与上传器真被调用且四色全对；统一使用 256×256（16×16 在 Lite / Auto 上均实测过误读），模型 `0` 还验证纯文本追问仍记得旧图且上传次数不增加。会真实上传图片并消耗额度，默认整体跳过 |
 
 ## ⚠️ 图片探针的 fixture 不入库
 

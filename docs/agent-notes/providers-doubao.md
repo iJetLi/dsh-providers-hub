@@ -454,3 +454,210 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
 **回归锚点**：`tests/unit/jet-hub-rpc.spec.ts` 的
 「⚠️ doubao（channel:false 且无适配器）→ 不读目录，关闭成功」——
 把 llm 设成「一读就抛」，锁死「压根没调用 `listModels`」。
+
+## 5. 工具调用：提示词模拟（2026-12-17 定案，A 方案）
+
+### 5.1 用户报障
+
+截图报错：
+
+> 豆包：本渠道只支持纯文本对话，不支持工具调用（本次请求携带了 34 个工具定义）。
+> 请换用支持工具调用的渠道；若只是想让豆包回答问题，请在无工具的场景下使用。
+
+用户怀疑「请求被发给了豆包聊天，而不是豆包工作」。**只对了一部分**：
+
+1. 这句话**不是豆包返回的**，是 `src/doubao-adapter.ts` 自己在 2026-11-29（IKYQ5C）
+   加的 fail-fast —— `options.tools` 非空就直接抛 `INVALID_REQUEST`，**根本没有发出请求**。
+2. 它背后的判断「豆包不支持工具」只对**普通聊天**成立：
+   豆包 `/chat/completion` 没有 OpenAI `tools` 通道（传了上游静默忽略），
+   但「工作任务」（`mode_id=3` / `agent_mode=1`）有 `tool_local` 协议，服务端下发的
+   本地文件操作可由客户端执行；此外任何模型都能用**提示词围栏模拟**工具调用。
+3. 旧适配器对 `modeId=3` 的模型虽然发了 `mode_id=3` / `agent_mode=1` / `conversation_mode=2`，
+   但**没带 `general_task_param`**（对象 + `ext` 字符串双份），也没实现 `tool_local` 应答器。
+   所以就算不 fail-fast，旧请求也不是真正的「工作任务」回合。
+
+### 5.2 定案：豆包仅作大模型 API，DSH 做 agent 循环与工具执行
+
+用户明确的需求定位：**执行者是 DSH（本机、DSH 工具、DSH 权限），豆包只提供模型推理**。
+在此定位下，唯一不引入豆包托管运行时的工具调用方式就是**提示词模拟**——所有模型
+（`modeId=1` 纯聊天与 `modeId=3` 工作任务目录项）带工具时统一走这一条路：
+
+- `src/doubao-tools.ts` 的 `buildDoubaoToolContract` 把工具清单写进提示词，
+  `parseDoubaoToolReply` 把模型的 `doubao-tool` 围栏解析成标准 DSH `tool-call` 块；
+- **不携带 `general_task_param`、不轮询 `tool_local`**（曾经的「工作任务运行时」腿
+  已于同日移除，其协议发现存档在 §5.4 供未来参考）。
+
+豆包官方 CLI（`@bytedance/doubao-cli`，§5.4.4）证实了 CodeBuddy 式的
+「纯推理 API + 客户端注入 tools」在豆包**不存在**：网页 / 桌面 / CLI 三个客户端的
+ agent 循环都在服务端（Agent-GeneralTask）。因此围栏模拟不是妥协，而是该定位下的唯一正解。
+
+**提示词模拟**：工具清单（name / description / 参数 JSON schema）+ `doubao-tool` 围栏格式写进
+提示词；模型最终文本里的围栏被解析成标准 DSH `tool-call` 块，可见正文里剔除围栏。
+只接受**本次请求声明过**的工具名；未声明/格式错误的围栏不执行，正文补「工具调用未执行」
+提示。`assistant` 的 `tool-call` 块与 `tool-result` 块也会被展平为
+`[tool call] name args` / `[tool result] name: …` 写回提示词（旧 `contentToText` 只认
+`type:'text'`，工具结果整段被丢）。
+
+### 5.2.1 工具契约只在首轮 / 工具清单变化时发送（2026-12-17 优化）
+
+用户担心「每次对话把整段 system prompt + 工具链贴进豆包页面」会拖累工作效果。确实：
+工具清单（34 个工具的完整 JSON Schema）数万字符，**每轮重发**会白占上下文并稀释指令。
+现在：
+
+- `DoubaoConversationEntry` 增加 `toolContractSignature`（`src/doubao-conversation.ts`），
+  值 = `buildDoubaoToolContract(tools)` 文本的 sha256（`doubaoContractSignature` /
+  `doubaoDeclaredToolsSignature`，`src/doubao-tools.ts`）。
+- `buildDoubaoChatBody` 只在 `!hit || session.toolContractSignature !== 当前签名` 时把
+  契约放进 prompt；同一会话工具清单没变时，后续只发增量消息（system prompt 本来就只在
+  `!hit` 首轮发）。工具顺序 / 描述 / 参数 schema 任一变化都会让签名变化 ⇒ 立即补发新契约。
+- 会话缓存写入（`SSE_ACK` 时）同步记下**这一轮实际生效的**签名；旧缓存条目没有该字段
+  ⇒ `undefined !== hash` ⇒ 保守补发一次。会话失效/进程重启/新建会话同样自然回到「带契约」路径。
+- 依赖的前提：豆包服务端会话确实记得上一轮的契约（会话复用语义，见 §2 / issue #194）。
+  契约省略后若真机发现续轮工具调用变差，应优先复核该前提，而不是继续每轮重发。
+
+### 5.3 测试与边界
+
+- `tests/unit/doubao-tools.spec.ts`：提示词围栏 → tool-call（含 modeId=3 模型同路径）、
+  未声明/格式错误围栏提示未执行、工具调用/结果回写提示词、**任何模型都不发
+  `general_task_param`、不轮询 `tool_local`**；以及**契约省略**：同会话同工具只发首轮、
+  工具变化立即补发、稳定后再次省略、旧缓存无签名保守补发、签名对增删/描述/schema 敏感；
+  **替换掉旧的 `doubao-tools-fail-fast.spec.ts`**（旧断言已反转为「不再抛错」）。
+- `tests/unit/doubao-task-local.spec.ts` 已随运行时腿一并删除。
+- 2026-12-17：`pnpm exec vitest run doubao` **133 passed**（10 个文件，含图片通路）。
+
+**真机回归（2026-12-17，桌面客户端退出状态）**：独立探针直接驱动 `DoubaoAdapter`，
+模型 `9`（豆包 2.1 Auto，modeId=3）+ `write`/`pwsh` 两个声明工具，请求「在工作区创建
+`doubao-probe-hello.txt`」：5.4 秒完成，模型输出标准围栏并解析成 `write` tool-call
+（相对路径、内容正确），`finish: tool-calls`，零 `tool_local` 请求，不挂起。
+
+**已知边界**：围栏可靠性依赖模型指令遵循，
+契约限制了「一次一个调用」（串行化，轮次偏多），增强空间：契约调优、并行调用、
+`rejectedCalls` 提醒重试。
+
+**图片更新**：本节原先「图片只能展平成 `[image omitted]`」的边界已于同日解除，
+真实上传与逐模型识图见 §6。
+
+### 5.4 存档：工作任务运行时的真机协议发现（2026-12-17 四轮实验 + CLI 探索）
+
+> 本节是**历史资料**，记录被移除的「工作任务运行时」腿的真机验证结论。若未来要重启
+> 「豆包规划、DSH 执行」的 B 方案，这些是唯一的一手协议事实。
+
+**四轮实验**（探针直接驱动适配器，账号 = 池内真实 cookie 凭据）：
+
+| # | 形态 | 桌面客户端 | 结果 |
+|---|---|---|---|
+| 1 | `general_task_param`（runtime_type=2）+ 派生 device_id + 提示词契约 | 在线 | `tool_local/msg/ack` 单条查询也回 **710010702**——**派生设备号拿不到队列**；围栏模拟照常工作 |
+| 2 | 同上但 device_id 换**本机客户端 Local State 的真实值** | 在线 | 队列打通：ack → upload_command_result → msg/complete 全被接受；服务端只下发 `.sessions/` 记账命令后 `agent_finished`——**提示词契约把模型导向围栏，服务端 Agent 未进入本地执行** |
+| 3 | runtime_type=2 + 真实 device_id + **无契约** | **退出** | chat 请求**挂起 180 秒超时**——「本地电脑」运行时依赖客户端在线 |
+| 4 | **runtime_type=1（云端沙箱）** + 真实 device_id + 无契约 | 退出 | 9 秒完成；文件写在云端 `/home/user/Doubao/chats/<conv>/…`，模型称「交付卡片提供下载」 |
+
+另有一次 runtime_type=2 + 真实 device_id + 无契约 + 客户端在线的对照：**完整闭环**——
+服务端 Agent 下发 `Write` → 桌面客户端在插件声明的 workspace 里真实写盘 → 再下发 `Read`
+回读核对 → 模型总结「文件已创建并核对无误」。文件实为桌面客户端执行（同一 device_id
+队列两个消费者），证实客户端尊重 `general_task_param.client_option.workspace`。
+
+**协议事实**：
+
+- `tool_local` 消息 id = `${unique_key}:${device_id}:${aid}:message:${seq}`（裸 UUID 作
+  unique_key，aid=582478）；`msg/ack` 必须**单条** `msg_ids` 查询（多 seq 整批 710010702）。
+- 下发消息有三类：`body.cmd_call`（command 6003，`local.workspace.apply` 记账：
+  `init_agent_workspace` / `append_workspace_trajectory_memory` / `write_workspace_board` /
+  `write_workspace_assignment_main`，路径全在 `.sessions/` 下）、**`body.tool_call`（真正的
+  工具调用：Anthropic 风格 `name: "Write"/"Read"/"Bash"`，`input` 为 JSON 字符串，
+  `execution_mode` 1/2，附 `lark_cli_token` 与 `DOUBAO_OFFICE_CLI_*` 环境变量）**、
+  `body.agent_finished`（command 6004）。参考实现 dsh-connect-doubao-plus 与本仓初版都只认
+  `cmd_call`，会**静默跳过 `tool_call`**。
+- 工具结果回传：`/alice/office/tool_local/upload_tool_call_result`（CLI bundle 里还有
+  `_v2`）；记账结果走 `upload_command_result` + `msg/complete`（code 0 即接受）。
+- 真实 device_id 从本机客户端 `Local State` 的 `"device_id":"…"`（15~19 位数字）提取；
+  参考实现用 `~/.dsh/doubao-browser-fingerprint.json` 提供整套指纹，其 `CLIENT_PARAMS`
+  冻结值同形。
+
+**CLI 探索**（`@bytedance/doubao-cli@2.39.2`，npm 全局，官方）：
+
+- 命令形态 = Claude Code 同构：`-p` 单次任务、`--output-format stream-json` 输出
+  Anthropic 形状事件（`tool_use` / `tool_result`，`Bash`/`Write`）、`--permission-mode`、
+  `-C` 工作区、`acp serve`（**DSH 原生支持的 Agent Client Protocol**，可作委托式集成备选）。
+- 网络协议与桌面端**同族**：`resources/js_app/entry-*/main.js`（可读 webpack bundle）里
+  上行 `POST /chat/completion`（无 tools 字段）+ `general_task_param`（runtime_type=2），
+  下行 `tool_local` 队列 ⇒ **CLI 的 agent 循环同样在豆包服务端**，没有独立的纯推理 API。
+- 本地执行器：`cli_bash_service.cc` / `cli_fs_service.cc` 等 C++ local tools + MCP
+  （`neotix::mcp`、`doubao_mcp_helper.exe`）；就绪流程事件 `cli_device_ready`，设备注册
+  `api-normal.doubao.com/service/2/desktop/device_register/`——若重启 B 方案（DSH 冒充
+  本地运行时），这些是逆向参照。
+
+## 6. 图片输入：官方页面上传 + `10052` 附件块（2026-12-17 实测接通）
+
+### 6.1 协议与实现
+
+- 协议参照 [dsh-connect-doubao-plus](https://github.com/Chsw-CC/dsh-connect-doubao-plus)
+  的 2026-12-06 抓包与 [dsh-doubao-client](https://github.com/sanmumu-325/dsh-doubao-client)
+  的逐模型实测。豆包聊天没有 base64 图片字段：必须先经官方页面上传器取得对象存储
+  URI，再把 `type:1` 图片附件放进与文本并列的 `block_type:10052`。
+- `src/doubao-image.ts` 组合现有 `ChromiumSession`：先注入**当前 slot** 的 Cookie，
+  再创建官方聊天页；所有页面 CDP 命令都带 attach 后的 `sessionId`。上传结束立即
+  杀进程树并清理临时图片，不启动常驻 relay。
+- **任务栏闪现（2026-12-17 用户报障，已修）**：`windowsHide` 只让 Chrome 初始窗口
+  保持隐藏；`Target.createTarget` 会让 Chrome 把窗口显示出来（移在屏幕外）。旧版
+  `hideWindowFromTaskbar` 是 fire-and-forget —— 实测发 createTarget 后 +143ms 窗口
+  可见、此时 exStyle 还是 `0x200100`（任务栏有 Chrome 图标），+406ms PowerShell
+  才写入 `TOOLWINDOW` ⇒ 图标只闪约 260ms。现在 `hideWindowFromTaskbar` 在 Windows
+  返回 Promise（脚本 exit/error 都 resolve，5s 超时杀脚本后放行），`ChromiumSession.start()`
+  **await 它之后才返回**，调用方的 `Target.createTarget` 永远排在样式写入之后。
+  修复后实测：`start()` 晚约 440ms 返回；createTarget 后窗口可见时 exStyle 已是
+  `0x8200180`，`taskbarish=True` 事件 0 次。该竞态同样影响 zcode captcha 的
+  `Target.createTarget`，故修在共享会话层而不是豆包单点。
+- 完成判据不是参考实现的 `requestWillBeSent`：本仓额外等同一条请求的 2xx
+  `responseReceived` 与 `loadingFinished`，避免上传刚发就销毁浏览器把对象存储请求取消。
+- 新页面可能「输入框已渲染、上传处理器尚未就绪」。初版模型 0/3 均上传超时；
+  对模型 0 的阶段诊断进一步确认卡在**拖放后零上传请求**。加入最多三次、只在尚未捕获请求时执行的拖放重试后，
+  0/3/9 全部通过。看到请求后绝不重复拖放，避免重复附件。
+- Cookie 映射沿用本仓旧签到页面腿：`msToken → .bytedance.com`，其余 `.doubao.com`；
+  `secure` 只给 `_ss` / `ttwid` / `sid_ucp_v1` / `ssid_ucp_v1`，不能一律写 true。
+
+### 6.2 turn 与账号语义
+
+- prompt 和图片收集共用 `doubaoTurnPlan`：会话命中只收 delta 的活图；缓存失效 /
+  条数不一致导致全量重放时，历史活图也重传。`collectImages` 递归工具结果并跳过
+  `offloaded:true`，后者只留共享占位，不读已清理字节。
+- 已上传图片的 attachmentId 传给 `doubaoFlattenContent`，避免真图旁边再写
+  `[image omitted]`；纯图片消息不伪造空文本块。单图 10 MiB、单轮 6 张，超限显式报错，
+  不静默 `slice`。
+- URI 按账号绑定：每个 slot 都用自己的 Cookie 上传；chat 失败换号后会重新上传，
+  不复用上一账号 URI。上传本身失败不逐账号启动 N 个浏览器。
+- 同一 DSH session 的「读缓存 → 上传 → chat → ACK 写缓存」串行化，防止并发请求拿
+  同一 `sentMessageCount` 重发全量。图片后的纯文本续聊仍复用原 conversation。
+
+### 6.3 真机记录与全量开放决定
+
+探针：`tests/e2e/doubao-image-probe.e2e.spec.ts`，256×256 四象限图
+（左上红 / 右上绿 / 左下蓝 / 右下白），直接驱动生产 `DoubaoAdapter`。
+早期 16×16 版本在 Lite / Auto 上都出现过颜色误读，故不再用极小图判断能力有无。
+
+| 模型 key | 本仓路由 | 结果 |
+|---|---|---|
+| `0`（豆包快速） | `mode_id=1` / `agent_mode=2` | 四色全对；随后无图追问「左上角」答红色，上传批次数仍为 1 |
+| `3`（豆包专家） | `mode_id=1` / `agent_mode=2` | 四色全对 |
+| `9`（豆包 2.1 Auto） | `mode_id=3` / `agent_mode=1` | 四色全对；证明当前工作任务路由与提前释放上传浏览器都可行 |
+| `seed-lite-7b`（豆包 2.1 Lite） | `mode_id=3` / `agent_mode=1` | 256×256 四色全对；16×16 会误读颜色，故验收图不能一律取极小尺寸 |
+| `person-minimax-m4`（MiniMax M4） | `mode_id=3` / `agent_mode=1` | 256×256 四色全对；来自用户截图所述客户端准入问题，单独实测后开放 |
+
+上表只是**已经跑过的真机记录**，不再是准入白名单。用户随后明确要求「所有豆包模型
+都开放为支持图片」，故已删除 `DOUBAO_VISION_MODEL_IDS`：`doubaoInputModalities`
+对所有目录项与手填 id 统一返回 `['text','image']`，`unknownModelInputModalities`
+也同步开放。此决定**只作用于 doubao**，其它 provider 的模态判据一律不动。
+读取 / 上传失败仍显式报错；上游某模型是否真认图、识图质量如何，不再由本地白名单预判。
+
+离线回归：`tests/unit/doubao-image.spec.ts` 覆盖附件全字段、纯图片、多图 id、
+增量 / 全量回退、两种工具结果形状、offloaded、超限、上传失败不 chat、A→B 换号重传、
+同 session 并发，以及假 CDP 的 Cookie 顺序 / sessionId / 拖放 / 完成事件 / 清理。
+
+### 6.4 「客户端选任何豆包模型都不支持图片」的运行时取证
+
+用户连续截图（2.1 Lite、MiniMax M4）都显示「当前模型不支持图片」。直接驱动新源码
+`listModels()` 已能对已开放条目返回 `['text','image']`，说明不是客户端另有一套豆包
+特判。共同根因是当前 Desktop 宿主进程 `CreationDate=2026-12-17 14:35:35`，而新
+`lib/index.js` / `lib/doubao-adapter.js` 构建于 `16:28:47`：**宿主仍加载旧的纯文本实现**。
+页面刷新不会重载宿主模块，必须完整退出并重启 DSH，再重新选择模型（必要时新建会话）。
+截图中的 MiniMax M4 当时尚未开放；真实目录确认 key=`person-minimax-m4`，
+按本仓当前路由四色实测通过。最终已按用户要求取消整个豆包白名单。

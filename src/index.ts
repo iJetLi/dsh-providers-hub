@@ -5665,6 +5665,10 @@ export function apply(ctx: Context): void {
       return out
     },
     accountPool: pool,
+    // 豆包图片不走 base64：先读 DSH 请求版附件，再由适配器经官方页面上传，
+    // 最后以 block_type:10052 引用资源 URI。缺桥会让带图请求明确失败，不静默丢图。
+    readImage: makeReadImage(ctx),
+    readImageRequest: makeReadImageRequest(ctx),
     onCatalogLoaded: () => { broadcastCatalogChanged(ctx) },
     warn: (message) => ctx.logger.warn(message),
   })

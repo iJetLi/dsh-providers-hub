@@ -1039,7 +1039,17 @@ export function isBrowserDeploymentError(error: unknown): boolean {
 }
 
 /**
+ * Windows 隐窗脚本的最长等待：到点不再等（杀脚本并放行）。
+ * 只影响启动多等多久，不改变「隐藏失败就照常运行」的语义。
+ */
+const HIDE_WINDOW_SCRIPT_TIMEOUT_MS = 5_000
+
+/**
  * 把窗口从**任务栏**移除（按平台分派；整体失败静默）。
+ *
+ * ⚠ Windows 返回的 Promise 在样式写入完成（或超时/失败）后 resolve，
+ * {@link ChromiumSession} 的 `start()` 必须 `await` 它再返回，见
+ * {@link ChromiumSession} 里调用点的说明。
  *
  * ## 为什么需要（用户报障，2026-09-29）
  *
@@ -1071,9 +1081,14 @@ export function isBrowserDeploymentError(error: unknown): boolean {
  *   {@link hideWindowMacos}：失败被静默吞掉，用户报「窗口还是弹出来」时
  *   没有这条日志就只能猜。
  */
-export function hideWindowFromTaskbar(pid: number, log?: (message: string) => void): void {
+export function hideWindowFromTaskbar(pid: number, log?: (message: string) => void): Promise<void> | void {
   try {
-    if (process.platform === 'win32') hideWindowWindows(pid)
+    /**
+     * ⚠ Windows 返回可等待的 Promise：调用方必须在让窗口首次显示之前等它完成 ——
+     * 否则 `Target.createTarget` 会把还没摘掉任务栏按钮的窗口显示出来（任务栏闪
+     * 一下 Chrome 图标，随后消失）。等待有上限，脚本失败也会 resolve，不向外抛。
+     */
+    if (process.platform === 'win32') return hideWindowWindows(pid)
     else if (process.platform === 'linux') hideWindowLinux(pid)
     else if (process.platform === 'darwin') hideWindowMacos(pid, log)
   } catch {
@@ -1090,7 +1105,7 @@ export function hideWindowFromTaskbar(pid: number, log?: (message: string) => vo
  * ⚠ 用 **`powershell.exe`**（Windows 5.1，系统自带）而不是 `pwsh` ——
  * 后者是可选安装，不能假设存在。实测本机 5.1 存在且 `Add-Type` 可用。
  */
-function hideWindowWindows(pid: number): void {
+function hideWindowWindows(pid: number): Promise<void> {
   let dirCreated: string | undefined
   try {
     /**
@@ -1151,14 +1166,39 @@ Write-Output "hidden=$n"
      * ⚠ 闭包里用 `file`（局部 const）而不是可变的 let：后者在回调里会
      * **丢失类型收窄**（TS 报 undefined 不可赋值）。
      */
-    const child = spawn('powershell.exe', [
-      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-      '-WindowStyle', 'Hidden', '-File', file,
-    ], { stdio: 'ignore', windowsHide: true })
-    child.on('exit', () => { safeRemoveDir(dir) })
-    child.on('error', () => { safeRemoveDir(dir) })
+    /**
+     * 返回 Promise 让 `start()` 可以等到样式真正写入后再放行（见
+     * {@link hideWindowFromTaskbar}）。`exit` / `error` 都 resolve：隐藏是尽力而为的
+     * 优化，失败只能回到修复前的行为，绝不能把启动变成拒绝。
+     *
+     * ⚠ 必须有超时：PowerShell 被策略拦住 / 卡死时若无限等，会把整个浏览器启动
+     * 挂住。超时后杀掉脚本并放行，最坏结果只是任务栏按钮多留一会儿。等待上限
+     * 单独取一个短值 —— 它是「让启动更体面」的等待，不是功能依赖。
+     */
+    return new Promise<void>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) clearTimeout(timer)
+        safeRemoveDir(dir)
+        resolve()
+      }
+      const child = spawn('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-WindowStyle', 'Hidden', '-File', file,
+      ], { stdio: 'ignore', windowsHide: true })
+      timer = setTimeout(() => {
+        try { child.kill() } catch { /* 已退出 */ }
+        finish()
+      }, HIDE_WINDOW_SCRIPT_TIMEOUT_MS)
+      child.on('exit', finish)
+      child.on('error', finish)
+    })
   } catch {
     if (dirCreated !== undefined) safeRemoveDir(dirCreated)
+    return Promise.resolve()
   }
 }
 
@@ -2085,9 +2125,20 @@ export class ChromiumSession {
      * ⚠ 必须受 `hide` 门控：`hideWindow: false` 的语义是「别动我的窗口」
      * （库库AI 的登录要让用户看见并自己操作）。
      *
-     * ⚠ 不 await：这是装饰性优化，失败要静默，不能拖慢启动。
+     * ⚠⚠ **必须 await（2026-12-17 真实竞态）**：`windowsHide` 只让 Chrome 的
+     * 初始窗口保持隐藏；调用方紧接着用 `Target.createTarget` 开新页时（豆包图片
+     * 上传、zcode captcha 都如此），Chromium 会把浏览器窗口显示出来。若此刻
+     * 样式脚本还没跑完，任务栏上就会先出现一个 Chrome 图标，约 260ms 后才被
+     * 摘掉 —— 用户看到的「有个程序被打开又立马消失」。实测时间线（ms，自
+     * `start()` 调用 `hideWindowFromTaskbar` 起）：+1 发 createTarget 请求、
+     * +23 完成、+143 窗口可见且 exStyle 还是 0x200100、+406 才变成
+     * `TOOLWINDOW`。⇒ 现在等它 resolve 后 `start()` 才返回，让调用方的
+     * `Target.createTarget` 永远排在窗口样式落定之后。
+     *
+     * 等待有上限（{@link HIDE_WINDOW_SCRIPT_TIMEOUT_MS}），超时/失败都 resolve，
+     * 所以它仍然是「装饰性优化、失败静默」：最坏只是多等几秒或回到旧行为。
      */
-    if (hide && this.child?.pid !== undefined) hideWindowFromTaskbar(this.child.pid, this.log)
+    if (hide && this.child?.pid !== undefined) await hideWindowFromTaskbar(this.child.pid, this.log)
   }
 
   /**
