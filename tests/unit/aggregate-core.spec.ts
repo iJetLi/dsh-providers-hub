@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   NEVER,
   UNUSABLE,
+  interleaveByProvider,
   pickSoonestProvider,
   priceFactorFromName,
   rankCandidates,
@@ -83,6 +84,56 @@ describe('rankCandidates：临期升序 → 同档倍率升序 → 声明顺序�
       { provider: 'b', realId: 'm', expiry: 100, price: 1 },
     ]
     rankCandidates(input)
+    expect(input.map((c) => c.provider)).toEqual(['a', 'b'])
+  })
+})
+
+describe('interleaveByProvider（跨渠道交错，避免同一家连续打转）', () => {
+  it('★ 同一家多个候选时，不同渠道交叉出现（组内保序）', () => {
+    // 排序后同一家连续（a,a,a,b）⇒ 交错后应变成 a,b,a,a，让别家提前出现。
+    const input = [
+      { provider: 'a', realId: 'm1', expiry: 100, price: 1 },
+      { provider: 'a', realId: 'm2', expiry: 200, price: 1 },
+      { provider: 'a', realId: 'm3', expiry: 300, price: 1 },
+      { provider: 'b', realId: 'm4', expiry: 400, price: 1 },
+    ]
+    const out = interleaveByProvider(input)
+    expect(out.map((c) => c.provider)).toEqual(['a', 'b', 'a', 'a'])
+    // 组内保序：a 的三个候选相对顺序不变。
+    expect(out.filter((c) => c.provider === 'a').map((c) => c.realId)).toEqual(['m1', 'm2', 'm3'])
+  })
+
+  it('★ 只有一家时退化为原序（逐字节不变，无行为变更）', () => {
+    const input = [
+      { provider: 'a', realId: 'm1', expiry: 100, price: 1 },
+      { provider: 'a', realId: 'm2', expiry: 200, price: 1 },
+    ]
+    expect(interleaveByProvider(input).map((c) => c.provider)).toEqual(['a', 'a'])
+    expect(interleaveByProvider(input).map((c) => c.realId)).toEqual(['m1', 'm2'])
+  })
+
+  it('★ 多家数量不等时，先各取一个再补齐，不丢任何候选', () => {
+    const input = [
+      { provider: 'a', realId: 'm1', expiry: 100, price: 1 },
+      { provider: 'a', realId: 'm2', expiry: 200, price: 1 },
+      { provider: 'a', realId: 'm3', expiry: 300, price: 1 },
+      { provider: 'b', realId: 'm4', expiry: 400, price: 1 },
+      { provider: 'c', realId: 'm5', expiry: 500, price: 1 },
+    ]
+    const out = interleaveByProvider(input)
+    expect(out).toHaveLength(5)
+    // 三家交叉：前三个位置各一家，b/c 提前出现，不会全被 a 占满。
+    expect(out.slice(0, 3).map((c) => c.provider).sort()).toEqual(['a', 'b', 'c'])
+    // 所有候选都保留。
+    expect(new Set(out.map((c) => c.realId))).toEqual(new Set(input.map((c) => c.realId)))
+  })
+
+  it('不修改传入数组（纯函数）', () => {
+    const input = [
+      { provider: 'a', realId: 'm1', expiry: 100, price: 1 },
+      { provider: 'b', realId: 'm2', expiry: 200, price: 1 },
+    ]
+    interleaveByProvider(input)
     expect(input.map((c) => c.provider)).toEqual(['a', 'b'])
   })
 })

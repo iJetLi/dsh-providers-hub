@@ -803,6 +803,51 @@ describe('prepareCall：真实链路 prepareCall → call.stream', () => {
     expect(chunks).toHaveLength(1)
   })
 
+  it('★ 请求期间候选变不可用时跳过，不发请求（傻傻轮询不可用渠道的修复）', async () => {
+    // 建池阶段（前两次 getAvailableAccount 调用）一律可用 ⇒ 两个候选都进 targets。
+    // 进入请求阶段后，buddy 变不可用（第 3 次调用起返回 null）⇒ dispatch 顶部重查
+    // 应**跳过 buddy、不发请求**，只把请求发往仍可用的 codearts。
+    const sent: string[] = []
+    const poolCalls = { n: 0 }
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (provider === 'buddy'
+          ? [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }]
+          : [{ id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' }]),
+        listProviders: () => [{ id: 'buddy', name: 'b' }, { id: 'codearts', name: 'c' }],
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: (options: { provider: string; model: string }) => {
+          sent.push(`${options.provider}/${options.model}`)
+          return (async function* () {
+            yield { type: 'text', text: 'ok' }
+          })()
+        },
+      },
+    } as never
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async (provider: string) => {
+        poolCalls.n += 1
+        // 建池阶段（前两次）一律可用；请求阶段按 provider 区分：buddy 已不可用。
+        if (poolCalls.n <= 2) return { entry: { id: 'a1' }, credential: {} }
+        return provider === 'buddy' ? null : { entry: { id: 'a1' }, credential: {} }
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: pool,
+      expiryProbe: async (provider) => (provider === 'buddy' ? 100 : 900),
+    })
+
+    const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    for await (const _chunk of call.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] } as never)) {
+      // drain
+    }
+    // buddy 在请求期间不可用 ⇒ 被跳过，只发 codearts（不白白轮询不可用渠道）。
+    expect(sent).toEqual(['codearts/deepseek-v4.1-flash'])
+    expect(poolCalls.n).toBeGreaterThan(2)
+  })
+
   it('全部候选失败时如实抛最后一个错误（不静默成功）', async () => {
     const ctx = {
       logger: { warn: () => {}, info: () => {}, error: () => {} },
