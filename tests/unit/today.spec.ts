@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { LlmError } from '@deepseek-ai/dsh-llm'
+import { DSML_INVOKE_CLOSE, DSML_INVOKE_OPEN_PREFIX, DSML_PARAM_CLOSE, DSML_PARAM_OPEN_PREFIX, DSML_TOOL_CALLS_CLOSE, DSML_TOOL_CALLS_OPEN } from '../../src/dsml.js'
 import { NEVER, UNUSABLE } from '../../src/aggregate-core.js'
 import { buildVirtualModels } from '../../src/aggregate-catalog.js'
 import { todayExpiry } from '../../src/aggregate-expiry.js'
@@ -672,7 +673,7 @@ describe('Today 多轮 threadId 会话连续性', () => {
 // ── 组 F：DSML 流内归一化、图片拒绝、400 不换号、冷却时长边界与选号器 ──
 
 describe('Today DSML 流内归一化、错误处理与选号器边界', () => {
-  it('stream() 对跨分片切断的 DSML 双竖线执行实时归一化与流尾 flush()，并下发 tools', async () => {
+  it('stream() 把模型输出的 DSML 工具调用解析成 tool-call 块，正文不泄漏标签', async () => {
     let pollStep = 0
     let postedContent = ''
     const adapter = new TodayAdapter({
@@ -690,13 +691,9 @@ describe('Today DSML 流内归一化、错误处理与选号器边界', () => {
         }
         if (u.includes('/v1/conversations/messages')) {
           pollStep++
-          // 分 3 步切碎双竖线 DSML 标记，且末尾以待定前缀 '<｜' 收尾考验 flush()
-          const snapshots = [
-            '前言<｜｜DS',
-            '前言<｜｜DSML｜｜tool_calls>hi</｜｜DS',
-            '前言<｜｜DSML｜｜tool_calls>hi</｜｜DSML｜｜tool_calls><｜',
-          ]
-          const isLast = pollStep >= 3
+          const invoke = `${DSML_INVOKE_OPEN_PREFIX} name="bash">${DSML_PARAM_OPEN_PREFIX} name="command" string="true">ls -la${DSML_PARAM_CLOSE}${DSML_INVOKE_CLOSE}`
+          const toolBlock = `${DSML_TOOL_CALLS_OPEN}${invoke}${DSML_TOOL_CALLS_CLOSE}`
+          const isLast = pollStep >= 2
           return okJson({
             data: {
               items: [{
@@ -705,7 +702,7 @@ describe('Today DSML 流内归一化、错误处理与选号器边界', () => {
                 role: 'assistant',
                 state: isLast ? 'completed' : 'pending',
                 isFinal: isLast,
-                body: { parts: [{ messageType: 'text', content: { text: snapshots[Math.min(pollStep - 1, 2)] } }] },
+                body: { parts: [{ messageType: 'text', content: { text: pollStep === 2 ? `我先看看。${toolBlock}` : '我先看看。' } }] },
               }],
             },
           })
@@ -714,19 +711,27 @@ describe('Today DSML 流内归一化、错误处理与选号器边界', () => {
       },
     })
 
-    const out: string[] = []
+    const textPieces: string[] = []
+    const toolBlocks: Array<{ name?: string; arguments?: string }> = []
+    let finishReason: unknown
     for await (const c of adapter.stream({
       provider: 'today',
       model: 'deepseek-v4.1-flash',
       tools: [{ name: 'bash', description: 'run shell', parameters: { type: 'object' } }],
       messages: [{ role: 'user', content: [{ type: 'text', text: 'check' }] }],
     })) {
-      if (c.type === 'text-delta') out.push(c.text)
+      if (c.type === 'text-delta') textPieces.push(c.text)
+      if (c.type === 'block-end' && c.block.type === 'tool-call') toolBlocks.push(c.block)
+      if (c.type === 'finish') finishReason = c.reason
     }
 
     expect(postedContent).toContain('bash')
-    expect(postedContent).toContain('<｜DSML｜tool_calls>')
-    expect(out.join('')).toBe('前言<｜DSML｜tool_calls>hi</｜DSML｜tool_calls><｜')
+    expect(postedContent).toContain(DSML_TOOL_CALLS_OPEN)
+    expect(toolBlocks).toHaveLength(1)
+    expect(toolBlocks[0].name).toBe('bash')
+    expect(JSON.parse(String(toolBlocks[0].arguments))).toEqual({ command: 'ls -la' })
+    expect(textPieces.join('')).toBe('我先看看。')
+    expect(finishReason).toEqual({ kind: 'tool-calls' })
   })
 
   it('拒绝图片输入（UNSUPPORTED_CONTENT）且零网络；400 不换号且不写冷却', async () => {

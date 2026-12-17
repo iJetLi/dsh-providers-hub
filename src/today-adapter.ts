@@ -11,6 +11,7 @@ import { LlmError } from './llm-error-compat.js'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   LlmAdapter,
+  ToolCallId,
   type GenerateOptions,
   type LlmModelInfo,
   type LlmProviderInfo,
@@ -20,11 +21,11 @@ import {
 import type { AccountPool } from './account-pool.js'
 import { getChannelFetcher } from './channel-http-client.js'
 import { isAbortLike } from './aggregate-adapter.js'
-import { buildDsmlSystemPrompt, type DsmlToolSpec } from './dsml.js'
+import { buildDsmlSystemPrompt, DsmlContentExtractor, type DsmlToolSpec } from './dsml.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
 import { createModelCatalog, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { collectImages, serializeMessages } from './openai-compat.js'
-import { createDsmlMarkerNormalizer, fixDsmlMarkers, resolveEmptyResponseReason } from './sse.js'
+import { fixDsmlMarkers, hasUsableToolName, normalizeToolArguments, resolveEmptyResponseReason } from './sse.js'
 import { reportLedgerAccount } from './token-ledger.js'
 import {
   TODAY,
@@ -666,22 +667,38 @@ export class TodayAdapter extends LlmAdapter {
       },
     )
 
-    const dsmlFix = createDsmlMarkerNormalizer()
-    let started = false
-    let emittedText = ''
-    const blockIndex = 0
+    // DSML 提取器：把模型按注入提示词输出的 `<invoke>` 块解析成结构化 tool-call。
+    // Today 上游是纯文本轮询、无独立 reasoning 通道，故 reasoning 与正文合并输出；
+    // 工具调用单独建块，让 harness 真正执行它们（此前整段 DSML 都只当正文吐出）。
+    const dsmlExtractor = new DsmlContentExtractor()
+    let nextIndex = 0
+    let textStarted = false
+    let textIndex = -1
+    let textBody = ''
+    const toolBlocks: Array<{ index: number; id: string; name: string; arguments: string }> = []
 
     for (;;) {
       while (queue.length > 0) {
         const delta = queue.shift()!
-        const fixed = dsmlFix.push(delta)
-        if (fixed.length === 0) continue
-        if (!started) {
-          started = true
-          yield { type: 'block-start', index: blockIndex, blockType: 'text' }
+        const extracted = dsmlExtractor.feed(delta)
+        const visible = extracted.reasoning + extracted.text
+        if (visible.length > 0) {
+          if (!textStarted) {
+            textStarted = true
+            textIndex = nextIndex++
+            yield { type: 'block-start', index: textIndex, blockType: 'text' }
+          }
+          textBody += visible
+          yield { type: 'text-delta', index: textIndex, text: visible }
         }
-        emittedText += fixed
-        yield { type: 'text-delta', index: blockIndex, text: fixed }
+        for (const call of extracted.toolCalls) {
+          if (!hasUsableToolName(call.name)) continue
+          const index = nextIndex++
+          const id = `dsml_${index}`
+          toolBlocks.push({ index, id, name: call.name, arguments: call.arguments })
+          yield { type: 'block-start', index, blockType: 'tool-call' }
+          yield { type: 'tool-call-delta', index, id: ToolCallId(id), name: call.name, argumentsDelta: call.arguments }
+        }
       }
       if (finished) break
       await new Promise<void>((resolve) => { notify = resolve })
@@ -691,30 +708,40 @@ export class TodayAdapter extends LlmAdapter {
     if (pollError !== undefined) throw pollError
 
     const result = pollResult ?? { text: '', rewritten: false }
+    let authoritativeText: string | undefined
     if (!result.rewritten) {
-      const tail = dsmlFix.flush()
-      if (tail.length > 0) {
-        if (!started) {
-          started = true
-          yield { type: 'block-start', index: blockIndex, blockType: 'text' }
+      const flushed = dsmlExtractor.flush()
+      const visibleTail = flushed.reasoning + flushed.text
+      if (visibleTail.length > 0) {
+        if (!textStarted) {
+          textStarted = true
+          textIndex = nextIndex++
+          yield { type: 'block-start', index: textIndex, blockType: 'text' }
         }
-        emittedText += tail
-        yield { type: 'text-delta', index: blockIndex, text: tail }
-      }
-      if (started) {
-        yield { type: 'block-end', index: blockIndex, block: { type: 'text', text: emittedText } }
+        textBody += visibleTail
+        yield { type: 'text-delta', index: textIndex, text: visibleTail }
       }
     } else {
-      // 上游发生了非前缀改写：丢弃旧缓冲、绝不再切片追加错串；以终态权威全文收尾
-      dsmlFix.flush()
-      const authoritativeText = fixDsmlMarkers(result.text)
-      if (!started && authoritativeText.length > 0) {
-        started = true
-        yield { type: 'block-start', index: blockIndex, blockType: 'text' }
-        yield { type: 'text-delta', index: blockIndex, text: authoritativeText }
+      // 上游发生了非前缀改写：丢弃旧缓冲、绝不再切片追加错串；以终态权威全文收尾。
+      // 工具块基于流式 delta 已发出，无法撤回，维持原样；正文以权威全文覆盖。
+      dsmlExtractor.flush()
+      authoritativeText = fixDsmlMarkers(result.text)
+      if (!textStarted && authoritativeText.length > 0) {
+        textStarted = true
+        textIndex = nextIndex++
+        yield { type: 'block-start', index: textIndex, blockType: 'text' }
+        yield { type: 'text-delta', index: textIndex, text: authoritativeText }
       }
-      if (started) {
-        yield { type: 'block-end', index: blockIndex, block: { type: 'text', text: authoritativeText } }
+    }
+
+    if (textStarted) {
+      yield { type: 'block-end', index: textIndex, block: { type: 'text', text: authoritativeText ?? textBody } }
+    }
+    for (const tb of toolBlocks) {
+      yield {
+        type: 'block-end',
+        index: tb.index,
+        block: { type: 'tool-call', id: ToolCallId(tb.id), name: tb.name, arguments: normalizeToolArguments(tb.arguments) },
       }
     }
 
@@ -727,7 +754,10 @@ export class TodayAdapter extends LlmAdapter {
       rememberThreadSession(nextKey, sent.threadId, cachedSession?.assistantIds, result.messageId)
     }
 
-    const reason = resolveEmptyResponseReason({ kind: 'stop' }, started ? 1 : 0)
+    const blockCount = (textStarted ? 1 : 0) + toolBlocks.length
+    const reason = toolBlocks.length > 0
+      ? { kind: 'tool-calls' as const }
+      : resolveEmptyResponseReason({ kind: 'stop' as const }, blockCount)
     yield { type: 'usage', usage: { inputTokens: 0, outputTokens: 0 } }
     yield { type: 'finish', reason }
   }
