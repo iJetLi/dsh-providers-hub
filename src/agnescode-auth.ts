@@ -36,6 +36,7 @@ import {
   type AgnescodeHarvestAttempt,
 } from './agnescode.js'
 import { syncAccountExpiry, type ExpiryAccessors } from './expiry-sync.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /** 用于 Jet Hub 面板的只读登录状态。 */
 export interface AgnescodeLoginStatus {
@@ -98,7 +99,7 @@ export class AgnescodeAuth extends Service {
 
   constructor(ctx: Context, options: AgnescodeAuthOptions = {}) {
     const product = options.product ?? AGNESCODE
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = product.defaultCredentialRef
     this.harvest = options.harvest ?? harvestAgnescodeLocalSession

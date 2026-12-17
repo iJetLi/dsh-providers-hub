@@ -41,6 +41,7 @@ import {
   MAGICREW_USER_AGENT,
   type MagicrewProduct,
 } from './magicrew-product.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /** 一个账号的完整凭据。**不存密码**（JWT 30 天 + refresh_token 自滚，存密码得不偿失）。 */
 export interface MagicrewCredential {
@@ -701,7 +702,7 @@ export class MagicrewAuth extends Service {
   constructor(ctx: Context, options: MagicrewAuthOptions = {}) {
     const product = options.product ?? MAGICREW
     // ⚠️ 服务名 = `${product.id}Auth`（cordis 文档硬要求：id 同时是服务名）。
-    super(ctx, `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, `${product.id}Auth`))
     this.product = product
     this.explicitFetchImpl = options.fetchImpl
     this.fetchFor = options.fetchFor

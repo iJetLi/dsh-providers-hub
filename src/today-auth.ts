@@ -18,6 +18,7 @@ import {
   parseTodayCredential,
   type TodayCredential,
 } from './today.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /** 面板只读登录状态。 */
 export interface TodayLoginStatus {
@@ -54,7 +55,7 @@ export class TodayAuth extends Service {
 
   constructor(ctx: Context, options: TodayAuthOptions = {}) {
     const product = options.product ?? TODAY
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = product.defaultCredentialRef
   }

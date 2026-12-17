@@ -59,6 +59,7 @@ import {
 import { exchangeMonkeycodeSessionForKey, fetchMonkeycodeProfile, isMonkeycodeSessionExpiredError } from './monkeycode-credits.js'
 import { AccountPool } from './account-pool.js'
 import { syncAccountExpiry, type ExpiryAccessors } from './expiry-sync.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /**
  * 「会话还没生效」之后的重试间隔（毫秒）。
@@ -192,7 +193,7 @@ export class MonkeycodeAuth extends Service {
 
   constructor(ctx: Context, options: MonkeycodeAuthOptions = {}) {
     const product = options.product ?? MONKEYCODE
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = product.defaultCredentialRef
     this.browserLoginFactory = options.browserLoginFactory ?? startMonkeycodeBrowserLogin

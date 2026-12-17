@@ -47,6 +47,7 @@ import {
 import { exchangeBaizhiSessionForKey, fetchBaizhiProfile, type BaizhiIssuedKey } from './baizhi-credits.js'
 import { AccountPool } from './account-pool.js'
 import { syncAccountExpiry, type ExpiryAccessors } from './expiry-sync.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /**
  * 百智云凭据 → 账号池有效期的提取器。
@@ -148,7 +149,7 @@ export class BaizhiAuth extends Service {
 
   constructor(ctx: Context, options: BaizhiAuthOptions = {}) {
     const product = options.product ?? BAIZHI
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = product.defaultCredentialRef
     this.browserLoginFactory = options.browserLoginFactory ?? startBaizhiBrowserLogin

@@ -71,6 +71,7 @@ import {
   type RemoteCatalogOutcome,
   type RemoteModel,
 } from './models.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /**
  * CodeArts 历史单凭据 ref 常量。
@@ -163,7 +164,7 @@ export class CodeArtsAuth extends Service {
   private readonly terminalWarned = new Map<string, string>()
 
   constructor(ctx: Context, options: { fetcher?: typeof fetch } = {}) {
-    super(ctx, 'codeartsAuth')
+    super(ctx, resolveServiceName(ctx, 'codeartsAuth'))
     if (options.fetcher) this.fetchImpl = options.fetcher
   }
 

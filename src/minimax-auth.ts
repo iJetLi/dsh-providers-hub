@@ -48,6 +48,7 @@ import {
   fetchMinimaxForcedLoginUrl,
   type MinimaxDeviceAuthorization,
 } from './minimax-oauth.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /**
  * 过期信息提取器（供共享实现 `refreshAccountWithReconcile` 用）。
@@ -336,7 +337,7 @@ export class MinimaxAuth extends Service {
 
   constructor(ctx: Context, private readonly options: MinimaxAuthOptions = {}) {
     const product = options.product ?? MINIMAX
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = product.defaultCredentialRef
     this.journalHome = options.journalHome
@@ -474,7 +475,7 @@ export class MinimaxAuth extends Service {
   ): Promise<{ accountId?: string; nickname?: string; userId?: string }> {
     // ⚠️ 与 `fetchModels` 同一份 XFF 取法（`typeof` 判一下：单测/旧接线可能传
     //    只实现部分方法的池替身，直接 `.minimaxXff()` 会抛 TypeError）。
-    const pool = this.ctx.accountPool
+    const pool = ownAccountPool<AccountPool>(this.ctx)
     const xff = typeof pool?.minimaxXff === 'function' ? pool.minimaxXff() : undefined
     // ⚠️ 查不到（含抛错、401、非 JSON、空 name）一律 `undefined`，不阻塞登录。
     const identity = options.nickname === undefined
@@ -1330,7 +1331,7 @@ export class MinimaxAuth extends Service {
        */
       // ⚠️ 用 `typeof` 判一下：单测/旧接线可能传只实现部分方法的池替身，
       //    直接 `.minimaxXff()` 会在那种替身上抛 `TypeError`（`?.` 挡不住）。
-      const pool = this.ctx.accountPool
+      const pool = ownAccountPool<AccountPool>(this.ctx)
       const xff = typeof pool?.minimaxXff === 'function' ? pool.minimaxXff() : undefined
       let geoRouted = false
       const response = await minimaxFetch(
@@ -1459,7 +1460,7 @@ export class MinimaxAuth extends Service {
     }
 
     // ⚠️ 与 `fetchModels` / `persistLogin` **同一份** XFF 取法。
-    const xffPool = this.ctx.accountPool
+    const xffPool = ownAccountPool<AccountPool>(this.ctx)
     const xff = typeof xffPool?.minimaxXff === 'function' ? xffPool.minimaxXff() : undefined
 
     for (const entry of entries) {

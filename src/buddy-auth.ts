@@ -30,6 +30,7 @@ import {
   syncAccountExpiry,
   type ExpiryAccessors,
 } from './expiry-sync.js'
+import { resolveServiceName, ownAccountPool } from './service-name.js'
 
 /**
  * CodeBuddy 系凭据 → 账号池有效期的提取器。
@@ -173,7 +174,7 @@ export class BuddyAuth extends Service {
     // CodeBuddy 与 WorkBuddy 需要同时存在两个实例。按产品 id 派生即可得到
     // 稳定且互不冲突的两个名字：buddy → `buddyAuth`（与改造前完全一致）、
     // workbuddy → `workbuddyAuth`；显式传入 serviceName 可覆盖。
-    super(ctx, options.serviceName ?? `${product.id}Auth`)
+    super(ctx, resolveServiceName(ctx, options.serviceName ?? `${product.id}Auth`))
     this.product = product
     this.credentialRefName = this.product.defaultCredentialRef
   }
