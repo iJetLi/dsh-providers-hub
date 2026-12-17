@@ -277,25 +277,40 @@ function unwrapEnvelopeData(payload: Record<string, unknown>): Record<string, un
 
 /**
  * 若该 URL 是签到端点，返回官方签名形态的请求；其余端点（`credit/details` 等）
- * 返回 `undefined`，保持原来的 Bearer 请求逐字节不变。
+ * 返回 `not-signin`，保持原来的 Bearer 请求逐字节不变。
+ *
+ * ⚠️ **签到端点构造失败必须 fail-closed**（2026-12-17 审计跟进）：不能像初版那样
+ * `catch { return undefined }` 静默退回裸 Bearer —— 那正是本 PR 要消灭的「假成功」
+ * 形态（HTTP 200 + `claim_result: 1` 但积分不落账）。失败时返回可操作的错误文案。
  */
+type SignedSigninLookup =
+  | { kind: 'not-signin' }
+  | { kind: 'signed'; url: string; headers: Headers }
+  | { kind: 'error'; message: string }
+
 function signedSigninRequestFor(
   url: string,
   credential: MinimaxCredential,
   init: { method: string; body?: string },
   product: MinimaxProduct,
-): { url: string; headers: Headers } | undefined {
+): SignedSigninLookup {
   let pathName: string
   try {
     pathName = new URL(url).pathname
   } catch {
-    return undefined
+    return { kind: 'not-signin' }
   }
-  if (pathName !== MINIMAX_SIGNIN_STATUS_PATH && pathName !== MINIMAX_SIGNIN_CLAIM_PATH) return undefined
+  if (pathName !== MINIMAX_SIGNIN_STATUS_PATH && pathName !== MINIMAX_SIGNIN_CLAIM_PATH) {
+    return { kind: 'not-signin' }
+  }
   try {
-    return buildMinimaxSignedSigninRequest(product, credential, pathName, init.method, init.body)
-  } catch {
-    return undefined
+    const signed = buildMinimaxSignedSigninRequest(product, credential, pathName, init.method, init.body)
+    return { kind: 'signed', url: signed.url, headers: signed.headers }
+  } catch (error) {
+    return {
+      kind: 'error',
+      message: error instanceof Error ? error.message : String(error),
+    }
   }
 }
 
@@ -317,9 +332,14 @@ async function requestEnvelope(
 ): Promise<EnvelopeResult> {
   try {
     // ⚠️ 签到两个端点必须发官方客户端签名形态（2026-12-16 实测：裸请求假成功、
-    // 积分不落账）。其余端点 `signedSigninRequestFor` 返回 undefined，行为不变。
+    // 积分不落账）。其余端点 `signedSigninRequestFor` 返回 `not-signin`，行为不变；
+    // 签到端点构造失败返回 `error`，走 fail-closed（绝不退回裸 Bearer）。
     const signedSignin = signedSigninRequestFor(url, credential, init, product)
-    const requestUrl = signedSignin?.url ?? url
+    if (signedSignin.kind === 'error') {
+      // ⚠️ fail-closed：绝不静默退回裸 Bearer（那会被上游「假成功」骗过）。
+      return { ok: false, code: -1, message: signedSignin.message }
+    }
+    const requestUrl = signedSignin.kind === 'signed' ? signedSignin.url : url
     // ⚠️ 必须传**真正的 `Headers` 实例**，不能 `{...headers}` 摊平成普通对象 ——
     // 后者会被 fetch 正常接受（看不出问题），但调用方拿到的 `.headers` 不再有
     // `.get()`，任何「断言某个头没被误设」的检查都会崩（写用例时实测到了）。
@@ -330,7 +350,7 @@ async function requestEnvelope(
       // ⚠️ 走 `minimaxHeadersFor`：国际站会附上用户设置的 `X-Forwarded-For`
       //（绕开 Akamai 按出口 IP 的地理分流，见 `src/minimax.ts` 的 `withMinimaxXff`）。
       const headers = minimaxHeadersFor(credential, xff, product.id)
-      if (signedSignin !== undefined) {
+      if (signedSignin.kind === 'signed') {
         // 官方签名头：yy / x-timestamp / x-signature / User-Agent: MiniMaxCode。
         // Authorization 与 Accept 已由 minimaxHeadersFor 设置，这里只补官方头；
         // 国际站的 X-Forwarded-For 仍保留。

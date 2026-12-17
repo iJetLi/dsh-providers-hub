@@ -23,7 +23,8 @@
  */
 import { describe, expect, it } from 'vitest'
 import { claimMinimaxDailyCheckin, fetchMinimaxCreditBalance, fetchMinimaxSigninStatus } from '../../src/minimax-credits.js'
-import { readMinimaxProbeCredential } from './minimax-credential.js'
+import { MINIMAX } from '../../src/minimax-product.js'
+import { fillMinimaxProbeIdentity, readMinimaxProbeCredential } from './minimax-credential.js'
 
 const enabled = process.env.DSH_MINIMAX_E2E === '1'
   && process.env.DSH_MINIMAX_CLAIM_E2E_CONFIRM === 'yes'
@@ -45,7 +46,9 @@ describeGate('MiniMax 真实签到领取探针（会改动当日签到状态）'
 
   it('领取前状态可读，且 dailyCredit === points（800，不含 bonus_points）', async (ctx) => {
     if (probe?.expired !== false) ctx.skip()
-    const before = await fetchMinimaxSigninStatus(credential!)
+    // ⚠️ 2026-12-17 起签到签名要求 `user_id`；客户端 auth.json 不含身份，探针先补一次。
+    const credentialWithIdentity = await fillMinimaxProbeIdentity(credential!, MINIMAX)
+    const before = await fetchMinimaxSigninStatus(credentialWithIdentity)
     expect(before).not.toBeNull()
     // ⚠️ 现场实证 `dailyCredit` 是 points（总数）而非 points + bonus_points。
     // 实测第 1 天：points=800 / bonus_points=400，两者**不得相加**（会虚高一倍）。
@@ -56,15 +59,16 @@ describeGate('MiniMax 真实签到领取探针（会改动当日签到状态）'
 
   it('执行领取（已领过则为 already-claimed，幂等）', async (ctx) => {
     if (probe?.expired !== false) ctx.skip()
+    const credentialWithIdentity = await fillMinimaxProbeIdentity(credential!, MINIMAX)
 
-    const before = await fetchMinimaxSigninStatus(credential!)
+    const before = await fetchMinimaxSigninStatus(credentialWithIdentity)
     // ⚠️ 状态先行：已领则不重复发 claim（省一次请求；服务端本身也幂等）。
     if (before?.todayCheckedIn === true) {
       console.log('[minimax-claim] 今日已领取，跳过 claim 调用（状态先行；不消耗机会）。')
     }
 
-    const balanceBefore = await fetchMinimaxCreditBalance(credential!)
-    const outcome = await claimMinimaxDailyCheckin(credential!)
+    const balanceBefore = await fetchMinimaxCreditBalance(credentialWithIdentity)
+    const outcome = await claimMinimaxDailyCheckin(credentialWithIdentity)
 
     switch (outcome.kind) {
       case 'claimed':
@@ -90,13 +94,13 @@ describeGate('MiniMax 真实签到领取探针（会改动当日签到状态）'
     expect(['claimed', 'already-claimed', 'inactive', 'failed']).toContain(outcome.kind)
 
     // 领取后复核：余额应可读（可能因积分入账而变化）。
-    const balanceAfter = await fetchMinimaxCreditBalance(credential!)
+    const balanceAfter = await fetchMinimaxCreditBalance(credentialWithIdentity)
     console.log(`[minimax-claim] 余额：${balanceBefore?.total ?? 'null'}`
       + ` → ${balanceAfter?.total ?? 'null'}`)
 
     // 领取后状态复核：`claimed` 之后服务端应显示今日已领。
     if (outcome.kind === 'claimed') {
-      const after = await fetchMinimaxSigninStatus(credential!)
+      const after = await fetchMinimaxSigninStatus(credentialWithIdentity)
       console.log(`[minimax-claim] 领取后：今日已领=${after?.todayCheckedIn}`
         + ` 连续=${after?.streakDays} 今日额度=${after?.dailyCredit}`)
       // ⚠️ 这是「幂等判据是 claim_result 而非 HTTP 状态码」的**闭环证据**：

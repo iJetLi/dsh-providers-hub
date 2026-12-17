@@ -10,7 +10,8 @@ import {
 } from '../../src/minimax-credits.js'
 import type { MinimaxCredential } from '../../src/minimax.js'
 
-const CRED: MinimaxCredential = { access_token: 'a'.repeat(60), token_type: 'Bearer' }
+// ⚠️ 2026-12-17 起签到签名要求凭据带 `user_id`（缺则 fail-closed），测试凭据必须给出。
+const CRED: MinimaxCredential = { access_token: 'a'.repeat(60), user_id: 'test-user', token_type: 'Bearer' }
 
 /** 造一个合法的 7 天面板。 */
 function makePanel(overrides: Record<string, unknown> = {}): Record<string, unknown> {

@@ -68,6 +68,19 @@ export interface MinimaxCredential {
    */
   user_id?: string
   /**
+   * 上游 `realUserID`（`GET /v1/api/user/info` 的 `data.userInfo.realUserID`）。
+   *
+   * ⚠️ **与 `user_id` 不是同一个值**（2026-12-17 审计跟进）：
+   * - `user_id` = `userInfo.userID`，是同账号去重判据（见上一字段），**不得改语义**；
+   * - `real_user_id` = `userInfo.realUserID`，是**官方 CLI `bQe()` 签到时**
+   *   query 里 `user_id` 的取值（实测两站都有、与 `userID` 不同）。
+   *
+   * 签到签名优先用 `real_user_id`；存量凭据缺失时回退 `user_id`（真机已验证
+   * 服务端接受当前形态）。同样**不是令牌字段** ⇒ 续期由 `inheritMinimaxIdentity`
+   * 的 `{ ...previous, ...refreshed }` 自然继承。
+   */
+  real_user_id?: string
+  /**
    * 历史代际的 refresh_token（**新→旧**，最多 3 条；2026-10-24 本地试验版新增）。
    *
    * ## 为什么留它
