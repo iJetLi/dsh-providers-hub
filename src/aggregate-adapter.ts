@@ -562,6 +562,21 @@ export class AggregateAdapter extends LlmAdapter {
   private readonly activeProviderByModel = new Map<string, string>()
 
   /**
+   * **按会话**的「上次实际转发成功的渠道」：键 `${sessionId}\u0000${modelKey}`。
+   *
+   * ## 为什么必须按会话分开（用户报障 2026-12-18）
+   *
+   * 用户截图里胶囊显示 `Loomy (讯飞) · 4909积分`，而他当前会话实际用的不是 Loomy。
+   * 根因：`activeProviderByModel` 是**全局**的（只按模型键记），多个会话同时用
+   * `aggregate/auto` 时，A 会话最后成功走的是 Loomy ⇒ B 会话的徽标也显示 Loomy。
+   *
+   * ⇒ 徽标问「**这个会话**上次实际用的渠道」时按会话键查；`sessionId` 缺省
+   *（老客户端 / 非会话调用）仍退回旧的按模型键语义，行为不变。
+   * ⚠️ 与 `activeProviderByModel` 一样：进程内、不落盘、重启归零。
+   */
+  private readonly activeProviderBySessionModel = new Map<string, string>()
+
+  /**
    * 每个候选（`provider\0realId`）的**能力**缓存：窗口 / 档位 / 图片。
    *
    * ## 为什么需要它
@@ -807,9 +822,17 @@ export class AggregateAdapter extends LlmAdapter {
    *   **插入顺序**而非「最近写入顺序」（覆盖已存在的键**不改变**其位置）。
    *   ⚠️ 故这里**显式维护一个「最近写入」指针**，而不是依赖迭代顺序
    *   （否则「切回一个之前用过的渠道」时顺序会错，徽标显示旧渠道）。
+   * @param sessionId - **当前会话 id**（可选，2026-12-18 加，用户报障：胶囊显示的
+   *   provider 与实际不一致）。给了就优先查「这个会话 + 这个模型」的记录；
+   *   该会话还没有记录时回落到按模型键的旧语义（不返回 `null`，避免老会话首帧空白）。
    * @returns 渠道 id；无历史时 `null`（调用方据此**不渲染**徽标）。
    */
-  activeProvider(canonicalId?: string): string | null {
+  activeProvider(canonicalId?: string, sessionId?: string): string | null {
+    if (typeof sessionId === 'string' && sessionId.length > 0
+      && typeof canonicalId === 'string' && canonicalId.length > 0) {
+      const bySession = this.activeProviderBySessionModel.get(`${sessionId}\u0000${canonicalId}`)
+      if (bySession !== undefined) return bySession
+    }
     if (typeof canonicalId === 'string' && canonicalId.length > 0) {
       return this.activeProviderByModel.get(canonicalId) ?? null
     }
@@ -3318,6 +3341,11 @@ export class AggregateAdapter extends LlmAdapter {
           //    覆盖已存在的键**不改变**其位置 ⇒ 不能靠它取「最近」。
           self.activeProviderByModel.set(modelKey, pendingProvider)
           self.lastActiveProvider = pendingProvider
+          // ⚠️ 同时记「本会话 + 本模型」的渠道（用户报障 2026-12-18：胶囊显示的
+          //    provider 与实际不一致）。`sessionId` 为空时不写（无法区分会话）。
+          if (sessionId.length > 0) {
+            self.activeProviderBySessionModel.set(`${sessionId}\u0000${modelKey}`, pendingProvider)
+          }
         }
         try {
           // ⚠️ 派发必须带上「聚合调用」标记（见 `aggregate-dispatch-context.ts`）：

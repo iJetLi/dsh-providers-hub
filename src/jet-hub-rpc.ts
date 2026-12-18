@@ -2638,7 +2638,7 @@ export interface ModelCatalogSource {
    *
    * @param canonicalId - 省略时返回「最近一次任意虚拟模型的转发渠道」。
    */
-  activeProvider?(canonicalId?: string): string | null
+  activeProvider?(canonicalId?: string, sessionId?: string): string | null
   /**
    * 「按临期排序」用的候选到期时刻（**可选** —— 只有聚合适配器实现它）。
    *
@@ -13318,8 +13318,12 @@ function registerJetHubEndpoints(
         //    为它报错会让会话输入区出现无意义的错误（本仓库对「非关键路径失败」
         //    的既有取向是安静降级，见 `usage-badge.js` 的目录解析注释）。
         const canonicalId = (payload as { canonicalId?: unknown } | undefined)?.canonicalId
+        const sessionId = (payload as { sessionId?: unknown } | undefined)?.sessionId
         const provider = typeof canonicalId === 'string' && canonicalId.length > 0
-          ? (source?.activeProvider?.(canonicalId) ?? null)
+          ? (source?.activeProvider?.(
+            canonicalId,
+            typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : undefined,
+          ) ?? null)
           : (source?.activeProvider?.() ?? null)
         const value: RpcAggregateActiveProviderResponse = { provider }
         return { ok: true, value }

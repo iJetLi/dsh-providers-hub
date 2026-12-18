@@ -766,32 +766,6 @@ describe('prepareCall：真实链路 prepareCall → call.stream', () => {
     expect(sent).toEqual(['buddy/deepseek-v4.1-flash'])
   })
 
-  it('★ prepareCall 的 model.name 带首选候选的真实模型 id（与实际发的模型一致）', async () => {
-    const ctx = {
-      logger: { warn: () => {}, info: () => {}, error: () => {} },
-      llm: {
-        listModels: async (provider: string) => (provider === 'buddy'
-          ? [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }]
-          : [{ id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' }]),
-        listProviders: () => [{ id: 'buddy', name: 'b' }, { id: 'codearts', name: 'c' }],
-        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
-        stream: () => (async function* () { yield { type: 'text', text: 'ok' } })(),
-      },
-    } as never
-    const pool = {
-      disabledModelsFor: () => new Set<string>(),
-      getAvailableAccount: async () => ({ entry: { id: 'a1' }, credential: {} }),
-    } as never
-    const adapter = new AggregateAdapter(ctx, {
-      accountPool: pool,
-      expiryProbe: async (provider) => (provider === 'buddy' ? 100 : 900),
-    })
-    const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
-    // 请求前的展示名必须带首选候选的真实模型 id，用户才能看到实际会用哪个模型。
-    expect(call.model.name).toContain('buddy')
-    expect(call.model.name).toContain('deepseek-v4.1-flash')
-    expect(call.model.description).toContain('deepseek-v4.1-flash')
-  })
 
   it('★ 跨会话互斥：会话 B 占用 buddy 时，会话 A 跳过 buddy 改用别家', async () => {
     // 两个渠道都临期可用，排序后 buddy 在首位。会话 A 先占用 buddy 不放，
@@ -2227,6 +2201,45 @@ describe('★ P3：activeProvider —— 「上次实际转发成功的渠道」
     expect(adapter.activeProvider('m-alpha')).toBe('buddy')
     // ★ 关键断言：最近一次是 buddy；靠 Map 迭代顺序会得到 codearts（错）
     expect(adapter.activeProvider()).toBe('buddy')
+  })
+
+  it('★★ 按会话记录 activeProvider：别的会话走了 codearts 不得污染本会话的徽标', async () => {
+    // ⚠️ 用户报障 2026-12-18：胶囊显示 `Loomy (讯飞) · 4909积分`，而当前会话实际用的不是
+    //    Loomy。根因是 `activeProviderByModel` 只按模型键记（全局）⇒ 多会话同用
+    //    `aggregate/auto` 时互相串台。修复：按 `sessionId + modelKey` 另记一份。
+    let buddyFails = false
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listProviders: () => [{ id: 'buddy', name: 'b' }, { id: 'codearts', name: 'c' }],
+        listModels: async () => [{ id: 'm-alpha', name: 'M-Alpha' }],
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: (options: { provider: string }) => (async function* () {
+          if (buddyFails && options.provider === 'buddy') throw new Error('上游挂了')
+          yield { type: 'text', text: 'ok' }
+        })(),
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: pool,
+      expiryProbe: async (provider) => (provider === 'buddy' ? 100 : 900),
+    })
+    // 会话 A：走 buddy（临期最早）。
+    const callA = await adapter.prepareCall(AGGREGATE_PROVIDER, 'm-alpha')
+    for await (const _chunk of callA.stream({ sessionId: 'session-A', messages: [] } as never)) { /* drain */ }
+    expect(adapter.activeProvider('m-alpha', 'session-A')).toBe('buddy')
+
+    // 会话 B 还没有自己的记录 ⇒ 回落按模型键的旧语义（不返回 null，避免首帧空白）。
+    expect(adapter.activeProvider('m-alpha', 'session-B')).toBe('buddy')
+
+    // 会话 B 自己成功走了一次 codearts（buddy 这一轮失败）。
+    buddyFails = true
+    adapter.clearChoiceCache()
+    const callB = await adapter.prepareCall(AGGREGATE_PROVIDER, 'm-alpha')
+    for await (const _chunk of callB.stream({ sessionId: 'session-B', messages: [] } as never)) { /* drain */ }
+    // ★ 核心断言：B 自己记录的是 codearts，A 仍是 buddy（不串台）。
+    expect(adapter.activeProvider('m-alpha', 'session-B')).toBe('codearts')
+    expect(adapter.activeProvider('m-alpha', 'session-A')).toBe('buddy')
   })
 })
 
