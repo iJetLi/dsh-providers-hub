@@ -527,6 +527,22 @@ export class AggregateAdapter extends LlmAdapter {
   private readonly emptyCandidateCause = new Map<string, EmptyCandidateCause>()
 
   /**
+   * **跨会话的 provider 占用表**（用户报障：多个任务同时用同一提供商被风控）。
+   *
+   * `provider → 占用它的会话 id 集合`。同一时刻，**不同会话**不应同时打同一个
+   * provider（否则并发集中在一家、触发风控）；**同一会话**的并发请求（主回复 +
+   * 标题 + 压缩）则允许共用（占用集合按 sessionId 记，同会话不冲突）。
+   *
+   * ⚠️ **进程内、不落盘、重启归零**：本表是「此刻谁在用谁」的瞬时状态，与
+   * `dispatchLoad`（账号级负载窗口）互补 —— 后者管「同 provider 内多账号摊开」，
+   * 本表管「跨会话的 provider 互斥」。
+   *
+   * ⚠️ **仅用于聚合路由**（在多个 provider 之间选一个时生效）；直连是用户明确
+   * 指定的 provider，不参与互斥。
+   */
+  private readonly providerClaims = new Map<string, Set<string>>()
+
+  /**
    * 「上次**实际**转发成功的渠道」——按虚拟模型分别记录（P3，供用量徽标显示）。
    *
    * ## ⚠️ 语义是**真实历史**，不是预测
@@ -2738,6 +2754,74 @@ export class AggregateAdapter extends LlmAdapter {
   }
 
   /**
+   * 该 provider 是否已被**其他会话**占用（用户报障：多会话同打一家被风控）。
+   *
+   * ⚠️ 占用集合里**只有当前 sessionId**（同一会话的并发请求）⇒ 不算「被其他会话占用」，
+   *    返回 `false`（同会话允许共用）。集合为空或只有当前会话 ⇒ 未占用。
+   */
+  private isProviderClaimedByOther(provider: string, sessionId: string): boolean {
+    const claimants = this.providerClaims.get(provider)
+    if (claimants === undefined || claimants.size === 0) return false
+    for (const claimant of claimants) {
+      if (claimant !== sessionId) return true
+    }
+    return false
+  }
+
+  /**
+   * 尝试占用某 provider（当前会话）。
+   *
+   * - 若已被**其他会话**占用 ⇒ 返回 `false`（不占用，调用方应跳过/换别家）；
+   * - 否则把当前 sessionId 加入集合、返回 `true`。
+   *
+   * ⚠️ **幂等**：同一会话重复占用同一 provider（并发请求）不重复计数、不拒绝。
+   */
+  private claimProvider(provider: string, sessionId: string): boolean {
+    const existing = this.providerClaims.get(provider)
+    if (existing !== undefined && this.isProviderClaimedByOther(provider, sessionId)) {
+      return false
+    }
+    let claimants = this.providerClaims.get(provider)
+    if (claimants === undefined) {
+      claimants = new Set<string>()
+      this.providerClaims.set(provider, claimants)
+    }
+    claimants.add(sessionId)
+    return true
+  }
+
+  /** 释放某 provider 上当前会话的占用（请求结束，无论成功失败）。 */
+  private releaseProvider(provider: string, sessionId: string): void {
+    const claimants = this.providerClaims.get(provider)
+    if (claimants === undefined) return
+    claimants.delete(sessionId)
+    if (claimants.size === 0) this.providerClaims.delete(provider)
+  }
+
+  /**
+   * 把候选序按「未被其他会话占用」优先重排：未被占用的按原序在前，
+   * 被其他会话占用的按原序在后。
+   *
+   * ⚠️ **退化安全**：若**全部**候选都被其他会话占用，本函数不改变顺序
+   *    （调用方据此回退到不互斥，避免「所有候选都跳过 ⇒ 请求无法发出」的死锁）。
+   *
+   * @returns 重排后的候选；`false` 表示「没有任何候选未被占用」（应回退不互斥）。
+   */
+  private reorderByProviderClaim(
+    targets: readonly DispatchTarget[],
+    sessionId: string,
+  ): { ordered: DispatchTarget[]; hasUnclaimed: boolean } {
+    const unclaimed: DispatchTarget[] = []
+    const claimed: DispatchTarget[] = []
+    for (const target of targets) {
+      if (this.isProviderClaimedByOther(target.provider, sessionId)) claimed.push(target)
+      else unclaimed.push(target)
+    }
+    if (unclaimed.length === 0) return { ordered: [...targets], hasUnclaimed: false }
+    return { ordered: [...unclaimed, ...claimed], hasUnclaimed: true }
+  }
+
+  /**
    * 取目标模型的**三项**能力：**上下文窗口**、**思考档位 id**、**是否收得了图片**。
    *
    * ⚠️ 三项**共用同一次 `resolveModelInfo` 调用** —— 不额外发请求。这是把窗口与
@@ -3170,8 +3254,21 @@ export class AggregateAdapter extends LlmAdapter {
        * ⇒ 记录类型，切换前判定（`text` 是安全类型，因为它最可能就是下一个候选要开的）。
        */
       const openedBlocks = new Map<number, string>()
-      for (let index = 0; index < targets.length; index += 1) {
-        const target = targets[index]!
+      // ⚠️ **跨会话 provider 互斥**（用户报障：多个任务同时用同一提供商被风控）。
+      //
+      // `sessionId` 为空（本地网关等不带会话标识）⇒ 无法区分会话，不互斥。
+      // 有未被其他会话占用的候选 ⇒ **强制互斥**（被其他会话占用的候选沉底/跳过）；
+      // **全部**被其他会话占用 ⇒ 回退不互斥（避免「所有候选都跳过 ⇒ 请求发不出去」的死锁）。
+      //
+      // ⚠️ 只影响**聚合路由**的候选序；直连是用户明确指定的 provider，不参与。
+      const sessionId = typeof options.sessionId === 'string' ? options.sessionId : ''
+      const claimInfo = sessionId.length > 0
+        ? self.reorderByProviderClaim(targets, sessionId)
+        : { ordered: [...targets], hasUnclaimed: true }
+      const orderedTargets = claimInfo.ordered
+      const enforceClaim = claimInfo.hasUnclaimed
+      for (let index = 0; index < orderedTargets.length; index += 1) {
+        const target = orderedTargets[index]!
         // ⚠️ **请求期间重查当前候选是否还可用**（真实报障：傻傻轮询所有提供商不管可用不可用）。
         //
         // `candidatesFor` 的可用性是**建池那一刻**的快照，且候选被 `choiceCache` 缓存
@@ -3183,6 +3280,18 @@ export class AggregateAdapter extends LlmAdapter {
         if (!(await self.targetAvailableNow(target, options.signal))) {
           self.ctx.logger?.warn?.(
             `[aggregate] ${target.provider}（${target.realId}）在尝试前已无可用账号，跳过该候选`,
+          )
+          continue
+        }
+        // ⚠️ **跨会话 provider 互斥**：该 provider 已被其他会话占用 ⇒ 跳过，不发请求。
+        //    同一会话的并发请求（主回复 + 标题 + 压缩）不算「其他会话」，可共用。
+        //    全部候选都被占用时 `enforceClaim` 为 false ⇒ 不互斥（回退，防死锁）。
+        const claimed = enforceClaim && sessionId.length > 0
+          ? self.claimProvider(target.provider, sessionId)
+          : true
+        if (!claimed) {
+          self.ctx.logger?.warn?.(
+            `[aggregate] ${target.provider}（${target.realId}）已被其他会话占用，跳过（跨会话互斥）`,
           )
           continue
         }
@@ -3405,8 +3514,12 @@ export class AggregateAdapter extends LlmAdapter {
           // ⚠️ 走到这里 = 该候选的流**正常结束**（没有抛错、没有失败帧）⇒ 提交「实际选中」。
           // 保底提交（主路径已在 `finish` 帧交出前提交过；`finish` 缺失时靠这里）
           commitActiveProvider()
+          // ⚠️ 请求正常结束 ⇒ 释放该 provider 上本会话的占用（跨会话互斥）。
+          if (claimed) self.releaseProvider(target.provider, sessionId)
           return
         } catch (error) {
+          // ⚠️ 无论失败还是中止，本候选的尝试都已结束 ⇒ 释放占用（跨会话互斥）。
+          if (claimed) self.releaseProvider(target.provider, sessionId)
           lastError = error
           // ⚠️ 中止/取消**不换候选**，立刻向上抛。
           if (isAbortLike(error, options.signal)) throw error
