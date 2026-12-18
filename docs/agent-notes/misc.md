@@ -251,7 +251,8 @@
      `limit <= 2` 会**完全不分散**，而 `limit = maxAttemptsFor(catalog)` 是「最长候选表的
      长度」，只登录两家的部署里它恰好就是 2 ⇒ 这是**可达**的，不是理论边界。
      ⚠️ 具名虚拟模型不走 `pickDiversified` 的理由**不是**「每家一个」（`buildVirtualModels`
-     明文保留同渠道的重复候选），而是**候选数本来就不超过 `limit`**（`slice` 一个都不截断）。
+     明文保留同渠道的重复候选），而是**候选数本来就不超过 `limit`**（**先 `interleaveByProvider`
+     交错再 `slice`**，数量没变，仍一个都不截断）。
      用例：`aggregate-qoder-queue.spec.ts`（改回 `slice` 即红）。
 >   ⚠️ **为什么不用 harness 的 `retryPolicy`**：它的 `DEFAULT_RETRYABLE_CODES` 是
    `[EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT]` **不含 `QUEUE`/`AUTH`**，

@@ -329,6 +329,14 @@ describe('失败分类矩阵：换号 / 写冷却 / 直接抛', () => {
     expect(classifyBaizhiError(400, 'insufficient max_tokens for the requested thinking budget').kind).toBe('invalid_request')
     // 上下文超限必须仍归 invalid_request（换号无用）
     expect(classifyBaizhiError(400, "This model's maximum context length is 1048576 tokens").kind).toBe('invalid_request')
+    // ★ 2026-12-18 复审：「insufficient tokens」不是钱义词（上下文/输入长度话术）⇒ 不得误判 quota
+    //   （误判会让 shouldRotateBaizhiAccount 换号 + 写次日 0 点全池冷却）。
+    expect(classifyBaizhiError(400, 'insufficient tokens for model x').kind).toBe('invalid_request')
+    expect(classifyBaizhiError(400, 'insufficient tokens to complete the request').kind).toBe('invalid_request')
+    // ★ 上下文超限**必须先判**：文案同时含额度词时也不得被 quota 抢走。
+    expect(classifyBaizhiError(400, "This model's maximum context length is 1048576 tokens: quota exceeded").kind)
+      .toBe('invalid_request')
+    expect(classifyBaizhiError(400, 'context window exceeded: insufficient credits').kind).toBe('invalid_request')
   })
 
   it('★ 状态 0（fetch 抛错）⇒ transport', () => {

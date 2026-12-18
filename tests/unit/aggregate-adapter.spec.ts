@@ -809,6 +809,199 @@ describe('prepareCall：真实链路 prepareCall → call.stream', () => {
 
     // 释放会话 A 的 buddy 占用（正常结束生成器）。
     await iterA.return?.(undefined as never)
+    // ★ 释放断言（对抗审计 M2：这里原先没有任何断言 ⇒ 删掉 release 仍全绿）。
+    expect(
+      (adapter as unknown as { providerClaims: Map<string, unknown> }).providerClaims.size,
+      '★ iter.return() 之后 providerClaims 必须已空（早关流也要释放）',
+    ).toBe(0)
+  })
+
+  it('★ 早关流（iter.return）后 providerClaims 必须已空（finally 释放）', async () => {
+    // 对抗审计 P1 实测：原实现 claimProvider 在 try 之前、releaseProvider 只在
+    // try 末尾 + catch（无 finally）⇒ 消费者在 yield 处 iter.return() 只跑 finally
+    //（原实现没有）⇒ 占用永久泄漏、被取消的请求永久占住该 provider。
+    const sent: string[] = []
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (provider === 'buddy'
+          ? [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }]
+          : [{ id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' }]),
+        listProviders: () => [{ id: 'buddy', name: 'b' }, { id: 'codearts', name: 'c' }],
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: (options: { provider: string; model: string; sessionId?: string }) => {
+          sent.push(`${options.provider}/${options.model}`)
+          return (async function* () {
+            yield { type: 'text', text: 'ok' }
+            if (options.sessionId === 'session-A') await new Promise<void>(() => {})
+          })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async (provider) => (provider === 'buddy' ? 100 : 900),
+    })
+    const claims = (adapter as unknown as {
+      providerClaims: Map<string, Map<string, number>>
+    }).providerClaims
+
+    const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    const iter = call.stream({ sessionId: 'session-A', messages: [] } as never)[Symbol.asyncIterator]()
+    await iter.next()
+    expect(claims.get('buddy')?.get('session-A'), '占用已计数').toBe(1)
+
+    await iter.return?.(undefined as never)
+    expect(claims.size, '★ iter.return() 之后 providerClaims 必须已空').toBe(0)
+  })
+
+  it('★ 早关流释放后别会话可占用同一 provider（泄漏不再挡别会话）', async () => {
+    const sent: string[] = []
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (provider === 'buddy'
+          ? [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }]
+          : [{ id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' }]),
+        listProviders: () => [{ id: 'buddy', name: 'b' }, { id: 'codearts', name: 'c' }],
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: (options: { provider: string; model: string; sessionId?: string }) => {
+          sent.push(`${options.provider}/${options.model}`)
+          return (async function* () {
+            yield { type: 'text', text: 'ok' }
+            if (options.sessionId === 'session-A') await new Promise<void>(() => {})
+          })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async (provider) => (provider === 'buddy' ? 100 : 900),
+    })
+
+    const callA = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    const iterA = callA.stream({ sessionId: 'session-A', messages: [] } as never)[Symbol.asyncIterator]()
+    await iterA.next()
+    await iterA.return?.(undefined as never)
+
+    // 现在 buddy 已释放 ⇒ 会话 B 应该重新拿得到 buddy（若泄漏会退到 codearts）。
+    const callB = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    for await (const _chunk of callB.stream({ sessionId: 'session-B', messages: [] } as never)) {
+      // drain
+    }
+    expect(sent).toEqual(['buddy/deepseek-v4.1-flash', 'buddy/deepseek-v4.1-flash'])
+  })
+
+  it('★ 同会话两个并发：先结束一个后，另一个的占用仍在（计数不能清掉）', async () => {
+    // 对抗审计 P2：原 Map<sessionId, Set> 不能计数 ⇒ 先结束的 release 会把同会话
+    // 仍在飞的另一个请求的占用一起 delete 掉 ⇒ 会话 B 就能和 A 同打 buddy。
+    const sent: string[] = []
+    const gates: Array<() => void> = []
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (provider === 'buddy'
+          ? [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }]
+          : [{ id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' }]),
+        listProviders: () => [{ id: 'buddy', name: 'b' }, { id: 'codearts', name: 'c' }],
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: (options: { provider: string; model: string; sessionId?: string }) => {
+          sent.push(`${options.provider}/${options.model}`)
+          return (async function* () {
+            yield { type: 'text', text: 'ok' }
+            if (options.sessionId === 'session-A') {
+              await new Promise<void>((resolve) => { gates.push(resolve) })
+            }
+          })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async (provider) => (provider === 'buddy' ? 100 : 900),
+    })
+    const claims = (adapter as unknown as {
+      providerClaims: Map<string, Map<string, number>>
+    }).providerClaims
+
+    const callA = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    const iter1 = callA.stream({ sessionId: 'session-A', messages: [] } as never)[Symbol.asyncIterator]()
+    const iter2 = callA.stream({ sessionId: 'session-A', messages: [] } as never)[Symbol.asyncIterator]()
+    await iter1.next()
+    await iter2.next()
+    expect(claims.get('buddy')?.get('session-A'), '同会话两个并发 ⇒ 计数 2').toBe(2)
+
+    // 结束第 1 个（计数 2 → 1）—— 第 2 个仍在飞，占用必须仍然有效。
+    const p1 = iter1.next()
+    gates[0]!()
+    await p1
+    expect(claims.get('buddy')?.get('session-A'), '计数只减 1，仍被占').toBe(1)
+
+    // 会话 B：buddy 仍被 A 的另一个请求占着 ⇒ 必须跳过 buddy（若计数被清掉会打到 buddy）。
+    const callB = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    for await (const _chunk of callB.stream({ sessionId: 'session-B', messages: [] } as never)) {
+      // drain
+    }
+    expect(sent).toEqual([
+      'buddy/deepseek-v4.1-flash',
+      'buddy/deepseek-v4.1-flash',
+      'codearts/deepseek-v4.1-flash',
+    ])
+
+    const p2 = iter2.next()
+    gates[1]!()
+    await p2
+    expect(claims.size, '两个都结束后占用清空').toBe(0)
+  })
+
+  it('★ 全部候选都被其他会话占用 ⇒ 回退不互斥（不得把所有候选都跳过而死锁）', async () => {
+    // 会话 B 占 buddy、会话 C 占 codearts ⇒ 会话 A 的两个候选**全部**被别的会话占着。
+    // `enforceClaim = claimInfo.hasUnclaimed = false` ⇒ 必须回退不互斥（仍要发请求）。
+    // 若恒 true（对抗审计 M3）⇒ 两个候选 claimProvider 都失败 → 全跳过 → 抛错。
+    const sent: string[] = []
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (provider === 'buddy'
+          ? [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }]
+          : [{ id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' }]),
+        listProviders: () => [{ id: 'buddy', name: 'b' }, { id: 'codearts', name: 'c' }],
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: (options: { provider: string; model: string; sessionId?: string }) => {
+          sent.push(`${options.provider}/${options.model}`)
+          return (async function* () {
+            yield { type: 'text', text: 'ok' }
+            if (options.sessionId !== 'session-A') await new Promise<void>(() => {})
+          })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async (provider) => (provider === 'buddy' ? 100 : 900),
+    })
+
+    const callB = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    const iterB = callB.stream({ sessionId: 'session-B', messages: [] } as never)[Symbol.asyncIterator]()
+    await iterB.next() // B 占 buddy
+    const callC = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    const iterC = callC.stream({ sessionId: 'session-C', messages: [] } as never)[Symbol.asyncIterator]()
+    await iterC.next() // C 被挤到 codearts 并占用
+
+    const callA = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    const chunks: unknown[] = []
+    for await (const chunk of callA.stream({ sessionId: 'session-A', messages: [] } as never)) {
+      chunks.push(chunk)
+    }
+    expect(chunks.length, '全部被占也要回退发出请求（不得死锁）').toBeGreaterThan(0)
+    expect(sent).toEqual([
+      'buddy/deepseek-v4.1-flash',
+      'codearts/deepseek-v4.1-flash',
+      'buddy/deepseek-v4.1-flash',
+    ])
+
+    await iterB.return?.(undefined as never)
+    await iterC.return?.(undefined as never)
   })
 
   it('第一个候选抛错时自动换下一个候选，并把实际发往的序列记下来', async () => {
@@ -891,6 +1084,93 @@ describe('prepareCall：真实链路 prepareCall → call.stream', () => {
     // buddy 在请求期间不可用 ⇒ 被跳过，只发 codearts（不白白轮询不可用渠道）。
     expect(sent).toEqual(['codearts/deepseek-v4.1-flash'])
     expect(poolCalls.n).toBeGreaterThan(2)
+  })
+
+  it('★ 所有候选都在尝试前被跳掉（零上游尝试）⇒ 如实报「此刻没有可用账号」，不得报 SERVER', async () => {
+    // 对抗审计 P4：全跳过（一次上游都没发）却抛「所有候选都失败」+ SERVER
+    //（在 DEFAULT_RETRYABLE_CODES 里）⇒ 宿主白重试整轮。
+    const sent: string[] = []
+    const poolCalls = { n: 0 }
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (provider === 'buddy'
+          ? [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }]
+          : [{ id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' }]),
+        listProviders: () => [{ id: 'buddy', name: 'b' }, { id: 'codearts', name: 'c' }],
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: (options: { provider: string; model: string }) => {
+          sent.push(`${options.provider}/${options.model}`)
+          return (async function* () {
+            yield { type: 'text', text: 'ok' }
+          })()
+        },
+      },
+    } as never
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async () => {
+        poolCalls.n += 1
+        // 建池阶段（前两次）一律可用；请求阶段起全部为 null ⇒ 两个候选都被跳过。
+        if (poolCalls.n <= 2) return { entry: { id: 'a1' }, credential: {} }
+        return null
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: pool,
+      expiryProbe: async (provider) => (provider === 'buddy' ? 100 : 900),
+    })
+
+    const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    await expect((async () => {
+      for await (const _chunk of call.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] } as never)) {
+        // drain
+      }
+    })()).rejects.toMatchObject({
+      message: expect.stringContaining('aggregate: 此刻没有可用账号（所有候选在尝试前都不可用）'),
+      code: 'MISSING_CREDENTIAL',
+    })
+    expect(sent, '零上游尝试').toEqual([])
+  })
+
+  it('★ 具名模型真交错派发：ranked 同家连排时按 interleaveByProvider 交错（接线，不是只测纯函数）', async () => {
+    // 对抗审计 M5：aggregate-core.spec 只测纯函数 interleaveByProvider，把调用点回退成
+    // `ranked.slice(0, limit)` 仍 668 全绿。本用例断言**具名模型**的派发序真的交错：
+    // 排序后是 [codearts-a, codearts-b, buddy]，交错后应为 [codearts-a, buddy, codearts-b]。
+    const sent: string[] = []
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (provider === 'buddy'
+          ? [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }]
+          : [
+            { id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' },
+            { id: 'deepseek-v4.1-flash-1017', name: 'deepseek-v4.1-flash' },
+          ]),
+        listProviders: () => [{ id: 'buddy', name: 'b' }, { id: 'codearts', name: 'c' }],
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: (options: { provider: string; model: string }) => {
+          sent.push(`${options.provider}/${options.model}`)
+          return (async function* () {
+            throw new Error('全挂')
+          })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async (provider) => (provider === 'buddy' ? 900 : 100),
+    })
+
+    const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    await expect((async () => {
+      for await (const _chunk of call.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] } as never)) { /* drain */ }
+    })()).rejects.toThrow()
+    expect(sent).toEqual([
+      'codearts/deepseek-v4.1-flash',
+      'buddy/deepseek-v4.1-flash',
+      'codearts/deepseek-v4.1-flash-1017',
+    ])
   })
 
   it('全部候选失败时如实抛最后一个错误（不静默成功）', async () => {
@@ -2240,6 +2520,36 @@ describe('★ P3：activeProvider —— 「上次实际转发成功的渠道」
     // ★ 核心断言：B 自己记录的是 codearts，A 仍是 buddy（不串台）。
     expect(adapter.activeProvider('m-alpha', 'session-B')).toBe('codearts')
     expect(adapter.activeProvider('m-alpha', 'session-A')).toBe('buddy')
+  })
+
+  it('★ activeProviderBySessionModel 有容量上界（512，LRU 裁剪）', () => {
+    // 对抗审计 P5：该表从不 delete，按 sessionId\0modelKey 只增不减 ⇒ 长期运行无界增长。
+    const adapter = new AggregateAdapter({
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listProviders: () => [],
+        listModels: async () => [],
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: () => { throw new Error('本用例不应调用 stream') },
+      },
+    } as never, { accountPool: makePool() })
+    const rec = (adapter as unknown as {
+      rememberSessionActiveProvider: (key: string, provider: string) => void
+    }).rememberSessionActiveProvider.bind(adapter)
+    const map = (adapter as unknown as {
+      activeProviderBySessionModel: Map<string, string>
+    }).activeProviderBySessionModel
+
+    for (let i = 0; i < 600; i += 1) rec(`s-${i}\u0000m`, 'buddy')
+    expect(map.size, '有上界 512').toBe(512)
+    expect(map.has('s-0\u0000m'), '最老的被淘汰').toBe(false)
+    expect(map.has('s-599\u0000m'), '最新的保留').toBe(true)
+
+    // LRU：把最老那条重新写入 ⇒ 它被刷到最近写入，下一次裁剪淘到的是下一条。
+    rec('s-88\u0000m', 'buddy')
+    rec('s-600\u0000m', 'buddy')
+    expect(map.has('s-89\u0000m')).toBe(false)
+    expect(map.has('s-88\u0000m')).toBe(true)
   })
 })
 

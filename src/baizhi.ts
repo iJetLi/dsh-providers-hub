@@ -271,20 +271,23 @@ const AUTH_WORDING = ['invalid api key', 'invalid x-api-key', 'unauthorized', 'a
  * ⚠️ 不能直接拿 `QUOTA_WORDING` 里的裸 `insufficient` 去判 400：
  * 「上下文窗口 insufficient」这类**请求错**会误判成额度，把一次参数错误
  * 写成次日 0 点冷却（「全池被封」的形态）。故：
- * - `insufficient` 必须与「钱」义词共现才算额度；
- * - `tokens` 按词边界匹配（`max_tokens` / `input_tokens` 是参数字段名，不是钱）；
+ * - `insufficient` 必须与「钱」义词（point / credit / balance / quota）共现才算额度；
+ * - ⚠️ **`tokens?` 不算「钱」义词**（2026-12-18 复审实测）：
+ *   `insufficient tokens for model x` / `insufficient tokens to complete the request`
+ *   是**上下文/输入长度**的话术，曾被判成 quota ⇒ 换号 + 写次日 0 点冷却
+ *   （全池该模型封到次日，AGENTS.md §5.1 的「全池被封」形态）。
+ *   `max_tokens` / `input_tokens` 本来就只是参数字段名。
  * - 中文用「余额/额度/积分 + 不足/耗尽」的组合，不是裸「余额」。
  *
  * ⚠️ 上下文超限必须先判：`isBaizhiContextOverflow` 命中一律 `invalid_request`
  * （换号无用，要升级成 `CONTEXT_WINDOW_EXCEEDED`），绝不能在额度判据里被抢走。
  */
 function baizhiQuotaText(lower: string): boolean {
-  // ① `insufficient` 与钱义词共现（point/credit/balance/quota 用子串；
-  //    `token`/`tokens` 用词边界，避免 `max_tokens` 命中）。
+  // ① `insufficient` 与钱义词共现（point/credit/balance/quota 用子串）。
+  //    ⚠️ 特意**不含** `tokens?`：见上方注释（会误伤上下文超限的话术）。
   if (lower.includes('insufficient')) {
     const moneyWords = ['point', 'credit', 'balance', 'quota']
     if (moneyWords.some((word) => lower.includes(word))) return true
-    if (/(?:^|[^a-z0-9_])tokens?(?:[^a-z0-9_]|$)/.test(lower)) return true
   }
   // ② 明确额度短语（不含 insufficient）。
   if (lower.includes('credits exhausted')
@@ -342,10 +345,15 @@ export function classifyBaizhiError(
     // 可换号 + 写次日 0 点冷却，宿主/重试器至少能接手），否则按上下文超限/坏请求。
     // 顺序不可颠倒：上下文超限要先判（它要升级成 `CONTEXT_WINDOW_EXCEEDED`，
     // 不能被额度判据抢走）。
+    // ⚠️ **上下文超限必须先判**（2026-12-18 复审实测：注释承诺了、实现里没调）：
+    //    命中一律 invalid_request（换号无用；`baizhiErrorCode` 会按
+    //    `isBaizhiContextOverflow` 升级成 `CONTEXT_WINDOW_EXCEEDED`）—— 否则
+    //    「maximum context length … insufficient tokens …」会被下面的额度判据抢走。
+    if (isBaizhiContextOverflow(detail)) return { kind: 'invalid_request', detail, ...withRetry }
     const lower = detail.toLowerCase()
     if (baizhiQuotaText(lower)) return { kind: 'quota', detail, ...withRetry }
-    // 其余（含上下文超限）归 invalid_request；`baizhiErrorCode` 会按
-    // `isBaizhiContextOverflow` 把它升级成 `CONTEXT_WINDOW_EXCEEDED`。
+    // 其余归 invalid_request；`baizhiErrorCode` 会按 `isBaizhiContextOverflow`
+    // 把它升级成 `CONTEXT_WINDOW_EXCEEDED`。
     return { kind: 'invalid_request', detail, ...withRetry }
   }
   if (status >= 500) return { kind: 'server', detail, ...withRetry }

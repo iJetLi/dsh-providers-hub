@@ -288,6 +288,15 @@ export const AGGREGATE_COLD_CONTEXT_WINDOW = 131_072
 export const AGGREGATE_FALLBACK_CONTEXT_WINDOW = 200_000
 
 /**
+ * 「按会话的 activeProvider」表（{@link AggregateAdapter.activeProviderBySessionModel}）
+ * 的**容量上界**（超过就淘汰最久未写的一条）。
+ *
+ * ⚠️ 必须有上界：这张表按 `sessionId\0modelKey` 一条，进程生命周期内只增不减
+ *（每个会话 × 每个模型一条）⇒ 长期运行会无界增长（对抗审计 P5）。
+ */
+const AGGREGATE_SESSION_ACTIVE_PROVIDER_LIMIT = 512
+
+/**
  * 一条候选（provider + realId）的**能力缓存**：窗口 / 档位 / 图片。
  *
  * ⚠️ 三项**共用同一次 `resolveModelInfo` 调用** —— 这是把窗口推导做成
@@ -529,9 +538,13 @@ export class AggregateAdapter extends LlmAdapter {
   /**
    * **跨会话的 provider 占用表**（用户报障：多个任务同时用同一提供商被风控）。
    *
-   * `provider → 占用它的会话 id 集合`。同一时刻，**不同会话**不应同时打同一个
-   * provider（否则并发集中在一家、触发风控）；**同一会话**的并发请求（主回复 +
-   * 标题 + 压缩）则允许共用（占用集合按 sessionId 记，同会话不冲突）。
+   * `provider → (占用它的会话 id → 该会话当前的在飞占用数)`。同一时刻，**不同会话**
+   * 不应同时打同一个 provider（否则并发集中在一家、触发风控）；**同一会话**的并发
+   * 请求（主回复 + 标题 + 压缩）则允许共用。
+   *
+   * ⚠️ 必须是**可计数**的（`Map<provider, Map<sessionId, number>>`）而不是
+   * `Set<sessionId>`：同会话两个并发请求里先结束的那个**只能扣掉自己那一份**，
+   * 否则它会顺手清掉另一个仍在飞的请求的占用 ⇒ 互斥形同虚设。计数归零才删键。
    *
    * ⚠️ **进程内、不落盘、重启归零**：本表是「此刻谁在用谁」的瞬时状态，与
    * `dispatchLoad`（账号级负载窗口）互补 —— 后者管「同 provider 内多账号摊开」，
@@ -540,7 +553,7 @@ export class AggregateAdapter extends LlmAdapter {
    * ⚠️ **仅用于聚合路由**（在多个 provider 之间选一个时生效）；直连是用户明确
    * 指定的 provider，不参与互斥。
    */
-  private readonly providerClaims = new Map<string, Set<string>>()
+  private readonly providerClaims = new Map<string, Map<string, number>>()
 
   /**
    * 「上次**实际**转发成功的渠道」——按虚拟模型分别记录（P3，供用量徽标显示）。
@@ -837,6 +850,22 @@ export class AggregateAdapter extends LlmAdapter {
       return this.activeProviderByModel.get(canonicalId) ?? null
     }
     return this.lastActiveProvider
+  }
+
+  /**
+   * 记一条「按会话」的 activeProvider，并按**容量上界**裁剪（LRU，靠 Map 的插入序）。
+   *
+   * ⚠️ 上界见 {@link AGGREGATE_SESSION_ACTIVE_PROVIDER_LIMIT}（512）：每写一条先
+   *    delete 再 set（把它刷到「最近写入」的位置），超限就删最久未写的那条。
+   */
+  private rememberSessionActiveProvider(key: string, provider: string): void {
+    this.activeProviderBySessionModel.delete(key)
+    this.activeProviderBySessionModel.set(key, provider)
+    while (this.activeProviderBySessionModel.size > AGGREGATE_SESSION_ACTIVE_PROVIDER_LIMIT) {
+      const oldest = this.activeProviderBySessionModel.keys().next().value
+      if (oldest === undefined) break
+      this.activeProviderBySessionModel.delete(oldest)
+    }
   }
 
   /** 最近一次（任意虚拟模型）实际转发成功的渠道；无历史时 `null`。 */
@@ -2779,13 +2808,13 @@ export class AggregateAdapter extends LlmAdapter {
   /**
    * 该 provider 是否已被**其他会话**占用（用户报障：多会话同打一家被风控）。
    *
-   * ⚠️ 占用集合里**只有当前 sessionId**（同一会话的并发请求）⇒ 不算「被其他会话占用」，
-   *    返回 `false`（同会话允许共用）。集合为空或只有当前会话 ⇒ 未占用。
+   * ⚠️ 占用表里**只有当前 sessionId**（同一会话的并发请求）⇒ 不算「被其他会话占用」，
+   *    返回 `false`（同会话允许共用）。表为空或只有当前会话 ⇒ 未占用。
    */
   private isProviderClaimedByOther(provider: string, sessionId: string): boolean {
     const claimants = this.providerClaims.get(provider)
     if (claimants === undefined || claimants.size === 0) return false
-    for (const claimant of claimants) {
+    for (const claimant of claimants.keys()) {
       if (claimant !== sessionId) return true
     }
     return false
@@ -2795,29 +2824,29 @@ export class AggregateAdapter extends LlmAdapter {
    * 尝试占用某 provider（当前会话）。
    *
    * - 若已被**其他会话**占用 ⇒ 返回 `false`（不占用，调用方应跳过/换别家）；
-   * - 否则把当前 sessionId 加入集合、返回 `true`。
+   * - 否则把当前 sessionId 的计数 +1、返回 `true`。
    *
-   * ⚠️ **幂等**：同一会话重复占用同一 provider（并发请求）不重复计数、不拒绝。
+   * ⚠️ **可计数**：同一会话重复占用同一 provider（并发请求）**计数 +1**、不拒绝；
+   *    每次 `claimProvider` 都必须配对一次 `releaseProvider`（−1，归零才删键）。
    */
   private claimProvider(provider: string, sessionId: string): boolean {
-    const existing = this.providerClaims.get(provider)
-    if (existing !== undefined && this.isProviderClaimedByOther(provider, sessionId)) {
-      return false
-    }
+    if (this.isProviderClaimedByOther(provider, sessionId)) return false
     let claimants = this.providerClaims.get(provider)
     if (claimants === undefined) {
-      claimants = new Set<string>()
+      claimants = new Map<string, number>()
       this.providerClaims.set(provider, claimants)
     }
-    claimants.add(sessionId)
+    claimants.set(sessionId, (claimants.get(sessionId) ?? 0) + 1)
     return true
   }
 
-  /** 释放某 provider 上当前会话的占用（请求结束，无论成功失败）。 */
+  /** 释放某 provider 上当前会话的一份占用（计数 −1，归零才删键）。 */
   private releaseProvider(provider: string, sessionId: string): void {
     const claimants = this.providerClaims.get(provider)
     if (claimants === undefined) return
-    claimants.delete(sessionId)
+    const count = claimants.get(sessionId) ?? 0
+    if (count <= 1) claimants.delete(sessionId)
+    else claimants.set(sessionId, count - 1)
     if (claimants.size === 0) this.providerClaims.delete(provider)
   }
 
@@ -3264,6 +3293,14 @@ export class AggregateAdapter extends LlmAdapter {
     return (async function* () {
       let lastError: unknown
       /**
+       * 本轮**是否真的有过一次上游尝试**。
+       *
+       * ⚠️ 全候选都在 `targetAvailableNow` / `claimProvider` 处被 `continue` 掉时，
+       * 一次上游都没发 ⇒ 结尾不能沿用「所有候选都失败」（那是假话，且 `SERVER`
+       * 可重试 ⇒ 宿主白重试整轮）。见结尾的判据。
+       */
+      let attempted = false
+      /**
        * 已透出的 `block-start` 块（`index → blockType`），**跨候选累积**。
        *
        * ⚠️ 为什么需要它（真实缺陷，对抗审计用真实 `BlockAssembler` 实测证伪）：
@@ -3306,18 +3343,10 @@ export class AggregateAdapter extends LlmAdapter {
           )
           continue
         }
-        // ⚠️ **跨会话 provider 互斥**：该 provider 已被其他会话占用 ⇒ 跳过，不发请求。
-        //    同一会话的并发请求（主回复 + 标题 + 压缩）不算「其他会话」，可共用。
-        //    全部候选都被占用时 `enforceClaim` 为 false ⇒ 不互斥（回退，防死锁）。
-        const claimed = enforceClaim && sessionId.length > 0
-          ? self.claimProvider(target.provider, sessionId)
-          : true
-        if (!claimed) {
-          self.ctx.logger?.warn?.(
-            `[aggregate] ${target.provider}（${target.realId}）已被其他会话占用，跳过（跨会话互斥）`,
-          )
-          continue
-        }
+        // ⚠️ 占用状态必须**在 `try` 之前声明、在 `finally` 里释放**（见下方 `finally`）：
+        //    消费者在 `yield` 处 `return()`（早关流）时只跑 `finally`、不跑 `catch` ——
+        //    只在 `try` 末尾 / `catch` 里 release 会泄漏（被取消的请求永久占住该 provider）。
+        let claimed = false
         // 该候选是否已经产出过内容（决定失败时能否安全切换，见上方长注释）。
         let emitted = false
         let pendingUsage: Extract<StreamChunk, { type: 'usage' }> | undefined
@@ -3344,10 +3373,24 @@ export class AggregateAdapter extends LlmAdapter {
           // ⚠️ 同时记「本会话 + 本模型」的渠道（用户报障 2026-12-18：胶囊显示的
           //    provider 与实际不一致）。`sessionId` 为空时不写（无法区分会话）。
           if (sessionId.length > 0) {
-            self.activeProviderBySessionModel.set(`${sessionId}\u0000${modelKey}`, pendingProvider)
+            self.rememberSessionActiveProvider(`${sessionId}\u0000${modelKey}`, pendingProvider)
           }
         }
         try {
+          // ⚠️ **跨会话 provider 互斥**：该 provider 已被其他会话占用 ⇒ 跳过，不发请求。
+          //    同一会话的并发请求（主回复 + 标题 + 压缩）不算「其他会话」，可共用。
+          //    全部候选都被占用时 `enforceClaim` 为 false ⇒ 不互斥（回退，防死锁）。
+          //    占用在 `finally` 里释放（`claimed` 为 true 才 release）—— 成功 / 失败 /
+          //    中止 / 早关流四条路都必然走到 `finally`。
+          if (enforceClaim && sessionId.length > 0) {
+            if (!self.claimProvider(target.provider, sessionId)) {
+              self.ctx.logger?.warn?.(
+                `[aggregate] ${target.provider}（${target.realId}）已被其他会话占用，跳过（跨会话互斥）`,
+              )
+              continue
+            }
+            claimed = true
+          }
           // ⚠️ 派发必须带上「聚合调用」标记（见 `aggregate-dispatch-context.ts`）：
           //    渠道据此把「暂时排队」改判为「本候选失败」，让这里能切到下一个候选，
           //    而不是被 qoder 的排队等待锁死（2026-11-14 生产故障）。
@@ -3367,6 +3410,8 @@ export class AggregateAdapter extends LlmAdapter {
           //    最后一个候选没有退路，「等」总比「死」好；用户显式设
           //    `DSH_QODER_QUEUE_WAIT_MODE=fast` 时仍会立即失败 —— 那是用户的选择，
           //    由 `resolveQueueWaitMode()` 负责，与本标记无关。
+          // ⚠️ 走到这里才是**真的有一次上游尝试**（前面 `continue` 掉的都不算）。
+          attempted = true
           const hasNextCandidate = index + 1 < targets.length
           const stream = hasNextCandidate
             ? bindAggregateDispatch(() => self.streamThrough(target, options))
@@ -3542,12 +3587,8 @@ export class AggregateAdapter extends LlmAdapter {
           // ⚠️ 走到这里 = 该候选的流**正常结束**（没有抛错、没有失败帧）⇒ 提交「实际选中」。
           // 保底提交（主路径已在 `finish` 帧交出前提交过；`finish` 缺失时靠这里）
           commitActiveProvider()
-          // ⚠️ 请求正常结束 ⇒ 释放该 provider 上本会话的占用（跨会话互斥）。
-          if (claimed) self.releaseProvider(target.provider, sessionId)
           return
         } catch (error) {
-          // ⚠️ 无论失败还是中止，本候选的尝试都已结束 ⇒ 释放占用（跨会话互斥）。
-          if (claimed) self.releaseProvider(target.provider, sessionId)
           lastError = error
           // ⚠️ 中止/取消**不换候选**，立刻向上抛。
           if (isAbortLike(error, options.signal)) throw error
@@ -3632,7 +3673,22 @@ export class AggregateAdapter extends LlmAdapter {
               `[aggregate] ${target.provider}（${target.realId}）失败，切换下一个候选：${String(error)}`,
             )
           }
+        } finally {
+          // ⚠️ 成功 / 失败 / 中止 / 早关流（`return()` 在 `yield` 处注入 return completion）
+          //    **四条路都必然走到这里** ⇒ 占用一定会释放（只在 `try` 末尾 / `catch` 里
+          //    release 会漏掉早关流那条）。
+          if (claimed) self.releaseProvider(target.provider, sessionId)
         }
+      }
+      if (!attempted) {
+        // ⚠️ 一次上游都没发 ⇒ 不能沿用「所有候选都失败」（那是假话：没有一次失败），
+        //    且 `SERVER` 在 `DEFAULT_RETRYABLE_CODES` 里 ⇒ 宿主会白重试整轮。
+        //    「此刻没有可用账号」是瞬时态，与 `prepareCall` 空候选同码
+        //    （`MISSING_CREDENTIAL`，不可重试）；绝不能用 `SERVER`。
+        throw new LlmError(
+          'aggregate: 此刻没有可用账号（所有候选在尝试前都不可用）',
+          'MISSING_CREDENTIAL',
+        )
       }
       throw lastError ?? new LlmError('aggregate: 所有候选都失败', 'SERVER')
     })()

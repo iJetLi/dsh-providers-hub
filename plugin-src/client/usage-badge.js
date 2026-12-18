@@ -675,7 +675,10 @@ export function UsageBadge(props) {
     // ⚠️ 依赖 `isAggregate`：非聚合时不该发这个请求（其余 15 家的行为逐字不变）。
     // ⚠️ **依赖必须含 `modelId`**：用户切换模型时徽标要立刻按**新模型**重查，
     //    否则它会一直显示旧模型的渠道（与「定时器常驻」那条需求同因）。
-  }, [isAggregate, readActiveProvider, modelId]);
+    // ⚠️ **依赖必须含 `sessionId`**（2026-12-18 复审）：切会话而模型不变时 effect
+    //    不重跑 ⇒ 60s 轮询沿用旧 sessionId ⇒ 仍显示**别的会话**的渠道
+    //   （与 2026-10-16 加 modelId 的成因同类）。
+  }, [isAggregate, readActiveProvider, modelId, sessionId]);
 
   /**
    * 轮询「这个渠道被关掉了吗」。

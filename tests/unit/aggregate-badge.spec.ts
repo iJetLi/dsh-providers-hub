@@ -247,7 +247,9 @@ describe('★ P3：重定向取数必须能**反复**刷新（真实缺陷回归
       .toMatch(/const modelId = state\?\.current\?\.model/)
     // ★ effect 依赖必须含 `modelId`：用户切模型时要立刻按新模型重查，
     //   否则会一直显示旧模型的渠道（与「定时器常驻」那条需求同因）。
-    expect(redirectBlock, '★ 依赖数组必须含 modelId')
-      .toMatch(/\}, \[isAggregate, readActiveProvider, modelId\]\)/)
+    // ★ 也必须含 `sessionId`（2026-12-18 复审）：切会话而模型不变时 effect 不重跑
+    //   ⇒ 60s 轮询沿用旧 sessionId ⇒ 仍是别的会话的渠道（与 modelId 那格同因）。
+    expect(redirectBlock, '★ 依赖数组必须含 modelId 与 sessionId')
+      .toMatch(/\}, \[isAggregate, readActiveProvider, modelId, sessionId\]\)/)
   })
 })
