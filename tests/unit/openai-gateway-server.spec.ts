@@ -61,6 +61,69 @@ const llm = {
 }
 
 describe('OpenAI gateway HTTP server', () => {
+  it('两个入口的元信息、生成参数与响应使用目录原名，保留模型内的斜杠', async () => {
+    const port = await freePort()
+    const calls: string[] = []
+    let reads = 0
+    const gateway = createOpenAiGateway({ env: ENV(port), llm: {
+      listProviders: () => [{ id: 'aggregate' }, { id: 'other' }],
+      listModels: async provider => {
+        reads++
+        return [{ provider, id: 'Org/Qwen4-Max', name: 'test' }]
+      },
+      resolveModelInfo: async (provider, model) => {
+        calls.push(provider + '/' + model)
+        return {}
+      },
+      stream: options => {
+        calls.push(options.provider + '/' + options.model)
+        return responseStream(options.signal)
+      },
+    } })
+    await gateway.start()
+    try {
+      for (const path of ['/v1/chat/completions', '/v1/responses']) {
+        for (const stream of [false, true]) {
+          const result = await call(port, path, { method: 'POST', key: 'test-key', body: {
+            model: 'AGGREGATE/org/qwen4-max', stream,
+            ...path === '/v1/responses' ? { input: 'hello' } : { messages: [{ role: 'user', content: 'hello' }] },
+          } })
+          expect(result.status).toBe(200)
+          expect(result.body).toContain('"model":"aggregate/Org/Qwen4-Max"')
+        }
+      }
+      expect(calls).toEqual(Array(8).fill('aggregate/Org/Qwen4-Max'))
+      expect(reads).toBe(1)
+    } finally {
+      await gateway.close()
+    }
+  })
+
+  it('精确命中优先，大小写歧义返回 400 且不发起生成，前缀和目录外名称保持原样', async () => {
+    const port = await freePort()
+    const calls: string[] = []
+    const gateway = createOpenAiGateway({ env: ENV(port), llm: {
+      ...llm,
+      listModels: async provider => ['Foo', 'foo', 'Bar-pro'].map(id => ({ provider, id, name: id })),
+      stream: options => {
+        calls.push(options.model)
+        return responseStream(options.signal)
+      },
+    } })
+    await gateway.start()
+    try {
+      const post = (model: string) => call(port, '/v1/responses', {
+        key: 'test-key', method: 'POST', body: { input: 'hello', model: 'qoder/' + model },
+      })
+      const ambiguous = await post('FOO')
+      expect(ambiguous.status).toBe(400)
+      expect(JSON.parse(ambiguous.body).error.code).toBe('ambiguous_model')
+      for (const id of ['Foo', 'foo', 'bar', 'Custom']) expect((await post(id)).status).toBe(200)
+      expect(calls).toEqual(['Foo', 'foo', 'bar', 'Custom'])
+    } finally {
+      await gateway.close()
+    }
+  })
 
   it('serves models and chat completions with bearer authentication', async () => {
     const port = await freePort()

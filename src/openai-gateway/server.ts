@@ -13,6 +13,7 @@ import { applyGatewayContextWindows, collectGatewayCatalogSnapshot, toGatewayMod
 import { effortResolutions } from './effort-view.js'
 import { CANONICAL_REASONING_EFFORTS } from '../reasoning-ladder.js'
 import { findCaseInsensitiveSuggestion, looksLikeMissingModel } from './model-errors.js'
+import { resolveGatewayModelId } from './model-id.js'
 import {
   collectResponsesResult,
   responsesMaxOutputTokens,
@@ -533,7 +534,7 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
   /**
    * 失败时给出「你是不是想用 X」的建议。
    *
-   * ⚠️ **目录只在出错时才去查**（正常请求零额外开销），且用的是与
+   * ⚠️ **全量纠错目录只在出错时才去查**，且用的是与
    * `/v1/models` 完全相同的采集器 —— 建议里给出的 ID 必须真能被网关接受，
    * 两处各查一遍必然漂移，而漂移的症状是「按提示改了还是不行」。
    */
@@ -712,10 +713,24 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
     )
   }
 
+  const resolveRoute = async (body: { model?: unknown }, signal: AbortSignal) => {
+    // 两种请求转换器都会再次读取 body.model，必须与元信息、响应和用量使用同一 ID。
+    if (typeof body.model === 'string') {
+      const id = await resolveGatewayModelId(options.llm, body.model)
+      if (signal.aborted) throw new OpenAiGatewayError('request was aborted', 499, 'aborted', 'aborted')
+      if (id === null) {
+        throw new OpenAiGatewayError('模型 ID 有多个大小写匹配项，请按 /v1/models 中的完整拼写指定。',
+          400, 'invalid_request_error', 'ambiguous_model')
+      }
+      body.model = id
+    }
+    return parseModelRoute(body.model)
+  }
+
   const handleChat = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     await withRequest(request, response, async (signal) => {
       const body = await readJson(request, signal, bodyLimit, bodyDeadlineMs)
-      const route = parseModelRoute(body.model)
+      const route = await resolveRoute(body, signal)
       const modelInfo = await resolveModelInfo(route, signal)
       const reasoningEffort = normalizeReasoningEffort(
         body.reasoning_effort, modelInfo, route.provider, route.model, (notice) => logEffortNotice(route, notice),
@@ -775,7 +790,7 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
   const handleResponses = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     await withRequest(request, response, async (signal) => {
       const body = await readJson(request, signal, bodyLimit, bodyDeadlineMs) as OpenAiResponsesRequest
-      const route = parseModelRoute(body.model)
+      const route = await resolveRoute(body, signal)
       const modelInfo = await resolveModelInfo(route, signal)
       const reasoningEffort = normalizeReasoningEffort(
         responsesReasoningEffort(body), modelInfo, route.provider, route.model,
