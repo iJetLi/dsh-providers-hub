@@ -2542,27 +2542,9 @@ export interface ModelCatalogSource {
    * ⚠️ 必须是**只读且零余额查询**的（规格 §8.3）：面板挂载时会调它。
    * 其余 14 家不实现本方法，故这里声明为可选（结构化类型，不影响它们）。
    */
-  describeCatalog?(force?: boolean, signal?: AbortSignal): Promise<{
-    models: Array<{
-      canonicalId: string
-      name: string
-      candidates: Array<{
-        provider: string
-        realId: string
-        realName: string
-        price: number
-        viaPatch: boolean
-        rejected: boolean
-        /** 三态门控（宿主判定的**权威**结果，客户端只渲染）。 */
-        state: 'allowed' | 'rejected' | 'default-rejected'
-        /** 该渠道是否已接入临期折算（客户端据此决定「关掉时写哪张表」）。 */
-        expiryWired: boolean
-      }>
-      /** 该模型的**手工顺序**（宿主已按当前候选集过滤）。 */
-      order: string[]
-    }>
-    orderMode: 'expiry' | 'manual'
-  }>
+  describeCatalog?(force?: boolean, signal?: AbortSignal): Promise<RpcAggregateCatalogResponse>
+  setAlias?(payload: unknown): Promise<void>
+  gateKey?(canonicalId: string, provider: string, realId: string): string
   /**
    * 清空选型缓存（**可选** —— 只有聚合适配器实现它）。
    *
@@ -13097,6 +13079,19 @@ function registerJetHubEndpoints(
         return { ok: true, value }
       }
 
+      case 'aggregate.setAlias': {
+        const source = modelAdapters?.['aggregate']
+        if (!source?.setAlias) return { ok: false, error: { code: 'unavailable', message: '聚合映射不可用' } }
+        try {
+          await source.setAlias(payload)
+          invalidateCatalogCache(AGGREGATE_PROVIDER)
+          return { ok: true, value: {} }
+        } catch (error) {
+          const message = error instanceof Error && !('code' in error) ? error.message : '保存映射失败，请检查配置目录权限'
+          return { ok: false, error: { code: 'bad-request', message } }
+        }
+      }
+
       case 'aggregate.setRejected': {
         const req = payload as RpcAggregateSetRejectedRequest
         if (typeof req?.canonicalId !== 'string' || req.canonicalId.length === 0
@@ -13107,7 +13102,8 @@ function registerJetHubEndpoints(
             error: { code: 'bad-request', message: 'canonicalId / provider / realId 必填' },
           }
         }
-        await pool.setAggregateRejected(req.canonicalId, req.provider, req.realId, req.rejected === true)
+        const gateKey = modelAdapters?.['aggregate']?.gateKey?.(req.canonicalId, req.provider, req.realId) ?? req.canonicalId
+        await pool.setAggregateRejected(gateKey, req.provider, req.realId, req.rejected === true)
         ctx.logger.info(
           `[jet-hub] 聚合：${req.rejected === true ? '拒绝' : '恢复'} `
           + `${req.canonicalId} 的候选 ${req.provider}/${req.realId}`,
@@ -13201,7 +13197,8 @@ function registerJetHubEndpoints(
             error: { code: 'bad-request', message: 'canonicalId / provider / realId 必填' },
           }
         }
-        await pool.setAggregateAllowed(req.canonicalId, req.provider, req.realId, req.allowed === true)
+        const gateKey = modelAdapters?.['aggregate']?.gateKey?.(req.canonicalId, req.provider, req.realId) ?? req.canonicalId
+        await pool.setAggregateAllowed(gateKey, req.provider, req.realId, req.allowed === true)
         ctx.logger.info(
           `[jet-hub] 聚合：${req.allowed === true ? '手工打开' : '取消手工打开'} `
           + `${req.canonicalId} 的候选 ${req.provider}/${req.realId}`,

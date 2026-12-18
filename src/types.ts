@@ -1687,6 +1687,9 @@ export interface RpcModelSetDisabledResponse {
  * 余额仍由各渠道自己的面板负责 —— 否则打开面板就会对每个渠道打一次上游请求。
  */
 export interface RpcAggregateCandidate {
+  /** 只有用户覆盖过归属的候选才有默认分组。 */
+  defaultKey?: string
+  via?: 'id' | 'name' | 'patch'
   provider: string
   /** 该渠道的**真实** modelId（面板要让用户看到它以便人工核查）。 */
   realId: string
@@ -1737,6 +1740,8 @@ export interface RpcAggregateModel {
 
 /** RPC: 列出聚合目录（虚拟模型 + 各自候选 + 三态门控）响应 */
 export interface RpcAggregateCatalogResponse {
+  aliases?: import('./aggregate-aliases.js').ModelAlias[]
+  aliasWarning?: string
   models: RpcAggregateModel[]
   /**
    * 当前排序模式（`'expiry'` = 按临期，升级前行为；`'manual'` = 按手工顺序）。

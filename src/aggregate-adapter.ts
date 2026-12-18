@@ -45,7 +45,10 @@ import type { AccountPool } from './account-pool.js'
 // ⚠️ 只导入**类型**（拒绝表的结构）—— 运行时读写由装配层注入的 `rejections()` 承担，
 // 适配器不直接碰 `state.json`（保持「适配器不持有持久化」的分层）。
 import type { AggregateAllowedMap, AggregateOrderMap, AggregateRejectionMap } from './jet-hub-store.js'
-import { buildVirtualModels, type VirtualModel } from './aggregate-catalog.js'
+import { sourceKey, type AggregateAliases } from './aggregate-aliases.js'
+import type { RpcAggregateCatalogResponse } from './types.js'
+import { clearGatewayCatalogCache } from './openai-gateway/models.js'
+import { applyModelAliases, buildVirtualModels, type VirtualModel } from './aggregate-catalog.js'
 import { bindAggregateDispatch } from './aggregate-dispatch-context.js'
 // ⚠️ `NEVER` / `UNUSABLE` **必须**从这里导入（Task 3 的共享底座）。它们从不在
 // `auto-adapter.ts` 里 `export` —— 从那里导入会编译失败（Task 3 复审已确认）。
@@ -454,6 +457,7 @@ export interface AggregateAdapterOptions {
    *（这是用户 2026-10-15 选定的默认态；已接入渠道不受影响）。
    */
   allowed?: () => AggregateAllowedMap
+  aliases?: AggregateAliases
   /**
    * 读取**手工顺序**表（虚拟模型 id → 候选键数组）。
    *
@@ -472,6 +476,9 @@ export interface AggregateAdapterOptions {
 export class AggregateAdapter extends LlmAdapter {
   /** 上次目录读取结果（面板与 listModels 共用一次推导）。 */
   private catalog: VirtualModel[] = []
+  private baseCatalog: VirtualModel[] = []
+  private readonly baseGroups = new Map<string, VirtualModel>()
+  private aliasRevision = 0
   /** 上次推导时刻（目录缓存的判据）。 */
   private catalogAt = 0
   /**
@@ -739,6 +746,27 @@ export class AggregateAdapter extends LlmAdapter {
    * @returns 应拒绝的 `provider\u0000realId` 集合（**已展开为渠道级**，若降级发生）
    */
   rejectedFor(virtual: { key: string; candidates: readonly { provider: string; realId: string }[] }): ReadonlySet<string> {
+    if (!this.baseGroups.size) return this.baseRejections(virtual)
+    // 按原分组计算 id 漂移降级，否则拆出一条被拒候选会连带拒绝留在原组的同渠道候选。
+    const checked = new Map<VirtualModel, ReadonlySet<string>>()
+    const out = new Set<string>()
+    for (const candidate of virtual.candidates) {
+      const key = sourceKey(candidate)
+      const group = this.baseGroups.get(key)
+      if (!group) continue
+      const rejected = checked.get(group) ?? this.baseRejections(group)
+      checked.set(group, rejected)
+      if (rejected.has(key)) out.add(key)
+    }
+    return out
+  }
+
+  /** 分组变动仅改变入口，读写候选开关始终使用同一持久化键。 */
+  gateKey(canonicalId: string, provider: string, realId: string): string {
+    return this.baseGroups.get(sourceKey({ provider, realId }))?.key ?? canonicalId
+  }
+
+  private baseRejections(virtual: { key: string; candidates: readonly { provider: string; realId: string }[] }): ReadonlySet<string> {
     const table = this.options.rejections?.() ?? {}
     const byProvider = table[virtual.key]
     const out = new Set<string>()
@@ -958,24 +986,7 @@ export class AggregateAdapter extends LlmAdapter {
    *   ⚠️ 只有**用户显式点刷新**时才传 `true`：`listModels` 等高频路径必须继续走缓存，
    *   否则每次打开模型选择器都会重推整个目录。
    */
-  async describeCatalog(force = false, signal?: AbortSignal): Promise<{
-    models: Array<{
-      canonicalId: string
-      name: string
-      candidates: Array<{
-        provider: string
-        realId: string
-        realName: string
-        price: number
-        viaPatch: boolean
-        rejected: boolean
-        state: CandidateGate
-        expiryWired: boolean
-      }>
-      order: string[]
-    }>
-    orderMode: 'expiry' | 'manual'
-  }> {
+  async describeCatalog(force = false, signal?: AbortSignal): Promise<RpcAggregateCatalogResponse> {
     const catalog = await this.refreshCatalog(force, signal)
     const models = catalog.map((virtual) => {
       // ⚠️ 用 `rejectedFor`（含 D4 的 id 漂移降级）的**信息**，但三态判定统一走
@@ -1002,6 +1013,7 @@ export class AggregateAdapter extends LlmAdapter {
           price: candidate.price,
           // ⚠️ 面板据此标 `⚠️补丁`（规格 §7.1）—— 补丁条目是人工核查的重点。
           viaPatch: candidate.via === 'patch',
+          ...(this.options.aliases && { via: candidate.via, defaultKey: candidate.defaultKey }),
           // ⚠️ 语义收窄：本字段现在等于「当前不参与轮换」（含默认不参与）。
           rejected: state !== 'allowed',
           state,
@@ -1022,7 +1034,11 @@ export class AggregateAdapter extends LlmAdapter {
     // ⚠️ `orderMode` **由宿主下发**（不是让客户端从「顺序表非空」推导：用户可以切到
     //    手工模式却一条都没拖过 ⇒ 面板会显示成「按临期」，与宿主实际用的一致但**不是
     //    用户选的那个**，下次切换就会「跳」）。
-    return { models, orderMode: this.options.orderMode?.() === 'manual' ? 'manual' : 'expiry' }
+    const store = this.options.aliases
+    return {
+      models, orderMode: this.options.orderMode?.() === 'manual' ? 'manual' : 'expiry',
+      ...(store && { aliases: [...store.entries.values()], aliasWarning: store.warning }),
+    }
   }
 
   /**
@@ -1052,7 +1068,7 @@ export class AggregateAdapter extends LlmAdapter {
     return resolveCandidateGate({
       // ⚠️ 用**降级后**的集合（D4：渠道级拒绝也算该候选被拒）。
       rejected: rejectedSet.has(`${provider}\u0000${realId}`),
-      allowed: (this.options.allowed?.() ?? {})[canonicalId]?.[provider]?.[realId] === true,
+      allowed: (this.options.allowed?.() ?? {})[this.gateKey(canonicalId, provider, realId)]?.[provider]?.[realId] === true,
       expiryWired: WIRED_EXPIRY_PROVIDERS.includes(provider),
     })
   }
@@ -1088,6 +1104,7 @@ export class AggregateAdapter extends LlmAdapter {
     //   （那才是语义）。
     const orderParts = Object.keys(order).sort().map((key) => `${key}=${order[key]!.join(',')}`)
     return [
+      String(this.aliasRevision),
       enabledKeys(this.options.rejections?.() ?? {}).join('\u0001'),
       enabledKeys(this.options.allowed?.() ?? {}).join('\u0001'),
       orderParts.join('\u0002'),
@@ -1217,10 +1234,32 @@ export class AggregateAdapter extends LlmAdapter {
     //
     // ⚠️ `auto` **不参与**任何过滤（它不在 `this.catalog` 里，由 `listModels` /
     //    `listAllModels` 单独合成）。
-    //
+    this.baseCatalog = buildVirtualModels(catalogs)
+    return this.applyCatalog(now)
+  }
+
+  async setAlias(payload: unknown): Promise<void> {
+    if (!this.options.aliases) throw new Error('当前环境不支持保存映射')
+    this.options.aliases.update(payload, this.baseCatalog)
+    // 复用上次渠道快照，不延长其 TTL。版本号隔离修改前仍在途的选型请求。
+    this.aliasRevision++
+    this.clearChoiceCache()
+    this.activeProviderByModel.clear()
+    this.activeProviderBySessionModel.clear()
+    await this.applyCatalog(this.catalogAt)
+    clearGatewayCatalogCache(this.ctx.llm)
+  }
+
+  private async applyCatalog(now: number): Promise<VirtualModel[]> {
     // ⚠️ 先记下**上一次**推导出的全量目录（下面的判据要用它判断「用户关的是整个 provider」）。
     const previousIds = [AGGREGATE_AUTO_MODEL, ...this.catalog.map((m) => m.key)]
-    const derived = buildVirtualModels(catalogs)
+    const derived = applyModelAliases(this.baseCatalog, this.options.aliases?.entries)
+    this.baseGroups.clear()
+    if (derived !== this.baseCatalog) {
+      for (const group of this.baseCatalog) {
+        for (const c of group.candidates) this.baseGroups.set(sourceKey(c), group)
+      }
+    }
     // ⚠️ 判断「目录是否真的变了」用的是**推导结果**而不是「这次是否真读了上游」
     //   （`refreshCatalog` 也会被 `force` 或 TTL 过期触发，而重推的可能是同一份目录）。
     const changed = !this.sameCatalogAs(derived)
@@ -1329,7 +1368,7 @@ export class AggregateAdapter extends LlmAdapter {
         const ca = a.candidates[j]!
         const cb = b.candidates[j]!
         if (ca.provider !== cb.provider || ca.realId !== cb.realId) return false
-        if (ca.realName !== cb.realName || ca.price !== cb.price || ca.via !== cb.via) return false
+        if (ca.realName !== cb.realName || ca.price !== cb.price || ca.via !== cb.via || ca.defaultKey !== cb.defaultKey) return false
       }
     }
     return true
