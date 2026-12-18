@@ -25,6 +25,28 @@ function probeHost(host: string, port: number): Promise<string> {
   })
 }
 
+/** 带 key 往网关 POST 一段 JSON，返回状态码与响应体。 */
+function postJson(port: number, path: string, body: unknown): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = request({
+      host: '127.0.0.1', port, path, method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${process.env.DSH_OPENAI_GATEWAY_API_KEY ?? ''}`,
+      },
+    }, (res) => {
+      const chunks: Buffer[] = []
+      res.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+      res.on('end', () => resolve({
+        status: res.statusCode ?? 0,
+        body: Buffer.concat(chunks).toString('utf8'),
+      }))
+    })
+    req.on('error', reject)
+    req.end(JSON.stringify(body))
+  })
+}
+
 /**
  * 网关的插件接线（`src/index.ts` 的 `mountOpenAiGateway(ctx)` 一行）的回归锁。
  *
@@ -261,6 +283,58 @@ describe('网关的插件接线', () => {
     // ⚠️ 日志必须说明「未启动」而不是只留一句环境变量名 —— 用户要能据此知道
     // 网关没在跑（否则会以为只是没生效而反复重启）。
     expect(text).toContain('未启动')
+  })
+
+  /**
+   * ★ 设置页黑名单必须经 `mountOpenAiGateway(ctx, pool)` 接进网关的大小写归一。
+   *
+   * ## 这条锁的是什么（PR #261 双审 F1）
+   *
+   * 缺陷形态：用户用「模型开关」关掉 `Foo`，目录里只剩可见的 `foo`。若网关拿不到
+   * 黑名单，`demo/Foo` 会被归一成 `demo/foo` ⇒ **200 且实际路由到用户没指定的
+   * 模型**；而 PR 之前（大小写严格相等）这里是硬失败（模型不存在 ⇒ 404）。
+   * 即「悄悄换模型」是 PR 引入的行为回退，根因是参数在链路上**没接线**。
+   *
+   * ## 为什么在插件入口这一层再钉一遍
+   *
+   * `openai-gateway-server.spec.ts` 那条验证「server 把选项透传给 resolveRoute」；
+   * 这条验证「插件把账号池的 `disabledModelsFor` 交给 server」。两段都可能断，
+   * 而断了的表现完全相同 —— 只看一层挡不住 `index.ts` 忘传。
+   */
+  it('★ 账号池黑名单经插件入口生效：隐藏的 Foo 不被改写成可见的 foo', async () => {
+    const { ctx } = makeContext()
+    const port = await freePort()
+    process.env.DSH_OPENAI_GATEWAY_PORT = String(port)
+    const streamed: string[] = []
+    ctx.llm = {
+      listProviders: () => [{ id: 'demo' }],
+      // `Foo` 被关掉 ⇒ 各适配器的 listModels 已把它过滤，目录里只剩小写 `foo`。
+      listModels: async (provider: string) => [{ provider, id: 'foo', name: 'foo' }],
+      resolveModelInfo: async () => ({}),
+      stream: (options: { model: string }) => {
+        streamed.push(options.model)
+        return (async function* () {
+          yield { type: 'text-delta' as const, index: 0, text: 'ok' }
+          yield { type: 'finish' as const, reason: { kind: 'stop' as const } }
+        })()
+      },
+    }
+
+    mountOpenAiGateway(ctx, {
+      gatewayEnabled: () => true,
+      disabledModelsFor: (provider: string) => new Set(provider === 'demo' ? ['Foo'] : []),
+    })
+    await settle()
+
+    const { isGatewayRunning } = await import('../../src/openai-gateway/runtime.js')
+    expect(isGatewayRunning()).toBe(true)
+    const result = await postJson(port, '/v1/chat/completions', {
+      model: 'demo/Foo',
+      messages: [{ role: 'user', content: 'hello' }],
+    })
+    expect(result.status).toBe(200)
+    // 判据是**真正下发到 DSH 的模型名**：响应码与回显都分不出 Foo 与 foo。
+    expect(streamed).toEqual(['Foo'])
   })
 })
 

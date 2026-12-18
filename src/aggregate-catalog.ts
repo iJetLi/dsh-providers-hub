@@ -101,6 +101,11 @@ export function applyModelAliases(
       const rule = aliases.get(sourceKey(c))
       const target = rule?.target ?? key
       const list = byKey.get(target) ?? []
+      // ⚠️ `defaultKey` **只对覆盖过的候选**存在：普通候选推的是**原对象**（不加键）。
+      //    ⇒ 下游（`describeCatalog` 的 RPC 投影）必须保持同一口径，**不要**写成
+      //    `{ defaultKey: candidate.defaultKey }` —— 那会给每条普通候选留下一个
+      //    「存在但 undefined」的自有键，`JSON.stringify` 又把它丢掉 ⇒ 宿主内存里的
+      //    目录与面板拿到的目录在 `toEqual` / `hasOwnProperty` 两类判据上分叉。
       list.push(rule ? { ...c, defaultKey: key } : c)
       byKey.set(target, list)
     }

@@ -3198,11 +3198,18 @@ col.dim-jh-ledgerColAccount { width: 12.68%; }
 /* 「免费」（倍率 0）：它与「x0.15」不是同一类信息 —— 前者是**该渠道不计费**，
    后者是折扣。用 success 色区分，否则用户会把「免费」当成倍率恰好为 0 的折扣。 */
 .dim-jh-aggCandidatePrice[data-free='true'] { color: var(--dsw-alias-state-success-primary, #16a34a); border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 40%, transparent); }
+/* 来源角标（自定义 / 展示名 / 模型 ID）：只说明「这条候选怎么归到该聚合 ID 的」，
+   不是警告 ⇒ 次要色小字，与倍率徽章的观感区分开。
+   ⚠️ 必须 flex: none（同补丁角标）：它出现与否会改变本行星级的宽度分配，
+   若允许它伸缩，同一模型的不同候选行的模型 id 宽度会不一致。 */
+.dim-jh-aggSource { flex: none; color: var(--dsw-alias-label-secondary, #646a73); font-size: 11px; white-space: nowrap; }
 /* 补丁角标：规格 §7.1 要求人工核查的来源标记。
    ⚠️ 只有 viaPatch 的候选才有，所以必须 flex: none —— 它出现与否会改变
    本行星级的宽度分配，若允许它伸缩，同一模型的不同候选行的模型 id 宽度会不一致。
    ⚠️ 用 warning 色而非 error 色：补丁不是错误，是需要核查。 */
-.dim-jh-aggSource { flex: none; color: var(--dsw-alias-label-secondary, #646a73); font-size: 11px; white-space: nowrap; }
+.dim-jh-aggCandidatePatch { flex: none; padding: 1px 6px; border-radius: 4px; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-state-warn-primary, #b45309); background: var(--dsw-alias-bg-warn, rgba(180, 83, 9, 0.10)); white-space: nowrap; }
+/* 「模型映射」编辑区（.dim-jh-aggAliases）。三行布局：说明/告警 → 选源三栏 + 保存 →
+   规则清单（每条一行，恢复默认按钮在右）；窄面板下 flex-wrap 折行而不是溢出。 */
 .dim-jh-aggAliases { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 10px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .dim-jh-aliasFields, .dim-jh-aliasRule { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; }
 .dim-jh-aliasFields label { display: grid; flex: 1 1 150px; min-width: 0; gap: 4px; }
@@ -3211,7 +3218,6 @@ col.dim-jh-ledgerColAccount { width: 12.68%; }
 .dim-jh-aliasRule { align-items: center; padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l2, #d0d3d9); }
 .dim-jh-aliasRule code { flex: 1 1 200px; white-space: normal; }
 .dim-jh-aggAliases [role=alert] { color: var(--dsw-alias-state-warn-primary, #b45309); }
-.dim-jh-aggCandidatePatch { flex: none; padding: 1px 6px; border-radius: 4px; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-state-warn-primary, #b45309); background: var(--dsw-alias-bg-warn, rgba(180, 83, 9, 0.10)); white-space: nowrap; }
 /* 「按临期排序」后显示在候选行右侧的到期提示（相对时间，如「3 天」）。
    ⚠️ flex: none 让它不参与压缩（候选名那一格已经 flex:1 吃掉剩余宽度）。 */
 .dim-jh-aggCandidateExpiry { flex: none; font-size: 11px; color: var(--dsw-alias-label-tertiary); }

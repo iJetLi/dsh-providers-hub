@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { AggregateAliases } from './aggregate-aliases.js';
+import { aliasSourceBadgeOf } from './aggregate-alias-logic.js';
 
 import {
   supportsCreditBalance,
@@ -11945,6 +11946,23 @@ const AGG_WIRED_CHANNEL_IDS = [
 const AGG_EXPIRY_REPROBE_MS = 2 * 60 * 1000;
 
 /**
+ * 候选行末尾那枚**来源角标**的渲染出口（`null` = 不渲染）。
+ *
+ * ⚠️ 判据与文案在 `aggregate-alias-logic.js` 的 `aliasSourceBadgeOf`（纯函数、有单测）——
+ * **不要**在这里内联四档三元链：那四档的**顺序**有语义（`自定义` 必须排第一，
+ * 否则被搬走的补丁候选会显示成「内置补丁」，用户会以为自己写的映射没生效），
+ * 改成内联后那条顺序就没人看着了。
+ */
+function aggregateSourceBadgeOf(candidate) {
+  const badge = aliasSourceBadgeOf(candidate);
+  if (badge === null) return null;
+  return React.createElement('span', {
+    className: badge.className,
+    ...(badge.title === undefined ? {} : { title: badge.title }),
+  }, badge.label);
+}
+
+/**
  * 聚合 provider 的设置面板。
  *
  * ## ⚠️ 为什么是**独立组件**（不塞进 `ProviderPanel`）
@@ -12429,16 +12447,8 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
             ? '该渠道对这个模型不计倍率（免费）'
             : `该渠道对这个模型的计费倍率：x${parts.price}`,
         }, parts.price === 0 ? '免费' : `x${parts.price}`),
-    candidate.defaultKey
-      ? React.createElement('span', { className: 'dim-jh-aggSource', title: '默认分组 ' + candidate.defaultKey }, '自定义')
-      : parts.patched
-      ? React.createElement('span', {
-          className: 'dim-jh-aggCandidatePatch',
-          title: '这条候选来自显式映射补丁（不是字面推导出来的）'
-            + '—— 规格 §7.1 要求对这种来源人工核查一次。',
-        }, '内置补丁')
-      : candidate.via ? React.createElement('span', { className: 'dim-jh-aggSource' },
-          candidate.via === 'name' ? '展示名' : '模型 ID') : null),
+    // 来源角标（自定义 / 内置补丁 / 展示名 / 模型 ID）—— 判据见 aggregateSourceBadgeOf。
+    aggregateSourceBadgeOf(candidate)),
     // ⚠️ 只有探测过才显示到期提示 —— 否则显示「到期未知」会让用户以为查过了。
     expiry === undefined
       ? null
@@ -15322,4 +15332,3 @@ export function JetHubPage({ rpcCall }) {
     //    设置弹窗会盖住它们，先关再开才能让目标弹窗真的可见。
     showSettings ? renderSettingsPanel() : null);
 }
-

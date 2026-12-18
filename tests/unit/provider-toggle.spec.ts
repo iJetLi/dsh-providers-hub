@@ -16,6 +16,15 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url))
 const source = readFileSync(resolve(HERE, '../../plugin-src/client/jet-hub.js'), 'utf8')
 const styles = readFileSync(resolve(HERE, '../../plugin-src/client/jet-hub-styles.js'), 'utf8')
+/**
+ * 候选行**来源角标**的纯函数模块。
+ *
+ * ⚠️ 2026-12（PR #262 双审）四档角标（自定义 / 内置补丁 / 展示名 / 模型 ID）的判据
+ * 从 `jet-hub.js` 的渲染代码里抽到了这里 —— 单测环境没有 react，内联在组件里就**没有
+ * 任何用例看得见那四档的顺序**。⇒ 下面那条「四格」用例必须**同时**看两处：
+ * 渲染侧（`renderCandidate` 委派给它）+ 判据侧（纯函数里的类名与 `viaPatch` 判据）。
+ */
+const aliasLogic = readFileSync(resolve(HERE, '../../plugin-src/client/aggregate-alias-logic.js'), 'utf8')
 
 /** 最小供应商定义（只用到 id，与真实 PROVIDERS 的结构一致）。 */
 const P = (id) => ({ id, label: id })
@@ -1249,10 +1258,17 @@ describe('供应商开关的样式约束（源码级回归）', () => {
       expect(body, '倍率格不见了 —— 倍率信息丢失').toContain("className: 'dim-jh-aggCandidatePrice'")
       expect(body, '倍率格必须由 parts.price 判空后才渲染')
         .toMatch(/parts\.price === null/)
-      // 补丁角标：必须由 parts.patched 控制
-      expect(body, '补丁角标不见了 —— 规格 §7.1 的人工核查标记丢失')
+      // 补丁角标：必须由**这条候选的补丁标记**控制，且真的被渲染。
+      // ⚠️ 四档角标的判据已抽到 `aggregate-alias-logic.js`（PR #262 双审：内联在组件里
+      //    没有任何用例看得见四档的**顺序**）⇒ 这里两侧都要断言：
+      //    ① 渲染侧：`renderCandidate` 真的委派给纯函数（不是把它删了）；
+      //    ② 判据侧：补丁档仍用 warning 色类名、仍由 `viaPatch` 判定。
+      expect(body, '来源角标不见了 —— 规格 §7.1 的人工核查标记丢失')
+        .toContain('aggregateSourceBadgeOf(candidate)')
+      expect(aliasLogic, '补丁角标不见了 —— 规格 §7.1 的人工核查标记丢失')
         .toContain("className: 'dim-jh-aggCandidatePatch'")
-      expect(body, '补丁角标必须由 parts.patched 控制').toMatch(/parts\.patched/)
+      expect(aliasLogic, '补丁角标必须由 viaPatch 控制（不得无条件渲染）')
+        .toMatch(/candidate\.viaPatch === true/)
 
       // ── 「免费」必须由 price === 0 触发 data-free（不是无条件、也不是恒 undefined）──
       // ⚠️ 只断言「样式里有 [data-free='true'] 规则」是**假绿**：把这里的接线删掉，

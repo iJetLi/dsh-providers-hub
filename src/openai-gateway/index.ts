@@ -20,6 +20,14 @@ interface GatewaySwitchSource {
    * 缺失按 `false` 处理 —— 与持久化的缺键语义一致（安全默认）。
    */
   gatewayAllowLan?(): boolean
+  /**
+   * 某渠道被用户关掉的模型 ID 集合（可选：旧测试桩只给 enabled）。
+   *
+   * 网关只把它当作「这些 ID 也算存在于目录」用于**大小写归一**，绝不当白名单
+   * 预检（有些 provider 支持目录之外的模型，见 `model-errors.ts` 文件头）。
+   * 缺失按「没有额外隐藏项」处理。
+   */
+  disabledModelsFor?(provider: string): ReadonlySet<string>
 }
 
 /**
@@ -76,6 +84,11 @@ export function mountOpenAiGateway(ctx: Context, pool?: GatewaySwitchSource): vo
           attachments: makeGatewayAttachmentBridge(ctx),
           home: resolveJetHubHome(ctx),
           logger,
+          // ⚠️ 必须是**函数**而不是调用结果：`disabledModelsFor` 读的是账号池的
+          // 进程内副本，用户在设置页关掉/打开模型后下一次请求就要生效（快照会让
+          // 网关一直按挂载那一刻的黑名单判大小写）。`pool` 缺该方法时整个回调
+          // 返回 `undefined`，与「没有隐藏项」同义。
+          hiddenModelIds: (provider) => pool?.disabledModelsFor?.(provider),
           // ⚠️⚠️ 必须读 **runtime 的当前期望状态**（`gatewayDesiredAllowLan()`），
           // 不能读 pool 的持久化副本：收敛判据用的是前者，两处不同源时会出现
           // 「收敛判 allowLan=true、工厂却拿 false 重建」⇒ 地址不变 ⇒ 收敛判

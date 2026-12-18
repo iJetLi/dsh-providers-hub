@@ -13,6 +13,7 @@ import { applyGatewayContextWindows, collectGatewayCatalogSnapshot, toGatewayMod
 import { effortResolutions } from './effort-view.js'
 import { CANONICAL_REASONING_EFFORTS } from '../reasoning-ladder.js'
 import { findCaseInsensitiveSuggestion, looksLikeMissingModel } from './model-errors.js'
+import { resolveGatewayModelId } from './model-id.js'
 import {
   collectResponsesResult,
   responsesMaxOutputTokens,
@@ -66,6 +67,18 @@ export interface OpenAiGatewayOptions {
   home?: string
   env?: NodeJS.ProcessEnv
   logger?: GatewayLogger
+  /**
+   * 「目录之外仍应参与大小写归一」的模型 ID，按渠道**惰性**读取。
+   *
+   * 语义见 `resolveGatewayModelId` 的同名参数：用户在设置页关掉的模型仍可被
+   * 显式请求（网关不预检白名单），但它们必须在大小写归一里**算作存在** ——
+   * 否则隐藏 `Foo`、目录里剩 `foo` 时，`demo/Foo` 会被悄悄改写成 `demo/foo`，
+   * 用户拿到一个自己没指定的模型（这是在 PR #261 之前不存在的**行为回退**）。
+   *
+   * 缺省 = 不额外考虑黑名单项（显式请求照常发出）。插件接线的落点是
+   * `src/openai-gateway/index.ts` 的 `createOpenAiGateway({ hiddenModelIds })`。
+   */
+  hiddenModelIds?: (provider: string) => ReadonlySet<string> | undefined
   /**
    * 「允许局域网访问」设置页开关（默认 `false`）。
    *
@@ -442,6 +455,27 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
 
   const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
+  /**
+   * 目录降级告警的**按渠道去重**集合。
+   *
+   * ⚠️ 去重是必需的，不是优化：目录读超时/读失败是**上游状态**，而客户端每一轮
+   * 请求都会再撞一次。不去重时一个掉线的渠道会把日志刷成一片，真正要看的信息被
+   * 埋掉（本仓库已有同型教训：思考档位的 `translated` 走 `info` 正是为了不刷屏）。
+   *
+   * 键里带上 `reason`：同一渠道「超时」与「失败」是两件不同的事，混成一个键会
+   * 让后发生的那一种永远看不见。
+   */
+  const degradedReported = new Set<string>()
+  const reportDegrade = (provider: string, reason: 'timeout' | 'error'): void => {
+    const key = `${reason}:${provider}`
+    if (degradedReported.has(key)) return
+    degradedReported.add(key)
+    logger.warn(
+      `[openai-gateway] ${provider} 目录${reason === 'timeout' ? '读取超时（2s）' : '读取失败'}：`
+      + '本次请求按客户端给出的模型名原样路由（未能纠正大小写）',
+    )
+  }
+
   const handleModels = async (response: ServerResponse): Promise<void> => {
     // ⚠️ 走 collectGatewayCatalogSnapshot 而不是裸采集：这条链路上有四个调用点
     // （本端点、`/v1/reasoning-efforts`、设置页 `gateway.getEnabled`、`sync.preview`），
@@ -533,7 +567,7 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
   /**
    * 失败时给出「你是不是想用 X」的建议。
    *
-   * ⚠️ **目录只在出错时才去查**（正常请求零额外开销），且用的是与
+   * ⚠️ **全量纠错目录只在出错时才去查**，且用的是与
    * `/v1/models` 完全相同的采集器 —— 建议里给出的 ID 必须真能被网关接受，
    * 两处各查一遍必然漂移，而漂移的症状是「按提示改了还是不行」。
    */
@@ -712,10 +746,29 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
     )
   }
 
+  const resolveRoute = async (body: { model?: unknown }, signal: AbortSignal) => {
+    // 两种请求转换器都会再次读取 body.model，必须与元信息、响应和用量使用同一 ID。
+    if (typeof body.model === 'string') {
+      const id = await resolveGatewayModelId(options.llm, body.model, options.hiddenModelIds, reportDegrade)
+      if (signal.aborted) throw new OpenAiGatewayError('request was aborted', 499, 'aborted', 'aborted')
+      if (id === null) {
+        // ⚠️ 文案是**英文**且带「渠道前缀」：这条 message 会原样展示给终端用户，
+        // 而它是整个网关唯一的中文文案（其余 60+ 条全英文）。歧义可以发生在
+        // 渠道段（`Demo` vs `demo`）也可以发生在模型段，故两个位置都点名。
+        throw new OpenAiGatewayError(
+          'model id (or provider prefix) is ambiguous: several candidates differ only by case; '
+          + 'use the exact spelling from /v1/models',
+          400, 'invalid_request_error', 'ambiguous_model')
+      }
+      body.model = id
+    }
+    return parseModelRoute(body.model)
+  }
+
   const handleChat = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     await withRequest(request, response, async (signal) => {
       const body = await readJson(request, signal, bodyLimit, bodyDeadlineMs)
-      const route = parseModelRoute(body.model)
+      const route = await resolveRoute(body, signal)
       const modelInfo = await resolveModelInfo(route, signal)
       const reasoningEffort = normalizeReasoningEffort(
         body.reasoning_effort, modelInfo, route.provider, route.model, (notice) => logEffortNotice(route, notice),
@@ -775,7 +828,7 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
   const handleResponses = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     await withRequest(request, response, async (signal) => {
       const body = await readJson(request, signal, bodyLimit, bodyDeadlineMs) as OpenAiResponsesRequest
-      const route = parseModelRoute(body.model)
+      const route = await resolveRoute(body, signal)
       const modelInfo = await resolveModelInfo(route, signal)
       const reasoningEffort = normalizeReasoningEffort(
         responsesReasoningEffort(body), modelInfo, route.provider, route.model,

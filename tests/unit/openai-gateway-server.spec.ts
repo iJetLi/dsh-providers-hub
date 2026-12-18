@@ -61,6 +61,178 @@ const llm = {
 }
 
 describe('OpenAI gateway HTTP server', () => {
+  it('两个入口的元信息、生成参数与响应使用目录原名，保留模型内的斜杠', async () => {
+    const port = await freePort()
+    const calls: string[] = []
+    let reads = 0
+    const gateway = createOpenAiGateway({ env: ENV(port), llm: {
+      listProviders: () => [{ id: 'aggregate' }, { id: 'other' }],
+      listModels: async provider => {
+        reads++
+        return [{ provider, id: 'Org/Qwen4-Max', name: 'test' }]
+      },
+      resolveModelInfo: async (provider, model) => {
+        calls.push(provider + '/' + model)
+        return {}
+      },
+      stream: options => {
+        calls.push(options.provider + '/' + options.model)
+        return responseStream(options.signal)
+      },
+    } })
+    await gateway.start()
+    try {
+      for (const path of ['/v1/chat/completions', '/v1/responses']) {
+        for (const stream of [false, true]) {
+          const result = await call(port, path, { method: 'POST', key: 'test-key', body: {
+            model: 'AGGREGATE/org/qwen4-max', stream,
+            ...path === '/v1/responses' ? { input: 'hello' } : { messages: [{ role: 'user', content: 'hello' }] },
+          } })
+          expect(result.status).toBe(200)
+          expect(result.body).toContain('"model":"aggregate/Org/Qwen4-Max"')
+        }
+      }
+      expect(calls).toEqual(Array(8).fill('aggregate/Org/Qwen4-Max'))
+      expect(reads).toBe(1)
+    } finally {
+      await gateway.close()
+    }
+  })
+
+  it('精确命中优先，大小写歧义返回 400 且不发起生成，前缀和目录外名称保持原样', async () => {
+    const port = await freePort()
+    const calls: string[] = []
+    const gateway = createOpenAiGateway({ env: ENV(port), llm: {
+      ...llm,
+      listModels: async provider => ['Foo', 'foo', 'Bar-pro'].map(id => ({ provider, id, name: id })),
+      stream: options => {
+        calls.push(options.model)
+        return responseStream(options.signal)
+      },
+    } })
+    await gateway.start()
+    try {
+      const post = (path: string, model: string) => call(port, path, {
+        key: 'test-key', method: 'POST', body: {
+          model: 'qoder/' + model,
+          ...path === '/v1/responses' ? { input: 'hello' } : { messages: [{ role: 'user', content: 'hello' }] },
+        },
+      })
+      // ⚠️ 两个入口**都要**钉（共用 `resolveRoute`）：只测 `/v1/responses` 时，
+      // 「`handleChat` 回退到裸 `parseModelRoute`」这种改动不会被发现 —— 而它
+      // 正是歧义守卫最容易被单侧删掉的地方。
+      for (const path of ['/v1/responses', '/v1/chat/completions']) {
+        const ambiguous = await post(path, 'FOO')
+        expect(ambiguous.status).toBe(400)
+        const error = JSON.parse(ambiguous.body).error
+        expect(error.code).toBe('ambiguous_model')
+        // ⚠️ `message` 会原样展示给终端用户，而它是整个网关唯一的中文文案
+        // （其余 60+ 条全英文）⇒ 必须英文，且必须说清「歧义」这件事。
+        expect(error.message).toMatch(/ambiguous/i)
+        expect(error.message).not.toMatch(/[\u4e00-\u9fff]/)
+      }
+      const paths = ['/v1/responses', '/v1/chat/completions']
+      for (const path of paths) {
+        for (const id of ['Foo', 'foo', 'bar', 'Custom']) expect((await post(path, id)).status).toBe(200)
+      }
+      expect(calls).toEqual(['Foo', 'foo', 'bar', 'Custom', 'Foo', 'foo', 'bar', 'Custom'])
+    } finally {
+      await gateway.close()
+    }
+  })
+
+  /**
+   * ★ 隐藏项的大小写归一：**F1 的唯一闸门**。
+   *
+   * 缺陷形态（实测）：用户用黑名单关掉 `Foo`，目录里只剩可见的 `foo`。
+   * `hidden` 若无接线，`demo/Foo` 会被 `matchId` 归一成 `demo/foo` ⇒ **200 且
+   * 实际路由到用户没指定的模型**；而 PR 之前（大小写严格相等）这是硬失败
+   * （模型不存在 ⇒ 404）。也就是「悄悄换模型」是 PR 引入的行为回退。
+   *
+   * 判据必须是 `stream` 收到的 `options.model`：它才是真正下发到 DSH 的模型名，
+   * 断言响应码或回显都分辨不出 `Foo` 与 `foo`。
+   */
+  it('★ 被黑名单隐藏的精确项不得被改写成同名可见项（hiddenModelIds 接线闸门）', async () => {
+    const port = await freePort()
+    const streamed: string[] = []
+    const resolved: string[] = []
+    const gateway = createOpenAiGateway({
+      env: ENV(port),
+      hiddenModelIds: provider => (provider === 'demo' ? new Set(['Foo']) : undefined),
+      llm: {
+        listProviders: () => [{ id: 'demo' }],
+        // 目录里只有小写的 foo —— `Foo` 被用户关掉了，各适配器的 listModels 已把它过滤。
+        listModels: async provider => [{ provider, id: 'foo', name: 'foo' }],
+        resolveModelInfo: async (provider, model) => {
+          resolved.push(provider + '/' + model)
+          return {}
+        },
+        stream: options => {
+          streamed.push(options.model)
+          return responseStream(options.signal)
+        },
+      },
+    })
+    await gateway.start()
+    try {
+      const post = (model: string) => call(port, '/v1/chat/completions', {
+        method: 'POST', key: 'test-key',
+        body: { model, messages: [{ role: 'user', content: 'hello' }] },
+      })
+      expect((await post('demo/Foo')).status).toBe(200)
+      // 对照一：可见项的精确拼写照旧放行（隐藏项不该把正常路由一起挡掉）。
+      expect((await post('demo/foo')).status).toBe(200)
+      // 对照二：`FOO` 现在同时命中隐藏的 `Foo` 与可见的 `foo` ⇒ 必须判歧义，
+      // 而不是「按目录顺序猜一个」（那正是行为回退的另一种形态）。
+      expect((await post('demo/FOO')).status).toBe(400)
+      expect(streamed).toEqual(['Foo', 'foo'])
+      expect(resolved).toEqual(['demo/Foo', 'demo/foo'])
+    } finally {
+      await gateway.close()
+    }
+  })
+
+  /**
+   * F2-②：取消落在 `resolveRoute` 的目录读取窗口内 ⇒ 499 `aborted`。
+   *
+   * 判据只能这样拿：`resolveGatewayModelId` 内部对目录有 2s 上限，取消若发生在
+   * 它 await 的那段时间，函数返回后 `signal.aborted` 已为 true ⇒ 必须抛 499
+   * （与既有中止语义同形），**绝不能**继续 `parseModelRoute` 去发起生成。
+   */
+  it('目录读取期间被取消 ⇒ 499 aborted，且不再发起生成', async () => {
+    const port = await freePort()
+    type Row = { provider: string; id: string; name: string }
+    let resolveModels: ((rows: readonly Row[]) => void) | undefined
+    let markEntered: (() => void) | undefined = undefined
+    const entered = new Promise<void>(resolve => { markEntered = resolve })
+    let streamed = 0
+    const gateway = createOpenAiGateway({ env: ENV(port), llm: {
+      ...llm,
+      listProviders: () => [{ id: 'demo' }],
+      listModels: () => new Promise<readonly Row[]>((resolve) => {
+        markEntered?.()
+        resolveModels = resolve
+      }),
+      stream: options => {
+        streamed += 1
+        return responseStream(options.signal)
+      },
+    } })
+    await gateway.start()
+    const pending = call(port, '/v1/chat/completions', {
+      method: 'POST', key: 'test-key',
+      body: { model: 'demo/Foo', messages: [{ role: 'user', content: 'hello' }] },
+    })
+    await entered
+    // `close()` 的 abort 是同步生效的（第一个 await 之前就调用了 controller.abort）
+    const closing = gateway.close()
+    resolveModels!([{ provider: 'demo', id: 'Foo', name: 'Foo' }])
+    const result = await pending
+    expect(result.status).toBe(499)
+    expect(JSON.parse(result.body).error.code).toBe('aborted')
+    expect(streamed).toBe(0)
+    await closing
+  })
 
   it('serves models and chat completions with bearer authentication', async () => {
     const port = await freePort()

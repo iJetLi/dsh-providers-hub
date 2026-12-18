@@ -1011,6 +1011,11 @@ export class AccountPool {
    *
    * 适配器只调用这一个方法，因此进程内副本就是它们的读源：设置页改开关
    * 后，下一次 `listModels` 立即生效，无需重启或重新注册适配器。
+   *
+   * ⚠️ 本表记录的是**模型 ID**，不是「候选来源」：`aggregate` 的自定义映射把一条
+   * 候选拆到**新**聚合 ID 后，新 ID 不在本表里 ⇒ 它默认开启（旧 ID 仍隐藏）。
+   * 那是设计选择（拆分的意义就是拿到一个干净入口），详见
+   * `aggregate-adapter.ts` 的 `listModels` 里那段注释与 README 的「模型映射」。
    */
   disabledModelsFor(provider: string): ReadonlySet<string> {
     this.ensureLoaded()

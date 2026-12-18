@@ -681,12 +681,12 @@ describe('模型 ID 清单（ZCode 等不会自动扫目录的客户端靠它）
     expect(formatModelIdList(undefined)).toBe('')
   })
 
-  it('提示语给出数量，并点明「ID 区分大小写」这个实测踩过的坑', () => {
+  it('提示语给出数量，并说明仅在唯一匹配时忽略大小写', () => {
     const hint = gatewayModelsHint(MODELS, 'catalog')
     expect(hint).toContain('3 个')
     // ⚠️ MODELS 里是 codearts + cline 共 **2** 家（写 3 会是假红）。
     expect(hint).toContain('2 个供应商')
-    expect(hint).toContain('大小写')
+    expect(hint).toContain('唯一匹配时忽略大小写')
     // ⚠️ 「已开启」这个限定词不能丢：网关目录来自各适配器的 listModels，
     // 而它按用户在 Jet Hub 里关掉的模型过滤 —— 少了这三个字，用户会把
     // 「14 个」读成「网关总共只认这 14 个模型」，进而以为关掉的模型也调不了。
