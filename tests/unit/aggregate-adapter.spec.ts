@@ -766,6 +766,77 @@ describe('prepareCall：真实链路 prepareCall → call.stream', () => {
     expect(sent).toEqual(['buddy/deepseek-v4.1-flash'])
   })
 
+  it('★ prepareCall 的 model.name 带首选候选的真实模型 id（与实际发的模型一致）', async () => {
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (provider === 'buddy'
+          ? [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }]
+          : [{ id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' }]),
+        listProviders: () => [{ id: 'buddy', name: 'b' }, { id: 'codearts', name: 'c' }],
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: () => (async function* () { yield { type: 'text', text: 'ok' } })(),
+      },
+    } as never
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async () => ({ entry: { id: 'a1' }, credential: {} }),
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: pool,
+      expiryProbe: async (provider) => (provider === 'buddy' ? 100 : 900),
+    })
+    const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    // 请求前的展示名必须带首选候选的真实模型 id，用户才能看到实际会用哪个模型。
+    expect(call.model.name).toContain('buddy')
+    expect(call.model.name).toContain('deepseek-v4.1-flash')
+    expect(call.model.description).toContain('deepseek-v4.1-flash')
+  })
+
+  it('★ 跨会话互斥：会话 B 占用 buddy 时，会话 A 跳过 buddy 改用别家', async () => {
+    // 两个渠道都临期可用，排序后 buddy 在首位。会话 A 先占用 buddy 不放，
+    // 会话 B 发起请求 ⇒ 应跳过 buddy，只用 codearts（不同会话不共用同一提供商）。
+    const sent: string[] = []
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (provider === 'buddy'
+          ? [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }]
+          : [{ id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' }]),
+        listProviders: () => [{ id: 'buddy', name: 'b' }, { id: 'codearts', name: 'c' }],
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: (options: { provider: string; model: string; sessionId?: string }) => {
+          sent.push(`${options.provider}/${options.model}`)
+          return (async function* () {
+            yield { type: 'text', text: 'ok' }
+            // 会话 A 挂起，保持对 buddy 的占用（不结束 ⇒ 不释放）。
+            if (options.sessionId === 'session-A') await new Promise<void>(() => {})
+          })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async (provider) => (provider === 'buddy' ? 100 : 900),
+    })
+
+    // 会话 A：占用 buddy（stream 挂起，不释放）。
+    const callA = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    const streamA = callA.stream({ sessionId: 'session-A', messages: [] } as never)
+    const iterA = streamA[Symbol.asyncIterator]()
+    await iterA.next() // 发往 buddy，占用 buddy 并卡在挂起点
+
+    // 会话 B：buddy 已被 A 占用 ⇒ 应跳过，只发 codearts。
+    const callB = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    for await (const _chunk of callB.stream({ sessionId: 'session-B', messages: [] } as never)) {
+      // drain
+    }
+    expect(sent).toEqual(['buddy/deepseek-v4.1-flash', 'codearts/deepseek-v4.1-flash'])
+
+    // 释放会话 A 的 buddy 占用（正常结束生成器）。
+    await iterA.return?.(undefined as never)
+  })
+
   it('第一个候选抛错时自动换下一个候选，并把实际发往的序列记下来', async () => {
     const sent: string[] = []
     const ctx = {
