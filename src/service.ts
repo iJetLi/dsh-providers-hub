@@ -71,7 +71,7 @@ import {
   type RemoteCatalogOutcome,
   type RemoteModel,
 } from './models.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /**
  * CodeArts 历史单凭据 ref 常量。

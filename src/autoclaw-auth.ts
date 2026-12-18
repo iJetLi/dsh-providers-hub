@@ -42,7 +42,7 @@ import {
   type ExpiryAccessors,
 } from './expiry-sync.js'
 import { isTerminalRefreshFailure, refreshFailureFromResponse } from './refresh-failure.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /**
  * 计算一条凭据的**账号身份**（同账号判据）。

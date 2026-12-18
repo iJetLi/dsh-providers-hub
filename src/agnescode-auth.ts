@@ -36,7 +36,7 @@ import {
   type AgnescodeHarvestAttempt,
 } from './agnescode.js'
 import { syncAccountExpiry, type ExpiryAccessors } from './expiry-sync.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /** 用于 Jet Hub 面板的只读登录状态。 */
 export interface AgnescodeLoginStatus {

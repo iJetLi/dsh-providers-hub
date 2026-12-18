@@ -72,7 +72,7 @@ import {
   syncAccountExpiry,
   type ExpiryAccessors,
 } from './expiry-sync.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /** 回调路径。Accio 对 `return_url` **无白名单校验**，故路径由我们自己定。 */
 const ACCIO_CALLBACK_PATH = '/auth/callback'

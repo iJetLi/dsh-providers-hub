@@ -18,7 +18,7 @@ import {
   parseTodayCredential,
   type TodayCredential,
 } from './today.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /** 面板只读登录状态。 */
 export interface TodayLoginStatus {

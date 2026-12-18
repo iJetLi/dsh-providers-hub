@@ -41,7 +41,7 @@ import {
 import { MODELSCOPE, type ModelscopeProduct } from './modelscope-product.js'
 import { AccountPool } from './account-pool.js'
 import { syncAccountExpiry, type ExpiryAccessors } from './expiry-sync.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /**
  * 魔搭凭据 → 账号池有效期的提取器。

@@ -47,7 +47,7 @@ import {
 import { exchangeBaizhiSessionForKey, fetchBaizhiProfile, type BaizhiIssuedKey } from './baizhi-credits.js'
 import { AccountPool } from './account-pool.js'
 import { syncAccountExpiry, type ExpiryAccessors } from './expiry-sync.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /**
  * 百智云凭据 → 账号池有效期的提取器。

@@ -29,7 +29,7 @@ import {
   readCodelyCredential,
   type CodelyCredential,
 } from './codely-auth.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /** 凭据库最小接口（与 `readCodelyCredential` 同形）。 */
 interface CredentialStoreLike {

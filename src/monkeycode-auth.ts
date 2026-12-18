@@ -59,7 +59,7 @@ import {
 import { exchangeMonkeycodeSessionForKey, fetchMonkeycodeProfile, isMonkeycodeSessionExpiredError } from './monkeycode-credits.js'
 import { AccountPool } from './account-pool.js'
 import { syncAccountExpiry, type ExpiryAccessors } from './expiry-sync.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /**
  * 「会话还没生效」之后的重试间隔（毫秒）。

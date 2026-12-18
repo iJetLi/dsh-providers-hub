@@ -45,7 +45,7 @@ import {
 } from './gemini-oauth.js'
 import { getChannelFetcher } from './channel-http-client.js'
 import { geminiNetworkHint } from './gemini-proxy.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /**
  * 把诊断提示接在一段文案后面（`undefined` 时不加任何东西）。

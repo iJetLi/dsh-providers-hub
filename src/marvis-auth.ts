@@ -46,7 +46,7 @@ import {
   parseMarvisCredential,
   type MarvisCredential,
 } from './marvis.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /** 凭据库的最小接口（与宿主 `ctx.credentials` 同形，值恒为字符串）。 */
 /**

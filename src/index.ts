@@ -358,7 +358,7 @@ import {
   registerChannelAccountProxyLookup,
 } from './channel-http-client.js'
 import { execFile } from 'node:child_process'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /**
  * 懒加载的 OpenCode UA：首个请求要发时才探测本机 opencode 版本，探测一次即缓存。

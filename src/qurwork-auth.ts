@@ -30,7 +30,7 @@ import {
   startQurworkBrowserLogin,
   type QurworkBrowserLogin,
 } from './qurwork-browser-login.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /** 面板只读登录状态。 */
 export interface QurworkLoginStatus {

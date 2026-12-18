@@ -64,7 +64,7 @@ import {
 import { syncAccountExpiry, type ExpiryAccessors } from './expiry-sync.js'
 import { isTerminalRefreshFailure, refreshFailureFromResponse } from './refresh-failure.js'
 import type { RemoteModel } from './models.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /**
  * 单次续期请求的超时（毫秒）。

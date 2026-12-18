@@ -41,7 +41,7 @@ import {
   MAGICREW_USER_AGENT,
   type MagicrewProduct,
 } from './magicrew-product.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /** 一个账号的完整凭据。**不存密码**（JWT 30 天 + refresh_token 自滚，存密码得不偿失）。 */
 export interface MagicrewCredential {

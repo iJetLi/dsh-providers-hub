@@ -81,7 +81,7 @@ import {
   type AstudioSessionFile,
 } from './astudio.js'
 import type { AccountPool } from './account-pool.js'
-import { resolveServiceName, ownAccountPool } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 
 /**
  * 「需要人工重新登录」的终态错误。
