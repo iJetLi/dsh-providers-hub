@@ -1,32 +1,43 @@
 import * as React from 'react';
+import {
+  aliasCanSave,
+  aliasControlsDisabled,
+  aliasExpectedOf,
+  aliasOptionsOf,
+  aliasPreviewOf,
+  aliasProviderIdsOf,
+  aliasSelectionOf,
+  aliasSourcesOf,
+} from './aggregate-alias-logic.js';
 import { candidateKeyOf } from './aggregate-panel-logic.js';
 
 const h = React.createElement;
 
-/** 只编辑一条来源，列表同时保留暂时离线的渠道，便于清理旧规则。 */
+/**
+ * 「聚合 → 模型映射」编辑区。
+ *
+ * ⚠️ 本组件**只做取值与渲染**：所有判据与文案都在 `./aggregate-alias-logic.js` 里
+ * （单测环境没有 react ⇒ 组件本身不可测）。改判定请改那个文件并跑
+ * `tests/unit/aggregate-aliases-panel.spec.ts`。
+ */
 export function AggregateAliases({ models, aliases, warning, providerLabel, rpcCall, reload, busy }) {
   const [provider, setProvider] = React.useState('');
   const [realId, setRealId] = React.useState('');
   const [input, setInput] = React.useState('');
   const [saving, setSaving] = React.useState(false);
   const [message, setMessage] = React.useState('');
-  const sources = React.useMemo(() => {
-    const rows = new Map();
-    for (const model of models) {
-      for (const c of model.candidates) rows.set(candidateKeyOf(c), { ...c, model });
-    }
-    return rows;
-  }, [models]);
-  const list = [...sources.values()];
-  const providers = [...new Set(list.map(c => c.provider))].sort();
-  const options = list.filter(c => c.provider === provider).sort((a, b) => a.realId.localeCompare(b.realId));
-  const selected = sources.get(candidateKeyOf({ provider, realId }));
-  const target = input.trim();
-  const current = selected?.model.canonicalId;
-  const original = selected?.defaultKey ?? current;
-  const existing = models.find(m => m.canonicalId === target);
-  const disabled = busy || saving || Boolean(warning);
-  const canSave = selected && target && target !== current && target !== original;
+  const sources = React.useMemo(() => aliasSourcesOf(models), [models]);
+  const providers = React.useMemo(() => aliasProviderIdsOf(sources), [sources]);
+  const options = React.useMemo(() => aliasOptionsOf(sources, provider), [sources, provider]);
+  const { selected, target, current, original, existing } = aliasSelectionOf({
+    sources, provider, realId, models, input,
+  });
+  const disabled = aliasControlsDisabled({ busy, saving, warning });
+  const canSave = aliasCanSave({ selected, target, current, original });
+  const preview = aliasPreviewOf({
+    current, original, defaultKey: selected?.defaultKey, target, existing,
+    candidateCount: selected?.model.candidates.length, canSave,
+  });
 
   function choose(channel, id, value = '') {
     setProvider(channel);
@@ -40,8 +51,9 @@ export function AggregateAliases({ models, aliases, warning, providerLabel, rpcC
     setSaving(true);
     setMessage('');
     try {
-      const expected = row.target ?? (row.defaultKey ? current : null);
-      await rpcCall('aggregate.setAlias', { provider: row.provider, realId: row.realId, target: next, expected });
+      await rpcCall('aggregate.setAlias', {
+        provider: row.provider, realId: row.realId, target: next, expected: aliasExpectedOf(row, current),
+      });
       choose('', '');
       setMessage(next === null ? '已恢复默认分组' : '映射已保存');
       await reload(false);
@@ -73,11 +85,7 @@ export function AggregateAliases({ models, aliases, warning, providerLabel, rpcC
           models.map(m => h('option', { key: m.canonicalId, value: m.canonicalId }, m.name)))),
       h('button', { type: 'button', className: 'dim-jh-btn', disabled: disabled || !canSave,
         onClick: () => save(selected, target) }, saving ? '保存中…' : '保存映射')),
-    selected && h('div', { 'aria-live': 'polite' },
-      '当前分组 ' + current + (selected.defaultKey ? '（默认 ' + original + '）' : ''),
-      canSave ? ' → ' + target + (existing ? '（合并后共 ' + (existing.candidates.length + 1) + ' 个候选）' : '（新建分组）') : '',
-      canSave && selected.model.candidates.length === 1 ? '。原分组将不再提供服务，请同步更新调用方。' : '',
-      target && target === original && selected.defaultKey ? '。请在下方点击「恢复默认」。' : ''),
+    selected && h('div', { 'aria-live': 'polite' }, preview),
     message && h('div', { role: 'status' }, message),
     aliases.map(rule => {
       const key = candidateKeyOf(rule);

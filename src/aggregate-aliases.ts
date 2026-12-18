@@ -53,8 +53,16 @@ export class AggregateAliases {
         this.rules.set(sourceKey(row), { provider, realId, target })
       })
       if (invalid.length) this.warning = '已跳过无效或重复的映射项（序号 ' + invalid.join('、') + '）'
-    } catch {
-      this.warning = '无法读取映射，文件应为 JSON 数组'
+    } catch (error) {
+      // ⚠️ 读取失败与「内容不是 JSON 数组」是**两件事**，必须分开报（正向审计建议 3）：
+      //    早年一律报「文件应为 JSON 数组」，于是 `EISDIR`（路径被一个目录占了）与
+      //    `EACCES` / `EPERM`（权限不足）会被误导成「你手写的 JSON 格式不对」——
+      //    用户于是反复去改一个**根本没被读到的**文件，直到怀疑插件坏了。
+      //    判据用 Node 的 errno `code`：JSON 解析/形状错误**没有** `code`。
+      const code = (error as NodeJS.ErrnoException)?.code
+      this.warning = typeof code === 'string'
+        ? '无法读取映射：' + code + '（请检查该路径是可读的普通文件，没有被目录占用或权限限制）'
+        : '无法读取映射，文件应为 JSON 数组'
     }
     if (this.warning) {
       this.warning += '。请修复 model-aliases.json 并重启后再编辑。'

@@ -1013,7 +1013,16 @@ export class AggregateAdapter extends LlmAdapter {
           price: candidate.price,
           // ⚠️ 面板据此标 `⚠️补丁`（规格 §7.1）—— 补丁条目是人工核查的重点。
           viaPatch: candidate.via === 'patch',
-          ...(this.options.aliases && { via: candidate.via, defaultKey: candidate.defaultKey }),
+          // ⚠️ `defaultKey` **必须**条件展开（对抗审计建议 7）：写成
+          //    `{ defaultKey: candidate.defaultKey }` 会给每条**没被覆盖过**的候选
+          //    留一个「存在但 undefined」的自有键，而 `JSON.stringify` 在 RPC 边界上
+          //    又把它丢掉 ⇒ 宿主内存里的目录与面板拿到的目录在 `toEqual` /
+          //    `Object.hasOwn` 两类判据上分叉（`via` 是必有的，不必条件展开）。
+          //    口径与 `applyModelAliases` 一致：`defaultKey` 只对覆盖过的候选存在。
+          ...(this.options.aliases && {
+            via: candidate.via,
+            ...(candidate.defaultKey === undefined ? {} : { defaultKey: candidate.defaultKey }),
+          }),
           // ⚠️ 语义收窄：本字段现在等于「当前不参与轮换」（含默认不参与）。
           rejected: state !== 'allowed',
           state,
@@ -1728,6 +1737,24 @@ export class AggregateAdapter extends LlmAdapter {
     //（冷启动时那次推导要打全部渠道的上游，纯属浪费）。
     if (this.options.accountPool.providerClosedFor?.(AGGREGATE_PROVIDER) === true) return []
     const models = await this.catalogForListModels()
+    /**
+     * ⚠️⚠️ **关闭态记录的是「那个模型 ID」，不是「那条来源」** —— 这是**有意的**
+     * 语义，不是漏继承（双审 B1 定案，别改成「新组继承 base 组的关闭位」）。
+     *
+     * 黑名单（`disabledModelsFor`）按**目标组 key**（= 对外的模型 ID）过滤，
+     * 而候选级的 `allowed` / `rejected` 走 `gateKey`（**原**分组 key）。于是：
+     *
+     * | 操作 | 结果 |
+     * |---|---|
+     * | 关闭 `qwen4-max` | 该 ID 从选择器消失 |
+     * | 再把一条候选拆到新组 `separate` | `separate` **以 allowed 出现**（原 ID 仍隐藏） |
+     *
+     * 理由：拆分产生的是**新 ID**，而用户做这件事的目的正是「拿到一个干净入口」；
+     * 若新 ID 继承 base 组的关闭位，拆出来仍旧不可用 ⇒ 「拆分」功能自相矛盾。
+     * 「关闭」记的是 ID 的话，新 ID 默认开启才合乎 id 语义（用户要关就单独关它）。
+     * 行为由 `tests/unit/aggregate-aliases.spec.ts` 的「关闭的是模型 ID」一条钉住，
+     * README 的「模型映射」一节也写明了这句。
+     */
     const disabled = this.options.accountPool.disabledModelsFor(AGGREGATE_PROVIDER)
     const entries: LlmModelInfo[] = []
     if (!disabled.has(AGGREGATE_AUTO_MODEL)) entries.push(this.autoModelInfo())
