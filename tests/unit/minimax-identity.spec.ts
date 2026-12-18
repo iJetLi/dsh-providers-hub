@@ -475,18 +475,24 @@ describe('★★ MinimaxAuth.repairAccountNicknames（存量自愈）', () => {
       user_id: 'ZDxY6oEjmoaX',
     }))
     let writes = 0
+    let resolves = 0
     const ctx = new Context() as never as { provide: (n: string, v: unknown) => void }
     ctx.provide('credentials', {
       resolve: async (ref: unknown) => {
         const name = typeof ref === 'string' ? ref : String((ref as { name?: unknown })?.name ?? '')
+        resolves += 1
+        // ⚠️ 第 2 次 resolve = 写盘前的 CAS 重读：模拟「读身份期间他处刚轮换了令牌」。
+        if (resolves === 2) {
+          const cur = JSON.parse(store.get(name) as string) as Record<string, unknown>
+          store.set(name, JSON.stringify({ ...cur, access_token: 'rotated-new-at', refresh_token: 'rotated-new-rt' }))
+        }
         const value = store.get(name)
         return value === undefined ? undefined : { value }
       },
       set: async (ref: unknown, value: string) => {
         writes += 1
         const name = typeof ref === 'string' ? ref : String((ref as { name?: unknown })?.name ?? '')
-        // ⚠️ 模拟「读身份期间他处刚轮换了令牌」：写盘前重读拿到的是新令牌。
-        store.set(name, JSON.stringify({ ...JSON.parse(value), refresh_token: 'rotated-rt' }))
+        store.set(name, value)
       },
     })
     ctx.provide('logger', { warn: () => {}, info: () => {}, debug: () => {} })
@@ -501,11 +507,12 @@ describe('★★ MinimaxAuth.repairAccountNicknames（存量自愈）', () => {
     })
     expect(writes, '只补 real_user_id 也要写一次').toBe(1)
     const after = JSON.parse(store.get('MINIMAX_ACCOUNT_OLD') as string) as {
-      user_id?: string; real_user_id?: string; nickname?: string; access_token?: string
+      user_id?: string; real_user_id?: string; nickname?: string; access_token?: string; refresh_token?: string
     }
     expect(after.real_user_id, '★★ 自愈没补 real_user_id ⇒ 签到签名只能用回退值').toBe('560979762519912454')
     expect(after.user_id, '去重判据不能被覆盖成 realUserID').toBe('ZDxY6oEjmoaX')
     expect(after.nickname).toBe('MiniMax000001')
-    expect(after.access_token, '自愈只补身份，绝不能动令牌').toBe('old-at')
+    expect(after.access_token, '★★ 他处刚轮换的新令牌必须保住（不能被旧快照覆盖）').toBe('rotated-new-at')
+    expect(after.refresh_token, '★★ 他处刚轮换的新 refresh_token 必须保住').toBe('rotated-new-rt')
   })
 })

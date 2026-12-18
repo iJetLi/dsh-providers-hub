@@ -20,7 +20,7 @@
  * 7. `timezone_offset` 期望值由固定输入独立计算（不依赖运行机器 `TZ`）。
  */
 import { createHash } from 'node:crypto'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   buildMinimaxSignedSigninRequest,
   MINIMAX_CHECKIN_UNAVAILABLE_CODE,
@@ -79,9 +79,11 @@ function recorder(responder: () => Response): { seen: Array<{ url: string; heade
 describe('buildMinimaxSignedSigninRequest：逐字复刻官方 CLI 0.8.8 bQe()', () => {
   const nowMs = 1_797_428_000_123
   const sec = String(Math.floor(nowMs / 1000))
-  // ⚠️ 显式注入东八区偏移（+28800 秒）：期望值不依赖运行机器 TZ，
-  //    否则 UTC 机器上「符号翻转」变异（-28800 → 0）会被两侧都是 0 的等式逃过。
-  const offsetSeconds = 28800
+  // ⚠️ 显式注入**非本机默认**的时区偏移（21600 秒 = UTC+6）：本机 Asia/Shanghai
+  //    的默认是 28800（`-getTimezoneOffset() * 60`）—— 注入值若与默认相等，
+  //    「忽略 timezoneOffsetSeconds 选项」的变异会照样全绿（M4）；
+  //    期望值也由此不依赖运行机器 TZ。
+  const offsetSeconds = 21600
 
   it('中国版：主机、路径、设备参数、语言与签名头', () => {
     const r = buildMinimaxSignedSigninRequest(MINIMAX, CRED, '/minimax-cloud/api/v1/signin/claim', 'POST', '{}', { nowMs, timezoneId: 'Asia/Shanghai', timezoneOffsetSeconds: offsetSeconds })
@@ -136,6 +138,19 @@ describe('buildMinimaxSignedSigninRequest：逐字复刻官方 CLI 0.8.8 bQe()',
     expect(r.headers.get('yy')).toMatch(/^[0-9a-f]{32}$/)
   })
 
+  it('★★ 不传 timezoneOffsetSeconds ⇒ 默认式按 -getTimezoneOffset()*60 算出（固定 TZ 的默认分支守卫）', () => {
+    // ⚠️ 生产走的是这条默认分支（requestEnvelope 调 build 时不传 options）。
+    //    用 spy 把 TZ 钉死（-480 分钟 = UTC+8）⇒ 期望写**字面量** 28800，
+    //    绝不写动态公式（否则「符号翻转 / 少乘 60」两种变异都能逃过）。
+    const spy = vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(-480)
+    try {
+      const r = buildMinimaxSignedSigninRequest(MINIMAX, CRED, '/minimax-cloud/api/v1/signin/status', 'GET', undefined, { nowMs, timezoneId: 'Asia/Shanghai' })
+      expect(new URL(r.url).searchParams.get('timezone_offset')).toBe('28800')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
   it('★★ 签名的 user_id 优先取 real_user_id（官方 bQe() 用 realUserID），而不是 user_id', () => {
     const r = buildMinimaxSignedSigninRequest(MINIMAX, CRED_WITH_REAL, '/minimax-cloud/api/v1/signin/status', 'GET', undefined, { nowMs, timezoneId: 'Asia/Shanghai', timezoneOffsetSeconds: offsetSeconds })
     expect(new URL(r.url).searchParams.get('user_id')).toBe('real-123456')
@@ -152,8 +167,11 @@ describe('buildMinimaxSignedSigninRequest：逐字复刻官方 CLI 0.8.8 bQe()',
   })
 
   it('★★ 两者都缺失 ⇒ 拒绝构造请求（fail-closed，不回退裸 Bearer）', () => {
-    expect(() => buildMinimaxSignedSigninRequest(MINIMAX, { access_token: 't' }, '/minimax-cloud/api/v1/signin/status', 'GET', undefined, { nowMs, timezoneId: 'UTC' }))
-      .toThrow(MINIMAX_SIGNIN_USER_ID_MISSING_MESSAGE)
+    const call = (): unknown => buildMinimaxSignedSigninRequest(MINIMAX, { access_token: 't' }, '/minimax-cloud/api/v1/signin/status', 'GET', undefined, { nowMs, timezoneId: 'UTC' })
+    expect(call).toThrow(MINIMAX_SIGNIN_USER_ID_MISSING_MESSAGE)
+    // ⚠️ 字面量期望：只断言同一个 import 的常量是**自指**（文案改短照样绿）。
+    expect(call).toThrow(/重启插件/)
+    expect(call).toThrow(/重新登录/)
   })
 })
 
@@ -232,6 +250,10 @@ describe('接线：业务入口真的发出官方签名请求', () => {
     expect(outcome.kind).toBe('failed')
     if (outcome.kind === 'failed') {
       expect(outcome.message).toContain(MINIMAX_SIGNIN_USER_ID_MISSING_MESSAGE)
+      // ⚠️ 字面量断言（M9/A8）：上面那条用的是同一个 import 的常量，**自指**——
+      //    文案改短照样绿。可操作文案的关键词必须用**字面量**钉住。
+      expect(outcome.message).toContain('重启插件')
+      expect(outcome.message).toContain('重新登录')
     }
     expect(seen.length, '★★ 缺 user_id 时绝不能发出裸 Bearer 请求').toBe(0)
   })
