@@ -366,8 +366,11 @@ export function apply(ctx) {
        * 就要用它把 `aggregate` 重定向成真实渠道，而门控是同步渲染路径。
        * ⚠️ 返回 `{ provider: null }` 表示无历史 ⇒ 徽标**不渲染**。
        */
-      readActiveProvider: (canonicalId) =>
-        rpcCall('aggregate.activeProvider', canonicalId === undefined ? {} : { canonicalId }),
+      readActiveProvider: (canonicalId, sessionId) =>
+        rpcCall('aggregate.activeProvider', {
+          ...(canonicalId === undefined ? {} : { canonicalId }),
+          ...(typeof sessionId === 'string' && sessionId.length > 0 ? { sessionId } : {}),
+        }),
       /**
        * 「这个供应商被用户关闭了吗」（Gitee issue IKWS0A）。
        *
