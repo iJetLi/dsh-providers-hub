@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { collectGatewayCatalogSnapshot } from '../../src/openai-gateway/models.js'
+import { AccountPool } from '../../src/account-pool.js'
 import { AggregateAdapter } from '../../src/aggregate-adapter.js'
 import { AggregateAliases } from '../../src/aggregate-aliases.js'
 import { applyModelAliases, buildVirtualModels } from '../../src/aggregate-catalog.js'
@@ -306,5 +308,153 @@ describe('原子写守卫（源码级）', () => {
     // ⚠️ 正面缺口：直接覆盖目标文件 ⇒ 崩溃/断电时留下半截 JSON，
     //    下一次启动变成「配置损坏 ⇒ 面板整体禁用」，而用户什么都没做错。
     expect(src).not.toMatch(/writeFileSync\(\s*this\.path/)
+  })
+})
+
+describe('可视化聚合分组', () => {
+  // 账号池和映射文件共享同一个用例级临时目录，避免文件内相邻用例的手工顺序相互影响。
+  beforeEach(() => { vi.stubEnv('DSH_JET_HUB_STATE_DIR', home) })
+  afterEach(() => { vi.unstubAllEnvs() })
+
+  const setup = (source = catalogs) => {
+    const aliases = new AggregateAliases(home, vi.fn())
+    const { llm } = makeLlm(source)
+    const ctx = { llm, logger: { info: vi.fn(), warn: vi.fn() }, get: () => undefined }
+    const accountPool = new AccountPool(ctx as never)
+    const landed = vi.fn()
+    const adapter = new AggregateAdapter(ctx as never, {
+      aliases, accountPool, onCatalogLanded: landed, order: () => accountPool.listAggregateOrder(),
+    })
+    return { adapter, aliases, accountPool, landed, llm }
+  }
+
+  it('兼容旧数组和扩展对象，拒绝原型键及控制字符，坏项只警告一次', () => {
+    mkdirSync(join(home, 'jet-hub'))
+    const raw = JSON.stringify({
+      aliases: [row, row, null, { provider: 'buddy', realId: '\t', target: 'x' }],
+      groups: ['solo', 'solo', 'constructor', '__proto__', 'auto', 'x/y', 'a'.repeat(129)],
+      names: { ['__proto__']: 'bad', constructor: 'x', toString: 'bad', solo: ' 分组 ', bad: '\n',
+        dot: 'ab\u0000cd', long: 'x'.repeat(129), empty: '  ', other: 42, 'qwen4-max': 'Qwen4-Max' },
+    })
+    writeFileSync(file, raw)
+    const warn = vi.fn()
+    const store = new AggregateAliases(home, warn)
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect([...store.entries.values()]).toEqual([row])
+    expect([...store.groups]).toEqual(['solo'])
+    expect([...store.names]).toEqual([['solo', '分组']])
+    expect(() => store.planGroup('deleteGroup', { from: 'solo' }, base, base)).toThrow()
+    expect(readFileSync(file, 'utf8')).toBe(raw)
+  })
+
+  it('空组仅可管理，加入候选后即时可用，移空后保留，重启后可删除', async () => {
+    const { adapter } = setup()
+    await adapter.describeCatalog()
+    await adapter.editAliases('createGroup', { target: 'solo', name: ' 单独 ' })
+    const group = async () => (await adapter.describeCatalog()).models.find(m => m.canonicalId === 'solo')
+    expect(await group()).toMatchObject({ name: '单独', customGroup: true, hasCustomName: true, candidates: [], order: [] })
+    expect(adapter.listAllModels().map(m => m.id)).not.toContain('solo')
+    expect((await adapter.listModels('aggregate')).map(m => m.id)).not.toContain('solo')
+    await expect(adapter.prepareCall('aggregate', 'solo')).rejects.toThrow()
+    await adapter.setAlias({ ...row, target: 'solo', expected: null })
+    expect((await adapter.listModels('aggregate')).find(m => m.id === 'solo')?.name).toBe('单独')
+    await expect(adapter.editAliases('deleteGroup', { from: 'solo' })).rejects.toThrow()
+    await adapter.setAlias({ ...row, target: null, expected: 'solo' })
+    expect((await group())?.candidates).toEqual([])
+    expect(adapter.listAllModels().map(m => m.id)).not.toContain('solo')
+    const rebooted = setup().adapter
+    expect((await rebooted.describeCatalog()).models.some(m => m.canonicalId === 'solo')).toBe(true)
+    await rebooted.editAliases('renameGroup', { from: 'solo', to: 'empty' })
+    await rebooted.editAliases('deleteGroup', { from: 'empty' })
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual([])
+  })
+
+  it('仅改名会广播并刷新选择器、开关页和模型解析，恢复默认不存冗余名称', async () => {
+    const { adapter, landed, aliases } = setup()
+    await adapter.describeCatalog()
+    landed.mockClear()
+    const ids = { from: 'qwen4-max', to: 'qwen4-max' }
+    await adapter.editAliases('renameGroup', { ...ids, name: '主力' })
+    expect(landed).toHaveBeenCalledTimes(1)
+    expect(aliases.entries.size).toBe(0)
+    expect((await adapter.describeCatalog()).models[0]).toMatchObject({ name: '主力', defaultName: 'Qwen4-Max', hasCustomName: true })
+    expect((await adapter.listModels('aggregate')).find(m => m.id === ids.from)?.name).toBe('主力')
+    expect(adapter.listAllModels().find(m => m.id === ids.from)?.name).toBe('主力')
+    expect((await adapter.resolveModel('aggregate', ids.from)).name).toBe('主力')
+    await adapter.editAliases('renameGroup', { ...ids, name: null })
+    expect(aliases.names.size).toBe(0)
+  })
+
+  it('改调用 ID 一次迁移默认、迁入及离线候选和手工顺序，改回时删掉默认来源规则', async () => {
+    mkdirSync(join(home, 'jet-hub'))
+    const offline = { provider: 'offline', realId: 'old', target: 'qwen4-max' }
+    writeFileSync(file, JSON.stringify([offline]))
+    const { accountPool, adapter, aliases } = setup()
+    await adapter.describeCatalog()
+    const order = ['doubao\u0000person-qwen4-max', 'buddy\u0000qwen4-max']
+    await accountPool.setAggregateOrder('qwen4-max', order)
+    await adapter.editAliases('renameGroup', { from: 'qwen4-max', to: 'renamed', name: '主力池' })
+    expect(accountPool.listAggregateOrder()).toEqual({ renamed: order })
+    expect([...aliases.entries.values()].map(c => c.target)).toEqual(['renamed', 'renamed', 'renamed'])
+    expect((await adapter.describeCatalog()).models[0]).toMatchObject({ canonicalId: 'renamed', name: '主力池', order })
+    await adapter.editAliases('renameGroup', { from: 'renamed', to: 'qwen4-max' })
+    expect(accountPool.listAggregateOrder()).toEqual({ 'qwen4-max': order })
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual([offline])
+  })
+
+  it('迁移失败时恢复手工顺序，外部修改不会被覆盖', async () => {
+    const { adapter, accountPool } = setup()
+    await adapter.describeCatalog()
+    const order = ['buddy\u0000qwen4-max']
+    await accountPool.setAggregateOrder('qwen4-max', order)
+    mkdirSync(join(home, 'jet-hub'), { recursive: true })
+    writeFileSync(file, '[]')
+    await expect(adapter.editAliases('renameGroup', { from: 'qwen4-max', to: 'new' })).rejects.toThrow(/外部/)
+    expect(accountPool.listAggregateOrder()).toEqual({ 'qwen4-max': order })
+    expect(readFileSync(file, 'utf8')).toBe('[]')
+  })
+
+  it('在网关目录 TTL 内立即刷新，并按原始目录判断二次移组的默认 ID', async () => {
+    const { adapter, llm } = setup()
+    await adapter.describeCatalog()
+    const first = await collectGatewayCatalogSnapshot(llm as never)
+    expect(await collectGatewayCatalogSnapshot(llm as never)).toBe(first)
+    await adapter.setAlias({ ...row, expected: null })
+    expect(await collectGatewayCatalogSnapshot(llm as never)).not.toBe(first)
+    await expect(adapter.setAlias({ ...row, target: 'qwen4-max', expected: row.target })).rejects.toThrow(/默认/)
+    await adapter.setAlias({ ...row, target: 'second', expected: row.target })
+    expect((await adapter.describeCatalog()).models.find(m => m.canonicalId === 'second')?.candidates[0]?.defaultKey).toBe('qwen4-max')
+  })
+
+  it('顺序写盘后若映射提交失败，两端恢复；目标已有顺序时不覆盖', async () => {
+    const { accountPool } = setup()
+    const order = ['buddy\u0000qwen4-max']
+    await accountPool.setAggregateOrder('old', order)
+    await expect(accountPool.migrateAggregateOrder('old', 'new', () => { throw new Error('写入失败') })).rejects.toThrow()
+    expect(accountPool.listAggregateOrder()).toEqual({ old: order })
+    await accountPool.setAggregateOrder('new', ['doubao\u0000other'])
+    const commit = vi.fn()
+    await accountPool.migrateAggregateOrder('old', 'new', commit)
+    expect(commit).toHaveBeenCalledTimes(1)
+    expect(accountPool.listAggregateOrder()).toEqual({ old: order, new: ['doubao\u0000other'] })
+  })
+
+  it('多选建组全量校验，冲突不覆盖，整组合并保留显式空组，解散恢复默认', async () => {
+    const { adapter, aliases } = setup()
+    await adapter.describeCatalog()
+    const candidates = [row, { provider: 'buddy', realId: 'qwen4-max' }]
+    const create = (items: unknown[]) => adapter.editAliases('createGroup', { target: 'pool', name: '池', candidates: items })
+    await expect(create([row, {}])).rejects.toThrow()
+    expect(aliases.entries.size + aliases.groups.size + aliases.names.size).toBe(0)
+    await create(candidates)
+    await expect(create([])).rejects.toThrow(/已存在/)
+    await adapter.editAliases('createGroup', { target: 'other' })
+    await expect(adapter.editAliases('renameGroup', { from: 'pool', to: 'other' })).rejects.toThrow(/整组合并/)
+    await adapter.editAliases('mergeGroup', { from: 'pool', to: 'other' })
+    expect((await adapter.describeCatalog()).models.find(m => m.canonicalId === 'pool')?.candidates).toEqual([])
+    await adapter.editAliases('moveCandidates', { target: 'pool', candidates })
+    await adapter.editAliases('deleteGroup', { from: 'pool', dissolve: true })
+    expect(aliases.entries.size).toBe(0)
+    expect((await adapter.describeCatalog()).models[0]?.canonicalId).toBe('qwen4-max')
   })
 })

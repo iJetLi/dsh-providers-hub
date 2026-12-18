@@ -1,6 +1,6 @@
 import * as React from 'react';
-import { AggregateAliases } from './aggregate-aliases.js';
-import { aliasSourceBadgeOf } from './aggregate-alias-logic.js';
+import { AggregateAliases, AliasDialog, useAliasManager } from './aggregate-aliases.js';
+import { aliasSourceBadgeOf, hasOverrides } from './aggregate-alias-logic.js';
 
 import {
   supportsCreditBalance,
@@ -154,7 +154,7 @@ import {
   expiryLabel,
   filterModelsForPanel,
   // ⚠️ `moveCandidateTo` **必须留着** —— 鼠标拖动落点用的就是它
-  //（`onDrop` 里 `moveCandidateTo(orderOf(model), from, options.index)`）。
+  //（`onDrop` 里 `moveCandidateTo(pendingOrderFromRoster(options.roster), from, options.index)`）。
   // ⚠️ 我清理「上下箭头」时曾把它连同 `moveCandidate` 一起从 import 删掉，被
   //    `credits-capabilities.spec.ts` 的「客户端源码不得有未声明变量」守卫抓住
   //   （那个守卫存在的理由正是：未声明变量会让**整个设置页**崩掉）。
@@ -166,6 +166,7 @@ import {
   rotationRosterOf,
   shouldReprobeExpiry,
   sortCandidatesByExpiry,
+  isEmptyGroup,
   sortModelsForPanel,
   startExpiryReprobe,
   toggleRejection,
@@ -12062,7 +12063,7 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
       //    `backup.export` 用 `res.payload`）。
       const models = res?.models ?? [];
       setModels(models);
-      setAliasConfig(Array.isArray(res?.aliases) ? { aliases: res.aliases, warning: res.aliasWarning } : null);
+      setAliasConfig(Array.isArray(res?.aliases) ? { aliases: res.aliases, warning: res.aliasWarning, names: res.customNames ?? {} } : null);
       // ⚠️ 排序模式的**权威在宿主**（响应里的 `orderMode`）。缺字段（老宿主）⇒ 临期序。
       setOrderMode(res?.orderMode === 'manual' ? 'manual' : 'expiry');
       // ⚠️⚠️ **必须把宿主返回的 `rejected` 回填进本地拒绝表**（真实缺陷，
@@ -12319,6 +12320,25 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
   }, [orderBusy, rpcCall]);
 
   /** 拖动中的源键（跨 dragover 传递；只在组件内用，不进 state）。 */
+  const sortedModels = React.useMemo(() => sortModelsForPanel(models ?? []), [models]);
+  const [dropTarget, setDropTarget] = React.useState(null);
+  const cards = React.useRef(new Map());
+  const locate = id => {
+    setSearchQuery('');
+    manager.filter(false);
+    setExpanded(prev => ({ ...prev, [id]: true }));
+    window.requestAnimationFrame?.(() => cards.current.get(id)?.scrollIntoView?.({ block: 'center' }));
+  };
+  const manager = useAliasManager({ models: sortedModels, config: aliasConfig, rpcCall, load, busy, setNotice, locate });
+  const editCandidate = (model, candidate, target) => manager.show({
+    kind: 'move', model, row: { ...candidate, model }, target,
+  });
+  const action = (text, onClick, props) => React.createElement('button', {
+    type: 'button', className: 'dim-jh-btn dim-jh-aliasLink', disabled: manager.disabled,
+    onClick: e => { e.stopPropagation(); onClick(); }, ...props,
+  }, text);
+  const rename = model => action('改名', () => manager.show({ kind: 'rename', model }));
+  const clearDrag = () => { dragKeyRef.current = null; setDropTarget(null); };
   const dragKeyRef = React.useRef(null);
 
   const renderCandidate = (model, candidate, options = {}) => {
@@ -12331,7 +12351,8 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
     const expiry = expiryOrder === null ? undefined : expiryOrder[candidate.provider];
     // ⚠️ 未参与的候选整行淡化（与升级前「已拒绝」的视觉一致），但**仍可点**（那是恢复路径）。
     const inactive = candidateStateOf(canonicalId, candidate, rejections) !== 'allowed';
-    const draggable = options.draggable === true;
+    const sortable = options.draggable === true;
+    const draggable = sortable || !manager.disabled;
     // 分格渲染用的字段（渠道 / 真实 id / 倍率 / 补丁）—— 由纯函数拆好，
     // 渲染层只消费，**不在这里再拼一遍字符串**（见 `candidateRowParts` 的注释）。
     const parts = candidateRowParts(candidate);
@@ -12340,36 +12361,39 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
         + (inactive ? ' dim-jh-aggCandidateRejected' : '')
         + (options.dragOver === true ? ' dim-jh-aggDragOver' : ''),
       key: `${candidate.provider}\u0000${candidate.realId}`,
-      // ⚠️ 只有**参与轮换**的候选可拖（见 `rotationRosterOf` 的说明）。
+      // 未参与轮换的候选可以跨组移动，但不能在当前组内排序。
       draggable: draggable,
       onDragStart: draggable
         ? (event) => {
-            dragKeyRef.current = candidateKeyOf(candidate);
+            dragKeyRef.current = {
+              sourceCanonicalId: canonicalId, provider: candidate.provider, realId: candidate.realId, sortable,
+            };
             // ⚠️⚠️ **必须 `setData`，否则拖拽根本不触发**（真实缺陷，用户验收实测：
             //    「拖动好像是不生效的」）。本仓库另两处拖动（账号卡片、渠道开关）
             //    都有这一行并各自注明「Firefox 不触发拖拽」—— 我第一版漏了它，
             //    于是只在「上下箭头」路径能改序，鼠标拖拽整个失效。
-            try { event.dataTransfer.setData('text/plain', candidateKeyOf(candidate)); } catch { /* 忽略 */ }
+            try { event.dataTransfer.setData('text/plain', JSON.stringify(dragKeyRef.current)); } catch { /* 忽略 */ }
             if (event?.dataTransfer !== undefined) event.dataTransfer.effectAllowed = 'move';
           }
         : undefined,
       // ⚠️ `onDragEnd` 必须清引用：拖到无效区域（或按 Esc 取消）时不会有 `drop`，
       //    残留的 `dragKeyRef` 会让**下一次** hover 到别的行时被当成「正在拖」而 preventDefault。
-      onDragEnd: draggable ? () => { dragKeyRef.current = null; } : undefined,
+      onDragEnd: draggable ? clearDrag : undefined,
       onDragOver: draggable
         ? (event) => {
-            if (dragKeyRef.current === null) return;
-            // ⚠️ 必须 preventDefault，否则浏览器不允许 drop（与仓库另两处拖动同因）。
+            if (!sortable || !dragKeyRef.current?.sortable || dragKeyRef.current.sourceCanonicalId !== canonicalId) return;
             event.preventDefault();
-            if (event?.dataTransfer !== undefined) event.dataTransfer.dropEffect = 'move';
+            if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
           }
         : undefined,
       onDrop: draggable
         ? (event) => {
+            const drag = dragKeyRef.current;
+            if (!sortable || !drag?.sortable || drag.sourceCanonicalId !== canonicalId) return;
             event.preventDefault();
-            const from = dragKeyRef.current;
-            dragKeyRef.current = null;
-            if (from === null) return;
+            event.stopPropagation();
+            const from = candidateKeyOf(drag);
+            clearDrag();
             // ⚠️ 拖动结果先落**本地临时顺序**（立即重渲染），**紧接着就提交**。
             //
             // ⚠️⚠️ **必须在 `onDrop` 里直接提交**（真实缺陷，用户验收 2026-10-16：
@@ -12385,7 +12409,8 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
             // 「先预览、再点保存」的设计与全站交互不一致，**是本缺陷的根源**。
             // ⇒ 改为同一形态：松手即落盘（一次拖动只发**一个**请求 —— 每次
             //    `dragover` 都发才会打出几十个）。
-            const next = moveCandidateTo(orderOf(model), from, options.index);
+            // 初次拖动时持久化顺序可能为空或只有部分候选，使用用户眼前的完整参与列表。
+            const next = moveCandidateTo(pendingOrderFromRoster(options.roster), from, options.index);
             setPendingOrder((prev) => ({ ...prev, [canonicalId]: next }));
             // ⚠️ 提交用**拖后顺序对应的候选对象**（`commitOrder` 要参与候选的完整顺序）。
             const byKey = new Map((model.candidates ?? []).map((c) => [candidateKeyOf(c), c]));
@@ -12408,7 +12433,7 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
     draggable
       ? React.createElement('span', {
           className: 'dim-jh-aggDragHandle',
-          title: '按住拖动以调整这个模型的候选顺序',
+          title: sortable ? '拖动排序，或拖到其他模型以合并' : '拖到其他模型以合并',
           'aria-hidden': 'true',
         }, '⠿')
       : null,
@@ -12448,7 +12473,7 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
             : `该渠道对这个模型的计费倍率：x${parts.price}`,
         }, parts.price === 0 ? '免费' : `x${parts.price}`),
     // 来源角标（自定义 / 内置补丁 / 展示名 / 模型 ID）—— 判据见 aggregateSourceBadgeOf。
-    aggregateSourceBadgeOf(candidate)),
+    candidate.defaultKey ? null : aggregateSourceBadgeOf(candidate)),
     // ⚠️ 只有探测过才显示到期提示 —— 否则显示「到期未知」会让用户以为查过了。
     expiry === undefined
       ? null
@@ -12464,6 +12489,14 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
     // ⚠️ 上移 / 下移按钮**已删除**（用户明确要求：「我们不应该有上下箭头就是应该
     //    鼠标拖动」）。键盘可达性由开关与展开区承担；拖动走 HTML5 drag（已修
     //    `setData` 那一处，见 `onDragStart`）。
+    aliasConfig && (candidate.defaultKey
+      ? React.createElement(React.Fragment, null,
+          action(aggregateSourceBadgeOf(candidate), () => editCandidate(model, candidate), {
+            className: 'dim-jh-btn dim-jh-aliasPill',
+            title: '默认分组 ' + candidate.defaultKey + '，点击更改目标分组',
+          }),
+          action('恢复默认', () => manager.save({ ...candidate, model }, null)))
+      : action('移组 / 拆分', () => editCandidate(model, candidate))),
     React.createElement('button', {
       type: 'button',
       className: 'dim-jh-aggToggle' + (state.pressed ? '' : ' dim-jh-aggToggleOff'),
@@ -12476,10 +12509,15 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
   };
 
   const renderModel = (model) => {
-    const open = expanded[model.canonicalId] === true;
+    const id = model.canonicalId;
+    const empty = isEmptyGroup(model);
+    const open = expanded[id] ?? empty;
+    const badge = empty ? '空分组' : model.customGroup || model.hasCustomName ? '自定义'
+      : hasOverrides(model) ? '含映射' : '';
+    const crossDrag = () => !manager.disabled && dragKeyRef.current && dragKeyRef.current.sourceCanonicalId !== id;
     // ⚠️ 排序模式决定用哪套判据：
     //    - `expiry`：**保持升级前的单列表**（全部候选、按临期或字母序），不动信息架构；
-    //    - `manual`：两段式（参与 / 未参与），只有参与段可拖动。
+    //    - `manual`：两段式（参与 / 未参与），只有参与段可在组内排序。
     const manual = orderMode === 'manual';
     const rankMap = manual
       ? new Map(orderOf(model).map((key, index) => [key, index]))
@@ -12529,24 +12567,44 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
     return React.createElement('div', {
       className: 'dim-jh-aggModel',
       'data-open': open ? 'true' : undefined,
-      key: model.canonicalId,
+      'data-id': id,
+      'data-drop': dropTarget === id ? 'true' : undefined,
+      ref: el => { if (el) cards.current.set(id, el); else cards.current.delete(id); },
+      key: id,
+      onDragOver: event => {
+        if (!crossDrag()) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+        setDropTarget(id);
+      },
+      onDragLeave: event => {
+        if (!event.relatedTarget?.nodeType || !event.currentTarget.contains(event.relatedTarget)) setDropTarget(prev => prev === id ? null : prev);
+      },
+      onDrop: event => {
+        if (!crossDrag()) return;
+        event.preventDefault();
+        const source = manager.sources.get(candidateKeyOf(dragKeyRef.current));
+        if (source?.model.canonicalId === dragKeyRef.current.sourceCanonicalId) editCandidate(source.model, source, id);
+        clearDrag();
+      },
     },
+      React.createElement('div', { className: 'dim-jh-aggModelHead' },
       React.createElement('button', {
-        type: 'button',
-        className: 'dim-jh-aggModelHead',
-        'aria-expanded': String(open),
-        onClick: () => setExpanded((prev) => ({ ...prev, [model.canonicalId]: !open })),
+        type: 'button', className: 'dim-jh-aggModelToggle', 'aria-expanded': String(open),
+        title: 'aggregate/' + id,
+        onClick: () => setExpanded(prev => ({ ...prev, [id]: !open })),
       },
       React.createElement('span', { className: 'dim-jh-aggModelName' },
-        model.name || model.canonicalId),
-      // ⚠️⚠️ **不再渲染「N 个渠道 · 按渠道名/按临期/按手工」这段 meta**
-      //（用户 2026-10-16 验收要求：「图1红框中的内容可以不用显示」）。
-      //   当前处于哪种排序模式由**顶部 toggle 的高亮段**表达（那是权威且唯一），
-      //   模型头再挂一遍是冗余；「N 个渠道」用户展开就看得见。
-      //   ⚠️ 候选**数量**信息并未丢失：展开后「未参与轮换（K）」那一段仍带计数，
-      //   而参与数量 = 展开后的可拖行数。
-      blockerNode,
-      React.createElement('span', { className: 'dim-jh-aggChevron', 'aria-hidden': 'true' },
+        model.name || id, model.hasCustomName && model.name !== id && React.createElement('small', null, ' · ' + id)),
+      badge && React.createElement('span', {
+        className: 'dim-jh-aliasPill', title: empty
+          ? '尚未添加渠道候选，暂不对外暴露；拖入或添加候选后自动生效' : 'aggregate/' + id,
+      }, badge),
+      !empty && blockerNode),
+      aliasConfig && rename(model),
+      React.createElement('span', { className: 'dim-jh-aggChevron', 'aria-hidden': 'true',
+        onClick: () => setExpanded(prev => ({ ...prev, [id]: !open })),
+      },
         React.createElement('svg', {
           width: 12,
           height: 12,
@@ -12560,10 +12618,17 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
         // 右侧箭头，展开时由 CSS 转 90° 朝下 —— 比换两个字符顺滑，
         // 且旋转有过渡动画（字符版本没有中间态，看起来是「跳」的）。
         React.createElement('path', { d: 'M9 6l6 6-6 6' })))),
+      dropTarget === id && React.createElement('div', { className: 'dim-jh-aliasDrop' }, '合并到「' + model.name + '」'),
       open
         ? React.createElement('div', { className: 'dim-jh-aggCandidates' },
+            aliasConfig && React.createElement('div', { className: empty ? 'dim-jh-aliasDrop' : 'dim-jh-aliasActions' },
+              empty && React.createElement('div', null, '将下方任意模型中的渠道候选拖拽到此处，或点击「+ 添加候选」；添加至少 1 个可用候选后自动对外提供服务。'),
+              action('+ 添加候选', () => manager.show({ kind: 'add', model })),
+              empty ? rename(model) : action('整组合并到…', () => manager.show({ kind: 'merge', model })),
+              model.customGroup && action(empty ? '删除空分组' : '解散 / 恢复默认', () => manager.remove(model))),
             candidates.map((candidate, index) => renderCandidate(model, candidate, {
               draggable: manual,
+              roster: participating,
               index: index,
               last: index === candidates.length - 1,
             })),
@@ -12590,9 +12655,9 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
   //    互相覆盖，样式归属分叉）。
   // ⚠️ 模型列表的排序：用户 2026-10-07 要求**去掉厂商分组标题**（「8 个聚合模型下面
   //    不需要再显示渠道了，因为渠道在每个模型的展开展示参与轮换的子列表中显示了」）
-  //    ⇒ 模型平铺，全局按候选渠道数降序。厂商信息仍可在展开后的子列表里逐条看到。
-  const sortedModels = sortModelsForPanel(models ?? []);
-  const filteredModels = filterModelsForPanel(sortedModels, searchQuery);
+  //    ⇒ 模型平铺，空组置顶，其余按名称自然升序。厂商信息仍可在展开后的子列表里逐条看到。
+  const filteredModels = filterModelsForPanel(sortedModels, searchQuery)
+    .filter(model => !manager.onlyCustom || hasOverrides(model));
   const hasSearchQuery = searchQuery.trim().length > 0;
   // 探测时间的人话（工具行显示「N 分钟前」，让用户知道看到的是多旧的数据）。
   const probedAgoText = lastProbeAt === null ? '' : (() => {
@@ -12802,9 +12867,13 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
       onClick: () => { void load(true); },
     }, busy ? '刷新中…' : '刷新'),
     aliasConfig && React.createElement('button', {
+      type: 'button', className: 'dim-jh-btn', disabled: manager.disabled,
+      onClick: () => manager.show({ kind: 'create' }),
+    }, '+ 新建聚合模型'),
+    aliasConfig && React.createElement('button', {
       type: 'button', className: 'dim-jh-btn', 'aria-expanded': aliasOpen,
-      onClick: () => setAliasOpen(open => !open),
-    }, '模型映射 (' + aliasConfig.aliases.length + ')' + (aliasConfig.warning ? ' ⚠' : '')),
+      onClick: () => { setAliasOpen(open => !open); manager.filter(false); },
+    }, '模型映射 (' + manager.count + ')' + (aliasConfig.warning ? ' ⚠' : '')),
     React.createElement('span', { className: 'dim-jh-aggCount' },
       models === null ? '读取中…' : `${models.length} 个聚合模型`),
     React.createElement('label', {
@@ -12873,9 +12942,12 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
             strokeLinecap: 'round',
           })))
       : null)),
-  aliasOpen && aliasConfig && React.createElement(AggregateAliases, {
-    ...aliasConfig, models, providerLabel, rpcCall, busy, reload: load,
+  aliasOpen && aliasConfig && React.createElement(AggregateAliases, { manager }),
+  manager.dialog && React.createElement(AliasDialog, {
+    key: manager.dialog.kind, manager, providerLabel, ProviderLogo,
   }),
+  manager.onlyCustom && filteredModels.length === 0 && !hasSearchQuery
+    && React.createElement('div', { className: 'dim-jh-aggSearchEmpty' }, '没有匹配的自定义分组'),
   notice !== null
     ? React.createElement('div', { className: 'dim-jh-aggNotice' }, notice)
     : null,
@@ -12904,7 +12976,7 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
           },
         }, '清空搜索'))
     : null,
-  // ── 模型列表（**平铺**，全局按候选渠道数降序；不再有厂商分组标题）──
+  // ── 模型列表（**平铺**，空组置顶，其余按名称自然升序；不再有厂商分组标题）──
   filteredModels.map((model) => renderModel(model)),
   // ── 页脚说明 ──
   React.createElement('footer', { className: 'dim-jh-aggFooter' },
@@ -12940,6 +13012,7 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
  * 模块作用域里的 `PROVIDERS` / 十几个 provider 判据函数，拆出去会引入循环依赖。
  */
 export const __providersPanelForTest = ProviderPanel;
+export const __aggregatePanelForTest = AggregatePanel;
 
 /**
  * 单个模型的开关行（`ModelToggle`），供测试真正渲染。

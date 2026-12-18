@@ -17,7 +17,7 @@
  * 模型的展开展示参与轮换的子列表中显示了」。
  *
  * ⇒ 面板不再显示「华为云 (2) / 腾讯 (5)」这类**分组标题**，模型直接平铺，
- * 全局按候选渠道数降序（`sortModelsForPanel`）。厂商信息仍可在每个模型**展开后的
+ * 自定义空组置顶，其余按展示名自然排序（`sortModelsForPanel`）。厂商信息仍可在每个模型**展开后的
  * 子列表**里逐条看到 —— 那里显示的才是用户真正要看的渠道维度信息。
  *
  * ⚠️ 随之删除了 `vendorOf` / `groupByVendor` / `VENDOR_OF`：去掉分组后它们
@@ -25,30 +25,17 @@
  * 死配置列为 Important 缺陷）。需要时 git 历史里可找回。
  */
 
-/**
- * 面板模型列表的排序：**全局按候选渠道数降序**（渠道多的在前 —— 冗余度高、
- * 最不容易挂），候选数相同时按 `canonicalId` 升序（结果稳定，便于断言与
- * 面板顺序稳定）。
- *
- * ## ⚠️ 与旧的「先按厂商分组再组内排序」的行为差异
- *
- * 旧实现会先按厂商分段，于是「华为云 6 个候选」可能排在「腾讯 2 个候选」**后面**
- *（因为厂商之间按厂商名升序）。去掉分组后是**全局**降序 —— 这正是本函数存在的原因，
- * 有一条用例专门锁住这个差异。
- *
- * ⚠️ **纯函数**：返回新数组，不改入参（React 靠引用变化重渲染）。
- * ⚠️ 畸形输入一律退化为空数组，不抛错（面板渲染不能因一条坏数据整体崩掉）。
- *
- * @param {Array<{ canonicalId: string, name?: string, candidates?: unknown[] }>} models
- * @returns {Array<unknown>}
- */
+const titleOrder = new Intl.Collator('en', { numeric: true, sensitivity: 'base' })
+export const isEmptyGroup = m => m?.customGroup === true && (m?.candidates?.length ?? 0) === 0
+const modelTitle = m => String(m?.name || m?.canonicalId || '').trim()
+
+/** 只调整面板卡片顺序，候选轮换和运行目录保持原序。 */
 export function sortModelsForPanel(models) {
   if (!Array.isArray(models)) return []
-  return [...models].sort((a, b) => {
-    const byCount = (b?.candidates?.length ?? 0) - (a?.candidates?.length ?? 0)
-    if (byCount !== 0) return byCount
-    return String(a?.canonicalId ?? '').localeCompare(String(b?.canonicalId ?? ''))
-  })
+  return models.filter(m => m && typeof m.canonicalId === 'string').sort((a, b) =>
+    Number(isEmptyGroup(b)) - Number(isEmptyGroup(a))
+    || titleOrder.compare(modelTitle(a), modelTitle(b))
+    || String(a?.canonicalId ?? '').localeCompare(String(b?.canonicalId ?? '')))
 }
 
 /**

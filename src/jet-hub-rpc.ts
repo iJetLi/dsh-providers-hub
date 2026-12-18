@@ -2544,6 +2544,7 @@ export interface ModelCatalogSource {
    */
   describeCatalog?(force?: boolean, signal?: AbortSignal): Promise<RpcAggregateCatalogResponse>
   setAlias?(payload: unknown): Promise<void>
+  editAliases?(action: import('./aggregate-aliases.js').GroupAction, payload: unknown): Promise<void>
   gateKey?(canonicalId: string, provider: string, realId: string): string
   /**
    * 清空选型缓存（**可选** —— 只有聚合适配器实现它）。
@@ -13079,11 +13080,21 @@ function registerJetHubEndpoints(
         return { ok: true, value }
       }
 
+      case 'aggregate.createGroup':
+      case 'aggregate.renameGroup':
+      case 'aggregate.deleteGroup':
+      case 'aggregate.mergeGroup':
+      case 'aggregate.moveCandidates':
+      case 'aggregate.clearName':
       case 'aggregate.setAlias': {
         const source = modelAdapters?.['aggregate']
-        if (!source?.setAlias) return { ok: false, error: { code: 'unavailable', message: '聚合映射不可用' } }
+        const action = method.slice('aggregate.'.length) as import('./aggregate-aliases.js').GroupAction | 'setAlias'
+        if (!(action === 'setAlias' ? source?.setAlias : source?.editAliases)) {
+          return { ok: false, error: { code: 'unavailable', message: '聚合映射不可用' } }
+        }
         try {
-          await source.setAlias(payload)
+          if (action === 'setAlias') await source!.setAlias!(payload)
+          else await source!.editAliases!(action, payload)
           invalidateCatalogCache(AGGREGATE_PROVIDER)
           return { ok: true, value: {} }
         } catch (error) {

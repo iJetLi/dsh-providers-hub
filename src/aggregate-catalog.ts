@@ -93,12 +93,13 @@ export function buildVirtualModels(
 /** 只对已入选的真实候选应用一次覆盖，目标键不会再次作为来源重定向。 */
 export function applyModelAliases(
   base: VirtualModel[], aliases?: ReadonlyMap<string, ModelAlias>,
+  names?: ReadonlyMap<string, string>,
 ): VirtualModel[] {
-  if (!aliases?.size) return base
+  if (!aliases?.size && !names?.size) return base
   const byKey = new Map<string, CandidateEntry[]>()
   for (const { key, candidates } of base) {
     for (const c of candidates) {
-      const rule = aliases.get(sourceKey(c))
+      const rule = aliases?.get(sourceKey(c))
       const target = rule?.target ?? key
       const list = byKey.get(target) ?? []
       // ⚠️ `defaultKey` **只对覆盖过的候选**存在：普通候选推的是**原对象**（不加键）。
@@ -110,10 +111,10 @@ export function applyModelAliases(
       byKey.set(target, list)
     }
   }
-  return sortedModels(byKey)
+  return sortedModels(byKey, names)
 }
 
-function sortedModels(byKey: Map<string, CandidateEntry[]>): VirtualModel[] {
+function sortedModels(byKey: Map<string, CandidateEntry[]>, names?: ReadonlyMap<string, string>): VirtualModel[] {
   const models: VirtualModel[] = []
   for (const [key, candidates] of byKey.entries()) {
     // 同一虚拟模型下**同一个渠道**理论上可能有两条候选 —— 都保留，让用户在
@@ -132,7 +133,7 @@ function sortedModels(byKey: Map<string, CandidateEntry[]>): VirtualModel[] {
     candidates.sort((a, b) => (a.provider !== b.provider
       ? a.provider.localeCompare(b.provider)
       : a.realId.localeCompare(b.realId)))
-    models.push({ key, name: canonicalDisplayName(key), candidates })
+    models.push({ key, name: names?.get(key) ?? canonicalDisplayName(key), candidates })
   }
   // 候选数降序；同数按 key 升序（稳定结果，便于断言与面板顺序稳定）。
   models.sort((a, b) => (b.candidates.length !== a.candidates.length

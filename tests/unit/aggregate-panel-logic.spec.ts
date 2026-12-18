@@ -59,71 +59,25 @@ function model(canonicalId, name, candidates) {
   return { canonicalId, name, candidates }
 }
 
-describe('sortModelsForPanel：全局按候选渠道数降序（**不分组**）', () => {
-  // ⚠️ 用户 2026-10-07 明确要求**去掉厂商分组标题**：
-  //    「聚合模型中显示 8 个聚合模型下面不需要再显示渠道了，因为渠道在每个模型的
-  //      展开展示参与轮换的子列表中显示了」
-  //    ⇒ 面板不再显示「华为云 (2) / 腾讯 (5)」这类分组标题，模型直接平铺。
-  //    厂商信息仍可在每个模型展开后的子列表里逐条看到（那是渠道维度的信息）。
-  //
-  // ⚠️ 随之**删除了 `vendorOf` / `groupByVendor`**：去掉分组后它们**零调用者**，
-  //    而本仓库对死代码有明确红线（第 2 轮审计正是把 `AGGREGATE_TTL_MS` 死配置
-  //    列为 Important 缺陷）。需要时 git 历史里可找回。
-  it('★ 按候选渠道数降序（渠道多的在前 —— 冗余度高、最不容易挂）', () => {
-    const sorted = sortModelsForPanel([
-      model('few', 'Few', [candidate('buddy', 'x')]),
-      model('many', 'Many', [
-        candidate('buddy', 'x'), candidate('workbuddy', 'y'), candidate('buddy', 'z'),
-      ]),
-      model('mid', 'Mid', [candidate('buddy', 'x'), candidate('workbuddy', 'y')]),
+describe('sortModelsForPanel：自定义空组置顶，按标题自然排序', () => {
+  it('忽略大小写，数字按版本升序，候选数不影响相邻关系', () => {
+    const names = ['minimax-m4', 'GLM-10', 'MiniMax-M3.1-Flash', 'GLM-5.4', 'MiniMax-M3', 'GLM-5.2', 'GLM-5.3']
+    const input = names.map((name, i) => model(String(i), name, Array(i + 1).fill(candidate('buddy', 'm'))))
+    expect(sortModelsForPanel(input).map(m => m.name)).toEqual([
+      'GLM-5.2', 'GLM-5.3', 'GLM-5.4', 'GLM-10', 'MiniMax-M3', 'MiniMax-M3.1-Flash', 'minimax-m4',
     ])
-    expect(sorted.map((m) => m.canonicalId)).toEqual(['many', 'mid', 'few'])
+    expect(input.map(m => m.name)).toEqual(names)
   })
 
-  it('★ 跨厂商也一起排（不因厂商不同而分段 —— 这正是去掉分组后的行为差异）', () => {
-    // ⚠️ 旧实现（`groupByVendor`）会先按厂商分段，于是「华为云 6 个候选」可能排在
-    //    「腾讯 2 个候选」**后面**（厂商名升序）。去掉分组后应**全局**降序。
-    const sorted = sortModelsForPanel([
-      model('tencent-two', 'T2', [candidate('buddy', 'x'), candidate('workbuddy', 'y')]),
-      model('huawei-six', 'H6', [
-        candidate('codearts', 'a'), candidate('codearts', 'b'), candidate('codearts', 'c'),
-        candidate('codearts', 'd'), candidate('codearts', 'e'), candidate('codearts', 'f'),
-      ]),
-    ])
-    expect(sorted.map((m) => m.canonicalId)).toEqual(['huawei-six', 'tencent-two'])
+  it('仅空自定义组置顶，组内自然排序，标题相同时按 ID 兜底', () => {
+    const empty = id => ({ ...model(id, '', []), customGroup: true })
+    const input = [model('b', ' Apple ', []), empty('z12'), model('a', 'apple', []), empty('z2'),
+      { ...empty('z1'), candidates: [candidate('buddy', 'm')] }]
+    expect(sortModelsForPanel(input).map(m => m.canonicalId)).toEqual(['z2', 'z12', 'a', 'b', 'z1'])
   })
 
-  it('候选数相同时按 canonicalId 升序（结果稳定，便于断言与面板顺序稳定）', () => {
-    const sorted = sortModelsForPanel([
-      model('zebra', 'Z', [candidate('buddy', 'x')]),
-      model('alpha', 'A', [candidate('buddy', 'y')]),
-    ])
-    expect(sorted.map((m) => m.canonicalId)).toEqual(['alpha', 'zebra'])
-  })
-
-  it('★ 纯函数：不得改动入参（React 依赖引用变化重渲染）', () => {
-    const input = [
-      model('few', 'Few', [candidate('buddy', 'x')]),
-      model('many', 'Many', [candidate('buddy', 'x'), candidate('buddy', 'y')]),
-    ]
-    const before = input.map((m) => m.canonicalId)
-    sortModelsForPanel(input)
-    expect(input.map((m) => m.canonicalId)).toEqual(before)
-  })
-
-  it('空输入 ⇒ 空数组（不抛错）', () => {
-    expect(sortModelsForPanel([])).toEqual([])
-    expect(sortModelsForPanel(undefined)).toEqual([])
-    expect(sortModelsForPanel(null)).toEqual([])
-  })
-
-  it('候选为空的模型不丢（仍列出，排在最后）', () => {
-    // ⚠️ 一个虚拟模型的候选可能全被过滤（理论上不该发生，但面板不该因此静默吞掉它）。
-    const sorted = sortModelsForPanel([
-      model('empty', 'Empty', []),
-      model('one', 'One', [candidate('buddy', 'x')]),
-    ])
-    expect(sorted.map((m) => m.canonicalId)).toEqual(['one', 'empty'])
+  it('空或畸形输入不抛错', () => {
+    for (const value of [null, undefined, {}, [], [null, 1, {}]]) expect(sortModelsForPanel(value)).toEqual([])
   })
 })
 

@@ -13,6 +13,10 @@ import {
   aliasSourceBadgeOf,
   aliasSourcesOf,
   aliasTargetOf,
+  groupImpact,
+  idError,
+  normalizedId,
+  splitIds,
 } from '../../plugin-src/client/aggregate-alias-logic.js'
 
 /**
@@ -212,9 +216,31 @@ describe('模型映射面板：接线守卫（源码级）', () => {
 
   it('映射区默认收起、由宿主下发的 aliases 驱动、来源角标走纯函数', () => {
     expect(hub).toContain('const [aliasOpen, setAliasOpen] = React.useState(false)')
-    expect(hub).toContain("setAliasConfig(Array.isArray(res?.aliases) ? { aliases: res.aliases, warning: res.aliasWarning } : null)")
+    expect(hub).toContain("setAliasConfig(Array.isArray(res?.aliases) ? { aliases: res.aliases, warning: res.aliasWarning, names: res.customNames ?? {} } : null)")
     expect(hub).toContain('aggregateSourceBadgeOf(candidate)')
     // ⚠️ 角标四档的三元链**不得**再内联回 jet-hub.js（顺序有语义，见纯函数注释）。
     expect(hub).not.toContain("'dim-jh-aggSource', title: '默认分组 '")
+  })
+})
+
+describe('可视化映射的 ID 与跨组预览', () => {
+  it('生成不冲突的合法 ID，拒绝保留名、路径和超长输入', () => {
+    const model = { canonicalId: 'pool' }
+    const existing = [model, { canonicalId: 'pool-trae' }]
+    expect(normalizedId(' Aggregate/Test Pool ')).toBe('test-pool')
+    for (const bad of ['auto', 'constructor', '__proto__', 'Pool', 'a/b', 'a'.repeat(129), 'pool']) {
+      expect(idError(bad, existing)).not.toBe('')
+    }
+    const ids = splitIds(model, { provider: 'trae', realId: 'Pool/Trae' }, existing)
+    expect(new Set(ids).size).toBe(3)
+    for (const id of ids) expect(idError(id, existing)).toBe('')
+  })
+
+  it('批量迁入只警告全部移走的来源，目标计数不漏候选', () => {
+    const first = { canonicalId: 'one', candidates: [{}, {}] }
+    const second = { canonicalId: 'two', candidates: [{}, {}] }
+    const impact = groupImpact([{ model: first }, { model: first }, { model: second }], 'pool', { candidates: [{}] })
+    expect(impact.changes).toEqual(['one 2 → 0', 'two 2 → 1', 'pool 1 → 4'])
+    expect(impact.removed).toEqual(['aggregate/one'])
   })
 })

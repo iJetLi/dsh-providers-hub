@@ -267,3 +267,52 @@ export function aliasSourceBadgeOf(candidate) {
  * 两处各拼一份必然分叉（本仓库对「同一语义两套判据」有红线）。
  */
 export { candidateKeyOf }
+
+
+export const hasOverrides = model => model.customGroup || model.hasCustomName
+  || model.candidates.some(c => c.defaultKey)
+
+export function normalizedId(input) {
+  return String(input).toLowerCase().trim().replace(/^aggregate\//, '')
+    .replace(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9]+/, '').slice(0, 128)
+}
+
+const reserved = new Set(['auto', 'default-model', 'fast-model', 'balanced-model', 'primary-model', 'deep-model'])
+export function idError(id, models, from) {
+  if (!/^[a-z0-9][a-z0-9._-]{0,127}$/.test(id)) return '请用小写字母或数字开头，仅允许小写字母、数字及 . _ -，最多 128 个字符'
+  if (reserved.has(id) || Object.hasOwn(Object.prototype, id)) return '这个 ID 已保留'
+  if (id !== from && models.some(m => m.canonicalId === id)) return '目标 ID 已存在，如需并入请使用整组合并'
+  return ''
+}
+
+export function splitIds(model, row, models) {
+  const suggestions = new Set()
+  for (const value of [model.canonicalId + '-' + (row?.provider ?? 'new'), row?.realId ?? model.name, model.canonicalId + '-split']) {
+    const base = normalizedId(value).slice(0, 116) || 'model'
+    let id = base
+    for (let i = 2; idError(id, models) || suggestions.has(id); i++) id = base + '-' + i
+    suggestions.add(id)
+  }
+  return [...suggestions]
+}
+
+export function matchesAlias(query, ...fields) {
+  const text = fields.join(' ').toLowerCase()
+  return query.trim().toLowerCase().split(/\s+/).every(part => text.includes(part))
+}
+
+/** 以每组的候选总数预览变动，避免多选时漏报即将断流的分组。 */
+export function groupImpact(rows, target, existing) {
+  const moved = new Map()
+  for (const { model } of rows) moved.set(model, (moved.get(model) ?? 0) + 1)
+  const changes = []
+  const removed = []
+  for (const [model, count] of moved) {
+    const size = model.candidates.length
+    changes.push(model.canonicalId + ' ' + size + ' → ' + (size - count))
+    if (size === count) removed.push('aggregate/' + model.canonicalId)
+  }
+  const before = existing?.candidates.length ?? 0
+  if (target) changes.push(target + ' ' + before + ' → ' + (before + rows.length))
+  return { changes, removed }
+}

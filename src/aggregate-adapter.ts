@@ -45,7 +45,7 @@ import type { AccountPool } from './account-pool.js'
 // ⚠️ 只导入**类型**（拒绝表的结构）—— 运行时读写由装配层注入的 `rejections()` 承担，
 // 适配器不直接碰 `state.json`（保持「适配器不持有持久化」的分层）。
 import type { AggregateAllowedMap, AggregateOrderMap, AggregateRejectionMap } from './jet-hub-store.js'
-import { sourceKey, type AggregateAliases } from './aggregate-aliases.js'
+import { sourceKey, type AggregateAliases, type GroupAction } from './aggregate-aliases.js'
 import type { RpcAggregateCatalogResponse } from './types.js'
 import { clearGatewayCatalogCache } from './openai-gateway/models.js'
 import { applyModelAliases, buildVirtualModels, type VirtualModel } from './aggregate-catalog.js'
@@ -988,7 +988,13 @@ export class AggregateAdapter extends LlmAdapter {
    */
   async describeCatalog(force = false, signal?: AbortSignal): Promise<RpcAggregateCatalogResponse> {
     const catalog = await this.refreshCatalog(force, signal)
-    const models = catalog.map((virtual) => {
+    const store = this.options.aliases
+    const metadata = (key: string) => ({
+      defaultName: canonicalDisplayName(key),
+      hasCustomName: store?.names.has(key) === true,
+      customGroup: store?.groups.has(key) === true,
+    })
+    const models: RpcAggregateCatalogResponse['models'] = catalog.map((virtual) => {
       // ⚠️ 用 `rejectedFor`（含 D4 的 id 漂移降级）的**信息**，但三态判定统一走
       //    `gateOf`（唯一判据）—— 两者读的是同一张拒绝表，`gateOf` 内部用
       //    「该键在不在降级后的集合里」表达，故不会出现第二套判据。
@@ -1035,6 +1041,7 @@ export class AggregateAdapter extends LlmAdapter {
       const order = (this.options.order?.() ?? {})[virtual.key]?.filter((key) => currentKeys.has(key)) ?? []
       return {
         canonicalId: virtual.key,
+        ...(store && metadata(virtual.key)),
         name: this.nameOf(virtual),
         candidates,
         order,
@@ -1043,10 +1050,19 @@ export class AggregateAdapter extends LlmAdapter {
     // ⚠️ `orderMode` **由宿主下发**（不是让客户端从「顺序表非空」推导：用户可以切到
     //    手工模式却一条都没拖过 ⇒ 面板会显示成「按临期」，与宿主实际用的一致但**不是
     //    用户选的那个**，下次切换就会「跳」）。
-    const store = this.options.aliases
+    // 空组只补在管理视图，绝不进入运行目录、关闭快照或 auto 候选池。
+    if (store) {
+      const live = new Set(catalog.map(m => m.key))
+      for (const id of store.groups) {
+        if (!live.has(id)) models.push({
+          canonicalId: id, name: store.names.get(id) ?? canonicalDisplayName(id),
+          ...metadata(id), candidates: [], order: [],
+        })
+      }
+    }
     return {
       models, orderMode: this.options.orderMode?.() === 'manual' ? 'manual' : 'expiry',
-      ...(store && { aliases: [...store.entries.values()], aliasWarning: store.warning }),
+      ...(store && { aliases: [...store.entries.values()], customNames: Object.fromEntries(store.names), aliasWarning: store.warning }),
     }
   }
 
@@ -1247,9 +1263,33 @@ export class AggregateAdapter extends LlmAdapter {
     return this.applyCatalog(now)
   }
 
+  private editingAliases = false
+
   async setAlias(payload: unknown): Promise<void> {
-    if (!this.options.aliases) throw new Error('当前环境不支持保存映射')
-    this.options.aliases.update(payload, this.baseCatalog)
+    return this.editAliases('setAlias', payload)
+  }
+
+  async editAliases(action: GroupAction | 'setAlias', payload: unknown): Promise<void> {
+    const store = this.options.aliases
+    if (!store) throw new Error('当前环境不支持保存映射')
+    if (this.editingAliases) throw new Error('正在更新映射，请稍后重试')
+    this.editingAliases = true
+    try {
+      if (!this.catalogAt && action !== 'setAlias') await this.refreshCatalog()
+      if (action === 'setAlias') store.update(payload, this.baseCatalog)
+      else {
+        const { order, commit } = store.planGroup(action, payload, this.baseCatalog, this.catalog)
+        if (order && Object.hasOwn(this.options.order?.() ?? {}, order.from)) {
+          await this.options.accountPool.migrateAggregateOrder(order.from, order.to, commit)
+        } else commit()
+      }
+      await this.aliasesChanged()
+    } finally {
+      this.editingAliases = false
+    }
+  }
+
+  private async aliasesChanged(): Promise<void> {
     // 复用上次渠道快照，不延长其 TTL。版本号隔离修改前仍在途的选型请求。
     this.aliasRevision++
     this.clearChoiceCache()
@@ -1262,7 +1302,7 @@ export class AggregateAdapter extends LlmAdapter {
   private async applyCatalog(now: number): Promise<VirtualModel[]> {
     // ⚠️ 先记下**上一次**推导出的全量目录（下面的判据要用它判断「用户关的是整个 provider」）。
     const previousIds = [AGGREGATE_AUTO_MODEL, ...this.catalog.map((m) => m.key)]
-    const derived = applyModelAliases(this.baseCatalog, this.options.aliases?.entries)
+    const derived = applyModelAliases(this.baseCatalog, this.options.aliases?.entries, this.options.aliases?.names)
     this.baseGroups.clear()
     if (derived !== this.baseCatalog) {
       for (const group of this.baseCatalog) {
@@ -2186,6 +2226,9 @@ export class AggregateAdapter extends LlmAdapter {
     // ⚠️⚠️ **目录为空 ⇒ 冷帧**：立刻回保守元数据 + 触后台读取，**不 await**。
     //    这条判据（`this.catalog.length === 0`）与 `ensureCatalog` 的短路判据
     //    **逐字同源** ⇒ 「已有目录」的两条路径不会给出两套答案。
+    if (this.catalog.length === 0 && this.catalogAt !== 0 && this.options.aliases?.groups.has(model)) {
+      throw new LlmError('空分组尚未添加候选', 'INVALID_REQUEST')
+    }
     if (this.catalog.length === 0) {
       this.startBackgroundCatalogRefresh()
       return this.coldModelInfo(provider, model)
@@ -2255,7 +2298,7 @@ export class AggregateAdapter extends LlmAdapter {
       id: model,
       // ⚠️ `auto` 用它自己的那个名字（它不是虚拟模型，`canonicalDisplayName('auto')`
       //    会把键原样返回成 `auto`，与热路径的「Auto（聚合 · 跨渠道）」不一致）。
-      name: model === AGGREGATE_AUTO_MODEL ? this.autoModelInfo().name : canonicalDisplayName(model),
+      name: model === AGGREGATE_AUTO_MODEL ? this.autoModelInfo().name : this.options.aliases?.names.get(model) ?? canonicalDisplayName(model),
       inputModalities: ['text', 'image'],
       context: { contextWindow: AGGREGATE_COLD_CONTEXT_WINDOW },
     }

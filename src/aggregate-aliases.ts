@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { EXCLUDED_ALIASES } from './canonical-models.js'
+import { canonicalDisplayName, EXCLUDED_ALIASES } from './canonical-models.js'
 import type { VirtualModel } from './aggregate-catalog.js'
 
 /** 只保存用户明确选择的覆盖项，原始 id 保留大小写和斜杠。 */
@@ -29,11 +29,31 @@ function validTarget(key: unknown): key is string {
     && !EXCLUDED_ALIASES.has(key) && !Object.hasOwn(Object.prototype, key)
 }
 
+export type GroupAction = 'createGroup' | 'renameGroup' | 'deleteGroup' | 'moveCandidates' | 'mergeGroup' | 'clearName'
+
+function validName(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 128 && !/[\x00-\x1f]/.test(value)
+}
+
+function setName(names: Map<string, string>, id: string, input: unknown): void {
+  if (input == null || (typeof input === 'string' && !input.trim() && !/[\x00-\x1f]/.test(input))) {
+    names.delete(id)
+    return
+  }
+  if (!validName(input)) throw new Error('展示名最多 128 个字符，不能包含控制字符')
+  if (input.trim() === canonicalDisplayName(id)) names.delete(id)
+  else names.set(id, input.trim())
+}
+
 /** 启动时读取小型配置。坏行不影响其他候选，也不允许面板静默覆盖坏文件。 */
 export class AggregateAliases {
   private readonly path: string
   private raw: string | undefined
   private rules = new Map<string, ModelAlias>()
+  private groupIds = new Set<string>()
+  private displayNames = new Map<string, string>()
+  get groups(): ReadonlySet<string> { return this.groupIds }
+  get names(): ReadonlyMap<string, string> { return this.displayNames }
   readonly warning?: string
 
   constructor(home: string, warn: (message: string) => void) {
@@ -41,18 +61,36 @@ export class AggregateAliases {
     try {
       this.raw = this.read()
       if (this.raw === undefined) return
-      const rows: unknown = JSON.parse(this.raw.replace(/^\uFEFF/, ''))
-      if (!Array.isArray(rows)) throw new Error()
-      const invalid: number[] = []
-      rows.forEach((row: unknown, i) => {
+      const data = JSON.parse(this.raw.replace(/^\uFEFF/, ''))
+      const doc = Array.isArray(data) ? { aliases: data } : data
+      if (!doc || typeof doc !== 'object' || !['aliases', 'groups', 'names'].some(k => Object.hasOwn(doc, k))) {
+        throw new Error()
+      }
+      const invalid: string[] = []
+      const rows = doc.aliases === undefined ? [] : doc.aliases
+      if (!Array.isArray(rows)) invalid.push('aliases')
+      else rows.forEach((row: unknown, i: number) => {
         if (!validSource(row) || !validTarget(row.target) || this.rules.has(sourceKey(row))) {
-          invalid.push(i + 1)
+          invalid.push('映射序号 ' + (i + 1))
           return
         }
         const { provider, realId, target } = row
         this.rules.set(sourceKey(row), { provider, realId, target })
       })
-      if (invalid.length) this.warning = '已跳过无效或重复的映射项（序号 ' + invalid.join('、') + '）'
+      const groups = doc.groups === undefined ? [] : doc.groups
+      if (!Array.isArray(groups)) invalid.push('groups')
+      else groups.forEach((id: unknown, i: number) => {
+        if (!validTarget(id) || this.groupIds.has(id)) invalid.push('分组序号 ' + (i + 1))
+        else this.groupIds.add(id)
+      })
+      const names = doc.names === undefined ? {} : doc.names
+      if (!names || typeof names !== 'object' || Array.isArray(names)) invalid.push('names')
+      else for (const id in names) {
+        if (!Object.hasOwn(names, id)) continue
+        if (!validTarget(id) || !validName(names[id])) invalid.push('展示名')
+        else setName(this.displayNames, id, names[id])
+      }
+      if (invalid.length) this.warning = '已跳过无效或重复的配置项（' + invalid.join('、') + '）'
     } catch (error) {
       // ⚠️ 读取失败与「内容不是 JSON 数组」是**两件事**，必须分开报（正向审计建议 3）：
       //    早年一律报「文件应为 JSON 数组」，于是 `EISDIR`（路径被一个目录占了）与
@@ -62,7 +100,7 @@ export class AggregateAliases {
       const code = (error as NodeJS.ErrnoException)?.code
       this.warning = typeof code === 'string'
         ? '无法读取映射：' + code + '（请检查该路径是可读的普通文件，没有被目录占用或权限限制）'
-        : '无法读取映射，文件应为 JSON 数组'
+        : '无法读取映射，文件应为 JSON 数组或映射配置对象'
     }
     if (this.warning) {
       this.warning += '。请修复 model-aliases.json 并重启后再编辑。'
@@ -100,8 +138,92 @@ export class AggregateAliases {
       if (group.key === target) throw new Error('目标与默认分组相同，请直接恢复默认')
       next.set(key, { provider, realId, target })
     }
+    this.commit(next, this.groupIds, this.displayNames)
+  }
+
+  private checkFile(): void {
     if (this.read() !== this.raw) throw new Error('model-aliases.json 已在外部修改，请重启后再编辑')
-    const raw = JSON.stringify([...next.values()], null, 2) + '\n'
+  }
+
+  /** 所有检查、迁移都在副本上完成。重命名时由账号池在手工顺序保存后调用 commit。 */
+  planGroup(action: GroupAction, payload: unknown, base: VirtualModel[], catalog: VirtualModel[]) {
+    if (this.warning) throw new Error(this.warning)
+    if (!payload || typeof payload !== 'object') throw new Error('缺少分组参数')
+    const { from, to, target, name, candidates, dissolve } = payload as Record<string, unknown>
+    const rules = new Map(this.rules)
+    const groups = new Set(this.groupIds)
+    const names = new Map(this.displayNames)
+    const models = new Map(catalog.map(m => [m.key, m]))
+    const exists = (id: string) => groups.has(id) || models.has(id)
+    const defaults = new Map<string, string>()
+    for (const group of base) for (const c of group.candidates) defaults.set(sourceKey(c), group.key)
+    const move = (rows: unknown, id: string) => {
+      if (!Array.isArray(rows)) throw new Error('候选必须为数组')
+      const seen = new Set<string>()
+      for (const row of rows) {
+        if (!validSource(row)) throw new Error('候选来源无效')
+        const key = sourceKey(row)
+        const original = defaults.get(key)
+        if (!original || seen.has(key)) throw new Error('候选重复或已下架，请刷新后重试')
+        seen.add(key)
+        if (row.expected !== undefined && row.expected !== (this.rules.get(key)?.target ?? null)) {
+          throw new Error('该映射已变更，请刷新后重试')
+        }
+        if (original === id) rules.delete(key)
+        else rules.set(key, { provider: row.provider, realId: row.realId, target: id })
+      }
+    }
+    let order: { from: string; to: string } | undefined
+    if (action === 'createGroup' || action === 'moveCandidates') {
+      if (!validTarget(target)) throw new Error('聚合模型 ID 无效或已保留')
+      if (action === 'createGroup') {
+        if (exists(target)) throw new Error('该聚合模型 ID 已存在')
+        groups.add(target)
+        setName(names, target, name)
+      } else if (!exists(target) || !Array.isArray(candidates) || !candidates.length) {
+        throw new Error('请选择目标组和候选')
+      }
+      move(candidates === undefined ? [] : candidates, target)
+    } else if (action === 'clearName') {
+      if (!validTarget(from) || !names.delete(from)) throw new Error('未设置自定义展示名')
+    } else {
+      if (!validTarget(from) || !exists(from)) throw new Error('找不到原聚合模型')
+      const members = models.get(from)?.candidates ?? []
+      if (action === 'deleteGroup') {
+        if (!groups.has(from)) throw new Error('仅可删除自定义分组')
+        const related = [...rules].filter(([, rule]) => rule.target === from)
+        if ((members.length || related.length) && dissolve !== true) throw new Error('分组仍有候选或离线映射，请先确认解散')
+        for (const [key] of related) rules.delete(key)
+        groups.delete(from)
+        names.delete(from)
+      } else {
+        if (!validTarget(to)) throw new Error('目标聚合 ID 无效或已保留')
+        if (action === 'mergeGroup') {
+          if (from === to || !exists(to)) throw new Error('请选择其他已有分组')
+        } else if (action !== 'renameGroup') throw new Error('不支持的分组操作')
+        else if (from !== to && exists(to)) throw new Error('目标 ID 已存在，如需并入请使用整组合并')
+        if (from !== to) {
+          // 同时迁移离线规则。默认来源当前不可见时，保留精确覆盖直到渠道恢复。
+          for (const [key, row] of rules) if (row.target === from) rules.set(key, { ...row, target: to })
+          move(members, to)
+          if (action === 'renameGroup') {
+            if (groups.delete(from)) groups.add(to)
+            names.delete(from)
+            order = { from, to }
+          }
+        }
+        if (action === 'renameGroup') setName(names, to, name)
+      }
+    }
+    this.checkFile()
+    return { order, commit: () => this.commit(rules, groups, names) }
+  }
+
+  private commit(next: Map<string, ModelAlias>, groups: Set<string>, names: Map<string, string>): void {
+    this.checkFile()
+    const aliases = [...next.values()]
+    const doc = groups.size || names.size ? { aliases, groups: [...groups], names: Object.fromEntries(names) } : aliases
+    const raw = JSON.stringify(doc, null, 2) + '\n'
     mkdirSync(dirname(this.path), { recursive: true })
     const tmp = this.path + '.' + randomUUID() + '.tmp'
     try {
@@ -113,5 +235,7 @@ export class AggregateAliases {
     }
     this.raw = raw
     this.rules = next
+    this.groupIds = groups
+    this.displayNames = names
   }
 }

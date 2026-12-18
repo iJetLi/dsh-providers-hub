@@ -7022,6 +7022,17 @@ describe('★★ 聚合门控 / 手工排序端点', () => {
     return { call, pool, storedValue: () => stored }
   }
 
+  it.each(['createGroup', 'renameGroup', 'moveCandidates', 'mergeGroup', 'deleteGroup', 'clearName'])(
+    'aggregate.%s 复用管理端点并透传原子操作与错误', async action => {
+      const editAliases = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('目标冲突'))
+      const { call } = setup({ aggregate: { editAliases } })
+      const payload = { from: 'pool', to: 'target' }
+      expect((await call('aggregate.' + action, payload)).ok).toBe(true)
+      expect(editAliases).toHaveBeenCalledWith(action, payload)
+      expect((await call('aggregate.' + action, payload)).error?.message).toBe('目标冲突')
+    },
+  )
+
   it('aggregate.setAlias 透传修改和冲突，映射后的开关仍写回原分组', async () => {
     const payload = { provider: 'buddy', realId: 'm', target: 'new', expected: null }
     const setAlias = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('映射冲突'))

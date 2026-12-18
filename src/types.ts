@@ -1726,6 +1726,9 @@ export interface RpcAggregateCandidate {
 
 /** 聚合设置面板的一个虚拟模型（`aggregate.catalog` 的条目）。 */
 export interface RpcAggregateModel {
+  defaultName?: string
+  customGroup?: boolean
+  hasCustomName?: boolean
   canonicalId: string
   name: string
   candidates: RpcAggregateCandidate[]
@@ -1742,6 +1745,7 @@ export interface RpcAggregateModel {
 export interface RpcAggregateCatalogResponse {
   aliases?: import('./aggregate-aliases.js').ModelAlias[]
   aliasWarning?: string
+  customNames?: Record<string, string>
   models: RpcAggregateModel[]
   /**
    * 当前排序模式（`'expiry'` = 按临期，升级前行为；`'manual'` = 按手工顺序）。

@@ -3208,16 +3208,48 @@ col.dim-jh-ledgerColAccount { width: 12.68%; }
    本行星级的宽度分配，若允许它伸缩，同一模型的不同候选行的模型 id 宽度会不一致。
    ⚠️ 用 warning 色而非 error 色：补丁不是错误，是需要核查。 */
 .dim-jh-aggCandidatePatch { flex: none; padding: 1px 6px; border-radius: 4px; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-state-warn-primary, #b45309); background: var(--dsw-alias-bg-warn, rgba(180, 83, 9, 0.10)); white-space: nowrap; }
-/* 「模型映射」编辑区（.dim-jh-aggAliases）。三行布局：说明/告警 → 选源三栏 + 保存 →
-   规则清单（每条一行，恢复默认按钮在右）；窄面板下 flex-wrap 折行而不是溢出。 */
+/* 分组的标题按钮与操作并列，箭头仍由卡片的展开态控制。 */
+.dim-jh-aggModelHead { box-sizing: border-box; cursor: default; }
+.dim-jh-aggModelToggle { display: flex; align-items: center; text-align: left; gap: 8px; flex: 1; min-width: 0; background: none; color: inherit; padding: 2px 0; border: 0; font: inherit; cursor: pointer; }
+.dim-jh-aggModelName small { font-weight: normal; color: var(--dsw-alias-label-secondary); }
+.dim-jh-aggModel[data-drop='true'] { outline: 2px dashed var(--dsw-alias-brand-primary, #1677ff); outline-offset: -2px; }
+.dim-jh-aliasDrop { margin: 8px; padding: 12px; border: 1px dashed var(--dsw-alias-brand-primary, #1677ff); border-radius: 8px; font-size: 12px; line-height: 1.7; text-align: center; }
+.dim-jh-aliasPill, .dim-jh-btn.dim-jh-aliasPill { display: inline-flex; flex: none; white-space: nowrap; font-size: 11px; padding: 2px 7px; border: 0; border-radius: 999px; color: var(--dsw-alias-brand-primary, #1677ff); background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 10%, transparent); }
+.dim-jh-aliasPill .dim-jh-aggSource { color: inherit; }
+.dim-jh-btn.dim-jh-aliasLink { flex: none; border-color: transparent; background: transparent; color: var(--dsw-alias-link); font-size: 12px; padding: 3px 5px; }
+.dim-jh-aliasLink:hover { text-decoration: underline; }
+.dim-jh-aggCandidates > .dim-jh-aliasActions { padding: 6px 10px; }
 .dim-jh-aggAliases { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 10px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
-.dim-jh-aliasFields, .dim-jh-aliasRule { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; }
-.dim-jh-aliasFields label { display: grid; flex: 1 1 150px; min-width: 0; gap: 4px; }
-.dim-jh-aliasFields label:last-of-type { flex-basis: 230px; }
-.dim-jh-aliasFields select, .dim-jh-aliasFields input { box-sizing: border-box; width: 100%; min-width: 0; height: 32px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); background: var(--dsw-alias-bg-input, var(--dsw-alias-bg-layer-1, #fff)); color: inherit; border-radius: 6px; padding: 0 7px; font: inherit; }
-.dim-jh-aliasRule { align-items: center; padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l2, #d0d3d9); }
-.dim-jh-aliasRule code { flex: 1 1 200px; white-space: normal; }
-.dim-jh-aggAliases [role=alert] { color: var(--dsw-alias-state-warn-primary, #b45309); }
+.dim-jh-aliasActions, .dim-jh-aliasRule { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.dim-jh-aliasOverview { max-height: 32vh; overflow: auto; }
+.dim-jh-aliasOverview section + section { margin-top: 12px; }
+.dim-jh-aliasRule { padding: 6px 0; border-top: 1px solid var(--dsw-alias-border-l2, #d0d3d9); }
+.dim-jh-aliasRule code, .dim-jh-aliasOption code { flex: 1 1 120px; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.dim-jh-modal.dim-jh-aliasModal { box-sizing: border-box; width: min(660px, 100%); min-height: 0; gap: 14px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.dim-jh-aliasModal > .dim-jh-modalBody { margin: 0; padding: 2px; }
+.dim-jh-aliasModal .dim-jh-modalBody > * + * { margin-top: 12px; }
+.dim-jh-aliasModal > .dim-jh-aliasActions { justify-content: flex-end; }
+.dim-jh-aliasFields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.dim-jh-aliasFields label { display: grid; gap: 4px; margin-bottom: 6px; }
+.dim-jh-aliasFields .dim-jh-btn { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.dim-jh-aliasFields input, .dim-jh-aliasPicker input[type=search], .dim-jh-aggAliases input[type=search] { box-sizing: border-box; width: 100%; min-width: 0; height: 34px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); background: var(--dsw-alias-bg-input, var(--dsw-alias-bg-layer-1, #fff)); color: inherit; border-radius: 7px; padding: 0 9px; font: inherit; }
+.dim-jh-aliasList { overflow-y: auto; max-height: min(32vh, 300px); margin-top: 8px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 8px; }
+.dim-jh-aliasOption { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; box-sizing: border-box; width: 100%; background: transparent; border: none; color: inherit; padding: 9px 10px; text-align: left; font: inherit; cursor: pointer; overflow-wrap: anywhere; }
+.dim-jh-aliasOption + .dim-jh-aliasOption { border-top: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-aliasOption:hover, .dim-jh-aliasOption:has(input:checked), .dim-jh-aliasModal [aria-pressed=true] { background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 10%, transparent); color: var(--dsw-alias-brand-primary, #1677ff); }
+.dim-jh-aliasOption:focus-visible { outline-offset: -2px; }
+.dim-jh-aliasLogos { display: inline-flex; gap: 2px; align-items: center; }
+.dim-jh-aliasLogos > *, .dim-jh-aliasOption img, .dim-jh-aliasActions img { width: 18px; height: 18px; }
+.dim-jh-btn.dim-jh-aliasPrimary { background: var(--dsw-alias-brand-primary, #1677ff); border-color: transparent; color: white; }
+.dim-jh-aliasRisk { padding: 8px 10px; border-radius: 7px; color: var(--dsw-alias-state-warn-primary, #b45309); background: var(--dsw-alias-bg-warn, rgba(180, 83, 9, 0.1)); }
+@media (max-width: 720px) {
+  .dim-jh-aggCandidate, .dim-jh-aggModelHead, .dim-jh-aggModelToggle { flex-wrap: wrap; }
+  .dim-jh-aggCandidate .dim-jh-aggCandidateLabel { flex-basis: calc(100% - 70px); }
+  .dim-jh-aggModelToggle .dim-jh-aggModelName { flex-basis: 110px; }
+  .dim-jh-aliasFields { grid-template-columns: minmax(0, 1fr); }
+  .dim-jh-modal.dim-jh-aliasModal { padding: 14px; max-height: calc(100dvh - 48px); }
+  .dim-jh-aliasOption code { flex-basis: 100%; }
+}
 /* 「按临期排序」后显示在候选行右侧的到期提示（相对时间，如「3 天」）。
    ⚠️ flex: none 让它不参与压缩（候选名那一格已经 flex:1 吃掉剩余宽度）。 */
 .dim-jh-aggCandidateExpiry { flex: none; font-size: 11px; color: var(--dsw-alias-label-tertiary); }

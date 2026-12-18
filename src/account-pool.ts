@@ -433,6 +433,7 @@ export class AccountPool {
    * 展示与轮换都回落临期序。
    */
   private aggregateOrderCache: AggregateOrderMap = {}
+  private migratingOrder = false
   /**
    * 聚合候选的排序模式（缺省 `'expiry'` = 升级前行为）。
    *
@@ -1277,6 +1278,7 @@ export class AccountPool {
    */
   async setAggregateOrder(canonicalId: string, entries: readonly string[]): Promise<string[]> {
     this.ensureLoaded()
+    if (this.migratingOrder) throw new Error('正在迁移聚合手工顺序，请刷新后重试')
     const seen = new Set<string>()
     const kept: string[] = []
     for (const entry of entries) {
@@ -1293,6 +1295,28 @@ export class AccountPool {
     this.aggregateOrderCache = next
     await this.writeAggregateRouting('聚合手工顺序')
     return this.aggregateOrderCache[canonicalId] ?? []
+  }
+
+  /** 两个文件共用一次改名操作。目标已有顺序时保留两端原记录，不覆盖用户设置。 */
+  async migrateAggregateOrder(from: string, to: string, commit: () => void): Promise<void> {
+    this.ensureLoaded()
+    if (this.migratingOrder) throw new Error('正在迁移聚合手工顺序，请稍后重试')
+    const previous = this.aggregateOrderCache
+    if (!Object.hasOwn(previous, from) || Object.hasOwn(previous, to)) return commit()
+    const next = { ...previous, [to]: previous[from]! }
+    delete next[from]
+    this.migratingOrder = true
+    this.aggregateOrderCache = next
+    try {
+      await this.writeAggregateRouting('迁移聚合手工顺序')
+      commit()
+    } catch (error) {
+      this.aggregateOrderCache = previous
+      await this.writeAggregateRouting('恢复聚合手工顺序')
+      throw error
+    } finally {
+      this.migratingOrder = false
+    }
   }
 
   /** 排序模式（`'expiry'` = 升级前行为）。 */
