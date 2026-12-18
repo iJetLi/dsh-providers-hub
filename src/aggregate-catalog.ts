@@ -18,6 +18,7 @@
  */
 
 import { canonicalDisplayName, canonicalKeyFor } from './canonical-models.js'
+import { sourceKey, type ModelAlias } from './aggregate-aliases.js'
 import { priceFactorFromName } from './aggregate-core.js'
 
 /** 一条候选：某个渠道下承载该虚拟模型的那个真实模型。 */
@@ -30,6 +31,8 @@ export interface CandidateEntry {
   realName: string
   /** 倍率（`priceFactorFromName` 的结果，`Infinity` = 无标注）。 */
   price: number
+  /** 自定义映射前的规范键，供面板展示。 */
+  defaultKey?: string
   /** 归属来源：`patch` 的条目应在面板上标 `⚠️补丁` 供人工核查。 */
   via: 'id' | 'name' | 'patch'
 }
@@ -84,6 +87,28 @@ export function buildVirtualModels(
     }
   }
 
+  return sortedModels(byKey)
+}
+
+/** 只对已入选的真实候选应用一次覆盖，目标键不会再次作为来源重定向。 */
+export function applyModelAliases(
+  base: VirtualModel[], aliases?: ReadonlyMap<string, ModelAlias>,
+): VirtualModel[] {
+  if (!aliases?.size) return base
+  const byKey = new Map<string, CandidateEntry[]>()
+  for (const { key, candidates } of base) {
+    for (const c of candidates) {
+      const rule = aliases.get(sourceKey(c))
+      const target = rule?.target ?? key
+      const list = byKey.get(target) ?? []
+      list.push(rule ? { ...c, defaultKey: key } : c)
+      byKey.set(target, list)
+    }
+  }
+  return sortedModels(byKey)
+}
+
+function sortedModels(byKey: Map<string, CandidateEntry[]>): VirtualModel[] {
   const models: VirtualModel[] = []
   for (const [key, candidates] of byKey.entries()) {
     // 同一虚拟模型下**同一个渠道**理论上可能有两条候选 —— 都保留，让用户在

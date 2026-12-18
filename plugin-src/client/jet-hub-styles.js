@@ -3031,6 +3031,7 @@ col.dim-jh-ledgerColAccount { width: 12.68%; }
    （例如一条可压缩的提示条），它会静默失去弹性。 */
 .dim-jh-aggPanel > .dim-jh-aggIntro,
 .dim-jh-aggPanel > .dim-jh-aggToolbar,
+.dim-jh-aggPanel > .dim-jh-aggAliases,
 .dim-jh-aggPanel > .dim-jh-aggNotice,
 .dim-jh-aggPanel > .dim-jh-aggEmpty,
 .dim-jh-aggPanel > .dim-jh-aggSearchEmpty,
@@ -3201,6 +3202,15 @@ col.dim-jh-ledgerColAccount { width: 12.68%; }
    ⚠️ 只有 viaPatch 的候选才有，所以必须 flex: none —— 它出现与否会改变
    本行星级的宽度分配，若允许它伸缩，同一模型的不同候选行的模型 id 宽度会不一致。
    ⚠️ 用 warning 色而非 error 色：补丁不是错误，是需要核查。 */
+.dim-jh-aggSource { flex: none; color: var(--dsw-alias-label-secondary, #646a73); font-size: 11px; white-space: nowrap; }
+.dim-jh-aggAliases { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 10px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.dim-jh-aliasFields, .dim-jh-aliasRule { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; }
+.dim-jh-aliasFields label { display: grid; flex: 1 1 150px; min-width: 0; gap: 4px; }
+.dim-jh-aliasFields label:last-of-type { flex-basis: 230px; }
+.dim-jh-aliasFields select, .dim-jh-aliasFields input { box-sizing: border-box; width: 100%; min-width: 0; height: 32px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); background: var(--dsw-alias-bg-input, var(--dsw-alias-bg-layer-1, #fff)); color: inherit; border-radius: 6px; padding: 0 7px; font: inherit; }
+.dim-jh-aliasRule { align-items: center; padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l2, #d0d3d9); }
+.dim-jh-aliasRule code { flex: 1 1 200px; white-space: normal; }
+.dim-jh-aggAliases [role=alert] { color: var(--dsw-alias-state-warn-primary, #b45309); }
 .dim-jh-aggCandidatePatch { flex: none; padding: 1px 6px; border-radius: 4px; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-state-warn-primary, #b45309); background: var(--dsw-alias-bg-warn, rgba(180, 83, 9, 0.10)); white-space: nowrap; }
 /* 「按临期排序」后显示在候选行右侧的到期提示（相对时间，如「3 天」）。
    ⚠️ flex: none 让它不参与压缩（候选名那一格已经 flex:1 吃掉剩余宽度）。 */

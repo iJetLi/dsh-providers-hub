@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { AggregateAliases } from './aggregate-aliases.js';
 
 import {
   supportsCreditBalance,
@@ -11962,6 +11963,8 @@ const AGG_EXPIRY_REPROBE_MS = 2 * 60 * 1000;
  * 请求。实时余额仍由各渠道自己的面板负责。
  */
 function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvider }) {
+  const [aliasOpen, setAliasOpen] = React.useState(false);
+  const [aliasConfig, setAliasConfig] = React.useState(null);
   const [models, setModels] = React.useState(null);
   const [rejections, setRejections] = React.useState({});
   const [busy, setBusy] = React.useState(false);
@@ -12041,6 +12044,7 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
       //    `backup.export` 用 `res.payload`）。
       const models = res?.models ?? [];
       setModels(models);
+      setAliasConfig(Array.isArray(res?.aliases) ? { aliases: res.aliases, warning: res.aliasWarning } : null);
       // ⚠️ 排序模式的**权威在宿主**（响应里的 `orderMode`）。缺字段（老宿主）⇒ 临期序。
       setOrderMode(res?.orderMode === 'manual' ? 'manual' : 'expiry');
       // ⚠️⚠️ **必须把宿主返回的 `rejected` 回填进本地拒绝表**（真实缺陷，
@@ -12425,13 +12429,16 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
             ? '该渠道对这个模型不计倍率（免费）'
             : `该渠道对这个模型的计费倍率：x${parts.price}`,
         }, parts.price === 0 ? '免费' : `x${parts.price}`),
-    parts.patched
+    candidate.defaultKey
+      ? React.createElement('span', { className: 'dim-jh-aggSource', title: '默认分组 ' + candidate.defaultKey }, '自定义')
+      : parts.patched
       ? React.createElement('span', {
           className: 'dim-jh-aggCandidatePatch',
           title: '这条候选来自显式映射补丁（不是字面推导出来的）'
             + '—— 规格 §7.1 要求对这种来源人工核查一次。',
-        }, '补丁')
-      : null),
+        }, '内置补丁')
+      : candidate.via ? React.createElement('span', { className: 'dim-jh-aggSource' },
+          candidate.via === 'name' ? '展示名' : '模型 ID') : null),
     // ⚠️ 只有探测过才显示到期提示 —— 否则显示「到期未知」会让用户以为查过了。
     expiry === undefined
       ? null
@@ -12784,6 +12791,10 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
       title: '重新读取各渠道的模型目录（绕过 60 秒缓存）',
       onClick: () => { void load(true); },
     }, busy ? '刷新中…' : '刷新'),
+    aliasConfig && React.createElement('button', {
+      type: 'button', className: 'dim-jh-btn', 'aria-expanded': aliasOpen,
+      onClick: () => setAliasOpen(open => !open),
+    }, '模型映射 (' + aliasConfig.aliases.length + ')' + (aliasConfig.warning ? ' ⚠' : '')),
     React.createElement('span', { className: 'dim-jh-aggCount' },
       models === null ? '读取中…' : `${models.length} 个聚合模型`),
     React.createElement('label', {
@@ -12852,6 +12863,9 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
             strokeLinecap: 'round',
           })))
       : null)),
+  aliasOpen && aliasConfig && React.createElement(AggregateAliases, {
+    ...aliasConfig, models, providerLabel, rpcCall, busy, reload: load,
+  }),
   notice !== null
     ? React.createElement('div', { className: 'dim-jh-aggNotice' }, notice)
     : null,
@@ -12887,7 +12901,7 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
     React.createElement('p', null,
       '为什么没有签到 / 重置 / 新建账号按钮：本 provider 不持有账号与积分。'),
     React.createElement('p', null,
-      '候选如何得出：字面推导（id / name 双通道）+ 显式映射补丁。'),
+      '候选按模型 ID 或展示名归组，内置补丁可修正归属，自定义映射优先。'),
     React.createElement('p', null,
       '如何核查：展开任一模型，逐条看渠道与真实 modelId；不同意就关掉那一行。')));
 }

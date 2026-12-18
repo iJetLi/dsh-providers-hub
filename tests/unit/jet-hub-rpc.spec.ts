@@ -7022,6 +7022,21 @@ describe('★★ 聚合门控 / 手工排序端点', () => {
     return { call, pool, storedValue: () => stored }
   }
 
+  it('aggregate.setAlias 透传修改和冲突，映射后的开关仍写回原分组', async () => {
+    const payload = { provider: 'buddy', realId: 'm', target: 'new', expected: null }
+    const setAlias = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('映射冲突'))
+    const { call, pool } = setup({ aggregate: { setAlias, gateKey: () => 'old' } })
+    expect((await call('aggregate.setAlias', payload)).ok).toBe(true)
+    expect(setAlias).toHaveBeenCalledWith(payload)
+    expect((await call('aggregate.setAlias', payload)).error?.message).toBe('映射冲突')
+    expect((await setup().call('aggregate.setAlias', payload)).ok).toBe(false)
+    const row = { canonicalId: 'new', provider: 'buddy', realId: 'm' }
+    await call('aggregate.setAllowed', { ...row, allowed: true })
+    expect(pool.listAggregateAllowed()).toEqual({ old: { buddy: { m: true } } })
+    await call('aggregate.setRejected', { ...row, rejected: true })
+    expect(pool.listAggregateRejections()).toEqual({ old: { buddy: { m: true } } })
+  })
+
   it('aggregate.setAllowed：三字段必填，缺一即 bad-request', async () => {
     const { call } = setup()
     for (const bad of [
