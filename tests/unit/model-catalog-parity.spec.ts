@@ -1032,6 +1032,28 @@ id: 'autoclaw',
   ])
 
   /**
+   * ⚠️ **对未知 id 刻意声明 `['text','image']` 的家**（当前只有 `doubao`）。
+   *
+   * 这是一张**显式的产品决策表**，不是「默认放宽」：不在此表里的家，(h) 的默认判据
+   * 仍然是「保守报 `['text']`」。所以新增一家若想全模型放开图片，**必须在这里列名
+   * 并写理由**，否则 (h) 变红并点名它 —— 双向仍然有牙。
+   *
+   * 值 = 登记理由（(h) 变红时会把理由打出来，便于判断是「忘了改判据」还是「真回退」）。
+   *
+   * | 家 | 为什么「全模型声明图片」而不是逐模型 |
+   * |---|---|
+   * | `doubao` | 见下 |
+   */
+  const DECLARE_IMAGE_FOR_UNKNOWN: ReadonlyMap<string, string> = new Map([
+    [
+      'doubao',
+      '豆包是聚合网关、图片经官方页面上传后以 block_type:10052 附件块下发，'
+      + '客户端无法按模型判定是否收图；主理人 2026-12-18 定：全模型声明 [\'text\',\'image\']'
+      + '（宁可放行，失败由上游/用户可见告警暴露），仅 5 个模型经真机识图实测。',
+    ],
+  ])
+
+  /**
    * ⚠️ **对未知 id 仍声明 `reasoning` 的家见下方集合**（当前 5 家）：
    * `cline` / `codearts`（档位来自**产品配置 / 网关协议**，与具体模型无关）、
    * `magicrew` / `magicrewintl`、`loomy` —— 各家理由**不同**，逐家说明在集合
@@ -1374,15 +1396,30 @@ id: 'autoclaw',
         + `实际报了 ${JSON.stringify(unknown.inputModalities)} —— 会静默关掉图片能力`,
       ).toBe(false)
     } else {
-      expect(
-        hasModalities,
-        `${id} 的未知 id 应**保守报 ['text']**（宁可少报能力，也不要报服务端可能不认的模态）；`
-        + '若确要省略，请显式加进 OMIT_UNKNOWN_MODALITIES 并说明理由',
-      ).toBe(true)
-      expect(
-        unknown.inputModalities,
-        `${id} 对未知 id 报的模态不是 ['text']`,
-      ).toEqual(['text'])
+      const imageReason = DECLARE_IMAGE_FOR_UNKNOWN.get(id)
+      if (imageReason !== undefined) {
+        // ⚠️ 例外**不是跳过断言**，而是**改判据**：必须恰好等于 ['text','image']。
+        //    写成 `if (id === 'doubao') { /* 什么都不查 */ }` 这条就完全无牙。
+        expect(
+          hasModalities,
+          `${id} 已在 DECLARE_IMAGE_FOR_UNKNOWN 登记全模型声明图片，却仍省略 inputModalities`,
+        ).toBe(true)
+        expect(
+          unknown.inputModalities,
+          `${id} 对未知 id 必须声明 ['text','image']（登记理由：${imageReason}）`,
+        ).toEqual(['text', 'image'])
+      } else {
+        expect(
+          hasModalities,
+          `${id} 的未知 id 应**保守报 ['text']**（宁可少报能力，也不要报服务端可能不认的模态）；`
+          + '若确要省略，请显式加进 OMIT_UNKNOWN_MODALITIES 并说明理由',
+        ).toBe(true)
+        expect(
+          unknown.inputModalities,
+          `${id} 对未知 id 报的模态不是 ['text']；`
+          + '若确要全模型放开图片，请显式加进 DECLARE_IMAGE_FOR_UNKNOWN 并写理由',
+        ).toEqual(['text'])
+      }
     }
 
     // (i) **未知 id 是否声明 reasoning** 必须与 `DECLARE_UNKNOWN_REASONING` 一致。

@@ -48,6 +48,13 @@ export interface DoubaoConversationEntry {
   readonly conversationId: string
   /** 上一次**成功应答**之后累计发出去的 user 消息条数（用于算增量）。 */
   readonly sentUserCount: number
+  /**
+   * 上一轮实际让豆包会话记住的**工具契约签名**（2026-12-17 优化）。
+   *
+   * 同一会话后续轮次若签名相同就不再重发整段工具清单（首轮/工具变化时才发）；
+   * `undefined` = 升级前建立的旧缓存条目 / 未发过契约，保守当「需要补发」。
+   */
+  readonly toolContractSignature?: string
   readonly updatedAt: number
 }
 
@@ -74,7 +81,7 @@ export function getDoubaoConversation(key: string, now: number = Date.now()): Do
 /** 写入/更新。超上限时按 `updatedAt` 淘汰最旧的一条（不做 LRU 精细记账，够用即可）。 */
 export function setDoubaoConversation(
   key: string,
-  value: { conversationId: string; sentUserCount: number },
+  value: { conversationId: string; sentUserCount: number; toolContractSignature?: string },
   now: number = Date.now(),
 ): void {
   if (cache.size >= DOUBAO_CONVERSATION_MAX_ENTRIES && !cache.has(key)) {
@@ -85,7 +92,12 @@ export function setDoubaoConversation(
     }
     if (oldestKey !== undefined) cache.delete(oldestKey)
   }
-  cache.set(key, { conversationId: value.conversationId, sentUserCount: value.sentUserCount, updatedAt: now })
+  cache.set(key, {
+    conversationId: value.conversationId,
+    sentUserCount: value.sentUserCount,
+    ...(value.toolContractSignature === undefined ? {} : { toolContractSignature: value.toolContractSignature }),
+    updatedAt: now,
+  })
 }
 
 /** 会话失效（`error_code === 718013001`）时删掉，下一轮自动新建。 */

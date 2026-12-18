@@ -17,16 +17,24 @@
  * - **路由**：`mode_id=1` + `agent_mode=2` = 普通对话；
  *   `mode_id=3` + `agent_mode=1` = 工作任务（会员付费额度）。
  *
- * ## 能力边界（不编造）
+ * ## 图片输入
  *
- * 本适配器只声明 **文本输入**：没有实测豆包网页端的多模态上传路径，
- * 故 `inputModalities: ['text']`（明确否定），不谎报图片能力。
- * 工具调用同理：本适配器不向模型声明 tools，避免让模型「以为能调用」而实际不能。
- * 这两条是保守方向（少报能力），与仓库其它家的纪律一致。
+ * 按用户明确要求，豆包目录模型与手填模型统一声明 `['text','image']`，不做白名单
+ * 客户端准入；请求通过 `src/doubao-image.ts` 先经官方页面上传，再把资源 URI 放进
+ * `block_type: 10052` 附件块。
+ *
+ * 工具调用（2026-12-17）：豆包没有 OpenAI function-calling 通道，故统一走
+ * **提示词模拟**（`doubao-tool` 围栏，见 `src/doubao-tools.ts`）——本仓接入豆包的
+ * 定位是「豆包仅作大模型 API，DSH 做 agent 循环与工具执行」。曾经的「工作任务」
+ * `general_task_param` + `tool_local` 应答器腿已移除：那条路把 agent 循环与执行
+ * 交给豆包托管运行时（桌面客户端 / 云端沙箱），与定位冲突，且客户端不在线时
+ * 请求会挂起至超时（真机实测，协议发现见 `docs/agent-notes/providers-doubao.md`）。
+ * 带工具的请求不再 fail-fast；未声明 / 格式错误的围栏会明确提示未执行。
  *
  * @module src/doubao-adapter.ts
  */
 
+import { randomUUID } from 'node:crypto'
 import {
   deleteDoubaoConversation,
   doubaoConversationKeyOf,
@@ -34,7 +42,7 @@ import {
   setDoubaoConversation,
 } from './doubao-conversation.js'
 import { LlmError } from './llm-error-compat.js'
-import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmModelInfo,
@@ -48,11 +56,35 @@ import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { createModelCatalog, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import type { AccountPool } from './account-pool.js'
 import { RemoteCatalogGate } from './remote-catalog-gate.js'
-import { contentToText } from './openai-compat.js'
+import { collectImages, contentToText } from './openai-compat.js'
+import { BrowserDeploymentError } from './chromium-session.js'
+import { projectRequestImage, type ImageRequestTarget } from './image-budget.js'
+import {
+  buildDoubaoImageAttachmentBlock,
+  DOUBAO_IMAGE_MAX_BYTES,
+  DOUBAO_IMAGE_MAX_PER_TURN,
+  DOUBAO_IMAGE_PIXEL_BUDGET,
+  DOUBAO_IMAGE_REQUEST_MAX_BYTES,
+  DOUBAO_IMAGE_VERIFIED_MODELS,
+  doubaoImageFormat,
+  doubaoInputModalities,
+  uploadDoubaoImagesViaBrowser,
+  type DoubaoImageAttachment,
+  type DoubaoImageSource,
+  type DoubaoImageUploader,
+} from './doubao-image.js'
 import { createDsmlMarkerNormalizer } from './sse.js'
 import { normalizeHarnessMessages, type HarnessMessageLike } from './message-shape.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
 import { parseDoubaoCredential, type DoubaoCredential } from './doubao.js'
+import {
+  buildDoubaoToolContract,
+  doubaoContractSignature,
+  doubaoDeclaredToolsSignature,
+  doubaoFlattenContent,
+  parseDoubaoToolReply,
+  type DoubaoEmulatedToolCall,
+} from './doubao-tools.js'
 import {
   DOUBAO_BOT_ID,
   DOUBAO_BRIEF_LIST_PATH,
@@ -128,6 +160,15 @@ export interface DoubaoAdapterOptions {
   readonly accountPool?: AccountPool
   readonly onCatalogLoaded?: () => void
   readonly warn?: (message: string) => void
+  /** 读取原始图片；优先使用下面的请求版投影，取不到再回退到这里。 */
+  readonly readImage?: (attachment: unknown) => Promise<{ data: Uint8Array; mediaType: string }>
+  /** 按豆包图片预算读取缩放后的请求版本。 */
+  readonly readImageRequest?: (
+    attachment: unknown,
+    target: ImageRequestTarget,
+  ) => Promise<{ data: Uint8Array; mediaType: string } | undefined>
+  /** 缺省走一次性官方页面上传；单测可注入内存实现。 */
+  readonly uploadImages?: DoubaoImageUploader
   /** 仅单测注入。 */
   readonly fetchImpl?: typeof fetch
 }
@@ -256,6 +297,68 @@ function resolveRemoteModel(model: string, catalog: readonly DoubaoRemoteModel[]
   return { key: model, name: model, modeId: '1', tags: [], synthesized: true }
 }
 
+interface DoubaoChatSession {
+  readonly conversationId: string
+  readonly sentMessageCount: number
+  readonly toolContractSignature?: string
+}
+
+interface DoubaoTurnPlan {
+  readonly allMessages: readonly HarnessMessageLike[]
+  readonly activeMessages: readonly HarnessMessageLike[]
+  readonly hit: boolean
+}
+
+/** prompt 与图片收集共用的唯一 turn 计划，防止两边对「本轮」定义漂移。 */
+function doubaoTurnPlan(options: GenerateOptions, session?: DoubaoChatSession): DoubaoTurnPlan {
+  const allMessages = normalizeHarnessMessages(options.messages as unknown as readonly HarnessMessageLike[])
+  const hit = session !== undefined
+    && session.conversationId.length > 0
+    && session.sentMessageCount > 0
+    && session.sentMessageCount < allMessages.length
+  return {
+    allMessages,
+    activeMessages: hit ? allMessages.slice(session.sentMessageCount) : allMessages,
+    hit,
+  }
+}
+
+/**
+ * 收集本轮真正会重放的全部活图：命中时只看 delta；全量回退时连历史活图一起带上。
+ * `collectImages` 会递归工具结果并跳过 offloaded，避免旧图 / 已清理截图被漏掉或误读。
+ */
+function doubaoTurnImageRefs(turn: DoubaoTurnPlan): Map<string, unknown> {
+  const refs = new Map<string, unknown>()
+  for (const message of turn.activeMessages) {
+    if (Array.isArray(message.content)) collectImages(message.content, refs)
+  }
+  return refs
+}
+
+/**
+ * 模型「声称已经做完」的典型措辞（**只用于告警观测**，见 P1-2-2）。
+ *
+ * 提示词模拟是软约束：模型可能一个围栏都不写，却在正文里写「已完成 / 已改好」。
+ * 旧实现用 fail-fast 回避这个形态（带工具直接报错），现在只能观测 —— 故本判据
+ * **不得**参与文本改写，也**不得**参与 `finish` 判定。
+ */
+const DOUBAO_COMPLETION_CLAIM_RE = /已经?(完成|改好|修改|创建|写入|写好|更新|删除)/
+
+async function awaitDoubaoTurn(previous: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (signal === undefined) return await previous
+  if (signal.aborted) throw signal.reason
+  let onAbort: (() => void) | undefined
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    await Promise.race([previous, aborted])
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
+  }
+}
+
 /** 构造对话请求体。 */
 /**
  * ★★ **会话复用 + 增量发送**（2026-11-29，GitHub issue #194）。
@@ -286,30 +389,39 @@ function resolveRemoteModel(model: string, catalog: readonly DoubaoRemoteModel[]
 export function buildDoubaoChatBody(
   options: GenerateOptions,
   remote: DoubaoRemoteModel,
-  session?: { readonly conversationId: string; readonly sentMessageCount: number },
+  session?: DoubaoChatSession,
+  images: readonly DoubaoImageAttachment[] = [],
 ): string {
-  const allMessages = normalizeHarnessMessages(options.messages as unknown as readonly HarnessMessageLike[])
-  /**
-   * ⚠️ 只在**会话命中且条数对得上**时裁增量。
-   * `sentMessageCount` 超过实际条数 ⇒ 缓存与实际分叉（换了会话/被压缩过）⇒ 走全量。
-   */
-  const hit = session !== undefined
-    && session.conversationId.length > 0
-    && session.sentMessageCount > 0
-    && session.sentMessageCount < allMessages.length
-  const messages = hit ? allMessages.slice(session.sentMessageCount) : allMessages
+  const { activeMessages: messages, hit } = doubaoTurnPlan(options, session)
+  const tools = Array.isArray(options.tools) ? options.tools : []
   // 豆包网页端用 content_block 承载文本；把整段历史压成一条 user 消息。
-  // ⚠️ 这会丢掉多轮角色边界，但是**保守方向**：不谎报协议不支持的能力。
+  // ⚠️ 这会丢掉多轮角色边界。工具块（tool-call / tool-result）也必须显式展平，
+  //    否则模型看不到上一轮调用了什么、更看不到工具结果。
   const parts: string[] = []
   // ⚠️ `system` 只在**全量**那一轮发：会话命中时服务端已记着它，重复发会再占一次上下文。
   if (options.system !== undefined && !hit) parts.push(contentToText(options.system))
+  const toolCallNames = new Map<string, string>()
+  const attachedImageIds = new Set(images.flatMap((image) => image.sourceId === undefined ? [] : [image.sourceId]))
   for (const message of messages) {
-    const text = contentToText(message.content)
+    const text = doubaoFlattenContent(message.content, toolCallNames, 0, attachedImageIds)
     if (text.length === 0) continue
     parts.push((message.role === 'assistant' ? ' assistant: ' : ' user: ') + text)
   }
+  // 豆包没有 function-calling 通道：工具清单必须进提示词，回复再用围栏解析回 DSH 调用。
+  const toolContract = buildDoubaoToolContract(tools)
+  const toolContractSignature = doubaoContractSignature(toolContract)
+  /**
+   * ★★ 2026-12-17：工具契约**只在首轮 / 工具清单变化时发送**。
+   * 豆包服务端会话已记着上次的契约；每轮重发（数万字符的 schema）只会白占上下文、
+   * 稀释指令。旧缓存条目没有签名 ⇒ `undefined !== hash` ⇒ 保守补发一次。
+   */
+  if (toolContract.length > 0 && (!hit || session?.toolContractSignature !== toolContractSignature)) {
+    parts.push(toolContract)
+  }
   const prompt = parts.join('\n').trim()
   const isTask = remote.modeId === '3'
+  const localMessageId = 'msg_' + randomUUID()
+  const uniqueKey = 'uk_' + randomUUID()
   const modeId = isTask ? '3' : '1'
   const agentMode = isTask ? 1 : 2
   const conversationMode = isTask ? 2 : 1
@@ -324,11 +436,25 @@ export function buildDoubaoChatBody(
     // 工作任务的上游开关是独立常量 10001，不是档位编号的偏移。
     needDeepThink = isTask ? 10001 : 3
   }
+  const textBlock = {
+    block_type: 10000,
+    content: { text_block: { text: prompt, icon_url: '', icon_url_dark: '', summary: '' }, pc_event_block: '' },
+    block_id: 'blk_0',
+    parent_id: '',
+    meta_info: [],
+    extra_info: {},
+    append_fields: [],
+  }
+  const contentBlocks = [
+    // 纯图片消息不伪造空文本块；无图空消息则保留旧形状。
+    ...(prompt.length > 0 || images.length === 0 ? [textBlock] : []),
+    ...(images.length > 0 ? [buildDoubaoImageAttachmentBlock(images)] : []),
+  ]
   return JSON.stringify({
     client_meta: {
       local_conversation_id: hit
         ? 'local_' + session!.conversationId
-        : 'local_' + String(Date.now()),
+        : 'local_' + randomUUID(),
       // ⚠️ 命中时带上去的 `conversation_id` **必须**配 `need_create_conversation: false`，
       //    否则服务端会无视它另建新会话（报障者实测的硬开关语义）。
       conversation_id: hit ? session!.conversationId : '',
@@ -337,16 +463,8 @@ export function buildDoubaoChatBody(
       last_message_index: null,
     },
     messages: [{
-      local_message_id: 'msg_' + String(Date.now()),
-      content_block: [{
-        block_type: 10000,
-        content: { text_block: { text: prompt, icon_url: '', icon_url_dark: '', summary: '' }, pc_event_block: '' },
-        block_id: 'blk_0',
-        parent_id: '',
-        meta_info: [],
-        extra_info: {},
-        append_fields: [],
-      }],
+      local_message_id: localMessageId,
+      content_block: contentBlocks,
       message_status: 0,
     }],
     option: {
@@ -373,7 +491,7 @@ export function buildDoubaoChatBody(
         provider_id: '',
       },
       conversation_mode: conversationMode,
-      unique_key: 'uk_' + String(Date.now()),
+      unique_key: uniqueKey,
     },
     user_context: [],
     ext: {
@@ -452,6 +570,9 @@ class DoubaoTextTracker {
 
   /** 是否收到了思考（只用于把错误文案说清楚，不参与「有没有答复」的判定）。 */
   get hasReasoning(): boolean { return this.hasReasoningText }
+
+  /** 当前累积的可见正文（工具围栏解析要以完整文本为输入，不能在流中边到边解析）。 */
+  get answerText(): string { return this.blocks.get('text')?.text ?? '' }
 
   push(frame: DoubaoFrame): StreamChunk[] {
     if (frame.event !== 'STREAM_MSG_NOTIFY' && frame.event !== 'FULL_MSG_NOTIFY'
@@ -595,6 +716,7 @@ export class DoubaoAdapter extends LlmAdapter {
   private readonly options: DoubaoAdapterOptions
   private readonly catalogGate: RemoteCatalogGate
   private readonly catalog: ModelCatalog
+  private readonly sessionQueues = new Map<string, Promise<void>>()
   private remoteModels: readonly DoubaoRemoteModel[] = DOUBAO_FALLBACK_MODELS
   private remoteModelsLoaded = false
 
@@ -612,7 +734,7 @@ export class DoubaoAdapter extends LlmAdapter {
         diskCache: false,
         loadCatalog: () => this.loadCatalogEntries(),
         syncCatalog: () => this.syncCatalogEntries(),
-        unknownModelInputModalities: () => ['text'] as const,
+        unknownModelInputModalities: () => ['text', 'image'] as const,
         refresh: () => this.refreshRemoteModels(true),
       },
     )
@@ -726,7 +848,7 @@ export class DoubaoAdapter extends LlmAdapter {
    */
   private resolvedModel(provider: string, model: DoubaoRemoteModel): LlmResolvedModelInfo {
     const { reasoning } = this.toCatalogEntry(model)
-    return { provider, id: model.key, name: model.name, inputModalities: ['text'],
+    return { provider, id: model.key, name: model.name, inputModalities: doubaoInputModalities(model.key),
       /**
        * 远端 `model_extra_params.total_window_size` 优先；读不到才用兜底。
        * 两者都是**正整数**（DSH 硬要求），保证模型切换不被预检拦下。
@@ -782,41 +904,112 @@ export class DoubaoAdapter extends LlmAdapter {
     yield* this.streamWithModel(options, await this.modelForCall(options.model, options.signal))
   }
 
-  private async *streamWithModel(options: GenerateOptions, remote: DoubaoRemoteModel): AsyncIterable<StreamChunk> {
-    options.signal?.throwIfAborted()
-    /**
-     * ⚠️⚠️ **带工具就当场报错，绝不静默丢弃**（2026-11-29，Gitee IKYQ5C）。
-     *
-     * ## 现场（报障者证据链完整）
-     *
-     * DSH 会话 `session-dc4f9fa8` 里，宿主把 **106 个工具定义**（序列化 73,581 B）塞进
-     * `options.tools`；本适配器**一个都不上行**（下面的 `buildDoubaoChatBody` 只读
-     * `system` / `messages`），但**也没有任何人告诉模型「你没有工具」**。
-     *
-     * 于是三件事同时为真：
-     * 1. 宿主管家把工具塞进来；
-     * 2. 适配器**静默丢弃**；
-     * 3. 8,537 字符的 system prompt 仍在教模型「用 read 工具读文件、用 glob 找文件」。
-     *
-     * ⇒ 模型据训练分布**编了一份「已完成」的执行摘要**（246 字，声称写完文件、
-     *   跑过桌面与移动端截图自检），而本机**零产出**、会话里 **`tool-call` 块 0 个**。
-     *
-     * ## 为什么报错比「继续」好
-     *
-     * 现状是**最坏的形态**：请求成功、回复体面、用户以为活干完了。
-     * 报错至少给的是**可行动的信息**（换渠道，或在无工具场景用豆包）。
-     *
-     * 与文件头 L24「本适配器不向模型声明 tools，避免让模型『以为能调用』而实际不能」
-     * 同源 —— 但那句只活在注释里，**从未变成可执行的判定**。这里把它落成门禁。
-     */
-    const toolCount = Array.isArray(options.tools) ? options.tools.length : 0
-    if (toolCount > 0) {
+  /** 读取本轮图片；任何缺失 / 超限都显式失败，绝不退化成纯文本。 */
+  private async readImages(
+    refs: ReadonlyMap<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<DoubaoImageSource[]> {
+    if (refs.size === 0) return []
+    if (refs.size > DOUBAO_IMAGE_MAX_PER_TURN) {
       throw new LlmError(
-        `豆包：本渠道只支持纯文本对话，不支持工具调用（本次请求携带了 ${toolCount} 个工具定义）。`
-        + `请换用支持工具调用的渠道；若只是想让豆包回答问题，请在无工具的场景下使用。`,
+        `豆包：单轮最多上传 ${DOUBAO_IMAGE_MAX_PER_TURN} 张图片，本轮实际需要 ${refs.size} 张；请新建会话或重新附加当前需要的图片。`,
         'INVALID_REQUEST',
       )
     }
+    const readImage = this.options.readImage
+    if (readImage === undefined && this.options.readImageRequest === undefined) {
+      throw new LlmError(
+        '豆包：图片输入需要附件服务（readImage / readImageRequest 均未提供），不会静默丢图。',
+        'UNSUPPORTED_CONTENT',
+      )
+    }
+    const out: DoubaoImageSource[] = []
+    for (const [sourceId, ref] of refs) {
+      signal?.throwIfAborted()
+      let inline: { data: Uint8Array; mediaType: string } | undefined
+      try {
+        inline = await projectRequestImage(ref, {
+          readImageRequest: this.options.readImageRequest,
+          pixelBudget: DOUBAO_IMAGE_PIXEL_BUDGET,
+          maxBytes: DOUBAO_IMAGE_REQUEST_MAX_BYTES,
+        })
+        if (inline === undefined && readImage !== undefined) inline = await readImage(ref)
+      } catch (error) {
+        throw new LlmError(
+          `豆包：读取图片附件失败（${sourceId}）：${error instanceof Error ? error.message : String(error)}`,
+          'UNSUPPORTED_CONTENT',
+          { cause: error as Error },
+        )
+      }
+      signal?.throwIfAborted()
+      if (inline === undefined || inline.data.byteLength === 0) {
+        throw new LlmError(`豆包：图片附件读取不到内容（${sourceId}），不会静默丢图。`, 'UNSUPPORTED_CONTENT')
+      }
+      if (inline.data.byteLength > DOUBAO_IMAGE_MAX_BYTES) {
+        throw new LlmError(
+          `豆包：单张图片不能超过 ${Math.floor(DOUBAO_IMAGE_MAX_BYTES / 1024 / 1024)} MiB（${sourceId}）。`,
+          'INVALID_REQUEST',
+        )
+      }
+      const attachment = ref as { mediaType?: unknown; name?: unknown }
+      const mediaType = inline.mediaType.length > 0
+        ? inline.mediaType
+        : typeof attachment.mediaType === 'string' ? attachment.mediaType : 'image/png'
+      const format = doubaoImageFormat(mediaType)
+      if (format === undefined) {
+        throw new LlmError(`豆包：不支持上传 ${mediaType} 类型的图片（${sourceId}）。`, 'UNSUPPORTED_CONTENT')
+      }
+      out.push({
+        sourceId,
+        data: inline.data,
+        mediaType,
+        format,
+        name: typeof attachment.name === 'string' && attachment.name.length > 0
+          ? attachment.name
+          : `image-${out.length + 1}.${format}`,
+      })
+    }
+    return out
+  }
+
+  /**
+   * 同一 DSH 会话串行：读缓存 → 上传 → chat → ACK 写缓存是一个原子轮次。
+   * 否则两个并发请求会拿同一份 sentMessageCount，图片上传只是把既有竞态窗口拉得更长。
+   */
+  private async *streamWithModel(options: GenerateOptions, remote: DoubaoRemoteModel): AsyncIterable<StreamChunk> {
+    const key = options.sessionId === undefined ? randomUUID() : String(options.sessionId)
+    const previous = this.sessionQueues.get(key) ?? Promise.resolve()
+    let release = (): void => {}
+    const current = new Promise<void>((resolve) => { release = resolve })
+    const queued = previous.then(() => current)
+    this.sessionQueues.set(key, queued)
+    try {
+      await awaitDoubaoTurn(previous, options.signal)
+      yield* this.streamWithModelUnlocked(options, remote)
+    } finally {
+      release()
+      if (this.sessionQueues.get(key) === queued) this.sessionQueues.delete(key)
+    }
+  }
+
+  private async *streamWithModelUnlocked(options: GenerateOptions, remote: DoubaoRemoteModel): AsyncIterable<StreamChunk> {
+    options.signal?.throwIfAborted()
+    /**
+     * ★★ 2026-12-17：**不再对带工具的请求 fail-fast**。
+     *
+     * 旧实现（2026-11-29，IKYQ5C）在 `options.tools` 非空时直接抛 INVALID_REQUEST：
+     * 它只看到了「适配器不消费 tools」，于是把「静默丢工具」改成了「永远不能带工具」。
+     *
+     * 豆包没有 function-calling 通道，故统一走**提示词模拟**（`src/doubao-tools.ts`）：
+     * 把工具清单写进提示词，模型输出 `doubao-tool` 围栏，本适配器解析回标准
+     * `tool-call` 块，任何模型（对话 / 工作任务目录项）都走这一条路。
+     *
+     * 本适配器不执行模型任意命令：最终由 DSH 宿主做 schema 校验、权限与执行。
+     */
+    const tools = Array.isArray(options.tools) ? options.tools : []
+    const hasTools = tools.length > 0
+    // 这一轮真正发给豆包的契约签名：随 SSE_ACK 写进会话缓存，供下一轮判断是否可省略。
+    const toolContractSignature = doubaoDeclaredToolsSignature(tools)
     const slots = await this.options.slots()
     if (slots.length === 0) {
       throw new LlmError('豆包：还没有可用的账号。请在 Jet Hub 的豆包卡片上扫码登录。', 'MISSING_CREDENTIAL')
@@ -830,19 +1023,69 @@ export class DoubaoAdapter extends LlmAdapter {
        *
        * 键 = `accountId + sessionId`：同一账号的不同会话必须**分开**，
        * 否则两个对话会共用一个 `conversation_id` ⇒ 上下文互相污染（比每轮新建更糟）。
-       */
+      */
       const conversationKey = doubaoConversationKeyOf(slot.accountId, options.sessionId)
       const cachedConversation = getDoubaoConversation(conversationKey)
-      const nextSentMessageCount = normalizeHarnessMessages(
-        options.messages as unknown as readonly HarnessMessageLike[],
-      ).length
-      const body = buildDoubaoChatBody(
-        options,
-        remote,
-        cachedConversation === undefined
-          ? undefined
-          : { conversationId: cachedConversation.conversationId, sentMessageCount: cachedConversation.sentUserCount },
-      )
+      const cachedSession: DoubaoChatSession | undefined = cachedConversation === undefined
+        ? undefined
+        : {
+            conversationId: cachedConversation.conversationId,
+            sentMessageCount: cachedConversation.sentUserCount,
+            ...(cachedConversation.toolContractSignature === undefined
+              ? {}
+              : { toolContractSignature: cachedConversation.toolContractSignature }),
+          }
+      const turn = doubaoTurnPlan(options, cachedSession)
+      const nextSentMessageCount = turn.allMessages.length
+      const imageRefs = doubaoTurnImageRefs(turn)
+      /**
+       * ⚠️ 客户端准入**只有模态声明这一层**（`doubaoInputModalities` 恒返
+       * `['text','image']`，主理人 2026-12-18 定的全模型放开）。原先紧跟其后的
+       * `if (… && !某恒真函数) throw` 是死代码，已删除 —— 它给了「图片被拦下」
+       * 的错觉，实际永不触发。
+       * 这里的补偿是**只告警不拦截**：未实测识图的模型照样发，但日志里能看见。
+       */
+      if (imageRefs.size > 0 && !DOUBAO_IMAGE_VERIFIED_MODELS.includes(remote.key)) {
+        this.options.warn?.(
+          `[doubao] 图片将发送给未验证识图的模型 ${remote.key}，上游可能忽略并产生影响回答`,
+        )
+      }
+      const sourceImages = await this.readImages(imageRefs, options.signal)
+      let uploadedImages: readonly DoubaoImageAttachment[] = []
+      if (sourceImages.length > 0) {
+        try {
+          uploadedImages = await (this.options.uploadImages ?? uploadDoubaoImagesViaBrowser)(
+            slot.credential,
+            sourceImages,
+            { signal: options.signal },
+          )
+          if (uploadedImages.length !== sourceImages.length
+            || uploadedImages.some((image) => typeof image.uri !== 'string' || image.uri.length === 0)) {
+            throw new Error('上传器返回的图片数量或资源 URI 不完整')
+          }
+          // URI 按账号绑定；即使测试 / 未来上传器不回填 sourceId，也按原顺序补回。
+          uploadedImages = uploadedImages.map((image, index) => ({
+            ...image,
+            sourceId: image.sourceId ?? sourceImages[index]!.sourceId,
+            name: image.name ?? sourceImages[index]!.name,
+            format: image.format ?? sourceImages[index]!.format,
+          }))
+        } catch (error) {
+          options.signal?.throwIfAborted()
+          if (error instanceof Error && error.name === 'TimeoutError') {
+            const reason = error.message.length > 0 ? error.message : '官方页面图片上传超时'
+            throw new LlmError(`豆包：${reason}，请重试。`, 'TIMEOUT', { cause: error })
+          }
+          const reason = error instanceof Error ? error.message : String(error)
+          if (error instanceof BrowserDeploymentError) {
+            throw new LlmError(`豆包：${reason}`, 'UNSUPPORTED_CONTENT', { cause: error })
+          }
+          // 上传发生在本机浏览器 / 官方页面，失败通常不是换一份 Cookie 就能修好；
+          // 不逐账号再启动 N 个浏览器。账号轮换只留给随后 chat 的明确账号失败。
+          throw new LlmError(`豆包：图片上传失败：${reason}`, 'SERVER', { cause: error as Error })
+        }
+      }
+      const body = buildDoubaoChatBody(options, remote, cachedSession, uploadedImages)
       const url = DOUBAO_WEB_BASE_URL + DOUBAO_CHAT_PATH + '?' + doubaoQuery(slot.credential).toString()
       let raw: string
       try {
@@ -957,6 +1200,8 @@ export class DoubaoAdapter extends LlmAdapter {
               conversationId: ackConversationId,
               // 记「这一轮发出去时的消息条数」——下次从这里开始裁增量。
               sentUserCount: nextSentMessageCount,
+              // 记下这轮实际生效的工具契约签名：下一轮一致就不再重发整段契约。
+              toolContractSignature,
             })
           }
         }
@@ -989,6 +1234,89 @@ export class DoubaoAdapter extends LlmAdapter {
         for (const chunk of tracker.push(frame)) chunks.push(chunk)
       }
       tracker.flush(chunks)
+      let visibleText = tracker.answerText
+      let toolCalls: DoubaoEmulatedToolCall[] = []
+      let textWasRewritten = false
+      if (hasTools) {
+        const parsed = parseDoubaoToolReply(tracker.answerText, tools)
+        visibleText = parsed.text
+        toolCalls = parsed.calls
+        textWasRewritten = parsed.calls.length > 0 || parsed.rejectedCalls || parsed.text !== tracker.answerText
+        if (parsed.rejectedCalls) {
+          visibleText = [visibleText, '工具调用未执行：调用未在本次 DSH 工具列表中，或参数格式无效。']
+            .filter((part) => part.length > 0)
+            .join('\n\n')
+        }
+        /**
+         * ★★ P1-2-2（2026-12-18）：删掉 fail-fast 之后的**残余风险观测**。
+         *
+         * 本回合声明了工具、模型却零调用，正文里又出现「已完成 / 已改好」这类宣示
+         * ⇒ 高度疑似「声称做完但没做」（正是 IKYQ5C 那次报障的形态，只是当时用
+         * 抛错回避）。这里**只打一条 warn**：不改正文、不改 `finish`、不抛错 ——
+         * 判不判得住要靠人，代码的职责是让它**在日志里可见**而不是静默。
+         */
+        if (toolCalls.length === 0 && DOUBAO_COMPLETION_CLAIM_RE.test(visibleText)) {
+          this.options.warn?.(
+            `[doubao] 本回合声明了 ${tools.length} 个工具但模型零调用，正文却含完成宣示；`
+            + '提示词模拟是软约束，请核实工作是否真的执行过',
+          )
+        }
+      }
+      if (hasTools && (toolCalls.length > 0 || textWasRewritten)) {
+        /**
+         * 工具围栏必须从可见正文中剔除；已流出的 text-delta 不能收回，
+         * 故带工具的回合改用**收尾后的权威文本**重发一个 text 块（推理块仍沿用原增量）。
+         */
+        const filtered: StreamChunk[] = chunks.filter((chunk) => {
+          if (chunk.type === 'block-start') return chunk.blockType !== 'text'
+          if (chunk.type === 'text-delta') return false
+          if (chunk.type === 'block-end') return chunk.block.type !== 'text'
+          return true
+        })
+        let originalTextIndex: number | undefined
+        for (const chunk of chunks) {
+          if (chunk.type === 'block-start' && chunk.blockType === 'text') {
+            originalTextIndex = chunk.index
+            break
+          }
+        }
+        // tracker.finish() 的 block-end 是权威覆盖：推理块照常保留，text 块下面重建。
+        for (const endChunk of tracker.finish()) {
+          if (endChunk.type === 'block-end' && endChunk.block.type === 'text') continue
+          filtered.push(endChunk)
+        }
+        let nextIndex = 0
+        for (const chunk of filtered) {
+          if ('index' in chunk && typeof chunk.index === 'number') nextIndex = Math.max(nextIndex, chunk.index + 1)
+        }
+        if (visibleText.length > 0) {
+          const textIndex = originalTextIndex ?? nextIndex
+          filtered.push({ type: 'block-start', index: textIndex, blockType: 'text' })
+          filtered.push({ type: 'text-delta', index: textIndex, text: visibleText })
+          filtered.push({ type: 'block-end', index: textIndex, block: { type: 'text', text: visibleText } })
+          nextIndex = Math.max(nextIndex, textIndex + 1)
+        }
+        for (const call of toolCalls) {
+          const id = ToolCallId(call.id)
+          filtered.push({ type: 'block-start', index: nextIndex, blockType: 'tool-call' })
+          filtered.push({
+            type: 'tool-call-delta',
+            index: nextIndex,
+            id,
+            name: call.name,
+            argumentsDelta: call.arguments,
+          })
+          filtered.push({
+            type: 'block-end',
+            index: nextIndex,
+            block: { type: 'tool-call', id, name: call.name, arguments: call.arguments },
+          })
+          nextIndex += 1
+        }
+        for (const chunk of filtered) yield chunk
+        yield { type: 'finish', reason: { kind: toolCalls.length > 0 ? 'tool-calls' : 'stop' } }
+        return
+      }
       if (tracker.hasAnswer) {
         for (const chunk of chunks) yield chunk
         for (const chunk of tracker.finish()) yield chunk
@@ -1034,7 +1362,7 @@ export class DoubaoAdapter extends LlmAdapter {
       id: model.key,
       name: model.name + (suffix === undefined ? '' : ' · ' + suffix),
       bareName: model.name,
-      inputModalities: ['text'],
+      inputModalities: doubaoInputModalities(model.key),
       ...model.reasoning === undefined ? {} : {
         reasoning: {
           efforts: model.reasoning.efforts.map((effort) => ({

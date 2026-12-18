@@ -97,7 +97,8 @@
     "test:e2e:accio-tools": "cross-env DSH_ACCIO_TOOLS_E2E=1 DSH_ACCIO_TOOLS_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/accio-tools-probe.e2e.spec.ts",
     "test:e2e:accio-refresh": "cross-env DSH_ACCIO_REFRESH_E2E=1 DSH_ACCIO_REFRESH_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/accio-refresh-probe.e2e.spec.ts",
     "test:e2e:accio-image": "cross-env DSH_ACCIO_IMAGE_E2E=1 DSH_ACCIO_IMAGE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/accio-image-probe.e2e.spec.ts",
-    "test:e2e:deveco": "cross-env DSH_DEVECO_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/deveco-chat-probe.e2e.spec.ts"
+    "test:e2e:deveco": "cross-env DSH_DEVECO_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/deveco-chat-probe.e2e.spec.ts",
+    "test:e2e:doubao-image": "cross-env DSH_DOUBAO_IMAGE_E2E=1 DSH_DOUBAO_IMAGE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/doubao-image-probe.e2e.spec.ts"
   },
   "dsh": {
     "bundle": {
