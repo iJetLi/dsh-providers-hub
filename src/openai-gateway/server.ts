@@ -68,6 +68,18 @@ export interface OpenAiGatewayOptions {
   env?: NodeJS.ProcessEnv
   logger?: GatewayLogger
   /**
+   * 「目录之外仍应参与大小写归一」的模型 ID，按渠道**惰性**读取。
+   *
+   * 语义见 `resolveGatewayModelId` 的同名参数：用户在设置页关掉的模型仍可被
+   * 显式请求（网关不预检白名单），但它们必须在大小写归一里**算作存在** ——
+   * 否则隐藏 `Foo`、目录里剩 `foo` 时，`demo/Foo` 会被悄悄改写成 `demo/foo`，
+   * 用户拿到一个自己没指定的模型（这是在 PR #261 之前不存在的**行为回退**）。
+   *
+   * 缺省 = 不额外考虑黑名单项（显式请求照常发出）。插件接线的落点是
+   * `src/openai-gateway/index.ts` 的 `createOpenAiGateway({ hiddenModelIds })`。
+   */
+  hiddenModelIds?: (provider: string) => ReadonlySet<string> | undefined
+  /**
    * 「允许局域网访问」设置页开关（默认 `false`）。
    *
    * `true` 且 env 未显式给 `DSH_OPENAI_GATEWAY_HOST` 时绑定 `0.0.0.0`（全部
@@ -443,6 +455,27 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
 
   const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
+  /**
+   * 目录降级告警的**按渠道去重**集合。
+   *
+   * ⚠️ 去重是必需的，不是优化：目录读超时/读失败是**上游状态**，而客户端每一轮
+   * 请求都会再撞一次。不去重时一个掉线的渠道会把日志刷成一片，真正要看的信息被
+   * 埋掉（本仓库已有同型教训：思考档位的 `translated` 走 `info` 正是为了不刷屏）。
+   *
+   * 键里带上 `reason`：同一渠道「超时」与「失败」是两件不同的事，混成一个键会
+   * 让后发生的那一种永远看不见。
+   */
+  const degradedReported = new Set<string>()
+  const reportDegrade = (provider: string, reason: 'timeout' | 'error'): void => {
+    const key = `${reason}:${provider}`
+    if (degradedReported.has(key)) return
+    degradedReported.add(key)
+    logger.warn(
+      `[openai-gateway] ${provider} 目录${reason === 'timeout' ? '读取超时（2s）' : '读取失败'}：`
+      + '本次请求按客户端给出的模型名原样路由（未能纠正大小写）',
+    )
+  }
+
   const handleModels = async (response: ServerResponse): Promise<void> => {
     // ⚠️ 走 collectGatewayCatalogSnapshot 而不是裸采集：这条链路上有四个调用点
     // （本端点、`/v1/reasoning-efforts`、设置页 `gateway.getEnabled`、`sync.preview`），
@@ -716,10 +749,15 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
   const resolveRoute = async (body: { model?: unknown }, signal: AbortSignal) => {
     // 两种请求转换器都会再次读取 body.model，必须与元信息、响应和用量使用同一 ID。
     if (typeof body.model === 'string') {
-      const id = await resolveGatewayModelId(options.llm, body.model)
+      const id = await resolveGatewayModelId(options.llm, body.model, options.hiddenModelIds, reportDegrade)
       if (signal.aborted) throw new OpenAiGatewayError('request was aborted', 499, 'aborted', 'aborted')
       if (id === null) {
-        throw new OpenAiGatewayError('模型 ID 有多个大小写匹配项，请按 /v1/models 中的完整拼写指定。',
+        // ⚠️ 文案是**英文**且带「渠道前缀」：这条 message 会原样展示给终端用户，
+        // 而它是整个网关唯一的中文文案（其余 60+ 条全英文）。歧义可以发生在
+        // 渠道段（`Demo` vs `demo`）也可以发生在模型段，故两个位置都点名。
+        throw new OpenAiGatewayError(
+          'model id (or provider prefix) is ambiguous: several candidates differ only by case; '
+          + 'use the exact spelling from /v1/models',
           400, 'invalid_request_error', 'ambiguous_model')
       }
       body.model = id
