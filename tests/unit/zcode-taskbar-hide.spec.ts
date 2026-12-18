@@ -205,6 +205,22 @@ describe('平台分派：各平台走哪条路', () => {
     // ⚠ 不得再把 `basename(executable)` 传进来：那是已删除的进程名兜底用的。
     expect(src).not.toMatch(/hideWindowFromTaskbar\(this\.child\.pid, basename/)
   })
+
+  it('★ 2026-12-17：隐藏必须可等待，start() 必须 await 它（防 createTarget 抢跑闪任务栏）', () => {
+    // 真实竞态：windowsHide 只让初始窗口隐藏；Target.createTarget 会显示窗口。
+    // 若 start() 不等样式写完就返回，任务栏会先出现 Chrome 图标、约 260ms 后消失。
+    expect(fnSource('hideWindowFromTaskbar')).toMatch(/return hideWindowWindows\(pid\)/)
+    const win = fnSource('hideWindowWindows')
+    expect(win).toContain('new Promise')
+    expect(win).toMatch(/child\.on\('exit'[\s\S]{0,80}finish/)
+    expect(win).toMatch(/child\.on\('error'[\s\S]{0,80}finish/)
+    expect(win).toMatch(/const finish = \(\): void[\s\S]{0,240}resolve\(\)/)
+    // 必须有上限：脚本卡死也不能把浏览器启动挂住。
+    expect(win).toContain('HIDE_WINDOW_SCRIPT_TIMEOUT_MS')
+    expect(win).toMatch(/setTimeout\([\s\S]{0,160}child\.kill\(\)/)
+    // start() 必须真的等：去掉 await 这条用例就红（反向验证）。
+    expect(fnSource('launch')).toMatch(/await hideWindowFromTaskbar\(this\.child\.pid, this\.log\)/)
+  })
 })
 
 describe('Windows：源码契约（每条都对应实测踩过的坑）', () => {
