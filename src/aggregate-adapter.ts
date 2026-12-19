@@ -525,6 +525,20 @@ export class AggregateAdapter extends LlmAdapter {
   private readonly choiceCache = new Map<string, { at: number; targets: DispatchTarget[] }>()
 
   /**
+   * 上一次 `candidatesFor` **实际追加**的后备候选条数（只服务于日志去重）。
+   *
+   * ⚠️ 为什么需要：`candidatesFor` 在 `choiceCache` 未命中时每 60 秒跑一次，
+   * 而健康部署里后备条数是**恒定**的 ⇒ 若每次建池都打一行，日志会被这条淹没
+   * （与 `terminalWarned` 同因：稳定的信息不该按周期重复）。
+   *
+   * ⚠️ 只记「非零」的那次：条数回到 0 时**不清零**（回到 0 是常规候选够用了，
+   * 下一次再追加同样条数时不必再打一遍）。已知的微小代价：若条数在 0 与 N 之间
+   * 反复震荡，N 只在第一次出现时留痕 —— 这是**刻意**的取舍（这条日志是诊断辅助，
+   * 不是审计流水）。
+   */
+  private lastFallbackCount = 0
+
+  /**
    * 「上一次 `candidatesFor` 为空」的**成因**（键 = 虚拟模型 id）。
    *
    * ⚠️ 只服务于**错误文案**（{@link AggregateAdapter.emptyCandidatesMessage}），
@@ -1146,6 +1160,13 @@ export class AggregateAdapter extends LlmAdapter {
    *
    * ⚠️ 未排在数组里的候选返回 `undefined` ⇒ `rankCandidates` 把它们按
    *    **临期↑ → 倍率↑** 追加在已排过的**之后**（新增候补因此不会消失）。
+    *
+    * ⚠️ **已知限制：本函数对 `auto` 的后备候选不生效**（`candidatesFor` 的
+    *    `backup`）。原因：`auto` 恒为 `undefined`（上一条取舍），且后备是在
+    *    `rankCandidates` **之后** concat 的 —— 它的先后 = `this.catalog` 的遍历序。
+    *    影响面很小：后备本来就排在全部常规候选之后，用户拖拽表达的是「常规里
+    *    谁先」，与后备的相对位置无关。**不打算实现**（面板也没有给后备候选的拖拽
+    *    入口）；这里登记，避免下一个人把它当成缺陷重新排查。
    */
   private manualRankOf(model: string): ((candidate: RankedCandidate) => number | undefined) | undefined {
     if (model === AGGREGATE_AUTO_MODEL) return undefined
@@ -2535,6 +2556,14 @@ export class AggregateAdapter extends LlmAdapter {
     //     即所有**未被用户显式拒绝**的候选，含未接入临期折算、默认不参与轮换的渠道。
     //     用途：作为后备排在常规候选之后，让「探测说有余额、推理额度不足」的候选失败后
     //     dispatch 仍有下一家可切，而不是把 QUOTA 抛给整个 run 或报「无供应商可用」。
+    //     ⚠️⚠️ **判据是「常规填不满 `limit` 时才填兜底」，不是「常规刚好 = limit」**：
+    //     常规候选先按原算法（`pickDiversified` / `interleaveByProvider`）取满，
+    //     只有`primary.length < limit` 时兜底才补**剩下的空位**（见下方 `picked`）。
+    //     反例（本 PR 初版即误在此）：把兜底先 concat 进 `ranked` 再一起
+    //     `pickDiversified` —— 兜底会在**第一轮**就按 provider 配额占位，而常规的
+    //     「第 3+ 名」要等补齐轮 ⇒ 不是「排在常规之后」，而是「排在常规前 quota 个之后」，
+    //     实测 `limit=5/7/12` 都会挤掉常规候选（`limit=12` 时 ranked 长度正好 == limit
+    //     仍被挤掉 6 条）。
     //   **不**改 `resolveCandidateGate` 默认态——那会推翻既有门控语义，影响面板展示。
     const isAuto = model === AGGREGATE_AUTO_MODEL
     const pool: RankedCandidate[] = []
@@ -2554,6 +2583,9 @@ export class AggregateAdapter extends LlmAdapter {
             pool.push({ provider: candidate.provider, realId: candidate.realId, expiry: NEVER, price: candidate.price })
           }
           // ⚠️ 兜底池收「未被显式拒绝」的候选；显式拒绝的永不进入。
+          // ⚠️ 这里的 `expiry: NEVER` 只是**类型占位**（`RankedCandidate` 要求该字段）：
+          //    兜底候选**不参与** `rankCandidates` 的排序（它是在排序结果之后 concat 的），
+          //    故全程不需要再给它赋/重算 `expiry`（早先那行赋值是**死代码**）。
           if (gate !== 'rejected') {
             autoFallbackPool.push({ provider: candidate.provider, realId: candidate.realId, expiry: NEVER, price: candidate.price })
           }
@@ -2670,30 +2702,40 @@ export class AggregateAdapter extends LlmAdapter {
     // 但探测与实际推理存在漂移，池里可能只剩一两个额度将尽的候选，它失败后
     // `dispatch` 无处可切 ⇒ `QUOTA_EXCEEDED` 抛给整个 run。
     //
-    // 修法：`auto`（仅 auto）把 `autoFallbackPool`（所有未被显式拒绝的候选）**作为后备
-    // 追加在常规候选之后**：只保留有可用账号的、统一 `expiry = NEVER`、按 provider|realId
-    // 去重。后备排在常规之后 ⇒ 常规够用时被 `limit` 自然截断、正常路径逐字节不变；
-    // 常规失败/不足时后备才被选中，dispatch 得以切换。
+    // 修法：`auto`（仅 auto）把 `autoFallbackPool`（所有未被显式拒绝的候选）收成
+    // `backup`，**只在常规没填满 `limit` 时补空位**（见下方 `picked`）：只保留有
+    // 可用账号的、按 `provider\0realId` 去重。
     //
     // 边界：① 只对 auto 生效（具名模型是用户明确指定的）；② 显式拒绝的永不进兜底；
-    // ③ 已在常规池的不重复追加；④ 后备不重复探针（NEVER = 可用但无临期信息）。
-    let rankedFinal = ranked
+    // ③ 已在常规候选序（`ranked`）里的不重复追加（否则 `targets` 里会出现同一
+    //   `provider|realId` 两次）；④ 后备不重复探针（`NEVER` = 可用但无临期信息）；
+    // ⑤ 兜底的先后 = `this.catalog` 的遍历序 ⇒ **`manualRank` 对它不生效**
+    //   （已知限制，登记在 `manualRankOf` 的注释里；它本来就排在常规之后）。
+    let backup: RankedCandidate[] = []
     if (isAuto && autoFallbackPool !== undefined && autoFallbackPool.length > 0) {
-      const fallbackAvailable = await this.availableByModel(autoFallbackPool, signal)
-      const seenKeys = new Set(ranked.map((c) => `${c.provider}|${c.realId}`))
-      const backup: RankedCandidate[] = []
+      // ⚠️ **复用常规候选的可用性结果**（本次修复的 F5）：兜底池是常规池的**超集**
+      //    （allowed ⊆ 非 rejected）⇒ 若整池重查，常规候选的 `getAvailableAccount`
+      //    会被查**两遍**（实测 auto 场景 42 次 = 常规 12 + 兜底 30）。按
+      //    `provider\0realId` 把常规那一轮的结果迁过来，只对常规里没有的候选新查。
+      const knownAvailable = new Map<string, boolean>()
+      for (const [candidate, ok] of available) knownAvailable.set(sourceKey(candidate), ok)
+      const fallbackAvailable = await this.availableByModel(autoFallbackPool, signal, knownAvailable)
+      const seenKeys = new Set(ranked.map((candidate) => sourceKey(candidate)))
       for (const candidate of autoFallbackPool) {
-        const key = `${candidate.provider}|${candidate.realId}`
+        const key = sourceKey(candidate)
         if (seenKeys.has(key)) continue
         seenKeys.add(key)
         if (fallbackAvailable.get(candidate) === false) continue
-        candidate.expiry = NEVER
         backup.push(candidate)
       }
-      if (backup.length > 0) {
-        rankedFinal = [...ranked, ...backup]
-        this.ctx.logger?.warn?.(
-          `[aggregate] auto 追加 ${backup.length} 个后备候选（未显式拒绝、排在常规之后）：`
+      // ⚠️ 日志级别 **info**（不是 `warn`）：这是健康路径的常态（每 60 秒建池一次），
+      //    用 `warn` 会让它成为日志里最响的一条。且**同 N 不重复打**
+      //    （`lastFallbackCount`）—— 稳定的信息按周期重复只会把有用信息埋掉
+      //    （与 `terminalWarned` 同因）。
+      if (backup.length > 0 && this.lastFallbackCount !== backup.length) {
+        this.lastFallbackCount = backup.length
+        this.ctx.logger?.info?.(
+          `[aggregate] auto 追加 ${backup.length} 个后备候选（未显式拒绝、只填空位）：`
           + `${backup.map((c) => `${c.provider}/${c.realId}`).join('、')}。`,
         )
       }
@@ -2758,9 +2800,22 @@ export class AggregateAdapter extends LlmAdapter {
     //    的前几次切换全在同一家内部打转，别的可用渠道一个都没轮到。
     //    `interleaveByProvider` 让不同渠道交叉排布（组内保序、纯函数、一家时退化为原序）。
     //    `auto` 仍走 `pickDiversified`（名额配额：一家最多 `quota` 个、给别家留名额）。
-    const picked = model === AGGREGATE_AUTO_MODEL
-      ? pickDiversified(rankedFinal, limit)
-      : interleaveByProvider(rankedFinal).slice(0, limit)
+    //
+    // ⚠️⚠️ **兜底只填「剩余名额」**（本 PR 的核心判据，别写成「常规刚好 = limit」）：
+    //    - `primary` = **只按常规候选** `ranked` 取前 `limit` 个，算法与改前逐字相同
+    //      ⇒ 常规够用时 `targets` 与改前**逐字节相同**（兜底一个都不进来）；
+    //    - 只有 `primary.length < limit`（常规填不满：候选本来就少，或都被判不可用）
+    //      时，才用 `backup` 补**剩下的空位**，且**永远排在常规之后**。
+    //    反例（本 PR 初版）：把兜底先 concat 进待排序数组再一起 `pickDiversified`
+    //    ⇒ 兜底在第一轮就按 provider 配额占位，而常规的「第 3+ 名」要等补齐轮，
+    //      实测 `limit=5/7/12` 都会挤掉常规候选（`limit=12` 时 ranked 长度正好
+    //      == limit 仍被挤 6 条）。
+    const primary = isAuto
+      ? pickDiversified(ranked, limit)
+      : interleaveByProvider(ranked).slice(0, limit)
+    const picked = primary.length >= limit
+      ? primary
+      : [...primary, ...backup.slice(0, limit - primary.length)]
     const capabilities = await Promise.all(
       picked.map((candidate) => this.capabilityOf(candidate.provider, candidate.realId, signal)),
     )
@@ -2815,8 +2870,12 @@ export class AggregateAdapter extends LlmAdapter {
         + '解禁后重新发送即可；也可以换用「聚合（跨渠道临期优先）」分组下的其它模型、'
         + '或直连对应渠道使用该模型。'
     }
+    // ⚠️ 第 4 种原因在「auto 有后备候选」之后必须**说全**：未接入临期折算的渠道
+    //    默认不参与轮换，但**会作为末位后备被尝试**（见 `candidatesFor` 的 `backup`）
+    //    ⇒ 只说「未参与轮换」会与真实行为矛盾（用户以为它永不被试）。
     return `aggregate: 「${model}」当前没有任何可用候选（渠道被关闭、模型被关、`
-      + '所有渠道都无可用账号，或该模型的候选在聚合面板里未参与轮换）。'
+      + '所有渠道都无可用账号，或该模型的候选在聚合面板里未参与轮换、'
+      + '或未接入临期折算（仅后备））。'
       + '请在 Jet Hub 设置页的「聚合」面板里检查各候选是否参与轮换'
       + '（无临期积分的候选默认不参与，可逐条打开），'
       + '或换用「聚合（跨渠道临期优先）」分组下的其它模型、或直连对应渠道使用该模型。'
@@ -2929,10 +2988,17 @@ export class AggregateAdapter extends LlmAdapter {
    * - ⚠️ 查询失败（抛错）时**保留该候选**：一次池查询异常不该让渠道整体消失。
    * - ⚠️ **中止必须原样逃逸**（与 `candidatesFor` / `capabilityOf` 同一口径，
    *   本仓库已在该缺陷上复发三次）。
-   */
+   * - ⚠️ **`known` 里已有的候选不重查**（`candidatesFor` 的兜底池是常规池的
+   *   **超集**，不复用就会把常规候选查两遍 —— 实测 auto 场景 42 次
+   *   `getAvailableAccount` = 常规 12 + 兜底 30，其中 12 次是纯重复）。键是
+   *   `sourceKey`（`provider\0realId`），值与上一轮同判据。
+   *
+   * @param known - 可选：已经查过的「候选键 → 是否可用」，命中即复用、**不再查池**。
+    */
   private async availableByModel(
     pool: readonly RankedCandidate[],
     signal?: AbortSignal,
+    known?: ReadonlyMap<string, boolean>,
   ): Promise<Map<RankedCandidate, boolean>> {
     const out = new Map<RankedCandidate, boolean>()
     const accountPool = this.options.accountPool as unknown as {
@@ -2941,6 +3007,11 @@ export class AggregateAdapter extends LlmAdapter {
     if (typeof accountPool.getAvailableAccount !== 'function') return out
     for (const candidate of pool) {
       signal?.throwIfAborted()
+      const reused = known?.get(sourceKey(candidate))
+      if (reused !== undefined) {
+        out.set(candidate, reused)
+        continue
+      }
       try {
         const available = await accountPool.getAvailableAccount(candidate.provider, candidate.realId)
         out.set(candidate, available !== null && available !== undefined)
@@ -3596,6 +3667,18 @@ export class AggregateAdapter extends LlmAdapter {
           //    由 `resolveQueueWaitMode()` 负责，与本标记无关。
           // ⚠️ 走到这里才是**真的有一次上游尝试**（前面 `continue` 掉的都不算）。
           attempted = true
+          // ⚠️⚠️ **`auto` 有后备候选之后，这一格的语义变宽了**（本次修复的 F6，
+          //    行为变化已由 `aggregate-auto-fallback.spec.ts` 的「hasNextCandidate」
+          //    用例钉住 —— 别把它当同义反复删掉）：
+          //
+          //  `hasNextCandidate = index + 1 < targets.length` 里，`targets` 现在可能
+          //  = 常规候选 + 后备候选 ⇒「**最后一个常规候选**」也会判成 `true`（以前是
+          //  `false`，因为后面没有候选了）。后果：该候选上的 qoder 排队从「等」变成
+          //  「快速失败、切兜底」。
+          //  ⚠️ 这**不是**让 qoder 的排队失效，而是「**后面确实还有一家可用**」——
+          //  标记的语义就是「有退路才把排队判成本候选失败」；有后备 = 有退路。
+          //  真正的「无退路」仍是：`targets` 的**最后一个**元素（可能是后备）——
+          //  那时本判据为 `false`，排队照旧等待。
           const hasNextCandidate = index + 1 < targets.length
           const stream = hasNextCandidate
             ? bindAggregateDispatch(() => self.streamThrough(target, options))

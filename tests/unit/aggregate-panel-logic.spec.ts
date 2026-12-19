@@ -1125,11 +1125,17 @@ describe('★★ describeCandidateState（三态文案 + 已打开的未接入�
     expect(state.title).toMatch(/恢复/)
   })
 
-  it('★ default-rejected ⇒ 文案必须写明「无临期积分」与「默认不参与」', () => {
+  it('★★ default-rejected ⇒ 文案必须说真话：默认不参与、但**会作为末位后备被尝试**', () => {
+    // ⚠️⚠️ 2026-12-19 双审 F2：宿主 `candidatesFor` 的 `auto` 分支会把这类候选
+    //    （`WIRED_EXPIRY_PROVIDERS` 之外的 8 家）收进 `backup`，**常规候选都不可用
+    //    时真的会派发到它们**。旧文案只说「默认不参与轮换」⇒ 面板与真实行为矛盾。
+    //    ⇒ 断言**必须钉住「仅后备 / 末位后备」这层语义**，否则把文案改回去
+    //    （只说默认不参与）仍会绿 —— 那正是本条要防的回归。
     const state = describeCandidateState(cand({ state: 'default-rejected', expiryWired: false }))
-    expect(state.label).toContain('无临期积分')
-    expect(state.label).toContain('未参与')
+    expect(state.label, '★ label 必须标明它只当后备').toBe('无临期积分 · 仅后备')
     expect(state.title).toMatch(/默认不参与/)
+    expect(state.title, '★ title 必须写明「末位后备」').toMatch(/末位后备/)
+    expect(state.title, '★ title 必须写明触发条件「当常规候选都不可用」').toMatch(/当常规候选都不可用/)
     expect(state.pressed).toBe(false)
   })
 

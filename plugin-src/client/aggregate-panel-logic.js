@@ -500,10 +500,26 @@ export function describeCandidateState(candidate, resolved) {
     }
   }
   if (state === 'default-rejected') {
+    // ⚠️⚠️ **文案必须与真实行为一致**（2026-12-19 双审 F2）：
+    //    这类渠道（`WIRED_EXPIRY_PROVIDERS` 之外的 8 家：cline / raccoon / opencode /
+    //    gemini / qiniu / codely / qurwork / deveco）在 `auto` 路由里**会**作为
+    //    「末位后备」被尝试 —— 常规候选都不可用时才轮到它（宿主 `candidatesFor` 的
+    //    `backup`）。旧文案只写「默认不参与轮换」，与真实行为矛盾。
+    //
+    // ⚠️ **已知限制（刻意登记，不修）**：未接入临期折算的渠道**无法被「完全排除」**。
+    //    面板上的「关掉」写的是 `aggregate.setAllowed(false)`（回到默认态），而默认态
+    //    = 「排不进常规、但仍是末位后备」；`setAllowed(false)` 走 `withoutAllowed`
+    //    **直接删键** ⇒ 用户「显式关掉」与「从没选过」**逐字节不可区分**（宿主两条
+    //    路径的 targets 实测相同）。要真正排除需走拒绝表（`aggregate.setRejected`），
+    //    而面板对这类渠道**不提供**该入口（见 `candidateToggleAction` 的四行表：
+    //    `allowed` + 未接入那一格刻意写 `setAllowed(false)`，否则拒绝表会被写进一批
+    //    永不起作用的条目）。⇒ 不引入第三态（那会让门控语义与面板各多一套判据），
+    //    只把话说清楚。
     return {
-      label: '无临期积分 · 未参与',
-      title: '该渠道没有临期积分折算，默认不参与轮换。点击手工打开'
-        + '（打开后它会排在所有能算出临期的候选之后）。',
+      label: '无临期积分 · 仅后备',
+      title: '该渠道没有临期积分折算，默认不参与轮换；'
+        + '当常规候选都不可用时会作为末位后备被尝试。点击手工打开'
+        + '（打开后它会排进常规候选，但仍排在所有能算出临期的候选之后）。',
       pressed: false,
     }
   }
