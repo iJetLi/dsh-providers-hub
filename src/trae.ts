@@ -1053,10 +1053,18 @@ function readReasoningEffortConfig(entry: Record<string, unknown>): TraeReasonin
 export function readTraeAllowedIdentities(entry: Record<string, unknown>): number[] | undefined {
   const raw = entry.display_contact_config ?? entry.DisplayContactConfig
   if (typeof raw !== 'string') return undefined
-  const feature = parseJsonObject(raw)?.access
-  if (!feature || typeof feature !== 'object' || !('enable' in feature) || feature.enable !== true) return undefined
-  const data = 'data' in feature ? feature.data : undefined
-  const ids = data && typeof data === 'object' && 'identity_list' in data ? data.identity_list : undefined
+  const config = parseJsonObject(raw)
+  if (!config) return undefined
+  // 同一份配置上游存在 snake_case / PascalCase 两种下发形态（见倍率、推理档位解析器）。
+  const feature = config.access ?? config.Access
+  if (!feature || typeof feature !== 'object' || Array.isArray(feature)) return undefined
+  const access = feature as Record<string, unknown>
+  const enable = access.enable ?? access.Enable
+  if (enable !== true) return undefined
+  const data = access.data ?? access.Data
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return undefined
+  const list = data as Record<string, unknown>
+  const ids = list.identity_list ?? list.IdentityList ?? list.identityList
   return Array.isArray(ids) && ids.length > 0 && ids.every(id => Number.isSafeInteger(id) && id >= 0)
     ? ids : undefined
 }

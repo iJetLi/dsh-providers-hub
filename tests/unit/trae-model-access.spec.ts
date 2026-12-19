@@ -1,7 +1,10 @@
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { TraeAdapter } from '../../src/trae-adapter.js'
 import { TraeModelAccess } from '../../src/trae-model-access.js'
-import { parseTraeBatchModelList, type TraeCredential, type TraeRemoteModel } from '../../src/trae.js'
+import { parseTraeBatchModelList, readTraeAllowedIdentities, type TraeCredential, type TraeRemoteModel } from '../../src/trae.js'
 import { fetchTraePayIdentity } from '../../src/trae-credits.js'
 import { buildVirtualModels } from '../../src/aggregate-catalog.js'
 import { AggregateAdapter } from '../../src/aggregate-adapter.js'
@@ -130,7 +133,7 @@ describe('TRAE 按账号识别会员模型', () => {
   })
 
   it('1005 标记套餐拒绝，不写普通限流，换号不回退至受限账号，原有聚合候选立即失效', async () => {
-    const { access, adapter, accounts, pool, fetcher } = fixture()
+    const { access, adapter, accounts, pool, fetcher, read } = fixture()
     accounts.push(account('pro'))
     await adapter.listModels('trae')
     const aggregate = new AggregateAdapter({} as never, {
@@ -148,6 +151,11 @@ describe('TRAE 按账号识别会员模型', () => {
     expect(await aggregate.targetAvailableNow(target)).toBe(false)
     expect((await aggregate.availableByModel([target])).get(target)).toBe(false)
     expect(access.routable(other)).toBe(true)
+    await adapter.refresh()
+    // 同内容刷新（目录仍声明允许、identity 未变）不能清除 1005：否则 12h TTL 会被 20 分钟目录刷新缩没。
+    expect(access.routable(max)).toBe(false)
+    // 目录白名单真的变化且新依据仍允许后才提前恢复。
+    read.mockResolvedValue(models({ enable: true, data: { identity_list: [0, ...ids] } }))
     await adapter.refresh()
     expect(access.routable(max)).toBe(true)
   })
@@ -173,5 +181,228 @@ describe('TRAE 按账号识别会员模型', () => {
     await expect(adapter.stream(request)[Symbol.asyncIterator]().next()).rejects.toThrow()
     expect(pool.updateModelRateLimit).toHaveBeenCalledWith('pro', max, expect.any(Number))
     expect(access.excluded(max)).toEqual(new Set(['free']))
+  })
+})
+
+/** 单个已授权账号（identity=1 在 max 的白名单里）的轻量夹具。 */
+function permissiveFixture() {
+  const accounts = [account('a')]
+  const read = vi.fn(async (_c: TraeCredential): Promise<TraeRemoteModel[]> => catalog)
+  const pay = vi.fn(async (_c: TraeCredential) => 1)
+  const access = new TraeModelAccess({
+    accounts: () => accounts, credential: async ref => credential(ref), catalog: read, payIdentity: pay,
+  })
+  return { access, accounts, read, pay }
+}
+
+describe('TRAE 模型访问 · 双审补齐', () => {
+  it('F1 同内容刷新不清 1005；identity/白名单确实变化且新依据仍允许才清', async () => {
+    const twelveHours = 12 * 3_600_000
+    const until = Date.now() + twelveHours
+    const { access, pay } = permissiveFixture()
+    await access.refresh()
+    expect(access.permitted(max)).toBe(true)
+    access.reject('a', max, until)
+    expect(access.routable(max)).toBe(false)
+    // 目录与 identity 完全没变：20 分钟周期刷新不能把 12h 拒绝清掉。
+    await access.refresh()
+    expect(access.routable(max)).toBe(false)
+    expect(access.restrictions(max)).toEqual([{ accountId: 'a', reason: 'membership' }])
+    // identity 变了但新档位不在白名单：仍不清。
+    pay.mockResolvedValue(0)
+    await access.refresh()
+    expect(access.routable(max)).toBe(false)
+    // identity 变成白名单内的另一个档位：授权依据真的变化，清除拒绝。
+    pay.mockResolvedValue(5)
+    await access.refresh()
+    expect(access.routable(max)).toBe(true)
+    expect(access.restrictions(max)).toEqual([])
+  })
+
+  it('F1 白名单变化（仍允许）或目录不再限制该模型时提前恢复', async () => {
+    const until = Date.now() + 12 * 3_600_000
+    const whitelist = permissiveFixture()
+    await whitelist.access.refresh()
+    whitelist.access.reject('a', max, until)
+    whitelist.read.mockResolvedValue(models({ enable: true, data: { identity_list: [0, 1, 5] } }))
+    await whitelist.access.refresh()
+    expect(whitelist.access.routable(max)).toBe(true)
+
+    const open = permissiveFixture()
+    await open.access.refresh()
+    open.access.reject('a', max, until)
+    open.read.mockResolvedValue(models(undefined))
+    await open.access.refresh()
+    expect(open.access.routable(max)).toBe(true)
+  })
+
+  it('F1/F8 目录读取失败或空目录（catalog-failed）不清除 1005', async () => {
+    const { access, read } = permissiveFixture()
+    await access.refresh()
+    access.reject('a', max, Date.now() + 12 * 3_600_000)
+    read.mockRejectedValueOnce(new Error('catalog down'))
+    await access.refresh()
+    expect(access.routable(max)).toBe(false)
+    expect(access.restrictions(max)).toEqual([{ accountId: 'a', reason: 'membership' }])
+    read.mockResolvedValueOnce([])
+    await access.refresh()
+    expect(access.routable(max)).toBe(false)
+    expect(access.restrictions(max)).toEqual([{ accountId: 'a', reason: 'membership' }])
+  })
+
+  it('F8 TTL 12h 到点才清（到期前 1ms 仍不清）', async () => {
+    vi.useFakeTimers()
+    try {
+      const base = Date.now()
+      const { access } = permissiveFixture()
+      await access.refresh()
+      const ttl = 12 * 3_600_000
+      access.reject('a', max, base + ttl)
+      vi.setSystemTime(base + ttl - 1)
+      await access.refresh()
+      expect(access.routable(max)).toBe(false)
+      vi.setSystemTime(base + ttl)
+      await access.refresh()
+      expect(access.routable(max)).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('F8/M18 needsRefresh：credentialRef 变了立即需要刷新', async () => {
+    const { access, accounts } = permissiveFixture()
+    expect(access.needsRefresh()).toBe(true)
+    await access.refresh()
+    expect(access.needsRefresh()).toBe(false)
+    accounts[0]!.credentialRef = 'rotated-ref'
+    expect(access.needsRefresh()).toBe(true)
+  })
+
+  it('F8/M19 credentialRef 变更后清除旧账号的 1005 拒绝', async () => {
+    const { access, accounts } = permissiveFixture()
+    await access.refresh()
+    access.reject('a', max, Date.now() + 12 * 3_600_000)
+    expect(access.routable(max)).toBe(false)
+    accounts[0]!.credentialRef = 'b'
+    await access.refresh()
+    expect(access.routable(max)).toBe(true)
+    expect(access.restrictions(max)).toEqual([])
+  })
+
+  it('F8/M20 permitted：没有任何启用账号时为 true', async () => {
+    const { access, accounts } = permissiveFixture()
+    await access.refresh()
+    accounts[0]!.enabled = false
+    expect(access.permitted(max)).toBe(true)
+    accounts.length = 0
+    expect(access.permitted(max)).toBe(true)
+  })
+
+  it('F7 incomplete 每 60s 只重试不完整的账号，成功账号不重拉', async () => {
+    vi.useFakeTimers()
+    try {
+      const base = Date.now()
+      const { access, accounts, read, pay, tiers } = fixture()
+      accounts.splice(0, accounts.length, account('good'), account('bad'))
+      tiers.set('good', 1)
+      tiers.set('bad', 1)
+      read.mockImplementation(async c => {
+        if (c.uid === 'bad') throw new Error('catalog down')
+        return catalog
+      })
+      const readsOf = (id: string) => read.mock.calls.filter(call => call[0].uid === id).length
+      await access.refresh()
+      expect(readsOf('good')).toBe(1)
+      expect(readsOf('bad')).toBe(1)
+      expect(access.needsRefresh()).toBe(false)
+      vi.setSystemTime(base + 59_999)
+      expect(access.needsRefresh()).toBe(false)
+      vi.setSystemTime(base + 60_000)
+      expect(access.needsRefresh()).toBe(true)
+      await access.refresh()
+      expect(readsOf('good'), '成功账号不能被 60s 退避带着全量重拉').toBe(1)
+      expect(readsOf('bad')).toBe(2)
+      expect(pay.mock.calls.filter(call => call[0].uid === 'good')).toHaveLength(1)
+      expect(access.needsRefresh()).toBe(false)
+      vi.setSystemTime(base + 120_000)
+      expect(access.needsRefresh()).toBe(true)
+      await access.refresh()
+      expect(readsOf('good')).toBe(1)
+      expect(readsOf('bad')).toBe(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('F2 源码级接线守卫：TRAE resolver 配置必须引用 traeAccess.excluded', () => {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const index = readFileSync(join(here, '../../src/index.ts'), 'utf8')
+    const code = index
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .filter(line => !line.trim().startsWith('//'))
+      .join('\n')
+    const start = code.indexOf('const traeAccess = new TraeModelAccess({')
+    expect(start).toBeGreaterThan(-1)
+    const end = code.indexOf('const cline = new ClineAuth(ctx)', start)
+    expect(end).toBeGreaterThan(start)
+    const block = code.slice(start, end)
+    expect(block).toMatch(/registerTraeLlm\(ctx,\s*\{/)
+    expect(block).toMatch(/createCredentialResolver<TraeCredential>\(/)
+    expect(block).toMatch(/excludedAccounts:\s*[A-Za-z_$][\w$]*\s*=>\s*traeAccess\.excluded\(\s*[A-Za-z_$][\w$]*\s*\)/)
+  })
+
+  it('F3 429 换号后的空 SSE 仍能在该账号上重试一次并拿到有效流', async () => {
+    const { adapter, accounts, pool, fetcher, tiers } = fixture()
+    accounts.splice(0, accounts.length, account('a'), account('b'))
+    tiers.set('a', 1)
+    tiers.set('b', 1)
+    const valid = 'event:output\ndata:{"response":"有效"}\n\nevent:done\ndata:{"finish_reason":"stop"}\n\n'
+    fetcher.mockResolvedValueOnce(new Response('too many requests', { status: 429 }))
+      .mockResolvedValueOnce(new Response(''))
+      .mockResolvedValueOnce(new Response(valid))
+    const chunks: unknown[] = []
+    for await (const chunk of adapter.stream(request)) chunks.push(chunk)
+    expect(fetcher).toHaveBeenCalledTimes(3)
+    expect(chunks).toContainEqual(expect.objectContaining({ type: 'text-delta', text: '有效' }))
+    expect(pool.updateModelRateLimit).toHaveBeenCalledWith('a', max, expect.any(Number))
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalledWith('b', max, expect.any(Number))
+  })
+
+  it('F4 会员受限 + 另一账号仅 429 冷却时提示稍后重试而非会员权限', async () => {
+    const { adapter, accounts, access } = fixture()
+    accounts.push(account('pro'))
+    await access.refresh()
+    accounts[1]!.modelRateLimits![max] = Date.now() + 60_000
+    const error = await adapter.stream(request)[Symbol.asyncIterator]().next().catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toMatch(/稍后重试/)
+    expect((error as Error).message).not.toMatch(/会员权限/)
+    expect(access.routable(max)).toBe(false)
+  })
+
+  it('F5 readTraeAllowedIdentities 接受 PascalCase 的 Access/Enable/Data/IdentityList', () => {
+    const entry = { DisplayContactConfig: JSON.stringify({ Access: { Enable: true, Data: { IdentityList: ids } } }) }
+    expect(readTraeAllowedIdentities(entry)).toEqual(ids)
+    const listed = parseTraeBatchModelList({ function_configs: [{
+      function: 'solo_agent',
+      config_info_list: [{
+        config_name: max,
+        display_contact_config: JSON.stringify({ Access: { Enable: true, Data: { IdentityList: ids } } }),
+      }],
+    }] })
+    expect(listed[0]?.allowedIdentities).toEqual(ids)
+    expect(readTraeAllowedIdentities({ DisplayContactConfig: JSON.stringify({ Access: { Enable: false, Data: { IdentityList: ids } } }) })).toBeUndefined()
+  })
+
+  it('F6 HTTP 400 的 JSON body 结构化 code=1005（无 plan 关键词）仍走 hard-plan 拒绝', async () => {
+    const { adapter, pool, access, fetcher, tiers } = fixture()
+    tiers.set('free', 1)
+    fetcher.mockResolvedValueOnce(new Response('{"code":1005}', { status: 400 }))
+    await expect(adapter.stream(request)[Symbol.asyncIterator]().next()).rejects.toThrow()
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+    expect(access.excluded(max)).toEqual(new Set(['free']))
+    expect(access.routable(max)).toBe(false)
   })
 })

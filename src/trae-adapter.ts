@@ -284,6 +284,24 @@ function streamErrorCode(code: number): string {
 }
 
 /**
+ * HTTP 错误响应里的结构化 1005（套餐拒绝）。
+ *
+ * ⚠️ 只认 JSON 顶层数值 `code === 1005`，**不碰** `classifyTraeError` 的文案表 ——
+ * 那张表刻意要求「1005 + plan 关键词」（裸文本 1005 可能是正文里偶然出现的数字），
+ * 已有用例锁死。这里的响应体是上游 JSON，`code` 明确是枚举码，与流内
+ * `event:error` 的 `code` 同源，故不受文案表限制。
+ */
+function isTraePlanLimitBody(body: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(body)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false
+    return (parsed as Record<string, unknown>).code === 1005
+  } catch {
+    return false
+  }
+}
+
+/**
  * 机器指纹轮换间隔（每 N 次请求换一代，仅在显式启用时生效）。
  *
  * 对齐 `Trae2api-cn/src/trae_client.py:220` 的 `max_uses = 3 + rand(0,2)`：
@@ -1239,6 +1257,9 @@ export class TraeAdapter extends LlmAdapter {
   async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
     const listed = await this.catalog.listModels(_provider)
     const access = this.options.modelAccess
+    // 冷启动 SWR 首帧可能先返回磁盘缓存目录；此时权限快照尚未就绪，会短暂列出
+    // 会员模型。这是已接受的瞬态：stream() 会先 await ensureRemoteModels() 再复查，
+    // 不会真的选到无权限账号。
     return access ? listed.filter(model => access.permitted(model.id)) : listed
   }
 
@@ -1309,8 +1330,13 @@ export class TraeAdapter extends LlmAdapter {
     // 聚合缓存可能仍有旧候选，显式指定模型也必须在真正发请求前复查。
     const access = this.options.modelAccess
     if (access && access.excluded(options.model).size && !access.routable(options.model)) {
-      const membership = access.restrictions(options.model).some(r => r.reason === 'membership')
-      const hint = membership ? '请检查会员权限或换号' : '请检查模型目录或稍后重试'
+      // 按**阻断原因**出文案：池里可能同时有会员受限账号与只是 429 冷却的账号，
+      // 只要有后者，等冷却结束就能用，不能因为存在 membership 就误报会员权限。
+      const hint = access.blockedByRateLimit(options.model)
+        ? '请稍后重试'
+        : access.restrictions(options.model).some(r => r.reason === 'membership')
+          ? '请检查会员权限或换号'
+          : '请检查模型目录或稍后重试'
       throw new LlmError(`trae: 模型 ${options.model} 当前没有可用账号，${hint}`, 'QUOTA_EXCEEDED')
     }
 
@@ -1606,11 +1632,15 @@ export class TraeAdapter extends LlmAdapter {
       return true
     }
 
-    for (let attempt = 0; ; attempt++) {
+    // 空 SSE 的「同账号重试一次」必须**按账号**记，不能用循环 attempt 计数：
+    // HTTP 429 换号也会让 attempt 递增，否则换号后的空 SSE 会被直接吃掉。
+    const emptyRetried = new Set<string>()
+    for (;;) {
       if (!response.ok) {
         const text = await response.text().catch(() => '')
         const status = response.status
-        const kind = classifyTraeError(status, text)
+        let kind = classifyTraeError(status, text)
+        if (isTraePlanLimitBody(text)) kind = 'hard-plan'
         if (this.options.accountPool && shouldRotateTraeAccount(kind)) {
           // 先标记再换号，避免最后一个账号在预算耗尽时漏记。
           if (recordsTraeRateLimit(kind)) await markRestriction(kind, traeCooldownFor(kind))
@@ -1683,8 +1713,9 @@ export class TraeAdapter extends LlmAdapter {
         // ① 空响应重试（同账号，一次）。
         const empty = error instanceof LlmError
           && error.message.includes('upstream returned no events')
-        if (!empty || attempt >= 1) throw error
+        if (!empty || emptyRetried.has(currentAccountId)) throw error
         if (options.signal?.aborted) throw error
+        emptyRetried.add(currentAccountId)
         response = await this.send(credential, body, options)
       }
     }
