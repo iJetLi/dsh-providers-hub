@@ -8,12 +8,12 @@
  *      -> POST `{appBase}/api/token` `{ audience: apiBase, expiresIn: 3600 }` -> `{ token, expiresIn }`
  *      -> `Authorization: Bearer <JWT>` 请求 `{apiBase}/v1/*`
  * 2. 对话链（非 OpenAI 协议、无 SSE，需轮询）：
- *    - `PUT /v1/pricing/model-option` `{ optionId }` 切换模型
+ *    - `PUT /v1/model-services/selection` `{ optionId }` 切换模型
  *    - `POST /v1/messages` `{ content, messageType: "text", clientMessageId, channel: "main" }` -> `{ threadId, messageId }`
  *    - `GET /v1/conversations/messages?isMainChat=true&limit=3` 轮询直到匹配 `threadId`、
  *      `role === 'assistant'` 且 `state === 'completed' || isFinal === true`
  * 3. 额度与模型清单：
- *    - `GET /v1/pricing/status` -> `data.status.{ plan, usage, modelOptions }`
+ *    - GET /v1/model-services/catalog 与 GET /v1/pricing/status 分别提供模型目录和额度。
  *    - `GET /v1/users/me` -> `{ id, email, plan }`
  *
  * @module src/today.ts
@@ -71,7 +71,7 @@ interface CachedJwtEntry {
   expiresAtMs: number
 }
 
-/** 已确认的上游选中模型缓存（避免每次请求都多打一次 `/v1/pricing/status`）。 */
+/** 已确认的上游选中模型缓存。 */
 interface CachedModelSelection {
   optionId: string
   checkedAtMs: number
@@ -641,6 +641,7 @@ async function callTodayApi(
   options: { fetcher?: typeof fetch; signal?: AbortSignal } = {},
 ): Promise<{ status: number; headers: Headers; text: string; json: unknown }> {
   const fetcher = options.fetcher ?? globalThis.fetch
+  const modelService = path.startsWith('/v1/model-services/')
   const runOnce = async (forceRefresh: boolean) => {
     const jwt = await exchangeTodayJwt(credential, product, {
       fetcher,
@@ -653,7 +654,15 @@ async function callTodayApi(
         method,
         headers: {
           Authorization: `Bearer ${jwt}`,
-          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...(modelService ? {
+            'X-Client-Platform': 'web',
+            'X-App-Version': '2.0.0',
+            'X-Client-Capabilities': 'pricing.model_options.v2',
+            'Accept-Language': 'zh-CN',
+            Origin: product.appBase,
+            Referer: product.appBase + '/',
+          } : {}),
+          ...(body !== undefined || modelService ? { 'Content-Type': 'application/json' } : {}),
         },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
@@ -711,35 +720,108 @@ export async function fetchTodayPricingStatus(
   return statusObj as Record<string, unknown>
 }
 
+type TodayRequestOptions = { fetcher?: typeof fetch; signal?: AbortSignal }
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined
+}
+
+async function requestModelService(
+  credential: TodayCredential,
+  product: TodayProduct,
+  resource: 'catalog' | 'selection',
+  options: TodayRequestOptions,
+  optionId?: string,
+): Promise<Record<string, unknown> | undefined> {
+  const path = '/v1/model-services/' + resource
+  const res = optionId === undefined
+    ? await callTodayApi(credential, product, 'GET', path, undefined, options)
+    : await callTodayApi(credential, product, 'PUT', path, { optionId }, options)
+  if (product.realm === 'cn' && optionId === undefined && [404, 405, 501].includes(res.status)) {
+    return undefined
+  }
+  if (res.status !== 200) {
+    throw new TodayUpstreamError(path + ' failed: HTTP ' + res.status, res.status, parseRetryAfterMs(res.headers))
+  }
+  const root = asRecord(res.json)
+  const data = asRecord(root?.data)
+  if (!data || root?.success === false) throw new TodayUpstreamError(path + ' invalid response', 502)
+  if (resource === 'selection' && data.selection !== null) {
+    const selection = asRecord(data.selection)
+    if (!selection || (selection.type !== 'official' && selection.type !== 'custom') || typeof selection.optionId !== 'string') {
+      throw new TodayUpstreamError(path + ' invalid selection', 502)
+    }
+  }
+  return data
+}
+
+export async function fetchTodayModels(
+  credential: TodayCredential,
+  product: TodayProduct,
+  options: TodayRequestOptions = {},
+): Promise<TodayModelEntry[]> {
+  const data = await requestModelService(credential, product, 'catalog', options)
+  if (data === undefined) {
+    return parseTodayModelsFromPricingStatus(await fetchTodayPricingStatus(credential, product, options))
+  }
+  const items = asRecord(data.official)?.items
+  if (!Array.isArray(items)) throw new TodayUpstreamError('model-services/catalog missing official.items', 502)
+  return parseTodayModelItems(items, 'catalog')
+}
+
+function parseTodayModelDisplay(...fields: unknown[]) {
+  const rates = new Set<number>()
+  const notes = new Set<string>()
+  for (const field of fields) {
+    if (typeof field !== 'string') continue
+    for (const part of field.split(/[|｜·\n]/)) {
+      const text = part.trim()
+      if (!text) continue
+      const match = /^(?:消耗\s*[:：]?\s*)?(\d+(?:\.\d+)?)\s*倍$/.exec(text)
+        ?? /^(?:(?:costs?|uses?|consumes?|usage|consumption)\s*:?\s*)?(\d+(?:\.\d+)?)\s*[x×](?:\s+(?:credits?|usage|consumption|cost|quota))?$/i.exec(text)
+      const rate = Number(match?.[1])
+      if (Number.isFinite(rate)) rates.add(rate)
+      else notes.add(text)
+    }
+  }
+  return {
+    ...(rates.size === 1 ? { creditsRate: [...rates][0] } : {}),
+    ...(notes.size > 0 ? { description: [...notes].join(' · ') } : {}),
+  }
+}
+
 /** 从 `/v1/pricing/status` 提取当前可用模型目录。 */
 export function parseTodayModelsFromPricingStatus(status: Record<string, unknown>): TodayModelEntry[] {
-  const modelOptions = (typeof status.modelOptions === 'object' && status.modelOptions !== null
-    ? status.modelOptions
-    : undefined) as Record<string, unknown> | undefined
-  if (modelOptions === undefined || !Array.isArray(modelOptions.options)) {
-    return []
-  }
+  const items = asRecord(status.modelOptions)?.options
+  return Array.isArray(items) ? parseTodayModelItems(items, 'pricing') : []
+}
+
+function parseTodayModelItems(items: unknown[], source: 'catalog' | 'pricing'): TodayModelEntry[] {
+  const official = source === 'catalog'
   const out: TodayModelEntry[] = []
   const seen = new Set<string>()
-  for (const raw of modelOptions.options) {
-    if (typeof raw !== 'object' || raw === null) continue
-    const item = raw as Record<string, unknown>
-    const optionId = typeof item.id === 'string' ? item.id.trim() : ''
-    if (optionId.length === 0 || item.disabled === true) continue
+  for (const raw of items) {
+    const item = asRecord(raw)
+    if (!item || item.disabled === true) continue
+    const id = official ? item.optionId : item.id
+    const optionId = typeof id === 'string' ? id.trim() : ''
+    if (official && !/^model\.[a-z0-9][a-z0-9._-]*$/.test(optionId)) continue
     const shortId = optionId.startsWith('model.') ? optionId.slice('model.'.length) : optionId
-    if (shortId.length === 0 || seen.has(shortId)) continue
+    if (!shortId || /^(?:mode|custom)\./.test(shortId) || seen.has(shortId)) continue
     seen.add(shortId)
     const known = TODAY_KNOWN_MODELS.find((m) => m.id === shortId)
-    const displayObj = (typeof item.display === 'object' && item.display !== null
-      ? item.display
-      : undefined) as Record<string, unknown> | undefined
-    const title = typeof displayObj?.title === 'string' && displayObj.title.trim().length > 0
-      ? displayObj.title.trim()
-      : (known?.name ?? shortId)
+    const display = asRecord(item.display)
+    const label = official ? item.name : display?.title
+    const tags = Array.isArray(item.tags) ? item.tags.map((tag) => asRecord(tag)?.text) : []
     out.push({
       optionId,
       id: shortId,
-      name: title,
+      name: typeof label === 'string' && label.trim() ? label.trim() : (known?.name ?? shortId),
+      ...(official
+        ? parseTodayModelDisplay(item.description, ...tags)
+        : parseTodayModelDisplay(display?.subtitle, display?.description, display?.availabilityLabel)),
       /**
        * ⚠️⚠️ **未知模型不得虚构 `contextWindow` / `maxTokens`**（2026-11-27 正向审计）。
        *
@@ -776,22 +858,32 @@ export async function ensureTodayModelOption(
   if (cached !== undefined && cached.optionId === optionId && Date.now() - cached.checkedAtMs < MODEL_SELECTION_TTL_MS) {
     return
   }
-  try {
-    const status = await fetchTodayPricingStatus(credential, product, options)
-    const modelOptions = (typeof status.modelOptions === 'object' && status.modelOptions !== null
-      ? status.modelOptions
-      : undefined) as Record<string, unknown> | undefined
-    const selected = typeof modelOptions?.selectedOptionId === 'string' ? modelOptions.selectedOptionId : ''
-    if (selected === optionId) {
-      selectedModelCache.set(cacheKey, { optionId, checkedAtMs: Date.now() })
-      return
-    }
-  } catch (error) {
-    // 读不到当前模型不算致命，但认证/限流错误要冒泡以便外层换号
-    if (error instanceof TodayUpstreamError && (error.status === 401 || error.status === 403 || error.status === 429 || error.status === 402)) {
-      throw error
+  selectedModelCache.delete(cacheKey)
+  const current = await requestModelService(credential, product, 'selection', options)
+  if (current === undefined) {
+    await ensureDomesticLegacySelection(credential, product, optionId, options)
+  } else if (!isSelected(current, optionId)) {
+    const updated = await requestModelService(credential, product, 'selection', options, optionId)
+    if (!updated || !isSelected(updated, optionId)) {
+      throw new TodayUpstreamError('model-services/selection did not confirm the requested model', 502)
     }
   }
+  selectedModelCache.set(cacheKey, { optionId, checkedAtMs: Date.now() })
+}
+
+function isSelected(data: Record<string, unknown>, optionId: string): boolean {
+  const selection = asRecord(data.selection)
+  return selection?.type === 'official' && selection.optionId === optionId
+}
+
+async function ensureDomesticLegacySelection(
+  credential: TodayCredential,
+  product: TodayProduct,
+  optionId: string,
+  options: TodayRequestOptions,
+): Promise<void> {
+  const status = await fetchTodayPricingStatus(credential, product, options)
+  if (asRecord(status.modelOptions)?.selectedOptionId === optionId) return
   const putRes = await callTodayApi(
     credential,
     product,
@@ -807,7 +899,6 @@ export async function ensureTodayModelOption(
       parseRetryAfterMs(putRes.headers),
     )
   }
-  selectedModelCache.set(cacheKey, { optionId, checkedAtMs: Date.now() })
 }
 
 /** `sendTodayMessage` 发送结果锚点（供轮询锁消息与多轮延续使用）。 */

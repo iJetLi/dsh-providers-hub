@@ -82,6 +82,8 @@ export interface TodayModelEntry {
   readonly optionId: string
   readonly id: string
   readonly name: string
+  readonly creditsRate?: number
+  readonly description?: string
   readonly contextWindow?: number
   readonly maxTokens?: number
 }
@@ -89,7 +91,7 @@ export interface TodayModelEntry {
 /**
  * 已知模型兜底表。
  *
- * 上游真实可用清单由 `GET /v1/pricing/status` 的 `modelOptions.options[]` 实时下发
+ * 上游真实可用清单由 `GET /v1/model-services/catalog` 的 `data.official.items[]` 实时下发
  * （随账号套餐变化）。这里仅作无缓存/探测失败时的保守兜底与显示名参考；
  * 未知模型 id 仍可按 `model.<id>` 约定透传给上游判定。
  */
@@ -120,7 +122,7 @@ export const TODAY_KNOWN_MODELS: readonly TodayModelEntry[] = Object.freeze([
 /** 按 id 或 optionId 解析模型，未收录时按 `model.<bare>` 动态构造。 */
 export function resolveTodayModelEntry(modelId: string): TodayModelEntry | undefined {
   const needle = modelId.trim().toLowerCase()
-  if (needle.length === 0) return undefined
+  if (!needle || /^(?:model\.)?(?:mode|custom)\./.test(needle)) return undefined
   for (const m of TODAY_KNOWN_MODELS) {
     if (needle === m.id || needle === m.optionId || needle === `model.${m.id}`) {
       return m
