@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import {
   aliasCanSave,
+  aliasConfigCount,
   aliasControlsDisabled,
   aliasExpectedOf,
   aliasOptionsOf,
@@ -13,6 +14,7 @@ import {
   aliasSourceBadgeOf,
   aliasSourcesOf,
   aliasTargetOf,
+  dropNeedsPreview,
   groupImpact,
   idError,
   normalizedId,
@@ -242,5 +244,100 @@ describe('可视化映射的 ID 与跨组预览', () => {
     const impact = groupImpact([{ model: first }, { model: first }, { model: second }], 'pool', { candidates: [{}] })
     expect(impact.changes).toEqual(['one 2 → 0', 'two 2 → 1', 'pool 1 → 4'])
     expect(impact.removed).toEqual(['aggregate/one'])
+  })
+
+  /**
+   * ⚠️ **已在目标组里的候选必须从两份账里一起排除**（2026-12-19 双审 B4.4 探针⑤）。
+   *
+   * 修前：同一行既让来源组 `-1`（它其实没离开来源组 —— 来源就是目标组），
+   * 又让目标组 `+2`（它本来就在 `before` 里数过一次）⇒ 预览数字偏大；
+   * 且 `size === count` 时还会误报「原分组将不再提供服务」。
+   */
+  it('已在目标组的候选不参与计数（不 -1 也不 +2，也不误报停止服务）', () => {
+    const pool = { canonicalId: 'pool', candidates: [{}, {}] }
+    const other = { canonicalId: 'other', candidates: [{}, {}] }
+    const impact = groupImpact([{ model: pool }, { model: other }], 'pool', pool)
+    // pool 那一行原地不动 ⇒ 不出现「pool 2 → 1」，总量仍按「真正搬过来的 1 条」算
+    expect(impact.changes).toEqual(['other 2 → 1', 'pool 2 → 3'])
+    expect(impact.removed).toEqual([])
+    // 全部都已在该组 ⇒ 两份账都不动，且绝不报「停止服务」
+    const noop = groupImpact([{ model: pool }], 'pool', pool)
+    expect(noop.changes).toEqual(['pool 2 → 2'])
+    expect(noop.removed).toEqual([])
+  })
+})
+
+/**
+ * ## 跨组拖拽「先预览再确认」（2026-12-19 双审 B2，A4）
+ *
+ * 这是本 PR **破坏性最强**的操作：一次松手能把候选搬出原组，最后一个候选被搬走时
+ * 那个聚合 ID 直接从目录消失（调用方拿到 `MISSING_CREDENTIAL`）。而组件的 `onDrop`
+ * 在单测里跑不到（没有 react）⇒ 对抗实测把跨组路径改成直接 `setAlias` 提交，
+ * **653 条全绿**。
+ *
+ * ⇒ 两半守卫都要有：① 纯函数逐格；② `jet-hub.js` 的接线源码断言。
+ */
+describe('跨组拖拽：判据（纯函数）+ 接线（源码级）', () => {
+  it('跨组返回 true（必须开预览），同组返回 false（松手即存顺序）', () => {
+    expect(dropNeedsPreview('qwen4-max', 'separate')).toBe(true)
+    expect(dropNeedsPreview('qwen4-max', 'qwen4-max')).toBe(false)
+    // 畸形值不得把「同组」判成跨组（那会让同组排序被弹窗拦下），反之亦然
+    expect(dropNeedsPreview(undefined, undefined)).toBe(false)
+    expect(dropNeedsPreview('a', undefined)).toBe(true)
+  })
+
+  const hub = read('plugin-src/client/jet-hub.js')
+  // 卡片级 onDrop（跨组落点）：全文件只有这一处 `onDrop: event =>`
+  const cardDropStart = hub.indexOf('onDrop: event => {')
+  const cardDrop = hub.slice(cardDropStart, hub.indexOf('clearDrag();', cardDropStart) + 40)
+  // 候选行级 onDrop（同组排序）与它提交的那个函数
+  const commitStart = hub.indexOf('const commitOrder = React.useCallback')
+  const commitOrder = hub.slice(commitStart, commitStart + 1200)
+  const rowDropStart = hub.indexOf('onDrop: draggable')
+  const rowDropEnd = hub.indexOf('void commitOrder(model, participatingNext)')
+  const rowDrop = hub.slice(rowDropStart, rowDropEnd + 200)
+
+  it('跨组落点必须走 editCandidate（开预览），不得直接提交 setAlias / commitOrder', () => {
+    expect(cardDropStart).toBeGreaterThan(0)
+    expect(cardDrop).toContain('dropNeedsPreview(')
+    expect(cardDrop).toContain('editCandidate(')
+    // ⚠️ 反面：跨组路径一旦直接提交，用户就没有「确认」这一步（本 PR 最危险的回归）
+    expect(cardDrop).not.toContain('setAlias')
+    expect(cardDrop).not.toContain('commitOrder')
+  })
+
+  it('同组拖动松手即保存：直接 commitOrder → aggregate.setOrder（不是开预览）', () => {
+    expect(rowDropStart).toBeGreaterThan(0)
+    expect(rowDrop).toContain('dropNeedsPreview(')
+    expect(rowDrop).toContain('void commitOrder(model, participatingNext)')
+    expect(rowDrop).not.toContain('editCandidate')
+    // 保存时调的 RPC 方法名与 payload 由 commitOrder 决定（删掉这条就等于「拖了不落盘」）
+    expect(commitOrder).toContain("rpcCall('aggregate.setOrder', { canonicalId: model.canonicalId, order })")
+  })
+})
+
+/**
+ * ## 「模型映射 (N)」的 N 必须去重（2026-12-19 双审 B4.5）
+ *
+ * 原先组件里内联 `aliases.length + 空分组数 + 自定义名数`：**一个空分组同时带
+ * 自定义名**时会被算两次（总览里它出现在两个分区，但那是**同一项配置**）⇒
+ * 标题里的 N 系统性偏大，用户按 N 去数条目会对不上。
+ */
+describe('模型映射计数：空组与自定义名指向同一 ID 时只算一项', () => {
+  const emptyNamed = { canonicalId: 'solo', customGroup: true, candidates: [], name: '单独' }
+  const emptyPlain = { canonicalId: 'idle', customGroup: true, candidates: [] }
+  const live = { canonicalId: 'qwen4-max', candidates: [{ provider: 'buddy', realId: 'x' }] }
+
+  it('按「不同配置项」计数：每条映射 1 项 + 每个被自定义过的聚合 ID 1 项', () => {
+    const config = { aliases: [{ provider: 'a', realId: 'b', target: 'c' }], names: { solo: '单独', 'qwen4-max': '主力' } }
+    // 1 条映射 + {solo, qwen4-max} 两个 ID = 3（solo 的空组身份与展示名是同一项）
+    expect(aliasConfigCount(config, [emptyNamed, emptyPlain, live])).toBe(4) // + idle 这个纯空组
+    expect(aliasConfigCount({ aliases: [], names: { solo: '单独' } }, [emptyNamed])).toBe(1)
+  })
+
+  it('畸形输入不抛错（面板标题不能因一条坏数据整体崩掉）', () => {
+    expect(aliasConfigCount(undefined, undefined)).toBe(0)
+    expect(aliasConfigCount({ aliases: 'x', names: [] }, 'x')).toBe(0)
+    expect(aliasConfigCount({ aliases: [], names: {} }, [null, {}, { customGroup: true }])).toBe(0)
   })
 })

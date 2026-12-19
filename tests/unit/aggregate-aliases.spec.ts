@@ -430,11 +430,11 @@ describe('可视化聚合分组', () => {
     const { accountPool } = setup()
     const order = ['buddy\u0000qwen4-max']
     await accountPool.setAggregateOrder('old', order)
-    await expect(accountPool.migrateAggregateOrder('old', 'new', () => { throw new Error('写入失败') })).rejects.toThrow()
+    await expect(accountPool.migrateAggregateIdentity('aggregate', 'old', 'new', () => { throw new Error('写入失败') })).rejects.toThrow()
     expect(accountPool.listAggregateOrder()).toEqual({ old: order })
     await accountPool.setAggregateOrder('new', ['doubao\u0000other'])
     const commit = vi.fn()
-    await accountPool.migrateAggregateOrder('old', 'new', commit)
+    await accountPool.migrateAggregateIdentity('aggregate', 'old', 'new', commit)
     expect(commit).toHaveBeenCalledTimes(1)
     expect(accountPool.listAggregateOrder()).toEqual({ old: order, new: ['doubao\u0000other'] })
   })
@@ -456,5 +456,186 @@ describe('可视化聚合分组', () => {
     await adapter.editAliases('deleteGroup', { from: 'pool', dissolve: true })
     expect(aliases.entries.size).toBe(0)
     expect((await adapter.describeCatalog()).models[0]?.canonicalId).toBe('qwen4-max')
+  })
+
+  /**
+   * ## 改名必须把**模型级关闭位**带走（2026-12-19 双审 B1）
+   *
+   * 对抗实测的两条后果（改前都成立）：
+   * ① 改名前关掉 `qwen4-max`、改名成 `renamed` ⇒ `listModels` 里 `renamed` 照常出现
+   *   （用户没动开关，模型却**静默重新开启**了）；
+   * ② 旧 ID 的关闭记录永久残留 ⇒ **将来**同 ID 的新组**天生隐藏**。
+   */
+  it('关闭后改名：新调用 ID 仍关闭、旧 ID 的关闭记录消失', async () => {
+    const { adapter, accountPool } = setup()
+    await adapter.describeCatalog()
+    await accountPool.setModelDisabled('aggregate', 'qwen4-max', true)
+    expect([...accountPool.disabledModelsFor('aggregate')]).toEqual(['qwen4-max'])
+    await adapter.editAliases('renameGroup', { from: 'qwen4-max', to: 'renamed' })
+    // ① 旧 ID 不留死键（否则将来同 ID 的新组天生隐藏）
+    // ② 新 ID 仍是关闭态 —— 用 `disabledModelsFor` 与 `listModels` 双向断言
+    expect([...accountPool.disabledModelsFor('aggregate')]).toEqual(['renamed'])
+    expect((await adapter.listModels('aggregate')).map(m => m.id)).not.toContain('renamed')
+  })
+
+  it('改回默认 ID：关闭位跟着回来，不会留在改名后的 ID 上', async () => {
+    const { adapter, accountPool } = setup()
+    await adapter.describeCatalog()
+    await accountPool.setModelDisabled('aggregate', 'qwen4-max', true)
+    await adapter.editAliases('renameGroup', { from: 'qwen4-max', to: 'renamed' })
+    await adapter.editAliases('renameGroup', { from: 'renamed', to: 'qwen4-max' })
+    expect([...accountPool.disabledModelsFor('aggregate')]).toEqual(['qwen4-max'])
+    expect((await adapter.listModels('aggregate')).map(m => m.id)).not.toContain('qwen4-max')
+  })
+
+  /**
+   * ## 「有规则指向它」也算已存在（B1 对抗探针①）
+   *
+   * 判据原先只有 `groups.has(id) || models.has(id)`。于是一条**离线规则**
+   *（来源渠道当前不可见）指向的 ID 看起来「不存在」⇒ 改名/建组能**静默激活**
+   * 那批用户早已忘掉的历史映射。修法：判为占用，并说清条数与出路。
+   */
+  it('改名到只被离线规则占用的 ID ⇒ 拒绝，且说清条数与出路（不静默激活）', async () => {
+    mkdirSync(join(home, 'jet-hub'))
+    const offline = [
+      { provider: 'offline', realId: 'a', target: 'legacy' },
+      { provider: 'offline', realId: 'b', target: 'legacy' },
+    ]
+    writeFileSync(file, JSON.stringify(offline))
+    const { adapter, aliases } = setup()
+    await adapter.describeCatalog()
+    expect(aliases.groups.size).toBe(0)
+    await expect(adapter.editAliases('renameGroup', { from: 'qwen4-max', to: 'legacy' }))
+      .rejects.toThrow(/已有 2 条离线映射/)
+    // 拒绝必须**一字不落盘**（同一份理由也适用于「新建同名组」）
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(offline)
+    await expect(adapter.editAliases('createGroup', { target: 'legacy' }))
+      .rejects.toThrow(/已有 2 条离线映射/)
+    expect([...aliases.groups]).toEqual([])
+  })
+
+  /**
+   * ## 空分组的**专用文案**必须在正常目录下可达（2026-12-19 双审 B3）
+   *
+   * 原判据是 `this.catalog.length === 0`（= **整个目录为空**的降级态）⇒ 那句
+   * 「空分组尚未添加候选」永远走不到；正常情况用户看到的是通用「未知模型」
+   * （读不出「是你自己建的空组」）。⇒ 判据改成「在 `aliases.groups` 里、
+   * 但不在**运行目录**里」，本用例把**文案与错误码**一起钉住。
+   */
+  it('目录非空时空分组发消息报专用文案（INVALID_REQUEST），不是「未知模型」', async () => {
+    const { adapter } = setup()
+    await adapter.describeCatalog()
+    // 目录确实非空（其它组有候选）—— 这正是原判据失效的前提
+    expect(adapter.listAllModels().length).toBeGreaterThan(1)
+    await adapter.editAliases('createGroup', { target: 'solo', name: '单独' })
+    const error = await adapter.prepareCall('aggregate', 'solo').then(
+      () => { throw new Error('应当拒绝发送') },
+      (caught: { message: string; code?: string }) => caught,
+    )
+    expect(error.message).toBe('空分组「solo」尚未添加候选，加入候选后才会进入运行目录')
+    expect(error.code).toBe('INVALID_REQUEST')
+  })
+
+  /**
+   * ## `expected` 乐观锁（B4.2：X4 零覆盖）
+   *
+   * `planGroup` 的 `move()` 也带乐观锁（每条候选的 `expected` == 磁盘现值），
+   * 此前**没有任何用例**覆盖它 ⇒ 「把它删掉」或「写反」都不会红。
+   */
+  it('planGroup 的 expected 是乐观锁：过期值一律拒绝且不落盘', async () => {
+    const { adapter, aliases } = setup()
+    await adapter.describeCatalog()
+    await adapter.setAlias({ ...row, expected: null })
+    expect([...aliases.entries.values()]).toEqual([row])
+    const before = readFileSync(file, 'utf8')
+    // 磁盘现值是 'separate'，这里谎报 null ⇒ 必须拒绝（文案含「变更」语义）
+    await expect(adapter.editAliases('moveCandidates', {
+      target: 'qwen4-max',
+      candidates: [{ provider: row.provider, realId: row.realId, expected: null }],
+    })).rejects.toThrow(/变更|已修改/)
+    expect(readFileSync(file, 'utf8')).toBe(before)
+    expect((await adapter.describeCatalog()).models.find(m => m.canonicalId === 'separate')?.candidates).toHaveLength(1)
+  })
+
+  /**
+   * ## 跨文件落盘顺序（B4.1：M5 顺序不变式零守卫）
+   *
+   * 改名要写**两个**文件：`state.json`（手工顺序）与 `model-aliases.json`（别名）。
+   * 顺序**不可交换** —— 顺序先落、别名后落：别名先落而顺序写失败时，磁盘上是
+   * 「候选已搬走、顺序还留在旧 ID」，且 `commit()` 已经把 `this.rules` 换掉，
+   * 回滚只能靠再写一次别名（并非所有失败形态都可回滚）。
+   * 此前反序也全绿 ⇒ 用 `invocationCallOrder` 钉住。
+   */
+  it('改名时手工顺序先落盘、别名文件后落盘', async () => {
+    const { adapter, accountPool } = setup()
+    await adapter.describeCatalog()
+    await accountPool.setAggregateOrder('qwen4-max', ['buddy\u0000qwen4-max'])
+    const routing = vi.spyOn(
+      AccountPool.prototype as unknown as { writeAggregateRouting: (label: string) => Promise<void> },
+      'writeAggregateRouting',
+    )
+    const commit = vi.spyOn(
+      AggregateAliases.prototype as unknown as { commit: (...args: unknown[]) => void },
+      'commit',
+    )
+    await adapter.editAliases('renameGroup', { from: 'qwen4-max', to: 'renamed' })
+    expect(routing).toHaveBeenCalled()
+    expect(commit).toHaveBeenCalled()
+    expect(routing.mock.invocationCallOrder[0]!).toBeLessThan(commit.mock.invocationCallOrder[0]!)
+    expect(accountPool.listAggregateOrder()).toEqual({ renamed: ['buddy\u0000qwen4-max'] })
+    routing.mockRestore()
+    commit.mockRestore()
+  })
+
+  /**
+   * ## 三道重入闸门的**行为**（B4.3：X8 零覆盖）
+   *
+   * `migratingOrder` 在飞期间必须拒绝并发的顺序写入 —— 否则两次
+   * `writeAggregateRouting` 会互相覆盖（后落的整体替换带走前一次的缓存快照）。
+   */
+  it('迁移进行中再次改手工顺序 ⇒ 被拒（migratingOrder 闸门）', async () => {
+    const { accountPool } = setup()
+    await accountPool.setAggregateOrder('old', ['buddy\u0000qwen4-max'])
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const routing = vi.spyOn(
+      AccountPool.prototype as unknown as { writeAggregateRouting: (label: string) => Promise<void> },
+      'writeAggregateRouting',
+    ).mockImplementationOnce(async () => { await gate })
+    const pending = accountPool.migrateAggregateIdentity('aggregate', 'old', 'new', () => {})
+    await expect(accountPool.setAggregateOrder('old', [])).rejects.toThrow(/正在迁移/)
+    release()
+    await pending
+    routing.mockRestore()
+    expect(accountPool.listAggregateOrder()).toEqual({ new: ['buddy\u0000qwen4-max'] })
+  })
+})
+
+/**
+ * ## 三道重入闸门的**源码级**守卫（B4.3：X8 零覆盖）
+ *
+ * `editingAliases`（适配器：一次只跑一个分组操作）与 `migratingOrder`
+ *（账号池：一次只跑一次跨文件迁移）都是**只在并发窗口里成立**的判据，
+ * 行为用例很难稳定复现第二个窗口（`editingAliases` 的窗口里要有一个待完成的
+ * `refreshCatalog`）。故这里用源码断言钉住「两处闸门都还在」，行为那一半由
+ * 上面的 `migratingOrder` 用例承担。
+ */
+describe('重入闸门（源码级）：editingAliases / migratingOrder 都必须还在', () => {
+  const here = dirname(fileURLToPath(import.meta.url))
+  const adapterSrc = readFileSync(resolve(here, '../../src/aggregate-adapter.ts'), 'utf8')
+  const poolSrc = readFileSync(resolve(here, '../../src/account-pool.ts'), 'utf8')
+
+  it('适配器：一次只允许一个分组操作（editingAliases 置位 → finally 复位 → 抛「正在更新映射」）', () => {
+    expect(adapterSrc).toMatch(/if \(this\.editingAliases\) throw new Error\('正在更新映射，请稍后重试'\)/)
+    expect(adapterSrc).toMatch(/this\.editingAliases = true/)
+    expect(adapterSrc).toMatch(/finally \{[\s\S]{0,80}this\.editingAliases = false/)
+  })
+
+  it('账号池：一次只允许一次跨文件迁移（migratingOrder 置位 → finally 复位 → 抛「正在迁移」）', () => {
+    expect(poolSrc).toMatch(/if \(this\.migratingOrder\) throw new Error\('正在迁移聚合手工顺序，请稍后重试'\)/)
+    expect(poolSrc).toMatch(/this\.migratingOrder = true/)
+    expect(poolSrc).toMatch(/finally \{[\s\S]{0,80}this\.migratingOrder = false/)
+    // 顺序写入也必须看同一道闸门（否则迁移在飞时并发的 setOrder 会互相覆盖）
+    expect(poolSrc).toMatch(/async setAggregateOrder[\s\S]{0,200}if \(this\.migratingOrder\) throw/)
   })
 })

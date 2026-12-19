@@ -28,7 +28,7 @@
  *    且失败原因要在别处才看得到 ⇒ 宁可在界面上就禁掉（按钮旁那句告警本身就是原因）。
  */
 
-import { candidateKeyOf } from './aggregate-panel-logic.js'
+import { candidateKeyOf, isEmptyGroup } from './aggregate-panel-logic.js'
 
 /**
  * 把 `aggregate.catalog` 的模型摊平成「候选键 → 候选（含所属模型）」。
@@ -268,6 +268,69 @@ export function aliasSourceBadgeOf(candidate) {
  */
 export { candidateKeyOf }
 
+/**
+ * 把一条候选**拖到另一个卡片**上松手时，必须先弹预览确认吗？（`fromModelId !== toModelId`）
+ *
+ * ## ⚠️⚠️ 为什么这是一条**独立纯函数**，而不是内联在组件的 `onDrop` 里
+ *
+ * 这是本 PR **破坏性最强**的操作（一次松手能把候选搬出原组，最后一个候选被搬走时
+ * 那个聚合 ID **直接从目录消失**，调用方拿到的是 `MISSING_CREDENTIAL`）。而组件的
+ * `onDrop` 在单测里**根本跑不到**（本仓库单测环境没有 react，见本文件头）⇒ 判据内联
+ * 在组件里就**零覆盖**。
+ *
+ * 对抗实测的原形态：把跨组路径改成直接 `setAlias` 提交（跳过预览），**653 条全绿**
+ * —— 因为它只改了组件里一行，没有任何用例看得见。⇒ 判据必须住在这里：
+ *  ① 纯函数用例逐格锁 跨组 / 同组；
+ *  ② `jet-hub.js` 的 `onDrop` 接线源码断言锁「跨组只能开预览、同组才提交顺序」。
+ *
+ * ## 语义（与交互设计的对应）
+ *
+ * | 拖动 | 返回 | 组件行为 |
+ * |---|---|---|
+ * | 跨组（拖到别的卡片） | `true` | 打开「调整模型分组」预览，**等用户点确认**才提交 |
+ * | 同组（组内拖排序） | `false` | 松手即提交 `aggregate.setOrder`（与本仓库另两处拖动一致） |
+ *
+ * ⚠️ 同组松手即提交是**用户验收过**的行为（2026-10-16：「拖动好像是不生效的」——
+ * 那时先「预览 + 点保存」，关窗再开顺序就丢了）。别为了「统一都预览」把它改回去。
+ *
+ * @param {unknown} fromModelId 拖动来源所在的聚合 ID
+ * @param {unknown} toModelId 落点卡片的聚合 ID
+ * @returns {boolean}
+ */
+export function dropNeedsPreview(fromModelId, toModelId) {
+  return String(fromModelId ?? '') !== String(toModelId ?? '')
+}
+
+/**
+ * 「模型映射 (N)」里的 **N**：自定义项的**去重**条数。
+ *
+ * ## ⚠️ 为什么必须去重（真实缺陷，2026-12-19 双审 B4.5）
+ *
+ * 原先在组件里直接拼：`aliases.length + 空分组数 + 自定义展示名数`。而**一个空分组
+ * 同时带自定义名**时，它会被**算两次**（`自定义空分组` 与 `自定义展示名` 两个分区都列它，
+ * 总览里确实是两行，但那是**同一项配置**）⇒ 标题里的 N 系统性偏大，用户按 N 去数
+ * 总览条目会对不上。
+ *
+ * ⚠️ 判据的口径：N = 「不同配置项的条数」= 每条候选映射 1 项 + 每个被自定义过的
+ * **聚合 ID** 1 项（空分组与展示名指向同一个 ID 时合并成 1 项）。
+ *
+ * @param {{ aliases?: unknown, names?: unknown } | null | undefined} config 宿主下发的映射配置
+ * @param {Array<{ canonicalId?: string }> | null | undefined} models 面板拿到的模型列表
+ * @returns {number}
+ */
+export function aliasConfigCount(config, models) {
+  const rules = Array.isArray(config?.aliases) ? config.aliases.length : 0
+  const ids = new Set()
+  for (const model of Array.isArray(models) ? models : []) {
+    if (isEmptyGroup(model) && typeof model?.canonicalId === 'string') ids.add(model.canonicalId)
+  }
+  const names = config?.names
+  if (names && typeof names === 'object' && !Array.isArray(names)) {
+    for (const id of Object.keys(names)) ids.add(id)
+  }
+  return rules + ids.size
+}
+
 
 export const hasOverrides = model => model.customGroup || model.hasCustomName
   || model.candidates.some(c => c.defaultKey)
@@ -301,18 +364,46 @@ export function matchesAlias(query, ...fields) {
   return query.trim().toLowerCase().split(/\s+/).every(part => text.includes(part))
 }
 
-/** 以每组的候选总数预览变动，避免多选时漏报即将断流的分组。 */
+/**
+ * 以每组的候选总数预览变动，避免多选时漏报即将断流的分组。
+ *
+ * ## ⚠️ **已在目标组里的候选必须先排除**（真实缺陷，2026-12-19 双审 B4.4 探针⑤）
+ *
+ * `rows` 是「要被搬走的候选」列表，而它可能**混进当前就挂在目标组里的行**
+ *（「移组 / 拆分」弹窗对 `model.candidates` 全量建 `rows`，用户完全可能选中一条
+ * 属于目标组的候选；整组合并 `mergeGroup` 也可能两端有交集）。
+ *
+ * 原先的实现不做区分，于是同一行**既 -1 又 +2**：
+ *
+ * | 账 | 原先 | 为什么错 |
+ * |---|---|---|
+ * | 来源组 | `size → size-1` | 它并没有离开来源组（来源就是目标组） |
+ * | 目标组 | `before → before+rows.length` | 它已经在 `before` 里被数过一次了 |
+ * | `removed` | 可能误报「停止服务」 | `size === count` 时把整组判成搬空 |
+ *
+ * ⇒ 判据：**只统计 `model.canonicalId !== target` 的行**（`groupImpact` 比对的是
+ * 行所属的聚合 ID 与目标 ID —— 两者相同即「原地不动」）。原地不动的行**从两份账里
+ * 一起排除**，`removed` 也只看真正搬走的那些。
+ *
+ * @param {Array<{ model: { canonicalId?: string, candidates?: unknown[] } }>} rows
+ * @param {string} target 目标聚合 ID
+ * @param {{ candidates?: unknown[] } | undefined} existing 目标组当前对象（不存在 = 新建）
+ * @returns {{ changes: string[], removed: string[] }}
+ */
 export function groupImpact(rows, target, existing) {
+  // ⚠️ 先把「本来就在目标组里」的行剔掉（见上方那张错账表）。
+  const movers = (Array.isArray(rows) ? rows : [])
+    .filter((row) => row?.model && row.model.canonicalId !== target)
   const moved = new Map()
-  for (const { model } of rows) moved.set(model, (moved.get(model) ?? 0) + 1)
+  for (const { model } of movers) moved.set(model, (moved.get(model) ?? 0) + 1)
   const changes = []
   const removed = []
   for (const [model, count] of moved) {
-    const size = model.candidates.length
+    const size = Array.isArray(model.candidates) ? model.candidates.length : 0
     changes.push(model.canonicalId + ' ' + size + ' → ' + (size - count))
     if (size === count) removed.push('aggregate/' + model.canonicalId)
   }
-  const before = existing?.candidates.length ?? 0
-  if (target) changes.push(target + ' ' + before + ' → ' + (before + rows.length))
+  const before = existing?.candidates?.length ?? 0
+  if (target) changes.push(target + ' ' + before + ' → ' + (before + movers.length))
   return { changes, removed }
 }

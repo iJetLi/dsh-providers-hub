@@ -13,6 +13,7 @@ import {
   clearRejectionLayer,
   createJetHubStore,
   mergeLegacyLoomyLock,
+  migrateDisabledModelKey,
   sanitizeAccounts,
   sanitizeAggregateAllowed,
   sanitizeAggregateOrder,
@@ -1271,6 +1272,27 @@ describe('sanitizeAggregateOrderMode（只有字面量 manual 才算手工）', 
     expect(sanitizeAggregateOrderMode(null)).toBe('expiry')
     expect(sanitizeAggregateOrderMode('MANUAL')).toBe('expiry')
     expect(sanitizeAggregateOrderMode(1)).toBe('expiry')
+  })
+})
+
+describe('migrateDisabledModelKey：改名把模型级关闭位一起带走（双审 B1）', () => {
+  const BEFORE = { aggregate: { 'qwen4-max': true, other: true } }
+
+  it('旧键删除、新键置关闭（不回退成静默开启）', () => {
+    expect(migrateDisabledModelKey(BEFORE, 'aggregate', 'qwen4-max', 'renamed'))
+      .toEqual({ aggregate: { other: true, renamed: true } })
+  })
+
+  it('目标已关闭时取「或」并去重（同一个键只留一条）', () => {
+    expect(migrateDisabledModelKey(BEFORE, 'aggregate', 'qwen4-max', 'other'))
+      .toEqual({ aggregate: { other: true } })
+  })
+
+  it('无变更返回**原引用**（调用方据此跳过无意义的落盘），且不改入参', () => {
+    expect(migrateDisabledModelKey(BEFORE, 'aggregate', 'never-disabled', 'x')).toBe(BEFORE)
+    expect(migrateDisabledModelKey(BEFORE, 'aggregate', 'qwen4-max', 'qwen4-max')).toBe(BEFORE)
+    expect(migrateDisabledModelKey(BEFORE, 'buddy', 'qwen4-max', 'x')).toBe(BEFORE)
+    expect(BEFORE.aggregate).toEqual({ 'qwen4-max': true, other: true })
   })
 })
 

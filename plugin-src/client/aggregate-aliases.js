@@ -2,7 +2,7 @@ import * as React from 'react'
 import { candidateKeyOf, isEmptyGroup } from './aggregate-panel-logic.js'
 import {
   aliasSourcesOf, aliasOptionsOf, aliasProviderIdsOf, aliasSelectionOf, aliasExpectedOf,
-  aliasControlsDisabled, aliasCanSave, aliasPreviewOf, groupImpact, idError,
+  aliasControlsDisabled, aliasCanSave, aliasPreviewOf, aliasConfigCount, groupImpact, idError,
   normalizedId, splitIds, matchesAlias,
 } from './aggregate-alias-logic.js'
 
@@ -22,8 +22,10 @@ export function useAliasManager({ models, config, rpcCall, load, busy, setNotice
   const [onlyCustom, filter] = React.useState(false)
   const disabled = !config || aliasControlsDisabled({ busy, saving, warning: config?.warning })
   const sources = React.useMemo(() => aliasSourcesOf(models), [models])
-  const count = (config?.aliases.length ?? 0) + models.filter(isEmptyGroup).length
-    + Object.keys(config?.names ?? {}).length
+  // ⚠️ 计数走纯函数（`aliasConfigCount`）：空分组 + 自定义名指向**同一个 ID** 时只算 1 项。
+  //    内联在这里的话「去重」这条判据零覆盖（本组件在单测里渲染不了），
+  //    而那正是 2026-12-19 双审 B4.5 的真缺陷（标题 N 系统性偏大）。
+  const count = aliasConfigCount(config, models)
   function show(next) {
     setError('')
     open(next)

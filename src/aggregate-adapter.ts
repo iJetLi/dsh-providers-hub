@@ -1279,9 +1279,13 @@ export class AggregateAdapter extends LlmAdapter {
       if (action === 'setAlias') store.update(payload, this.baseCatalog)
       else {
         const { order, commit } = store.planGroup(action, payload, this.baseCatalog, this.catalog)
-        if (order && Object.hasOwn(this.options.order?.() ?? {}, order.from)) {
-          await this.options.accountPool.migrateAggregateOrder(order.from, order.to, commit)
-        } else commit()
+        // ⚠️⚠️ **改名必须整批迁移 `state.json` 里的两份用户状态**（2026-12-19 双审 B1）：
+        //    手工顺序表 + 模型级关闭位。判据是 `order`（`planGroup` 只在
+        //    「`renameGroup` 且 from ≠ to」时给出它），**不是**「顺序表里有没有 from」——
+        //    原先只在有顺序时进迁移，于是「关掉 qwen4-max → 改名」会把关闭位丢在旧 ID 上
+        //    ⇒ 新 ID **静默重新开启**，且旧 ID 的关闭记录永久残留（将来同 ID 新组天生隐藏）。
+        if (order) await this.options.accountPool.migrateAggregateIdentity(AGGREGATE_PROVIDER, order.from, order.to, commit)
+        else commit()
       }
       await this.aliasesChanged()
     } finally {
@@ -2223,15 +2227,35 @@ export class AggregateAdapter extends LlmAdapter {
   ): Promise<LlmResolvedModelInfo> {
     // ⚠️ 中止必须在最前面查（理由见方法头最后一段）。
     signal?.throwIfAborted()
-    // ⚠️⚠️ **目录为空 ⇒ 冷帧**：立刻回保守元数据 + 触后台读取，**不 await**。
+    // ⚠️⚠️ **目录为空 ⇒ 冷帧 / 降级态**：立刻回保守元数据 + 触后台读取，**不 await**。
     //    这条判据（`this.catalog.length === 0`）与 `ensureCatalog` 的短路判据
     //    **逐字同源** ⇒ 「已有目录」的两条路径不会给出两套答案。
-    if (this.catalog.length === 0 && this.catalogAt !== 0 && this.options.aliases?.groups.has(model)) {
-      throw new LlmError('空分组尚未添加候选', 'INVALID_REQUEST')
-    }
+    //    ⚠️ 此时**无法**区分「该 ID 是空组」与「它的候选全挂在离线渠道上」⇒ 只对
+    //    自定义组保留降级期的专属提示，其余回保守元数据（见 {@link coldModelInfo}）。
     if (this.catalog.length === 0) {
+      if (this.catalogAt !== 0 && this.options.aliases?.groups.has(model)) {
+        throw new LlmError('空分组尚未添加候选', 'INVALID_REQUEST')
+      }
       this.startBackgroundCatalogRefresh()
       return this.coldModelInfo(provider, model)
+    }
+    // ⚠️⚠️ **空分组的专用文案**（真实缺陷，2026-12-19 双审 B3）：判据必须是
+    //    「**该 ID** 在 `aliases.groups` 里、但不在**运行目录**里」。
+    //
+    //    原判据写的是 `this.catalog.length === 0`（= **整个目录为空**，那是降级态），
+    //    于是这句文案**只在降级态可达** —— 正常情况（其它组有候选、目录非空）
+    //    永远走下面的「未知模型」通用报错。用户建了个空组、选中它发消息，看到的是
+    //    「未知模型「solo」。当前可用：auto…」，完全读不出「这是你自己建的空组，
+    //    加个候选就能用」。用例原先也只断言 `rejects.toThrow()`（走的是通用路径）⇒
+    //    「文案是否可达」零覆盖。
+    //
+    //    ⚠️ 与面板的 `isEmptyGroup`（`customGroup === true && candidates.length === 0`）
+    //    **同口径**：候选全在离线渠道上时，面板也把该组显示成空分组。
+    if (this.options.aliases?.groups.has(model) && !this.catalog.some((entry) => entry.key === model)) {
+      throw new LlmError(
+        `空分组「${model}」尚未添加候选，加入候选后才会进入运行目录`,
+        'INVALID_REQUEST',
+      )
     }
     if (model === AGGREGATE_AUTO_MODEL) {
       const info = this.autoModelInfo()

@@ -4,7 +4,7 @@ import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { BuddyCredential } from './buddy.js'
 import { identityKey } from './backup.js'
 import type { BuddyProduct } from './product.js'
-import { createJetHubStore, clearRejectionLayer, DEFAULT_PANEL_ENTRY, sanitizeSubagentRotation, isValidResetAtMs, MAX_DATE_MS, mergeLegacyLoomyLock, sanitizeAccounts, sanitizeAggregateAllowed, sanitizeAggregateOrder, sanitizeAggregateOrderMode, sanitizeAggregateRejections, sanitizeDisabledModels, sanitizeMinimaxXff, sanitizePanelEntry, sanitizePermanentLocks, sanitizePreferredRotation, sanitizeProviderClosed, sanitizeCreditWindows, sanitizeStrictManualOrder, withAllowed, withoutAllowed } from './jet-hub-store.js'
+import { createJetHubStore, clearRejectionLayer, DEFAULT_PANEL_ENTRY, sanitizeSubagentRotation, isValidResetAtMs, MAX_DATE_MS, mergeLegacyLoomyLock, migrateDisabledModelKey, sanitizeAccounts, sanitizeAggregateAllowed, sanitizeAggregateOrder, sanitizeAggregateOrderMode, sanitizeAggregateRejections, sanitizeDisabledModels, sanitizeMinimaxXff, sanitizePanelEntry, sanitizePermanentLocks, sanitizePreferredRotation, sanitizeProviderClosed, sanitizeCreditWindows, sanitizeStrictManualOrder, withAllowed, withoutAllowed } from './jet-hub-store.js'
 import type { AggregateAllowedMap, AggregateOrderMap, AggregateOrderMode, AggregateRejectionMap, JetHubStore, JetHubState, ModelDisableMap, PanelEntry, PermanentLockMap, PreferredRotationMap, ProviderClosedMap, StrictManualOrderMap } from './jet-hub-store.js'
 import type { CreditWindowMap, CreditWindowSetting, RotationStartTier, SubagentRotationSetting } from './jet-hub-store.js'
 import { markSubagentEnded, nextSubagentSlot, recordSubagentAssignment, sanitizeSubagentAssignments, } from './subagent-rotation.js'
@@ -1297,22 +1297,57 @@ export class AccountPool {
     return this.aggregateOrderCache[canonicalId] ?? []
   }
 
-  /** 两个文件共用一次改名操作。目标已有顺序时保留两端原记录，不覆盖用户设置。 */
-  async migrateAggregateOrder(from: string, to: string, commit: () => void): Promise<void> {
+  /**
+   * 改名（换调用 ID）时**一次事务**迁移两份用户状态：手工顺序表与模型级关闭位。
+   *
+   * ## ⚠️ 为什么必须是「一次事务」而不是两次写（2026-12-19 双审 B1）
+   *
+   * 两者住在**同一份文档**（`state.json` 的 `aggregateOrder` / `disabledModels`）。
+   * 分成两次 `queueStoreSave` 会在两次整体替换之间留下一个**自相矛盾**的中间态
+   *（顺序已迁、关闭位未迁 ⇒ 刷新一下就能看到「模型又出现了」），且第二次失败时
+   * 无法回滚第一次。本仓库对「同一份文档被写两次让字段互相矛盾」有明文红线
+   *（见 `writeAggregateRouting` 的注释）⇒ 改前先把两份缓存都换成新值，再写一次。
+   *
+   * ## 失败语义（进程内）
+   *
+   * `commit`（= 别名文件落盘）抛错 ⇒ 两份缓存都恢复原值并**再写一次**把磁盘也恢复，
+   * 然后把原始错误上抛。跨文件的断电原子性**不提供**（两个文件不可能原子重命名），
+   * 这里保证的是「顺序先落、别名后落 + 进程内异常双向回滚」。
+   *
+   * ## 顺序表的取舍与关闭位**相反**（有意）
+   *
+   * - 顺序：目标已有顺序时**保留两端原记录**（不覆盖用户设置）；
+   * - 关闭位：必须迁移 —— 「旧 ID 关闭、新 ID 打开」正是本缺陷（改名即静默重新开启）。
+   */
+  async migrateAggregateIdentity(
+    provider: string,
+    from: string,
+    to: string,
+    commit: () => void,
+  ): Promise<void> {
     this.ensureLoaded()
     if (this.migratingOrder) throw new Error('正在迁移聚合手工顺序，请稍后重试')
-    const previous = this.aggregateOrderCache
-    if (!Object.hasOwn(previous, from) || Object.hasOwn(previous, to)) return commit()
-    const next = { ...previous, [to]: previous[from]! }
-    delete next[from]
+    const previousOrder = this.aggregateOrderCache
+    const previousModels = this.modelCache
+    let nextOrder = previousOrder
+    if (Object.hasOwn(previousOrder, from) && !Object.hasOwn(previousOrder, to)) {
+      const copy = { ...previousOrder, [to]: previousOrder[from]! }
+      delete copy[from]
+      nextOrder = copy
+    }
+    const nextModels = migrateDisabledModelKey(previousModels, provider, from, to)
+    // ⚠️ 两份都没变 ⇒ 不写盘（一次「仅改展示名」或「本就空表」的改名不该触发整体替换）。
+    if (nextOrder === previousOrder && nextModels === previousModels) return commit()
     this.migratingOrder = true
-    this.aggregateOrderCache = next
+    this.aggregateOrderCache = nextOrder
+    this.modelCache = nextModels
     try {
-      await this.writeAggregateRouting('迁移聚合手工顺序')
+      await this.writeAggregateRouting('迁移聚合模型 ID')
       commit()
     } catch (error) {
-      this.aggregateOrderCache = previous
-      await this.writeAggregateRouting('恢复聚合手工顺序')
+      this.aggregateOrderCache = previousOrder
+      this.modelCache = previousModels
+      await this.writeAggregateRouting('恢复聚合模型 ID 迁移')
       throw error
     } finally {
       this.migratingOrder = false

@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { AggregateAliases, AliasDialog, useAliasManager } from './aggregate-aliases.js';
-import { aliasSourceBadgeOf, hasOverrides } from './aggregate-alias-logic.js';
+import { aliasSourceBadgeOf, dropNeedsPreview, hasOverrides } from './aggregate-alias-logic.js';
 
 import {
   supportsCreditBalance,
@@ -12389,7 +12389,11 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
       onDrop: draggable
         ? (event) => {
             const drag = dragKeyRef.current;
-            if (!sortable || !drag?.sortable || drag.sourceCanonicalId !== canonicalId) return;
+            // ⚠️ **同组才算排序**：判据走纯函数 `dropNeedsPreview`（跨组 ⇒ 由**卡片**的
+            //    `onDrop` 打开预览确认，绝不在这里提交顺序）。原先这里内联的
+            //    `sourceCanonicalId !== canonicalId` 与卡片那处是同一判据的两份实现，
+            //    改一侧就会分叉（2026-12-19 双审 B2：内联判据在组件里**零覆盖**）。
+            if (!sortable || !drag?.sortable || dropNeedsPreview(drag.sourceCanonicalId, canonicalId)) return;
             event.preventDefault();
             event.stopPropagation();
             const from = candidateKeyOf(drag);
@@ -12514,7 +12518,8 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
     const open = expanded[id] ?? empty;
     const badge = empty ? '空分组' : model.customGroup || model.hasCustomName ? '自定义'
       : hasOverrides(model) ? '含映射' : '';
-    const crossDrag = () => !manager.disabled && dragKeyRef.current && dragKeyRef.current.sourceCanonicalId !== id;
+    const crossDrag = () => !manager.disabled && dragKeyRef.current !== null
+      && dropNeedsPreview(dragKeyRef.current.sourceCanonicalId, id);
     // ⚠️ 排序模式决定用哪套判据：
     //    - `expiry`：**保持升级前的单列表**（全部候选、按临期或字母序），不动信息架构；
     //    - `manual`：两段式（参与 / 未参与），只有参与段可在组内排序。
@@ -12582,9 +12587,20 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
       },
       onDrop: event => {
         if (!crossDrag()) return;
+        const drag = dragKeyRef.current;
+        // ⚠️⚠️ **跨组松手只能「开预览」，不得直接提交**（2026-12-19 双审 B2）。
+        //    判据在纯函数 `dropNeedsPreview` 里（有单测），这里只做分流：
+        //    - 跨组 ⇒ `editCandidate` 打开「调整模型分组」预览，**等用户点确认**；
+        //    - 同组 ⇒ 候选行的 `onDrop` 松手即提交顺序（用户验收过的行为，别改回去）。
+        //    对抗实测的原形态：把这一行改成**直接提交**，全部用例仍然绿 —— 因为它只删了
+        //    组件里一行。故另有源码断言锁「跨组只能开预览、同组才提交顺序」
+        //    （见 `tests/unit/aggregate-aliases-panel.spec.ts` 的「跨组拖拽」段）。
+        if (!dropNeedsPreview(drag.sourceCanonicalId, id)) return;
         event.preventDefault();
-        const source = manager.sources.get(candidateKeyOf(dragKeyRef.current));
-        if (source?.model.canonicalId === dragKeyRef.current.sourceCanonicalId) editCandidate(source.model, source, id);
+        const source = manager.sources.get(candidateKeyOf(drag));
+        // ⚠️ 来源可能已经不在当前目录（拖动期间宿主刷新过）⇒ 静默丢弃：
+        //    弹一个没有来源的预览框只会让用户点出一个必失败的操作。
+        if (source?.model.canonicalId === drag.sourceCanonicalId) editCandidate(source.model, source, id);
         clearDrag();
       },
     },
@@ -13012,7 +13028,6 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
  * 模块作用域里的 `PROVIDERS` / 十几个 provider 判据函数，拆出去会引入循环依赖。
  */
 export const __providersPanelForTest = ProviderPanel;
-export const __aggregatePanelForTest = AggregatePanel;
 
 /**
  * 单个模型的开关行（`ModelToggle`），供测试真正渲染。

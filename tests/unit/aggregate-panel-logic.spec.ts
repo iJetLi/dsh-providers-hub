@@ -76,6 +76,19 @@ describe('sortModelsForPanel：自定义空组置顶，按标题自然排序', (
     expect(sortModelsForPanel(input).map(m => m.canonicalId)).toEqual(['z2', 'z12', 'a', 'b', 'z1'])
   })
 
+  it('不改入参：返回新数组，原数组的元素顺序与引用都不动', () => {
+    // ⚠️ 这条必须**命名**存在（2026-12-19 双审 B4.6）：此前它只是上面两条用例里
+    //    顺带的一句断言，删掉「先 filter 再 sort」这一步也不会红 —— 而原地 sort
+    //    会让 React 拿到**同一个引用** ⇒ 点一下排序界面不动（本仓库最典型的一类 UI 缺陷）。
+    const input = [model('b', 'B', []), model('a', 'A', [candidate('buddy', 'm')])]
+    const snapshot = [...input]
+    const sorted = sortModelsForPanel(input)
+    expect(sorted).not.toBe(input)
+    expect(input).toEqual(snapshot)
+    expect(input.map(m => m.canonicalId)).toEqual(['b', 'a'])
+    expect(sorted.map(m => m.canonicalId)).toEqual(['a', 'b'])
+  })
+
   it('空或畸形输入不抛错', () => {
     for (const value of [null, undefined, {}, [], [null, 1, {}]]) expect(sortModelsForPanel(value)).toEqual([])
   })

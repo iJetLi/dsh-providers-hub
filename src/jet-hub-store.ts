@@ -1383,6 +1383,46 @@ export function sanitizeDisabledModels(raw: unknown): ModelDisableMap {
 }
 
 /**
+ * 把**模型级关闭位**（{@link ModelDisableMap}）的一个键从 `from` 迁到 `to`。
+ *
+ * ## ⚠️ 为什么改名必须连关闭位一起迁（真实缺陷，2026-12-19 双审 B1）
+ *
+ * `disabledModels` 按**模型 ID**（= 对外的调用 ID）记关闭位，而改名原先只迁移
+ * 「候选 / 离线映射 / 手工顺序」三样。对抗实测两条后果：
+ *
+ * 1. **静默重新开启**：改名前关掉 `qwen4-max`、改名成 `renamed` ⇒ 关闭位仍挂在旧
+ *    ID 上 ⇒ `listModels` 里 `renamed` 照常出现（用户没动过开关，模型却回来了）；
+ * 2. **旧 ID 留死键**：`qwen4-max` 的关闭记录永久残留 ⇒ **将来**同 ID 的新组
+ *    **天生隐藏**（用户会以为「新建的组坏了」）。
+ *
+ * ## ⚠️ 与「关闭的是模型 ID」那条定案**不冲突**（别当成同一件事）
+ *
+ * 拆分 / 移组产生的是**新 ID** ⇒ 新 ID 默认开启（那是「干净入口」，见
+ * `aggregate-adapter.ts` 里 `disabledModelsFor` 上方那张表）。**改名不是新 ID** ——
+ * 它是同一个聚合模型换了个调用入口，用户的关闭意图必须跟着它走。
+ *
+ * ## 语义
+ *
+ * - `to` 已是关闭 ⇒ 结果仍是关闭（取「或」；对象键天然去重，不留 `false` 噪音）；
+ * - `from` 键**一定删除**（见上第 2 条）；
+ * - **无变更时返回原引用**（调用方据此跳过无意义的落盘）；
+ * - 纯函数，不改入参。
+ */
+export function migrateDisabledModelKey(
+  disabledModels: ModelDisableMap,
+  provider: string,
+  from: string,
+  to: string,
+): ModelDisableMap {
+  if (from === to || provider.length === 0) return disabledModels
+  const perProvider = disabledModels[provider]
+  if (perProvider === undefined || perProvider[from] !== true) return disabledModels
+  const perProviderNext = { ...perProvider, [to]: true }
+  delete perProviderNext[from]
+  return { ...disabledModels, [provider]: perProviderNext }
+}
+
+/**
  * 把读到的原始值归一化为 {@link ProviderClosedMap}（Gitee issue IKP8OF）。
  *
  * 判据照 {@link sanitizeDisabledModels} 的形态：**只把显式 `true` 视为关闭意图**，

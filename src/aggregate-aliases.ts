@@ -154,7 +154,36 @@ export class AggregateAliases {
     const groups = new Set(this.groupIds)
     const names = new Map(this.displayNames)
     const models = new Map(catalog.map(m => [m.key, m]))
-    const exists = (id: string) => groups.has(id) || models.has(id)
+    /**
+     * 该 ID 是否**已经有东西**占用它。
+     *
+     * ⚠️⚠️ **「有规则指向它」也算已存在**（真实缺陷，2026-12-19 双审 B1 对抗探针①）：
+     * 判据原先只有 `groups.has(id) || models.has(id)`，而**离线规则**（来源渠道当前不可见）
+     * 可以指向一个既不是自定义组、也不在当前目录里的 ID。于是：
+     *
+     * - 改名到那个 ID ⇒ `applyModelAliases` 会立刻把那些历史规则挂上去
+     *   （**静默激活一批用户早已忘掉的离线映射**），用户看到的是「新 ID 里莫名多了候选」；
+     * - 新建同名组同理。
+     *
+     * ⇒ 判据扩到「有规则指向它」，且报错**要说清条数与出路**（去「模型映射」清理，或
+     * 明确改用「整组合并」—— 后者是**允许**的：那正是「我确实想并到那个 ID」的显式意图）。
+     */
+    const ruleCountOf = (id: string): number => {
+      let count = 0
+      for (const rule of rules.values()) if (rule.target === id) count += 1
+      return count
+    }
+    /** 「该 ID 不是活着的组」——`groups` / 运行目录都没有它（可能只有离线规则）。 */
+    const live = (id: string) => groups.has(id) || models.has(id)
+    const exists = (id: string) => live(id) || ruleCountOf(id) > 0
+    /** 目标 ID 不能被当成「新组」时的报错：离线规则占用要说清条数，否则用调用方的通用文案。 */
+    const occupied = (id: string, fallback: string): Error => {
+      const count = ruleCountOf(id)
+      if (count > 0 && !live(id)) {
+        return new Error('该 ID 已有 ' + count + ' 条离线映射，请先在「模型映射」里清理或改用整组合并')
+      }
+      return new Error(fallback)
+    }
     const defaults = new Map<string, string>()
     for (const group of base) for (const c of group.candidates) defaults.set(sourceKey(c), group.key)
     const move = (rows: unknown, id: string) => {
@@ -177,17 +206,20 @@ export class AggregateAliases {
     if (action === 'createGroup' || action === 'moveCandidates') {
       if (!validTarget(target)) throw new Error('聚合模型 ID 无效或已保留')
       if (action === 'createGroup') {
-        if (exists(target)) throw new Error('该聚合模型 ID 已存在')
+        if (exists(target)) throw occupied(target, '该聚合模型 ID 已存在')
         groups.add(target)
         setName(names, target, name)
       } else if (!exists(target) || !Array.isArray(candidates) || !candidates.length) {
         throw new Error('请选择目标组和候选')
+      } else if (!live(target)) {
+        // 目标只被离线规则占用：加进候选会**当场激活**那批历史映射（与 createGroup 同因）。
+        throw occupied(target, '请选择目标组和候选')
       }
       move(candidates === undefined ? [] : candidates, target)
     } else if (action === 'clearName') {
       if (!validTarget(from) || !names.delete(from)) throw new Error('未设置自定义展示名')
     } else {
-      if (!validTarget(from) || !exists(from)) throw new Error('找不到原聚合模型')
+      if (!validTarget(from) || !live(from)) throw new Error('找不到原聚合模型')
       const members = models.get(from)?.candidates ?? []
       if (action === 'deleteGroup') {
         if (!groups.has(from)) throw new Error('仅可删除自定义分组')
@@ -201,7 +233,7 @@ export class AggregateAliases {
         if (action === 'mergeGroup') {
           if (from === to || !exists(to)) throw new Error('请选择其他已有分组')
         } else if (action !== 'renameGroup') throw new Error('不支持的分组操作')
-        else if (from !== to && exists(to)) throw new Error('目标 ID 已存在，如需并入请使用整组合并')
+        else if (from !== to && exists(to)) throw occupied(to, '目标 ID 已存在，如需并入请使用整组合并')
         if (from !== to) {
           // 同时迁移离线规则。默认来源当前不可见时，保留精确覆盖直到渠道恢复。
           for (const [key, row] of rules) if (row.target === from) rules.set(key, { ...row, target: to })
