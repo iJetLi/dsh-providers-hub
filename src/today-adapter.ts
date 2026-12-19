@@ -379,6 +379,13 @@ export class TodayAdapter extends LlmAdapter {
     return await this.skeletonCatalog.listModels(provider)
   }
 
+  private catalogRevision = 0
+
+  /** 手动刷新独立于后台刷新器，不改变普通读取的缓存周期。 */
+  async refreshForPanel(): Promise<void> {
+    await this.catalog(true)
+  }
+
   /** 管理面板保留全部官方模型。路由只使用 listModels 的可选子集。 */
   listAllModels() {
     const all = new Map<string, TodayModelEntry>()
@@ -475,7 +482,8 @@ export class TodayAdapter extends LlmAdapter {
     return this.options.fetchImpl ?? this.options.fetchFor?.(accountId) ?? getChannelFetcher(this.product.id, accountId)
   }
 
-  private async catalog(): Promise<readonly CatalogEntry[]> {
+  private async catalog(force = false): Promise<readonly CatalogEntry[]> {
+    const revision = force ? ++this.catalogRevision : this.catalogRevision
     const slots = await this.options.slots()
     /**
      * ⚠️ **没有账号时不得清空 `lastCatalog`**（2026-12-19 三审 S4）。
@@ -494,7 +502,7 @@ export class TodayAdapter extends LlmAdapter {
       const credentialKey = todayCredentialFingerprint(slot.credential.cookie_raw)
       const cached = this.lastCatalog.find((item) => item.accountId === slot.accountId
         && item.credentialKey === credentialKey)
-      if (cached !== undefined && now - cached.at < (cached.failed ? WARM_THROTTLE_MS : CATALOG_TTL_MS)
+      if (!force && cached !== undefined && now - cached.at < (cached.failed ? WARM_THROTTLE_MS : CATALOG_TTL_MS)
         && !cached.entries.some((entry) => entry.resetAt !== undefined && entry.resetAt <= now)) {
         nextCache.push(cached)
         if (cached.failed) anyFailed = true
@@ -534,6 +542,8 @@ export class TodayAdapter extends LlmAdapter {
       }
     }
 
+    // 手动刷新之前开始的慢请求不能覆盖新权限。
+    if (revision !== this.catalogRevision) return this.syncCatalogEntries()
     this.lastCatalog = nextCache
     if (anyFailed) this.lastCatalogFailAt = now
     return this.syncCatalogEntries()

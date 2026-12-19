@@ -1354,6 +1354,48 @@ describe('model.list / model.setDisabled 端点', () => {
    * ⚠️ 并钉住「缺失不写空串」—— 空串会让客户端画出 0 高度的第二行（行距变松），
    * 而且与「上游确实给了空介绍」无法区分。
    */
+  it('model.list 只在 force 严格为 true 时重查，面板保留关闭项，聚合只用可选项', async () => {
+    const models = [{ id: 'a', name: '旧' }, { id: 'b', name: 'B' }]
+    const refresh = vi.fn(async () => {})
+    const refreshForPanel = vi.fn(async () => { models[0]!.name = '新' })
+    const updateProviderCatalog = vi.fn(async () => {})
+    const { call } = registerEndpoints({
+      models, disabledModels: { trae: { b: true } },
+      modelAdapters: {
+        trae: { listAllModels: () => models, refreshForPanel, refresh },
+        aggregate: { listAllModels: () => [], updateProviderCatalog },
+      },
+    })
+    await call('model.list', { provider: 'trae' })
+    await call('model.list', { provider: 'trae', force: 'true' })
+    expect(refreshForPanel).not.toHaveBeenCalled()
+    const result = await call('model.list', { provider: 'trae', force: true })
+    expect(result.value).toMatchObject({ refreshMode: 'catalog', models: [
+      { id: 'a', name: '新', disabled: false }, { id: 'b', disabled: true },
+    ] })
+    expect(refreshForPanel).toHaveBeenCalledTimes(1)
+    expect(refresh).not.toHaveBeenCalled()
+    expect(updateProviderCatalog).toHaveBeenCalledWith('trae', [expect.objectContaining({ id: 'a', name: '新' })])
+  })
+
+  it('同渠道并发刷新合并，失败后可重试，不支持的渠道明确降级', async () => {
+    let finish!: () => void
+    const wait = new Promise<void>(resolve => { finish = resolve })
+    const refresh = vi.fn(async () => { await wait }).mockRejectedValueOnce(new Error('offline'))
+    const { call } = registerEndpoints({ models: [], modelAdapters: {
+      trae: { listAllModels: () => [], refresh },
+      opencode: { listAllModels: () => [] },
+    } })
+    const run = () => call('model.list', { provider: 'trae', force: true })
+    expect((await run()).ok).toBe(false)
+    const both = Promise.all([run(), run()])
+    const other = await call('model.list', { provider: 'opencode', force: true })
+    expect(other.value).toMatchObject({ refreshMode: 'list' })
+    finish()
+    expect((await both).every(r => r.ok)).toBe(true)
+    expect(refresh).toHaveBeenCalledTimes(2)
+  })
+
   it('model.list 透传目录中的账号级限制，不写入模型开关', async () => {
     const accountRestrictions = [{ accountId: 'a', reason: 'quota' as const, resetAt: 1800000000000 }]
     const { call } = registerEndpoints({
@@ -1493,6 +1535,9 @@ describe('model.list / model.setDisabled 端点', () => {
      * 省略时退化为「listModels + 裸 id 补回」的历史行为。
      */
     modelAdapters?: Record<string, {
+      refreshForPanel?(): Promise<void>
+      refresh?(): Promise<void>
+      updateProviderCatalog?(provider: string, models: readonly { id: string; name?: string }[]): Promise<void>
       listAllModels(): readonly { id: string; name: string }[]
       /**
        * 「这份目录**确认**来自远端完整读取」的适配器自报钩子。

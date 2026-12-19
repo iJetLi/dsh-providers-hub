@@ -520,3 +520,18 @@ describe('★★ F6：hasNextCandidate 因后备而变宽（最后一个常规�
       '★ 最后一个候选（后备）没有退路 ⇒ 不挂标记（排队照旧等待，不是让排队失效）').toBe(false)
   })
 })
+
+it('手动刷新单个渠道即时更新聚合候选，不重新请求其它渠道', async () => {
+  const ctx = makeCtx({ trae: [{ id: 'qwen4-max' }], workbuddy: [{ id: 'qwen4-max' }] })
+  const adapter = new AggregateAdapter(ctx, { accountPool: makePool(), expiryProbe: async () => Date.now() + 60000 })
+  const listed = vi.spyOn((ctx as {llm: {listModels(provider: string): Promise<unknown>}}).llm, 'listModels')
+  const providers = async () => (await adapter.refreshCatalog()).find(m => m.key === 'qwen4-max')?.candidates.map(c => c.provider)
+  expect(await providers()).toEqual(['trae', 'workbuddy'])
+  const clear = vi.spyOn(adapter, 'clearChoiceCache')
+  await adapter.updateProviderCatalog('trae', [])
+  expect(await providers()).toEqual(['workbuddy'])
+  await adapter.updateProviderCatalog('trae', [{ id: 'qwen4-max' }])
+  expect(await providers()).toEqual(['trae', 'workbuddy'])
+  expect(listed).toHaveBeenCalledTimes(2)
+  expect(clear).toHaveBeenCalledTimes(2)
+})

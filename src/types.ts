@@ -1573,6 +1573,8 @@ export interface RpcOnboardingClaimResponse {
 /** RPC: 列出某 provider 的模型请求 */
 export interface RpcModelListRequest {
   provider: string
+  /** 仅用户手动刷新时传 true。普通读取与定时轮询仍走各渠道缓存。 */
+  force?: boolean
 }
 
 /**
@@ -1654,6 +1656,8 @@ export interface RpcModelListEntry {
 /** RPC: 列出某 provider 的模型响应 */
 export interface RpcModelListResponse {
   models: RpcModelListEntry[]
+  /** 表示实际调用的刷新路径，不承诺每个账号的上游请求均成功。 */
+  refreshMode?: 'catalog' | 'aggregate' | 'list'
 }
 
 /** RPC: 打开/关闭某个模型请求 */
