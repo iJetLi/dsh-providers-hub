@@ -105,6 +105,14 @@ import type { MinimaxProduct } from './minimax-product.js'
 import type { MinimaxCredential } from './minimax.js'
 import { fetchDoubaoBalanceDetailed } from './doubao-credits.js'
 import type { DoubaoCredential } from './doubao.js'
+// ⚠️ 商汤小浣熊 / DevEco Code（2026-12-19）：两家均无逐包到期时间，折算走
+//    「有余额即 NEVER」口径（与 modelscope / marvis 同格）。
+import { fetchRaccoonCreditBalance } from './raccoon-credits.js'
+import { RACCOON } from './raccoon-product.js'
+import type { RaccoonCredential } from './raccoon.js'
+import { fetchDevecoCreditBalance } from './deveco-credits.js'
+import { DEVECO } from './deveco-product.js'
+import type { DevecoCredential } from './deveco.js'
 import { runtimeOf, type ProviderExpiryContext } from './provider-runtime.js'
 
 /**
@@ -286,6 +294,17 @@ export const WIRED_EXPIRY_PROVIDERS: readonly string[] = Object.freeze([
   //    ⚠️ 两站各一：账池不互通、域名不同（`*.agnes-ai.cn` / `*.agnes-ai.com`）。
   'agnescode',
   'agnescodeintl',
+  // ⚠️ 商汤小浣熊（raccoon）与 DevEco Code（2026-12-19）：这两家**在
+  //    `AGGREGATE_CHANNELS` 里却不在本表**，长期被候选闸门静默剔除（用户报障
+  //    「有额度却进不了候选池」）。二者都**没有逐包到期时间**：raccoon 的
+  //    `makePackage` 三个时间字段全空，deveco 的积分包同理（配额回退只有窗口级
+  //    `cycleEndTime`）⇒ 折算原语走 `sharedPackageExpiry` 的「有余额即 `NEVER`、
+  //    烧光即 `UNUSABLE`」口径（与 modelscope / autoclaw / marvis 同格）。
+  //    已知代价（用户已接受）：烧光时不会被提前剔出轮换，会失败一次再换号。
+  //    ⚠️ 决定候选表可见性的是本表、不是 `AGGREGATE_CHANNELS` —— 该陷阱在本仓已复发
+  //    十余次，这次是 raccoon / deveco 两家的补齐。
+  'raccoon',
+  'deveco',
   'today',
   'todayintl',
   // ⚠️ **Qoder**（中国版 / 国际版，2026-10-20，用户要求补齐三档分档 + 永久锁）。
@@ -1539,6 +1558,42 @@ export async function agnescodeExpiry(
     async () => {
       const result = await fetchAgnescodeBalanceDetailed(product, credential, fetcher)
       // ⚠️ 与 modelscope 同口径：`balance: null`（查不到）⇒ UNUSABLE。
+      return result.balance
+    },
+  ))
+}
+
+/**
+ * 商汤小浣熊（raccoon，2026-12-19）：钱包三个池（奖励 / 每日 / 会员 / 充值）都是
+ * 标量余额，`makePackage` 的 `deductionEndTime` / `cycleEndTime` / `expiredTime`
+ * **全空** ⇒ 与 modelscope / marvis **同格**：有 `active && remaining > 0` 的包
+ * ⇒ `NEVER`（可路由）、一个都没有 ⇒ `UNUSABLE`（剔除）。
+ * ⚠️ 不臆造「每日积分次日零点重置」这种上游未下发的时刻（本仓红线）。
+ */
+export async function raccoonExpiry(
+  credential: RaccoonCredential,
+  cached?: () => Promise<CreditBalance | null | undefined>,
+): Promise<number> {
+  return sharedPackageExpiry(() => fetchBalanceWithCache(
+    cached,
+    () => fetchRaccoonCreditBalance(RACCOON, credential),
+  ))
+}
+
+/**
+ * DevEco Code（deveco，2026-12-19）：积分端点只回三个聚合标量、配额回退只有
+ * 窗口级 `nextResetTime`（映射到 `cycleEndTime`，不是逐包 `deductionEndTime`）
+ * ⇒ 与 raccoon / autoclaw 同格：有余额即 `NEVER`、烧光即 `UNUSABLE`。
+ * ⚠️ 不把窗口级重置时刻当逐包扣费截止（那会把长期积分误判成马上作废）。
+ */
+export async function devecoExpiry(
+  credential: DevecoCredential,
+  cached?: () => Promise<CreditBalance | null | undefined>,
+): Promise<number> {
+  return sharedPackageExpiry(() => fetchBalanceWithCache(
+    cached,
+    async () => {
+      const result = await fetchDevecoCreditBalance(credential, DEVECO)
       return result.balance
     },
   ))

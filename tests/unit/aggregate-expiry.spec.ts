@@ -136,8 +136,9 @@ describe('真实临期探针：未接入的渠道必须返回 UNUSABLE（否则�
       getAvailableAccount: async () => ({ entry: { id: 'a1' }, credential: {} }),
     } as never
     const probe = createExpiryProbe(pool, anyModel)
-    expect(await probe('raccoon')).toBe(UNUSABLE)
+    // ⚠️ raccoon 已于 2026-12-19 接入，不再是「未接入」哨兵。
     expect(await probe('cline')).toBe(UNUSABLE)
+    expect(await probe('gemini')).toBe(UNUSABLE)
     expect(await probe('opencode')).toBe(UNUSABLE)
   })
 
@@ -241,8 +242,9 @@ describe('★ WIRED_EXPIRY_PROVIDERS：未接入渠道必须被剔除、已接�
       ],
     } as never
     const probe = createExpiryProbe(pool, async () => 'm1')
-    // raccoon：真实渠道但**未接入**折算；not-a-channel：根本不存在的 id
-    expect(await probe('raccoon')).toBe(-1)
+    // ⚠️ raccoon 已于 2026-12-19 接入折算（不再是未接入哨兵），改用 cline。
+    // cline：真实渠道但**未接入**折算；not-a-channel：根本不存在的 id
+    expect(await probe('cline')).toBe(-1)
     expect(await probe('not-a-channel')).toBe(-1)
   })
 
@@ -378,8 +380,9 @@ describe('★ 第 3 轮审计：未接入渠道必须短路（不取号、不读
     const probe = createExpiryProbe(pool, async () => { modelIdCalls += 1; return 'm1' })
 
     // 未接入的渠道（不在 WIRED_EXPIRY_PROVIDERS 里）
+    // ⚠️ raccoon 已于 2026-12-19 接入（无逐包到期时间 ⇒ 有余额即 NEVER），不再当未接入哨兵。
     expect(await probe('cline')).toBe(UNUSABLE)
-    expect(await probe('raccoon')).toBe(UNUSABLE)
+    expect(await probe('gemini')).toBe(UNUSABLE)
     expect(await probe('not-a-channel')).toBe(UNUSABLE)
     expect(modelIdCalls).toBe(0)
     expect(accountCalls).toBe(0)

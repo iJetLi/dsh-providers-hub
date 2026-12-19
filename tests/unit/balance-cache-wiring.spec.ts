@@ -275,6 +275,9 @@ describe('★★ 接线的**透传**腿（`provider-expiry.ts` 的 `context.cach
     //    **不**回落自取（那是结论，不是缺席）⇒ 属于正常形态，不进下面那张例外表。
     'codearts',
     'doubao',
+    // ⚠️ 2026-12-19：商汤小浣熊 / DevEco Code 接进折算时也接了 cachedBalance 透传。
+    'raccoon',
+    'deveco',
   ] as const
 
   it('★★ 所有接了 `cachedBalance` 透传的渠道都必须真的透传（本表即清单）', async () => {
