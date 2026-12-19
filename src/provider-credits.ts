@@ -53,6 +53,7 @@
  *（三者都没传 `fetchImpl`）逐字等价，故生产行为不变。
  */
 
+import { guardedLobsteraiFetch, lobsteraiPaused } from './lobsterai-safety.js'
 import { CODEBUDDY, WORKBUDDY } from './product.js'
 import { getChannelFetcher } from './channel-http-client.js'
 import type { BuddyCredential } from './buddy.js'
@@ -480,8 +481,9 @@ export function createProviderCredits(
     },
 
     lobsterai: {
-      fetchBalance: (credential) =>
-        fetchLobsteraiCreditBalance(credential as LobsteraiCredential, LOBSTERAI),
+      fetchBalance: (credential, call) =>
+        fetchLobsteraiCreditBalance(credential as LobsteraiCredential, LOBSTERAI,
+          guardedLobsteraiFetch(call?.accountPool, call?.accountId)),
       /**
        * LobsterAI 的 `clientVersion` 是签到必填参数，需**动态**解析
        *（带 TTL 缓存，通常无额外网络开销）—— 故必须惰性调用，不能在注册时
@@ -493,11 +495,15 @@ export function createProviderCredits(
        * 领取流程内部已做 slot/context 预检 ⇒ `precheckStatus: false`
        *（外部再查一次纯属重复请求）。
        */
-      claim: async (credential) => {
+      claim: async (credential, entry, call) => {
+        if (entry?.enabled === false || entry?.policyBlockedAtMs || lobsteraiPaused(call?.accountPool, entry?.id)) {
+          return { kind: 'failed', code: -1, message: 'LobsterAI 账号已停用，未发起签到' }
+        }
         const clientVersion = deps.lobsteraiClientVersion !== undefined
           ? await deps.lobsteraiClientVersion()
           : LOBSTERAI.fallbackClientVersion
-        return claimLobsteraiDailyCheckin(credential as LobsteraiCredential, LOBSTERAI, clientVersion)
+        return claimLobsteraiDailyCheckin(credential as LobsteraiCredential, LOBSTERAI, clientVersion,
+          guardedLobsteraiFetch(call?.accountPool, entry?.id))
       },
       precheckStatus: false,
     },

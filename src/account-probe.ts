@@ -29,6 +29,7 @@
  *    `getAvailableAccount`（自动选择，只认启用账号）。
  */
 
+import { LobsteraiRestrictionError } from './lobsterai-safety.js'
 import { createUserMessage, type LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { LlmError } from './llm-error-compat.js'
 import {
@@ -128,6 +129,7 @@ const PROBE_TIMEOUT_MS = 120_000
  * 真实的 {@link AccountPool} 结构上即满足此接口。
  */
 export interface ProbePool {
+  markAccountPolicyBlocked?(id: string, message: string): Promise<void>
   qoderTrafficGuardEnabled?(provider: QoderTrafficProvider): boolean
   /** 按 id 查找账号（含已停用）。 */
   findAccount(id: string): ProviderAccountEntry | undefined
@@ -225,6 +227,7 @@ async function probeWithAdapter(
   modelId: string,
   timeoutMs: number,
   options?: { qoderTrafficGuardEnabled?: boolean },
+  pool?: ProbePool,
 ): Promise<ProbeModelResult> {
   const signal = AbortSignal.timeout(timeoutMs)
 
@@ -328,6 +331,10 @@ async function probeWithAdapter(
     return { modelId, ok: true }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
+    if (error instanceof LobsteraiRestrictionError && entry.provider === 'lobsterai') {
+      await pool?.markAccountPolicyBlocked?.(entry.id, error.message)
+      return { modelId, ok: false, message: error.message }
+    }
     if (isRateLimitFailure(error)) {
       // [patch-codearts-probe-ratelimit] 上游的重置时刻是**滚动**的：每次撞限流都会
       // 把它往后推。这里必须把它解析出来一并回传，否则调用方只能保留存储里的旧值，
@@ -412,6 +419,12 @@ async function probeWithAdapter(
 /** 默认探测实现：解析该账号凭据后用真实适配器发请求。 */
 function makeDefaultProbe(pool: ProbePool, timeoutMs: number) {
   return async (entry: ProviderAccountEntry, modelId: string): Promise<ProbeModelResult> => {
+    if (entry.provider === 'lobsterai') {
+      const account = pool.findAccount(entry.id)
+      if (!account || !account.enabled || account.policyBlockedAtMs) {
+        return { modelId, ok: false, message: 'LobsterAI 账号已停用，未发起探测' }
+      }
+    }
     const credential = await pool.resolveCredentialForAccount(entry.id)
     if (credential === undefined) {
       return { modelId, ok: false, message: '无法确认：凭据不可用' }
@@ -419,7 +432,7 @@ function makeDefaultProbe(pool: ProbePool, timeoutMs: number) {
     const qoderTrafficGuardEnabled = entry.provider === 'qoder' || entry.provider === 'qodercn'
       ? pool.qoderTrafficGuardEnabled?.(entry.provider)
       : undefined
-    return probeWithAdapter(entry, credential, modelId, timeoutMs, { qoderTrafficGuardEnabled })
+    return probeWithAdapter(entry, credential, modelId, timeoutMs, { qoderTrafficGuardEnabled }, pool)
   }
 }
 

@@ -1426,10 +1426,11 @@ export async function lobsteraiExpiry(
   product: LobsteraiProduct,
   /** 共享读数入口（见 {@link buddyExpiry} 的同名参数）。 */
   cached?: () => Promise<CreditBalance | null | undefined>,
+  fetcher?: typeof fetch,
 ): Promise<number> {
   return sharedPackageExpiry(() => fetchBalanceWithCache(
     cached,
-    () => fetchLobsteraiCreditBalance(credential, product),
+    () => fetchLobsteraiCreditBalance(credential, product, fetcher),
   ))
 }
 

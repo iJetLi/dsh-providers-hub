@@ -21,6 +21,7 @@
  * 它们处理的是 **OpenAI 协议层的通用陷阱**，与具体厂商无关。
  */
 
+import { lobsteraiPaused, lobsteraiRestriction, LobsteraiRestrictionError, stopLobsterai } from './lobsterai-safety.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { LlmError } from './llm-error-compat.js'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
@@ -1527,15 +1528,32 @@ export class LobsteraiAdapter extends LlmAdapter {
     const body = JSON.stringify(bodyObj)
 
     // 4. 发送请求（401/403 时刷新一次凭据后重试）
-    let response = await this.send(credential, body, options)
+    const sendChecked = async (current: LobsteraiCredential): Promise<Response> => {
+      const pool = this.options.accountPool
+      if (lobsteraiPaused(pool, currentAccountId)) throw new LobsteraiRestrictionError('LobsterAI 账号已停用')
+      const result = await this.send(current, body, options)
+      if (!result.ok || result.headers.get('content-type')?.includes('application/json')) {
+        const raw = await result.clone().text()
+        let payload: unknown
+        try { payload = JSON.parse(raw) } catch { payload = { message: raw } }
+        const reason = lobsteraiRestriction(payload)
+        if (reason) await stopLobsterai(pool, currentAccountId, reason)
+      }
+      return result
+    }
+    let response = await sendChecked(credential)
     if (!response.ok && (response.status === 401 || response.status === 403)) {
       await this.options.refresh()
       const refreshed = await this.options.resolveCredential(options.model, options.sessionId)
       if (refreshed === undefined || refreshed.access_token.length === 0) {
         throw new LlmError('lobsterai: credential expired and refresh failed', 'AUTH', { status: response.status })
       }
+      const credentialBeforeRefresh = credential.access_token
       credential = refreshed
-      response = await this.send(credential, body, options)
+      if (this.options.accountPool && refreshed.access_token !== credentialBeforeRefresh) {
+        currentAccountId = await this.options.accountPool.findAccountIdByCredential(this.product.id, refreshed.access_token)
+      }
+      response = await sendChecked(credential)
     }
 
     // 5. 统一的重试循环：**HTTP 非 2xx 与流内错误帧都参与换号**。
@@ -1571,6 +1589,9 @@ export class LobsteraiAdapter extends LlmAdapter {
           return
         } catch (error) {
           // 传输/超时错误：如实抛出，由 harness 决定是否重试整个回合（不在这里换号）。
+          if (error instanceof LobsteraiRestrictionError) {
+            await stopLobsterai(this.options.accountPool, currentAccountId, error.message)
+          }
           if (!(error instanceof LobsteraiStreamError)) throw error
 
           // ⚠️ **已产出内容后绝不能换号**（真实缺陷，2026-09-23 修复）。
@@ -1667,7 +1688,7 @@ export class LobsteraiAdapter extends LlmAdapter {
       tried.add(next.entry.id)
       credential = next.credential
       currentAccountId = next.entry.id
-      response = await this.send(credential, body, options)
+      response = await sendChecked(credential)
     }
   }
 
@@ -1840,6 +1861,8 @@ export class LobsteraiAdapter extends LlmAdapter {
           } catch {
             continue
           }
+          const restriction = lobsteraiRestriction(data)
+          if (restriction) throw new LobsteraiRestrictionError(restriction)
           if (data.error !== undefined) {
             // ⚠️ 必须抛**可分类的** `LobsteraiStreamError`：额度耗尽正是以
             // 这个形态下发的（HTTP 200 + `{error:{message:'免费额度已用完，请升级套餐'}}`），
