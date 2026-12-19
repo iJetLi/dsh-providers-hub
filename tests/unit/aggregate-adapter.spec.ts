@@ -2173,7 +2173,7 @@ describe('★ 未接入临期折算的渠道：模型**仍然可见**（用户 2
 
   it('`auto` 始终在目录里（它不参与任何过滤，池跨全部渠道）', async () => {
     const adapter = new AggregateAdapter(
-      makeCtx({ raccoon: [{ id: 'sn-glm-5-3', name: 'GLM-5-3 · x0.75' }] }),
+      makeCtx({ cline: [{ id: 'sn-glm-5-3', name: 'GLM-5-3 · x0.75' }] }),
       { accountPool: pool, expiryProbe: async () => 100 },
     )
     const models = await adapter.listModels(AGGREGATE_PROVIDER)
@@ -4149,7 +4149,7 @@ describe('★★ 上下文窗口：候选集的**最大值**（真实缺陷：�
  * 门控（早于余额探测）→ `NEVER` 兜底（未接入渠道不探针）→ 排序（手工位次）。
  */
 describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
-  /** 造一个双渠道世界：`buddy` 已接入折算，`raccoon` 未接入（`WIRED_EXPIRY_PROVIDERS` 里没有）。 */
+  /** 造一个双渠道世界：`buddy` 已接入折算，`cline` 未接入（`WIRED_EXPIRY_PROVIDERS` 里没有）。 */
   const makeWorld = (options: {
     allowed?: () => Record<string, Record<string, Record<string, boolean>>>
     rejections?: () => Record<string, Record<string, Record<string, boolean>>>
@@ -4161,7 +4161,7 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
     const ctx = {
       logger: { warn: () => {}, info: () => {}, error: () => {} },
       llm: {
-        listProviders: () => [{ id: 'buddy' }, { id: 'raccoon' }],
+        listProviders: () => [{ id: 'buddy' }, { id: 'cline' }],
         listModels: async (provider: string) => [
           { id: 'deepseek-v4.1-flash', name: `Deepseek-V4.1-Flash · ${provider}` },
         ],
@@ -4183,7 +4183,7 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
       //    —— 这正是「NEVER 兜底」用例要抓的形态。
       expiryProbe: async (provider: string) => {
         probed.push(provider)
-        return provider === 'raccoon' ? -1 : 100
+        return provider === 'cline' ? -1 : 100
       },
       ...options,
     })
@@ -4197,11 +4197,11 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
   }
 
   it('★ 未接入渠道的候选**未放行** ⇒ 不在池里，且**一次探针都不该被调**（它不该打上游）', async () => {
-    // ⚠️⚠️ 本用例的世界**只有 raccoon 一个渠道**（全未接入）—— 这一点是刻意的。
-    //    第一版用「buddy + raccoon」的世界，且断言 `probed === ['buddy']`：
+    // ⚠️⚠️ 本用例的世界**只有 cline 一个渠道**（全未接入）—— 这一点是刻意的。
+    //    第一版用「buddy + cline」的世界，且断言 `probed === ['buddy']`：
     //    **变异验证实测它无牙** —— 把门控整段换成旧的「只过滤显式拒绝」后，
-    //    `raccoon` 会进池并被探针折算成 `UNUSABLE` ⇒ 它照样不进候选序、
-    //    `sent` 照样只有 buddy ⇒ **用例仍绿**（差异只在 `probed` 里多了个 raccoon，
+    //    `cline` 会进池并被探针折算成 `UNUSABLE` ⇒ 它照样不进候选序、
+    //    `sent` 照样只有 buddy ⇒ **用例仍绿**（差异只在 `probed` 里多了个 cline，
     //    而那正是它该抓的 —— 但我第一版把它写成了「buddy 先成功所以探针只到 buddy」）。
     //    ⇒ 现在世界只有未接入渠道：门控缺失 ⇒ 它在池里、**甚至可能被发往**
     //    （探针返回 UNUSABLE 才会拦它，而那是另一道闸门、不是门控）。
@@ -4210,7 +4210,7 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
     const ctx = {
       logger: { warn: () => {}, info: () => {}, error: () => {} },
       llm: {
-        listProviders: () => [{ id: 'raccoon' }],
+        listProviders: () => [{ id: 'cline' }],
         listModels: async () => [{ id: 'sn-glm-5-3', name: 'GLM-5-3 · x0.75' }],
         resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
         stream: (o: { provider: string }) => {
@@ -4237,19 +4237,19 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
 
   it('★★ 未接入渠道的候选**已放行** ⇒ 在池里且参与路由（不探针，直接 NEVER）', async () => {
     // ⚠️⚠️ **两个方向都要测**：只测「未放行不在池里」时，把门控整段删掉用例仍然全绿
-    //   （因为 `raccoon` 的探针恰好返回 UNUSABLE，会被折算掉）⇒ 那条用例**没有牙**。
-    //    本用例才是抓「门控 + NEVER 兜底」的那一条：放行后 `raccoon` 的探针
+    //   （因为 `cline` 的探针恰好返回 UNUSABLE，会被折算掉）⇒ 那条用例**没有牙**。
+    //    本用例才是抓「门控 + NEVER 兜底」的那一条：放行后 `cline` 的探针
     //    **返回 UNUSABLE**，若没有 NEVER 兜底它就会被剔除、请求永不发往它。
     const { adapter, probed, sent } = makeWorld({
-      allowed: () => ({ 'deepseek-v4-1-flash': { raccoon: { 'deepseek-v4.1-flash': true } } }),
+      allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'deepseek-v4.1-flash': true } } }),
     })
     const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
     await drain(call as never)
-    // ⚠️ 关键断言：探针**没有被 raccoon 调用**（未接入渠道不探测）—— 它的 `expiry` 直接是 NEVER。
+    // ⚠️ 关键断言：探针**没有被 cline 调用**（未接入渠道不探测）—— 它的 `expiry` 直接是 NEVER。
     expect(probed, '★ 未接入渠道不得被探针折算（否则会被 UNUSABLE 剔除）').toEqual(['buddy'])
-    // 且它真的在候选序里（buddy 临期 100 先发；raccoon 是 NEVER 排最后，但**在池里**）。
+    // 且它真的在候选序里（buddy 临期 100 先发；cline 是 NEVER 排最后，但**在池里**）。
     const catalog = await adapter.describeCatalog()
-    expect(catalog.models[0]!.candidates.find((c) => c.provider === 'raccoon')!.state).toBe('allowed')
+    expect(catalog.models[0]!.candidates.find((c) => c.provider === 'cline')!.state).toBe('allowed')
   })
 
   it('★★ 已放行的未接入候选在 buddy 失败时**真的被回落到**（不是只留在候选表里）', async () => {
@@ -4260,7 +4260,7 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
     const ctx = {
       logger: { warn: () => {}, info: () => {}, error: () => {} },
       llm: {
-        listProviders: () => [{ id: 'buddy' }, { id: 'raccoon' }],
+        listProviders: () => [{ id: 'buddy' }, { id: 'cline' }],
         listModels: async (provider: string) => [
           { id: 'deepseek-v4.1-flash', name: `Deepseek-V4.1-Flash · ${provider}` },
         ],
@@ -4280,20 +4280,20 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
     } as never
     const adapter = new AggregateAdapter(ctx, {
       accountPool: pool,
-      expiryProbe: async (provider: string) => (provider === 'raccoon' ? -1 : 100),
-      allowed: () => ({ 'deepseek-v4-1-flash': { raccoon: { 'deepseek-v4.1-flash': true } } }),
+      expiryProbe: async (provider: string) => (provider === 'cline' ? -1 : 100),
+      allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'deepseek-v4.1-flash': true } } }),
     })
     const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
     await drain(call as never)
-    expect(sent, '★ buddy 失败后必须回落到手工打开的 raccoon').toEqual(['buddy', 'raccoon'])
+    expect(sent, '★ buddy 失败后必须回落到手工打开的 cline').toEqual(['buddy', 'cline'])
   })
 
-  it('★ 对照：**未放行**时 buddy 失败 ⇒ 不回落（raccoon 不在池里）', async () => {
+  it('★ 对照：**未放行**时 buddy 失败 ⇒ 不回落（cline 不在池里）', async () => {
     const sent: string[] = []
     const ctx = {
       logger: { warn: () => {}, info: () => {}, error: () => {} },
       llm: {
-        listProviders: () => [{ id: 'buddy' }, { id: 'raccoon' }],
+        listProviders: () => [{ id: 'buddy' }, { id: 'cline' }],
         listModels: async () => [{ id: 'deepseek-v4.1-flash', name: 'M' }],
         resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
         stream: (o: { provider: string }) => {
@@ -4311,7 +4311,7 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
     } as never
     const adapter = new AggregateAdapter(ctx, {
       accountPool: pool,
-      expiryProbe: async (provider: string) => (provider === 'raccoon' ? -1 : 100),
+      expiryProbe: async (provider: string) => (provider === 'cline' ? -1 : 100),
     })
     const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
     await expect(drain(call as never)).rejects.toThrow()
@@ -4320,7 +4320,7 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
 
   it('★ 已接入渠道照旧走探针（NEVER 兜底不得顺手把它们也跳过）', async () => {
     const { adapter, probed } = makeWorld({
-      allowed: () => ({ 'deepseek-v4-1-flash': { raccoon: { 'deepseek-v4.1-flash': true } } }),
+      allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'deepseek-v4.1-flash': true } } }),
     })
     const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
     await drain(call as never)
@@ -4355,21 +4355,21 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
     it('★ mode=manual + 有顺序 ⇒ 严格按手工位次（即使临期更晚）', async () => {
       const { adapter, sent } = makeWorld({
         orderMode: () => 'manual',
-        // buddy 临期 100（更早），raccoon 未接入 ⇒ NEVER。手工序把 raccoon 排第一
-        // ⇒ **必须先发 raccoon**，否则「拖动排序」被临期值静默覆盖。
-        order: () => ({ 'deepseek-v4-1-flash': ['raccoon\u0000deepseek-v4.1-flash', 'buddy\u0000deepseek-v4.1-flash'] }),
-        allowed: () => ({ 'deepseek-v4-1-flash': { raccoon: { 'deepseek-v4.1-flash': true } } }),
+        // buddy 临期 100（更早），cline 未接入 ⇒ NEVER。手工序把 cline 排第一
+        // ⇒ **必须先发 cline**，否则「拖动排序」被临期值静默覆盖。
+        order: () => ({ 'deepseek-v4-1-flash': ['cline\u0000deepseek-v4.1-flash', 'buddy\u0000deepseek-v4.1-flash'] }),
+        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'deepseek-v4.1-flash': true } } }),
       })
       const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
       await drain(call as never)
-      expect(sent, '★ 手工位次必须严格优先（不被临期覆盖）').toEqual(['raccoon/deepseek-v4.1-flash'])
+      expect(sent, '★ 手工位次必须严格优先（不被临期覆盖）').toEqual(['cline/deepseek-v4.1-flash'])
     })
 
     it('★ mode=manual 但该模型**没有**顺序 ⇒ 回落临期序（缺键 = 未自定义）', async () => {
       const { adapter, sent } = makeWorld({
         orderMode: () => 'manual',
         order: () => ({}),
-        allowed: () => ({ 'deepseek-v4-1-flash': { raccoon: { 'deepseek-v4.1-flash': true } } }),
+        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'deepseek-v4.1-flash': true } } }),
       })
       const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
       await drain(call as never)
@@ -4379,8 +4379,8 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
     it('★ mode=expiry ⇒ 忽略顺序表（即便有内容）', async () => {
       const { adapter, sent } = makeWorld({
         orderMode: () => 'expiry',
-        order: () => ({ 'deepseek-v4-1-flash': ['raccoon\u0000deepseek-v4.1-flash', 'buddy\u0000deepseek-v4.1-flash'] }),
-        allowed: () => ({ 'deepseek-v4-1-flash': { raccoon: { 'deepseek-v4.1-flash': true } } }),
+        order: () => ({ 'deepseek-v4-1-flash': ['cline\u0000deepseek-v4.1-flash', 'buddy\u0000deepseek-v4.1-flash'] }),
+        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'deepseek-v4.1-flash': true } } }),
       })
       const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
       await drain(call as never)
@@ -4390,8 +4390,8 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
     it('★ `auto` 在 manual 模式下**仍按临期**（用户 Q6=C 的取舍）', async () => {
       const { adapter, sent } = makeWorld({
         orderMode: () => 'manual',
-        order: () => ({ auto: ['raccoon\u0000deepseek-v4.1-flash'] }),
-        allowed: () => ({ 'deepseek-v4-1-flash': { raccoon: { 'deepseek-v4.1-flash': true } } }),
+        order: () => ({ auto: ['cline\u0000deepseek-v4.1-flash'] }),
+        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'deepseek-v4.1-flash': true } } }),
       })
       const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'auto')
       await drain(call as never)
@@ -4405,12 +4405,12 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
       //    匹配不到 ⇒ `manualRankOf` 返回 `undefined` ⇒ 视为「未排过」。
       const { adapter, sent } = makeWorld({
         orderMode: () => 'manual',
-        order: () => ({ 'deepseek-v4-1-flash': ['raccoon\u0000drifted-away'] }),
-        allowed: () => ({ 'deepseek-v4-1-flash': { raccoon: { 'deepseek-v4.1-flash': true } } }),
+        order: () => ({ 'deepseek-v4-1-flash': ['cline\u0000drifted-away'] }),
+        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'deepseek-v4.1-flash': true } } }),
       })
       const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
       await drain(call as never)
-      // 两条候选**都未排过**（漂移键匹配不到）⇒ 按临期：buddy 100 先于 raccoon 的 NEVER。
+      // 两条候选**都未排过**（漂移键匹配不到）⇒ 按临期：buddy 100 先于 cline 的 NEVER。
       expect(sent, '漂移键不得报错；全都未排过 ⇒ 落临期序').toEqual(['buddy/deepseek-v4.1-flash'])
     })
 
@@ -4419,25 +4419,25 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
       //   （两者都给 buddy 先发）。
       const { adapter, sent } = makeWorld({
         orderMode: () => 'manual',
-        order: () => ({ 'deepseek-v4-1-flash': ['raccoon\u0000deepseek-v4.1-flash'] }),
-        allowed: () => ({ 'deepseek-v4-1-flash': { raccoon: { 'deepseek-v4.1-flash': true } } }),
+        order: () => ({ 'deepseek-v4-1-flash': ['cline\u0000deepseek-v4.1-flash'] }),
+        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'deepseek-v4.1-flash': true } } }),
       })
       const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
       await drain(call as never)
-      expect(sent, '★ 正确键 ⇒ 手工序把 raccoon 提到 buddy 之前').toEqual(['raccoon/deepseek-v4.1-flash'])
+      expect(sent, '★ 正确键 ⇒ 手工序把 cline 提到 buddy 之前').toEqual(['cline/deepseek-v4.1-flash'])
     })
 
     it('★ 未排过的候选按临期**追加在已排过的之后**（新增候补不得因没有位次而消失）', async () => {
-      // 手工序只排了 raccoon（NEVER，临期最晚）⇒ buddy（临期 100，更早）**未排过**，
+      // 手工序只排了 cline（NEVER，临期最晚）⇒ buddy（临期 100，更早）**未排过**，
       // 但按 Q3=A 的语义它必须**排在被排过的之后**，而不是按临期插到前面。
       const { adapter, sent } = makeWorld({
         orderMode: () => 'manual',
-        order: () => ({ 'deepseek-v4-1-flash': ['raccoon\u0000deepseek-v4.1-flash'] }),
-        allowed: () => ({ 'deepseek-v4-1-flash': { raccoon: { 'deepseek-v4.1-flash': true } } }),
+        order: () => ({ 'deepseek-v4-1-flash': ['cline\u0000deepseek-v4.1-flash'] }),
+        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'deepseek-v4.1-flash': true } } }),
       })
       const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
       await drain(call as never)
-      expect(sent, '已排过的严格优先（即便它临期最晚）').toEqual(['raccoon/deepseek-v4.1-flash'])
+      expect(sent, '已排过的严格优先（即便它临期最晚）').toEqual(['cline/deepseek-v4.1-flash'])
     })
   })
 
@@ -4513,7 +4513,7 @@ describe('★★ 门控建池、NEVER 兜底与手工位次', () => {
 
     it('★ 白名单变化 ⇒ 指纹变 ⇒ 重新探测（漏这一项 = 手工打开 60 秒内不生效）', async () => {
       const { probes, afterFirst } = await probeCounter((s) => {
-        s.allowed = { 'other-model': { raccoon: { 'y-1': true } } }
+        s.allowed = { 'other-model': { cline: { 'y-1': true } } }
       })
       expect(probes, '★ 白名单是第 2 项，漏了它「手工打开」会静默延迟').toBeGreaterThan(afterFirst)
     })

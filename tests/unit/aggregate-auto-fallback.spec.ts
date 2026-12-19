@@ -19,7 +19,7 @@ import {
  *
  * 三家覆盖三种门控态：
  * - `buddy` / `baizhi`：在 `WIRED_EXPIRY_PROVIDERS` 里 ⇒ 默认 `allowed`（常规候选）。
- * - `cline` / `raccoon`：不在 `WIRED_EXPIRY_PROVIDERS` 里 ⇒ 默认 `default-rejected`（后备候选）。
+ * - `cline` / `qiniu`：不在 `WIRED_EXPIRY_PROVIDERS` 里 ⇒ 默认 `default-rejected`（后备候选）。
  */
 
 /** 一个渠道的目录（provider → 模型表）。 */
@@ -219,7 +219,7 @@ describe('★★ F1：兜底只填剩余名额（常规够用时逐字不变）'
         { id: 'm2', name: 'M2 · x0.02' },
         { id: 'm3', name: 'M3 · x0.03' },
       ],
-      raccoon: [
+      qiniu: [
         { id: 'm1', name: 'M1 · x0.04' },
         { id: 'm2', name: 'M2 · x0.05' },
         { id: 'm3', name: 'M3 · x0.06' },
@@ -256,13 +256,13 @@ describe('★★ F1：兜底只填剩余名额（常规够用时逐字不变）'
       'workbuddy|m3',
     ])
     // 兜底一个都不许出现 —— 常规已经填满 limit，故连「补位」都轮不到。
-    for (const fallback of ['cline', 'raccoon', 'opencode', 'gemini']) {
+    for (const fallback of ['cline', 'qiniu', 'opencode', 'gemini']) {
       expect(targets.map((t) => t.provider), `兜底 ${fallback} 不得挤进 targets`).not.toContain(fallback)
     }
   })
 
   it('★★ 常规 < limit ⇒ 兜底**只填空位**，且整体排在常规之后', async () => {
-    // m1/m2 各有 4 家候选（buddy/workbuddy + cline/raccoon）⇒ `limit = 4`。
+    // m1/m2 各有 4 家候选（buddy/workbuddy + cline/qiniu）⇒ `limit = 4`。
     // workbuddy 无可用账号 ⇒ 常规只剩 buddy 的 3 个 ⇒ primary = 3 < limit = 4
     // ⇒ 兜底只能补 **1** 个（不是把所有兜底都塞进来）。
     const catalogs: Catalog = {
@@ -280,7 +280,7 @@ describe('★★ F1：兜底只填剩余名额（常规够用时逐字不变）'
         { id: 'm1', name: 'M1 · x0.01' },
         { id: 'm2', name: 'M2 · x0.02' },
       ],
-      raccoon: [
+      qiniu: [
         { id: 'm1', name: 'M1 · x0.04' },
         { id: 'm2', name: 'M2 · x0.05' },
       ],
@@ -304,7 +304,7 @@ describe('★★ F1：兜底只填剩余名额（常规够用时逐字不变）'
     // 第 4 个才是兜底，且**只有一个**（补 1 个空位）。
     const fallback = targets.slice(3)
     expect(fallback.length, '兜底只填剩余名额（4 - 3 = 1）').toBe(1)
-    expect(['cline', 'raccoon'], '兜底必须是未接入临期折算的渠道').toContain(fallback[0]!.provider)
+    expect(['cline', 'qiniu'], '兜底必须是未接入临期折算的渠道').toContain(fallback[0]!.provider)
   })
 
   it('★★ 同渠道多模型（每家 3 模型 × 3 家 + 兜底 2 家）⇒ targets 里**没有重复** provider|realId', async () => {
@@ -319,7 +319,7 @@ describe('★★ F1：兜底只填剩余名额（常规够用时逐字不变）'
         { id: 'm2', name: 'M2 · x0.02' },
         { id: 'm3', name: 'M3 · x0.03' },
       ],
-      raccoon: [
+      qiniu: [
         { id: 'm1', name: 'M1 · x0.04' },
         { id: 'm2', name: 'M2 · x0.05' },
         { id: 'm3', name: 'M3 · x0.06' },
@@ -339,7 +339,7 @@ describe('★★ F1：兜底只填剩余名额（常规够用时逐字不变）'
     expect(new Set(keys).size, '★★ targets 里不得有重复的 provider|realId').toBe(keys.length)
     // 常规 3 个 + 兜底 2 个（来自 fallback 两家，不是常规候选的重复）。
     expect(keys.slice(0, 3)).toEqual(['buddy|m1', 'buddy|m2', 'buddy|m3'])
-    expect(targets.slice(3).every((t) => t.provider === 'cline' || t.provider === 'raccoon'),
+    expect(targets.slice(3).every((t) => t.provider === 'cline' || t.provider === 'qiniu'),
       '补位必须来自兜底池').toBe(true)
   })
 })
@@ -355,7 +355,7 @@ describe('★★ F5：兜底过滤复用常规的可用性结果（不重查）'
       workbuddy: [{ id: 'm1' }, { id: 'm2' }, { id: 'm3' }],
       loomy: [{ id: 'm1' }, { id: 'm2' }, { id: 'm3' }],
       cline: [{ id: 'm1' }, { id: 'm2' }, { id: 'm3' }],
-      raccoon: [{ id: 'm1' }, { id: 'm2' }, { id: 'm3' }],
+      qiniu: [{ id: 'm1' }, { id: 'm2' }, { id: 'm3' }],
     }
     const calls: Array<[string, string]> = []
     const { ctx } = makeWorld(catalogs)

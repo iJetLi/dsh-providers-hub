@@ -791,8 +791,9 @@ codearts、cline 等都有）。聚合路由把「同一个真实模型」在各
 `lobsterai` / `trae` / `accio` / `officeace` / `modelscope` / `autoclaw` /
 `autoclawintl` / `qoder` / `qodercn` / `astudio` / `minimax` / `minimaxintl` /
 `magicrew` / `magicrewintl` / `monkeycode` / `monkeycodeintl` / `baizhi` /
-`marvis` / `agnescode` / `agnescodeintl` / `today` / `todayintl` / `doubao`
-共 **28 家**。其余渠道**暂不参与**（插件对它们的额度到期时刻没有可靠信息，宁可少一个
+`marvis` / `agnescode` / `agnescodeintl` / `today` / `todayintl` / `doubao` /
+`raccoon` / `deveco`（2026-12-19 接入，两家无逐包到期时间，按「有余额即长期」口径）
+共 **30 家**。其余渠道**暂不参与**（插件对它们的额度到期时刻没有可靠信息，宁可少一个
 候选，不可把未知当可用）—— 它们仍可**直连**正常使用。
 
 **真正决定「某渠道在不在轮换里」的是一张编译期清单**
@@ -841,7 +842,7 @@ codearts、cline 等都有）。聚合路由把「同一个真实模型」在各
 
 - **默认态是「不参与」**：插件对它们的配额一无所知，默认放行会把失败留给你；
 - 顶部有 **「拒绝非临期」** 一键按钮，把所有没有临期折算的渠道**恢复成默认不参与**
-  （已接入的 28 家**不受影响** —— 它们的手工打开是有意义的）；
+  （已接入的 30 家**不受影响** —— 它们的手工打开是有意义的）；
 - **没有「一键全部放行」**：配额未知的渠道被批量放行会把失败留给你，
   故只提供逐条打开 + 一键恢复默认这一对操作。
 
@@ -978,7 +979,7 @@ codearts 上都是 1M，那么 `aggregate` 下选它也声明 1M（与直连一�
 
 | | `aggregate/auto` | `jet-hub-auto/auto` |
 |---|---|---|
-| 候选渠道 | **28 家**（`WIRED_EXPIRY_PROVIDERS`） | **5 家**（`AUTO_PROVIDERS` 硬编码：`codearts` / `loomy` / `zcode` / `buddy` / `workbuddy`） |
+| 候选渠道 | **30 家**（`WIRED_EXPIRY_PROVIDERS`） | **5 家**（`AUTO_PROVIDERS` 硬编码：`codearts` / `loomy` / `zcode` / `buddy` / `workbuddy`） |
 | 尊重「拒绝轮换」开关 | 支持 | 不支持（不读拒绝表） |
 | 「收下请求却零输出」目标级冷却 | 无 | 有（`zero-output-guard.ts`，issue IKJW31） |
 | **候选级失败切换** | 支持：某渠道失败时按候选序**换下一个重试** | **不换**：上游报错即整轮失败（只对「零输出」这一种情形改道） |

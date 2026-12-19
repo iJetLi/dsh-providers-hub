@@ -538,7 +538,7 @@ describe('★★ 未接入渠道的候选：可见、默认不参与、可手工
     const ctx = {
       logger: { warn: () => {}, info: () => {}, error: () => {} },
       llm: {
-        listProviders: () => [{ id: 'buddy' }, { id: 'lobsterai' }, { id: 'raccoon' }],
+        listProviders: () => [{ id: 'buddy' }, { id: 'lobsterai' }, { id: 'cline' }],
         listModels: async (provider: string) => [
           { id: 'deepseek-v4.1-flash', name: `Deepseek-V4.1-Flash · ${provider}` },
         ],
@@ -553,32 +553,32 @@ describe('★★ 未接入渠道的候选：可见、默认不参与、可手工
     return new AggregateAdapter(ctx, { accountPool: pool, expiryProbe: async () => 100 })
   }
 
-  it('★ 候选**全部**列出（含未接入的 raccoon），并逐条带三态', async () => {
+  it('★ 候选**全部**列出（含未接入的 cline），并逐条带三态', async () => {
     const catalog = await makeMixed().describeCatalog()
     const entry = catalog.models.find((m) => m.canonicalId === 'deepseek-v4-1-flash')
     expect(entry, '该模型应存在（buddy 已接入）').toBeDefined()
     const providers = entry!.candidates.map((c) => c.provider)
     expect(providers).toContain('buddy')
-    expect(providers, '★ raccoon 未接入折算，但**仍要列出来**（用户要手工打开它）').toContain('raccoon')
+    expect(providers, '★ cline 未接入折算，但**仍要列出来**（用户要手工打开它）').toContain('cline')
     expect(providers).toContain('lobsterai')
     // 逐条三态：已接入 ⇒ allowed；未接入 ⇒ default-rejected（**默认不参与**）
     // ⚠️ `lobsterai` **已接入**折算（`aggregate-expiry.ts` 的 `WIRED_EXPIRY_PROVIDERS`，
     //    2026-10-07 用户质疑后核实加入）⇒ 它是 `allowed`，别按「未接入」写期望值。
-    //    本节真正要举的「未接入」例子是 `raccoon`（无到期字段）。
+    //    本节真正要举的「未接入」例子是 `cline`（无到期字段）。
     expect(WIRED_EXPIRY_PROVIDERS, '前置事实：lobsterai 已接入').toContain('lobsterai')
-    expect(WIRED_EXPIRY_PROVIDERS, '前置事实：raccoon 未接入').not.toContain('raccoon')
+    expect(WIRED_EXPIRY_PROVIDERS, '前置事实：cline 未接入').not.toContain('cline')
     const byProvider = Object.fromEntries(entry!.candidates.map((c) => [c.provider, c.state]))
     expect(byProvider.buddy).toBe('allowed')
     expect(byProvider.lobsterai).toBe('allowed')
-    expect(byProvider.raccoon).toBe('default-rejected')
+    expect(byProvider.cline).toBe('default-rejected')
   })
 
   it('★ 未接入且未打开 ⇒ `rejected` 为 true（语义 = 当前不参与），`expiryWired` 为 false', async () => {
     const catalog = await makeMixed().describeCatalog()
     const entry = catalog.models.find((m) => m.canonicalId === 'deepseek-v4-1-flash')
-    const raccoon = entry!.candidates.find((c) => c.provider === 'raccoon')!
-    expect(raccoon.rejected).toBe(true)
-    expect(raccoon.expiryWired).toBe(false)
+    const cline = entry!.candidates.find((c) => c.provider === 'cline')!
+    expect(cline.rejected).toBe(true)
+    expect(cline.expiryWired).toBe(false)
     // 已接入的候选相反：参与、且标为已接入。
     const buddy = entry!.candidates.find((c) => c.provider === 'buddy')!
     expect(buddy.rejected).toBe(false)
@@ -589,7 +589,7 @@ describe('★★ 未接入渠道的候选：可见、默认不参与、可手工
     const ctx = {
       logger: { warn: () => {}, info: () => {}, error: () => {} },
       llm: {
-        listProviders: () => [{ id: 'buddy' }, { id: 'raccoon' }],
+        listProviders: () => [{ id: 'buddy' }, { id: 'cline' }],
         listModels: async (provider: string) => [
           { id: 'deepseek-v4.1-flash', name: `Deepseek-V4.1-Flash · ${provider}` },
         ],
@@ -604,13 +604,13 @@ describe('★★ 未接入渠道的候选：可见、默认不参与、可手工
     const adapter = new AggregateAdapter(ctx, {
       accountPool: pool,
       expiryProbe: async () => 100,
-      allowed: () => ({ 'deepseek-v4-1-flash': { raccoon: { 'deepseek-v4.1-flash': true } } }),
+      allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'deepseek-v4.1-flash': true } } }),
     })
     const catalog = await adapter.describeCatalog()
     const entry = catalog.models.find((m) => m.canonicalId === 'deepseek-v4-1-flash')
-    const raccoon = entry!.candidates.find((c) => c.provider === 'raccoon')!
-    expect(raccoon.state, '白名单命中 ⇒ 参与轮换').toBe('allowed')
-    expect(raccoon.rejected).toBe(false)
+    const cline = entry!.candidates.find((c) => c.provider === 'cline')!
+    expect(cline.state, '白名单命中 ⇒ 参与轮换').toBe('allowed')
+    expect(cline.rejected).toBe(false)
   })
 
   it('★ 只有未接入候选的模型**也在**目录里（`:636` 的过滤已删）', async () => {
@@ -648,15 +648,15 @@ describe('★★ 未接入渠道的候选：可见、默认不参与、可手工
     const adapter = makeMixed()
     const catalog = await adapter.describeCatalog()
     const listed = new Set(catalog.models.flatMap((m) => m.candidates.map((c) => c.provider)))
-    expect([...listed].sort()).toEqual(['buddy', 'lobsterai', 'raccoon'])
+    expect([...listed].sort()).toEqual(['buddy', 'cline', 'lobsterai'])
     // 参与集必须恰好是已接入的那些（未接入的默认不参与）。
     const participating = new Set(
       catalog.models.flatMap((m) => m.candidates.filter((c) => c.state === 'allowed').map((c) => c.provider)),
     )
-    const expected = ['buddy', 'lobsterai', 'raccoon'].filter((p) => WIRED_EXPIRY_PROVIDERS.includes(p))
+    const expected = ['buddy', 'lobsterai', 'cline'].filter((p) => WIRED_EXPIRY_PROVIDERS.includes(p))
     expect([...participating].sort()).toEqual(expected.sort())
-    // 防「白名单把三个都收了」让这条变成恒真：raccoon 必须**不在**白名单里。
-    expect(WIRED_EXPIRY_PROVIDERS).not.toContain('raccoon')
+    // 防「白名单把三个都收了」让这条变成恒真：cline 必须**不在**白名单里。
+    expect(WIRED_EXPIRY_PROVIDERS).not.toContain('cline')
   })
 })
 
@@ -665,7 +665,7 @@ describe('★ describeExpiryOrder：「按临期排序」的探测（唯一会�
     const ctx = {
       logger: { warn: () => {}, info: () => {}, error: () => {} },
       llm: {
-        listProviders: () => [{ id: 'buddy' }, { id: 'codearts' }, { id: 'raccoon' }],
+        listProviders: () => [{ id: 'buddy' }, { id: 'codearts' }, { id: 'cline' }],
         listModels: async (provider: string) => [
           { id: 'deepseek-v4.1-flash', name: `m-${provider}` },
           { id: 'glm-5.3', name: `g-${provider}` },
@@ -693,12 +693,12 @@ describe('★ describeExpiryOrder：「按临期排序」的探测（唯一会�
     expect(order).toEqual({ buddy: 1_000, codearts: 9_000 })
   })
 
-  it('★ 只探「已接入临期折算」的渠道（raccoon 不探）', async () => {
+  it('★ 只探「已接入临期折算」的渠道（cline 不探）', async () => {
     const calls: string[] = []
     const adapter = makeAdapter(async () => 1_000, calls)
     const order = await adapter.describeExpiryOrder()
     expect(Object.keys(order).sort()).toEqual(['buddy', 'codearts'])
-    expect(calls).not.toContain('raccoon')
+    expect(calls).not.toContain('cline')
   })
 
   it('★ 探测失败如实返回该值（不假装成功）', async () => {

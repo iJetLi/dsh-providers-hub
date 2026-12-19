@@ -11867,6 +11867,9 @@ function GatewayPanel({ status, busy, notice, onToggle, onToggleAllowLan, onRelo
  * `modelscope` 已进 `WIRED_EXPIRY_PROVIDERS` ⇒ 这里**必须**同改，否则只登了
  * 魔搭的用户会看到「请先在……登录账号」这句错话（他们其实已经登录了）。
  *
+ * ⚠️ **商汤小浣熊（raccoon）与 DevEco Code（deveco，2026-12-19）**：两家均无
+ * 逐包到期时间，按「有余额即长期」口径接入折算，已进后端 WIRED，故这里同改。
+ *
  * ⚠️ **AutoClaw**（智谱，2026-10-17 审计 P0 修复）：同样已进
  * `WIRED_EXPIRY_PROVIDERS` ⇒ 同改，理由同上。
  *
@@ -11928,6 +11931,7 @@ const AGG_WIRED_CHANNEL_IDS = [
   'agnescode', 'agnescodeintl',
   'today', 'todayintl',
   'doubao',
+  'raccoon', 'deveco',
 ];
 
 /**

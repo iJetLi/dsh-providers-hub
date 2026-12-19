@@ -7167,19 +7167,20 @@ describe('★★ 聚合门控 / 手工排序端点', () => {
   })
 
   it('★★ aggregate.rejectNonExpiring：只清**未接入**渠道的白名单（keep 集合必须来自权威常量）', async () => {
-    // ⚠️⚠️ 判据必须**行为化**：在**已接入**渠道（buddy）与**未接入**渠道（raccoon）上
+    // ⚠️⚠️ 判据必须**行为化**：在**已接入**渠道（buddy）与**未接入**渠道（cline）上
     //    各播一条白名单，然后断言「只掉了未接入的那条」。
     //    若实现把 `WIRED_EXPIRY_PROVIDERS` 写死成一份副本（或写错方向），
     //    已接入渠道的手工打开会被**静默清掉** —— 而那是用户有意义的设置。
+    //    ⚠️ raccoon 已于 2026-12-19 接入折算，不再是「未接入」样本。
     const { call, pool } = setup()
     await call('aggregate.setAllowed', {
       canonicalId: 'a', provider: 'buddy', realId: 'keep-me', allowed: true,
     })
     await call('aggregate.setAllowed', {
-      canonicalId: 'a', provider: 'raccoon', realId: 'drop-me-1', allowed: true,
+      canonicalId: 'a', provider: 'cline', realId: 'drop-me-1', allowed: true,
     })
     await call('aggregate.setAllowed', {
-      canonicalId: 'b', provider: 'raccoon', realId: 'drop-me-2', allowed: true,
+      canonicalId: 'b', provider: 'cline', realId: 'drop-me-2', allowed: true,
     })
 
     const result = await call('aggregate.rejectNonExpiring', {})
@@ -7195,7 +7196,7 @@ describe('★★ 聚合门控 / 手工排序端点', () => {
   it('★ 幂等：再点一次 cleared === 0 且仍回 ok:true（不是错误）', async () => {
     const { call } = setup()
     await call('aggregate.setAllowed', {
-      canonicalId: 'a', provider: 'raccoon', realId: 'r', allowed: true,
+      canonicalId: 'a', provider: 'cline', realId: 'r', allowed: true,
     })
     expect((await call('aggregate.rejectNonExpiring', {})).value).toMatchObject({ cleared: 1 })
     const again = await call('aggregate.rejectNonExpiring', {})
