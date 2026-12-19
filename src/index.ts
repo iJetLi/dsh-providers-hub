@@ -22,6 +22,7 @@ import { CODEARTS_CREDENTIAL_REF, CodeArtsAuth } from './service.js'
 import { isRemoteCatalogComplete } from './models.js'
 import { isBuddyCatalogComplete } from './buddy-oauth.js'
 import { BUDDY_CREDENTIAL_REF, BuddyAuth, createPoolRefresh } from './buddy-auth.js'
+import { LobsteraiModelAccess } from './lobsterai-model-access.js'
 import { LobsteraiAuth } from './lobsterai-auth.js'
 import { QoderAuth } from './qoder-auth.js'
 import { TraeAuth } from './trae-auth.js'
@@ -37,7 +38,7 @@ import { registerZcodeLlm } from './zcode-adapter.js'
 import { ZCODE } from './zcode-product.js'
 import { ZCODE_CAPTCHA_FALLBACK, type ZcodeCaptchaConfig } from './zcode-captcha.js'
 import type { CarrierOutcome } from './captcha-carrier.js'
-import { AccountPool, allAccountsRateLimitedForModel } from './account-pool.js'
+import { AccountPool, allAccountsRateLimitedForModel, isPolicyBlockedAccount } from './account-pool.js'
 import { geminiFetchForAccount, geminiLoginFetchForAccount, setGeminiProxyPool } from './gemini-proxy.js'
 import { qoderFetchForAccount, setQoderProxyPool } from './qoder-proxy.js'
 import { qoderTrafficGuardEnabled } from './qoder-traffic-guard.js'
@@ -262,7 +263,7 @@ import {
 import { AgnescodeAuth } from './agnescode-auth.js'
 import { AgnescodeAdapter, registerAgnescodeLlm, type AgnescodeSlot } from './agnescode-adapter.js'
 import { AGNESCODE, AGNESCODE_INTL, type AgnescodeProduct } from './agnescode-product.js'
-import { agnescodeSessionExpired, parseAgnescodeCredential, trustAgnescodeBffBase } from './agnescode.js'
+import { agnescodeSessionExpired, fetchAgnescodeSubscription, parseAgnescodeCredential, trustAgnescodeBffBase } from './agnescode.js'
 import { TodayAuth } from './today-auth.js'
 import { TodayAdapter, registerTodayLlm, selectUsableTodaySlots, type TodaySlot } from './today-adapter.js'
 import { TODAY, TODAY_INTL, type TodayProduct } from './today-product.js'
@@ -3133,7 +3134,17 @@ export function apply(ctx: Context): void {
     resolveCredential: resolveLobsteraiCredentialByRef,
     fetchBalance: (credential, product) => fetchLobsteraiCreditBalance(credential, product),
   })
+  const lobsteraiAccess = new LobsteraiModelAccess(
+    () => pool.listAccountsByProvider(LOBSTERAI.id),
+    async (ref, id) => {
+      const credential = await resolveLobsteraiCredentialByRef(ref)
+      return credential?.access_token
+        ? lobsterai.fetchAccountModels(credential, getChannelFetcher(LOBSTERAI.id, id))
+        : []
+    },
+  )
   const lobsteraiAdapter = registerLobsteraiLlm(ctx, {
+    modelAccess: lobsteraiAccess,
     credentialRef: credentialRef(LOBSTERAI.defaultCredentialRef),
     // 只从 LobsterAI 自己的账号池取账号，回退到自己的单凭据 ref，
     // 保证不会串用 CodeBuddy / WorkBuddy / CodeArts 的凭据。
@@ -3150,6 +3161,7 @@ export function apply(ctx: Context): void {
         // ⚠️ 必须传 LobsterAI 自己的解析器：buddy 系那份对它的凭据结构会解析出
         // 错误形状（见各自 credential 类型）。
         readCredential: resolveLobsteraiCredentialByRef,
+        excludedAccounts: model => lobsteraiAccess.excluded(model),
         balance: {
           kind: 'buddy',
           selector: lobsteraiBalanceSelector,
@@ -3184,7 +3196,9 @@ export function apply(ctx: Context): void {
       if (available) await lobsterai.refreshAccountCredential(available.entry.credentialRef, pool, available.entry.id)
       else await lobsterai.refresh()
     },
-    fetchRemoteModels: () => lobsterai.fetchModels(pool),
+    fetchRemoteModels: () => pool.listAccountsByProvider(LOBSTERAI.id).length
+      ? lobsteraiAccess.refresh()
+      : lobsterai.fetchModels(pool),
     resolveClientVersion: () => lobsterai.resolveClientVersion(),
     readImage: makeReadImage(ctx),
     // 图片请求版本（缩放）桥接：issue !IKITT9。该家实测 13 张原图（≈50 MiB）
@@ -5706,13 +5720,14 @@ export function apply(ctx: Context): void {
     const auth = new AgnescodeAuth(ctx, { product })
     const adapter = registerAgnescodeLlm(ctx, {
       product,
+      readSubscription: fetchAgnescodeSubscription,
       // 槽序列由**接线层**解析（适配器不直接读凭据）。
       // ⚠️ `modelId` 只在**推理路径**传进来：传了才按模型限流过滤，
       //    目录路径不传 —— 否则被限流的账号会把整个目录一起拖空。
       slots: async (modelId?: string) => {
         const entries = await pool.listAccounts(product.id)
         const usable = await Promise.all(entries.map(async (entry): Promise<AgnescodeSlot | undefined> => {
-          if (!entry.enabled) return undefined
+          if (!entry.enabled || isPolicyBlockedAccount(entry)) return undefined
           if (modelId !== undefined && modelId.length > 0) {
             const resetAt = entry.modelRateLimits?.[modelId]
             if (typeof resetAt === 'number' && resetAt > Date.now()) return undefined
@@ -7374,7 +7389,17 @@ async function fetchBalanceReading(
 
   const aliasHome = resolveJetHubHome(ctx)
   const aggregateAdapter = registerAggregateLlm(ctx, {
-    modelRoutable: (provider, model) => provider !== TRAE.id || traeAccess.routable(model),
+    // ⚠️ 聚合候选的模型级门禁必须四家都判：#269 的 TRAE 账号级预过滤
+    //    （会员模型按账号判断）与 #271 的 LobsterAI / AgnesCode 双站过滤是并列关系，
+    //    删掉任何一家都会静默 fail-open（聚合候选放行该家受限模型）。
+    //    接线守卫见 tests/unit/trae-model-access.spec.ts 的 modelRoutable 四家断言。
+    modelRoutable: (provider, model) => {
+      if (provider === TRAE.id) return traeAccess.routable(model)
+      if (provider === LOBSTERAI.id) return lobsteraiAccess.permitted(model, true)
+      if (provider === AGNESCODE.id) return agnescodeAdapter.routable(model)
+      if (provider === AGNESCODE_INTL.id) return agnescodeIntlAdapter.routable(model)
+      return true
+    },
     aliases: aliasHome ? new AggregateAliases(aliasHome, msg => ctx.logger?.warn?.(msg)) : undefined,
     accountPool: pool,
     expiryProbe: sharedExpiryProbe,

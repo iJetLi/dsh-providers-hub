@@ -29,6 +29,7 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { LobsteraiModelAccess } from './lobsterai-model-access.js'
 import { AccountPool } from './account-pool.js'
 import { createModelCatalog, isCatalogFreshFor, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { RemoteCatalogGate } from './remote-catalog-gate.js'
@@ -494,6 +495,7 @@ export interface LobsteraiAdapterOptions {
   refresh: () => Promise<void>
   /** 动态拉取远端模型列表；失败时回退到 `product.fallbackModels`。 */
   fetchRemoteModels?: () => Promise<LobsteraiRemoteModel[]>
+  modelAccess?: LobsteraiModelAccess
   /** 解析当前客户端版本号（chat 与模型列表都要带）。 */
   resolveClientVersion?: () => Promise<string>
   fetchImpl?: typeof fetch
@@ -1099,7 +1101,7 @@ export class LobsteraiAdapter extends LlmAdapter {
     // ⚠️ **入口用 `isCatalogFreshFor`**：用户在 Jet Hub 改开关后要**立即**重拉
     //    （规格 §6 的正确性要求，见 `invalidateCatalogCache`）。本方法只有这一处
     //    判据，且它在 gate **之前**（拉不到就用旧值），故整条路径都安全。
-    if (this.remoteModels !== undefined
+    if (this.remoteModels !== undefined && !this.options.modelAccess?.needsRefresh()
       && isCatalogFreshFor(this.product.id, this.catalogAt, this.options.now?.() ?? Date.now())) {
       return
     }
@@ -1269,8 +1271,19 @@ export class LobsteraiAdapter extends LlmAdapter {
     await this.catalog.refresh?.()
   }
 
-  listAllModels(): readonly { id: string; name: string }[] {
-    return this.catalog.listAllModels()
+  async refreshForPanel(): Promise<void> {
+    this.catalogGate.reset()
+    await this.refresh()
+  }
+
+  listAllModels() {
+    return this.catalog.listAllModels().map(model => {
+      const accountRestrictions = this.options.modelAccess?.restrictions(model.id)
+      if (!accountRestrictions?.length) return model
+      const remote = this.remoteMeta.get(model.id)
+      const description = remote && descriptionWithHint(remote)
+      return { ...model, accountRestrictions, ...(description ? { description } : {}) }
+    })
   }
 
   /**
@@ -1356,7 +1369,9 @@ export class LobsteraiAdapter extends LlmAdapter {
   }
 
   async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
-    return this.catalog.listModels(_provider)
+    const models = await this.catalog.listModels(_provider)
+    const access = this.options.modelAccess
+    return access ? models.filter(m => access.permitted(m.id)) : models
   }
 
   /**
@@ -1408,6 +1423,13 @@ export class LobsteraiAdapter extends LlmAdapter {
     //
     // 注意这里**不能**放宽成「总是接受」：DSH 在 LlmRuntime 里按适配器播报的
     // `inputModalities` 决定要不要把图片投影成文本占位符，声明支持就必须真支持。
+    const access = this.options.modelAccess
+    if (access && !access.permitted(options.model)) {
+      const rules = access.restrictions(options.model)
+      const reason = rules.some(r => r.reason === 'catalog-failed') ? '账号目录读取失败，请刷新后重试'
+        : rules.some(r => r.reason === 'membership') ? '该模型需要有效订阅' : '当前账号不可用'
+      throw new LlmError(`lobsterai: ${options.model} ${reason}`, 'PERMISSION')
+    }
     const imageRefs = new Map<string, unknown>()
     for (const message of options.messages) {
       if (Array.isArray(message.content)) collectImages(message.content, imageRefs)
@@ -1549,7 +1571,7 @@ export class LobsteraiAdapter extends LlmAdapter {
     //
     // 现在两种失败模式共用同一个循环与同一套成组状态（status / kind / text
     // 必须同源），换号、记徽章、上限与错误构造都只有一份实现。
-    const tried = new Set<string>()
+    const tried = new Set<string>(access?.excluded(options.model))
     if (currentAccountId) tried.add(currentAccountId)
 
     // 当前这次失败的**成组**状态（三者必须同源，见下方说明）。
@@ -1655,6 +1677,7 @@ export class LobsteraiAdapter extends LlmAdapter {
       // （它们不是限流，不该留徽章），刚失败的账号仍是池里排序第一，
       // 不排除就会拿回同一个账号、命中下面的 `tried.has` 而**立即 break**
       // —— 换号形同虚设。对齐 Go 的 `PickExcluding(tried)`（`pool.go:131`）。
+      for (const id of access?.excluded(options.model) ?? []) tried.add(id)
       const next = await this.options.accountPool.getAvailableAccount<LobsteraiCredential>(
         this.product.id, options.model, tried,
       )

@@ -106,8 +106,8 @@ export interface AgnescodeModelEntry {
    * 上游的订阅门控（`allowed_subscription`）。
    *
    * 空数组 = 不需要订阅；非空 = 该模型要这些档位之一（免费账号请求会
-   * 403 `subscription_required`，实测 2026-11-19）。**只用于展示**，
-   * 不得据此从目录里摘掉模型（参考实现同口径：门控是账号状态，不是模型事实）。
+   * 403 `subscription_required`，实测 2026-11-19）。保留在管理目录中，
+   * 路由按每个账号的实际套餐匹配。
    */
   readonly subscriptions?: readonly string[]
   /** 能否收图。上游目录只声明 `model_type: "text"`，观测到之前一律 `false`。 */

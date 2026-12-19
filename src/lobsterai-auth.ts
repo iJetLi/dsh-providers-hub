@@ -696,10 +696,14 @@ export class LobsteraiAuth extends Service {
     if (credential === undefined) credential = await this.resolveStoredCredential()
     if (credential === undefined || credential.access_token.length === 0) return []
 
+    return this.fetchAccountModels(credential)
+  }
+
+  async fetchAccountModels(credential: LobsteraiCredential, fetcher = this.fetchImpl): Promise<LobsteraiRemoteModel[]> {
     const clientVersion = await this.resolveClientVersion()
     const url = buildLobsteraiModelsUrl(this.product, credential, clientVersion)
     try {
-      const response = await this.fetchImpl(url, {
+      const response = await fetcher(url, {
         method: 'GET',
         // 必须带 `X-LobsterAI-Client-Capabilities`：服务端按该头声明的能力
         // 过滤模型集合，不带时 `kimi-k3` 不会返回（实测 25 vs 26 个）。

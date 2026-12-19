@@ -49,7 +49,9 @@ import type {
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
-import type { AccountPool } from './account-pool.js'
+import type { RpcModelListEntry } from './types.js'
+import type { fetchAgnescodeSubscription } from './agnescode.js'
+import { isPolicyBlockedAccount, type AccountPool } from './account-pool.js'
 import { getChannelFetcher } from './channel-http-client.js'
 import { createModelCatalog, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { AGNESCODE, agnescodeDisplayName, agnescodeFallbackModels, agnescodeIsFree, agnescodeSubscriptionNote, type AgnescodeModelEntry, type AgnescodeProduct } from './agnescode-product.js'
@@ -83,6 +85,7 @@ export interface AgnescodeSlot {
 export interface AgnescodeAdapterOptions {
   /** 产品配置；默认 {@link AGNESCODE}。 */
   product?: AgnescodeProduct
+  readSubscription?: typeof fetchAgnescodeSubscription
   /**
    * 取当前可用槽序列。`modelId` **推理路径必传**（据此过滤处于限流窗口的账号）；
    * **目录路径不传**（那会让被限流的账号把整个目录拖空）。
@@ -106,7 +109,10 @@ export interface AgnescodeAdapterOptions {
 }
 
 /** 远端目录的缓存条目（按 `bff_base` 分桶）。 */
+type Restriction = NonNullable<RpcModelListEntry['accountRestrictions']>[number]
 interface CatalogCacheEntry {
+  restrictions?: Map<string, Restriction['reason']>
+  unknownTier?: boolean
   at: number
   /** 拉这一份目录时用的账号 id。 */
   accountId: string
@@ -161,7 +167,10 @@ export class AgnescodeAdapter extends LlmAdapter {
   }
 
   async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
-    return await this.skeletonCatalog.listModels(provider)
+    const models = await this.skeletonCatalog.listModels(provider)
+    if (!this.options.readSubscription) return models
+    const ids = this.accountIds()
+    return models.filter(m => ids.some(id => !this.reason(id, m.id)))
   }
 
   /**
@@ -177,8 +186,43 @@ export class AgnescodeAdapter extends LlmAdapter {
    * 语义完全一致（骨架的 `cached` 就是本适配器 `loadCatalog()` 的产物，
    * 未暖时回落到 `syncCatalogEntries()`，同样会触发一次受节流的预热）。
    */
-  listAllModels(): readonly { id: string; name: string; isFree?: boolean }[] {
-    return this.skeletonCatalog.listAllModels()
+  listAllModels() {
+    const models = this.skeletonCatalog.listAllModels()
+    if (!this.options.readSubscription) return models
+    const entries = new Map(this.lastCatalog.flatMap(c => c.entries.map(e => [e.id, e] as const)))
+    const ids = this.accountIds()
+    return models.map(m => {
+      const accountRestrictions: Restriction[] = []
+      for (const accountId of ids) {
+        const reason = this.reason(accountId, m.id)
+        if (reason) accountRestrictions.push({ accountId, reason })
+      }
+      const description = entries.get(m.id)?.description
+      return { ...m, ...(description ? { description } : {}), ...(accountRestrictions.length ? { accountRestrictions } : {}) }
+    })
+  }
+
+  private accountIds(): string[] {
+    return this.options.accountPool?.listAccountsByProvider?.(this.product.id)
+      .filter(a => a.enabled && !isPolicyBlockedAccount(a)).map(a => a.id) ?? this.lastCatalog.map(c => c.accountId)
+  }
+
+  private reason(accountId: string, model: string): Restriction['reason'] | undefined {
+    const row = this.lastCatalog.find(c => c.accountId === accountId)
+    if (!row || row.failed) return 'catalog-failed'
+    if (!row.entries.some(e => e.id === model)) return 'unavailable'
+    return row.restrictions?.get(model)
+  }
+
+  private permitted(model: string): boolean {
+    return this.accountIds().some(id => !this.reason(id, model))
+  }
+
+  routable(model: string): boolean {
+    const accounts = this.options.accountPool?.listAccountsByProvider?.(this.product.id)
+    if (!accounts) return this.permitted(model)
+    return accounts.some(a => a.enabled && !isPolicyBlockedAccount(a) && !this.reason(a.id, model)
+      && !(Number(a.modelRateLimits?.[model]) > Date.now()))
   }
 
   async resolveModel(provider: string, model: string, _signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
@@ -224,9 +268,7 @@ export class AgnescodeAdapter extends LlmAdapter {
   }
 
   private async loadCatalogEntries(): Promise<readonly CatalogEntry[]> {
-    const slots = await this.options.slots()
-    if (slots.length === 0) return []
-    return (await this.catalog()).map((entry) => entry)
+    return this.catalog()
   }
 
   private syncCatalogEntries(): readonly CatalogEntry[] {
@@ -284,6 +326,13 @@ export class AgnescodeAdapter extends LlmAdapter {
     await this.warming
   }
 
+  private catalogRevision = 0
+
+  /** 手动刷新独立于后台刷新器，不改变普通读取的缓存周期。 */
+  async refreshForPanel(): Promise<void> {
+    await this.catalog(true)
+  }
+
   /**
    * 当前生效的目录（远端优先、失败回落兜底表）。
    *
@@ -316,9 +365,13 @@ export class AgnescodeAdapter extends LlmAdapter {
     return this.options.fetchImpl ?? this.options.fetchFor?.(accountId) ?? getChannelFetcher(this.product.id, accountId)
   }
 
-  private async catalog(): Promise<readonly CatalogEntry[]> {
+  private async catalog(force = false): Promise<readonly CatalogEntry[]> {
+    const revision = force ? ++this.catalogRevision : this.catalogRevision
     const slots = await this.options.slots()
-    if (slots.length === 0) return []
+    if (slots.length === 0) {
+      if (this.options.readSubscription && revision === this.catalogRevision) this.lastCatalog = []
+      return []
+    }
     const now = Date.now()
     const merged: CatalogEntry[] = []
     const seen = new Set<string>()
@@ -332,7 +385,7 @@ export class AgnescodeAdapter extends LlmAdapter {
       const credentialKey = `${base}|${agnescodeCredentialFingerprint(slot.credential)}`
       const cached = this.lastCatalog.find((item) => item.accountId === accountId
         && item.credentialKey === credentialKey)
-      if (cached !== undefined && now - cached.at < (cached.failed ? WARM_THROTTLE_MS : CATALOG_TTL_MS)) {
+      if (!force && cached !== undefined && now - cached.at < ((cached.failed || cached.unknownTier) ? WARM_THROTTLE_MS : CATALOG_TTL_MS)) {
         nextCache.push(cached)
         if (cached.failed) { anyFailed = true; continue }
         for (const entry of cached.entries) {
@@ -349,7 +402,18 @@ export class AgnescodeAdapter extends LlmAdapter {
       )
       if (remote !== null && remote.length > 0) {
         const entries: CatalogEntry[] = remote.map(toCatalogEntry)
-        nextCache.push({ at: Date.now(), accountId, bffBase: base, credentialKey, entries, failed: false })
+        const restrictions = new Map<string, Restriction['reason']>()
+        const gated = remote.filter(m => m.subscriptions?.length)
+        let unknownTier = false
+        if (this.options.readSubscription && gated.length) {
+          const tier = (await this.options.readSubscription(slot.credential, this.product, this.fetcherForAccount(accountId)))?.trim().toLowerCase()
+          unknownTier = !tier
+          for (const model of gated) {
+            if (!tier) restrictions.set(model.id, 'catalog-failed')
+            else if (!model.subscriptions!.some(t => t.trim().toLowerCase() === tier)) restrictions.set(model.id, 'membership')
+          }
+        }
+        nextCache.push({ at: Date.now(), accountId, bffBase: base, credentialKey, entries, failed: false, restrictions, unknownTier })
         for (const entry of entries) {
           if (seen.has(entry.id)) continue
           seen.add(entry.id)
@@ -362,6 +426,8 @@ export class AgnescodeAdapter extends LlmAdapter {
       nextCache.push({ at: Date.now(), accountId, bffBase: base, credentialKey, entries: [], failed: true })
       anyFailed = true
     }
+    // 手动刷新之前开始的慢请求不能覆盖新权限。
+    if (revision !== this.catalogRevision) return this.syncCatalogEntries()
     this.lastCatalog = nextCache
     // ⚠️ 失败时刻只喂给**预热节流**（`warmCatalog`），不影响本次返回值。
     if (anyFailed) this.lastCatalogFailAt = now
@@ -370,7 +436,7 @@ export class AgnescodeAdapter extends LlmAdapter {
   }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    const slots = await this.options.slots(options.model)
+    let slots = await this.options.slots(options.model)
     if (slots.length === 0) {
       throw new LlmError(
         `${this.product.id}: 没有可用账号。请在 Jet Hub 的 ${this.product.displayName} 面板`
@@ -389,6 +455,21 @@ export class AgnescodeAdapter extends LlmAdapter {
       )
     }
 
+    if (this.options.readSubscription) {
+      await this.catalog()
+      const available = slots.filter(s => {
+        const row = this.lastCatalog.find(c => c.accountId === s.accountId)
+        return row && row.credentialKey === `${trustAgnescodeBffBase(s.credential.bff_base)}|${agnescodeCredentialFingerprint(s.credential)}`
+          && !this.reason(s.accountId, options.model)
+      })
+      if (!available.length) {
+        const reasons = slots.map(s => this.reason(s.accountId, options.model))
+        const why = reasons.includes('catalog-failed') ? '目录或套餐读取失败，请刷新后重试'
+          : reasons.includes('membership') ? '该模型需要更高订阅权限' : '当前账号不可用'
+        throw new LlmError(`${this.product.id}: ${options.model} ${why}`, 'PERMISSION')
+      }
+      slots = available
+    }
     const tried = new Set<string>()
     const limited: string[] = []
     for (;;) {
@@ -420,9 +501,15 @@ export class AgnescodeAdapter extends LlmAdapter {
         if (failure.kind === 'context_window' || failure.kind === 'invalid_request') {
           throw error
         }
-        // 权益不足（403 `subscription_required`）：换号**没有任何用**（同一个订阅档
-        // 每个账号都一样），而且换号会把真实的「请升级订阅」淹没成「所有账号受限」。
-        if (failure.kind === 'entitlement') throw error
+        // 明确的套餐拒绝只作用于当前账号和模型，不写 429。刷新成功后重新判定。
+        if (failure.kind === 'entitlement') {
+          if (!this.options.readSubscription) throw error
+          const cached = this.lastCatalog.find(c => c.accountId === slot.accountId
+            && c.credentialKey === `${trustAgnescodeBffBase(slot.credential.bff_base)}|${agnescodeCredentialFingerprint(slot.credential)}`)
+          cached?.restrictions?.set(options.model, 'membership')
+          if (tried.size >= slots.length) throw error
+          continue
+        }
         if (failure.kind === 'auth') {
           if (tried.size >= slots.length) throw error
           limited.push(`${slot.accountId}(认证失败)`)
