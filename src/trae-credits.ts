@@ -146,6 +146,7 @@ async function postJson(
   body: string,
   fetcher: typeof fetch,
   userId: string | undefined,
+  timeoutMs = TRAE_REQUEST_TIMEOUT_MS,
 ): Promise<{ ok: true; body: Record<string, unknown>; httpStatus: number } | { ok: false; message: string; httpStatus: number }> {
   const uid = userId ?? credential.uid
   if (uid.length === 0) {
@@ -156,7 +157,7 @@ async function postJson(
       method: 'POST',
       headers: traeCheckinHeaders(credential, {} as never, uid) as Record<string, string>,
       body,
-      signal: AbortSignal.timeout(TRAE_REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     })
     const httpStatus = response.status
     const text = await response.text()
@@ -312,6 +313,18 @@ export async function claimTraeDailyCheckin(
     errorType: type,
     cooldownSecs,
   }
+}
+
+/** 只读取官方套餐身份，免费档 0 是有效值。查询失败不臆测为免费档。 */
+export async function fetchTraePayIdentity(
+  credential: TraeCredential,
+  fetcher: typeof fetch = fetch,
+): Promise<number | undefined> {
+  const result = await postJson('/trae/api/v1/pay/ide_user_pay_status', credential, '{}', fetcher, credential.uid, 5_000)
+  if (!result.ok) return undefined
+  if (result.body.code !== undefined && result.body.code !== 0) return undefined
+  const identity = result.body.user_pay_identity
+  return typeof identity === 'number' && Number.isSafeInteger(identity) && identity >= 0 ? identity : undefined
 }
 
 // ── 积分余额查询 ──

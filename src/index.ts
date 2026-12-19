@@ -99,7 +99,8 @@ import type { LobsteraiCredential } from './lobsterai.js'
 // 那句话成立的前提是「选号只要余额、不要原因」，而锁定状态下**必须**有原因才能
 // 让报错指向正确方向。详细变体是薄封装的严格超集（同样能拿到 `balance`）。
 import { fetchLobsteraiCreditBalance } from './lobsterai-credits.js'
-import { fetchTraeCreditBalance } from './trae-credits.js'
+import { fetchTraeCreditBalance, fetchTraePayIdentity } from './trae-credits.js'
+import { TraeModelAccess } from './trae-model-access.js'
 // ⚠️ Qoder **两站**的 `fetchQoderCreditBalance`（2026-10-20，同为「永久积分锁定」新增）：
 //    它只吃 `QoderCredential`、且**第三个参数才是 `fetcher`**（与 minimax / astudio
 //    那两份的 `(credential, fetcher, product)` 顺序不同，别照抄）。
@@ -3547,7 +3548,14 @@ export function apply(ctx: Context): void {
     resolveCredential: resolveTraeCredentialByRef,
     fetchBalance: (credential, product) => fetchTraeCreditBalance(credential, product),
   })
+  const traeAccess = new TraeModelAccess({
+    accounts: () => pool.listAccountsByProvider(TRAE.id),
+    credential: resolveTraeCredentialByRef,
+    catalog: (credential, id) => trae.fetchAccountModels(credential, getChannelFetcher(TRAE.id, id)),
+    payIdentity: (credential, id) => fetchTraePayIdentity(credential, getChannelFetcher(TRAE.id, id)),
+  })
   const traeAdapter = registerTraeLlm(ctx, {
+    modelAccess: traeAccess,
     credentialRef: credentialRef(TRAE.defaultCredentialRef),
     // 优先按「快到期积分」分档选号（锁定永久积分时只挑有快到期积分的号）。
     // 与 buddy 系同一套编排：候选先按「enabled + 模型未受限」筛，
@@ -3559,6 +3567,7 @@ export function apply(ctx: Context): void {
         // ⚠️ 必须传 TRAE 自己的解析器（buddy 系那份对它的凭据结构会解析出
         // 错误形状 —— 它带 uid / machine_id 等字段）。
         readCredential: resolveTraeCredentialByRef,
+        excludedAccounts: model => traeAccess.excluded(model),
         balance: {
           kind: 'buddy',
           selector: traeBalanceSelector,
@@ -3580,7 +3589,9 @@ export function apply(ctx: Context): void {
       if (available) await trae.refreshAccountCredential(available.entry.credentialRef, pool, available.entry.id)
       else await trae.refresh()
     },
-    fetchRemoteModels: () => trae.fetchModels(pool),
+    fetchRemoteModels: () => pool.listAccountsByProvider(TRAE.id).length
+      ? traeAccess.refresh()
+      : trae.fetchModels(pool),
     // 图片字节桥接：TRAE 上游**支持图片**（见 Issue #IKHDKC 的实测记录），
     // 但模态按模型判定（远端 `display_config.multimodal`），故这里只负责读字节。
     readImage: makeReadImage(ctx),
@@ -7363,6 +7374,7 @@ async function fetchBalanceReading(
 
   const aliasHome = resolveJetHubHome(ctx)
   const aggregateAdapter = registerAggregateLlm(ctx, {
+    modelRoutable: (provider, model) => provider !== TRAE.id || traeAccess.routable(model),
     aliases: aliasHome ? new AggregateAliases(aliasHome, msg => ctx.logger?.warn?.(msg)) : undefined,
     accountPool: pool,
     expiryProbe: sharedExpiryProbe,

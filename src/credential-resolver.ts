@@ -589,6 +589,8 @@ export type ResolverFallback<TCredential> =
 
 /** 单家 provider 的配置。 */
 export interface CredentialResolverConfig<TCredential> {
+  /** 明确无模型权限的账号在余额分档、首发和池兜底三处使用同一排除集。 */
+  readonly excludedAccounts?: (modelId: string) => ReadonlySet<string>
   readonly product: { readonly id: string; readonly displayName: string }
   /**
    * 按 ref 解析凭据，**并做各家自己的形状校验**（返回 `undefined` 或抛错
@@ -641,10 +643,11 @@ function candidatesOf(
   pool: ResolverPool,
   providerId: string,
   modelId: string | undefined,
+  excluded?: ReadonlySet<string>,
 ): Array<{ id: string; credentialRef: string }> {
   return pool
     .listAccountsByProvider(providerId)
-    .filter(a => a.enabled)
+    .filter(a => a.enabled && !excluded?.has(a.id))
     // 账号级封禁：整个账号排除（与 `AccountPool.candidateAccounts` 同一条判据，
     // 见 `isPolicyBlockedAccount`）。⚠️ 这两份判据必须同步改，否则「永久排除」
     // 只在池那条路径上生效，而真实请求走的是本函数（对抗审计 E8 实测的形态）。
@@ -706,7 +709,8 @@ export function createCredentialResolver<TCredential>(
      * 否则「档位最优但凭据损坏」的号会被 `getAvailableAccount` 立刻选回，
      * 兜底**原地打转**，换号形同虚设。
      */
-    const tried = new Set<string>()
+    const excluded = modelId ? config.excludedAccounts?.(modelId) : undefined
+    const tried = new Set<string>(excluded)
     const plan = config.balance
     /**
      * ★★★ **父会话 id：会话头优先，事件表兜底**（2026-11-24 上游建议的路 1）。
@@ -784,7 +788,7 @@ export function createCredentialResolver<TCredential>(
         && deps.pool.preferredRotationFor?.(providerId, sessionId) !== undefined,
     })) {
       const firstParent = parentOfSession(sessionId as string)
-      const firstCandidates = candidatesOf(deps.pool, providerId, modelId)
+      const firstCandidates = candidatesOf(deps.pool, providerId, modelId, excluded)
       /**
        * ⚠️ 位次换算必须与 `AccountPool.preferredRotationFor` 同口径
        * （那里是 `readAccounts().filter(enabled)[position - 1]`）。
@@ -856,7 +860,7 @@ export function createCredentialResolver<TCredential>(
       //    故不再需要 `=== undefined` 兜底 —— 那种兜底正是 Qoder 漏接三周的遮掩。
       const free = await plan.isFreeModel(modelId)
 
-      const candidates = candidatesOf(deps.pool, providerId, modelId)
+      const candidates = candidatesOf(deps.pool, providerId, modelId, excluded)
 
       /**
        * ★★★ **子代理分配登记必须在这里**（2026-11-24 实测修正）。
@@ -1291,7 +1295,7 @@ export function createCredentialResolver<TCredential>(
         throw plan.lockedError(picked.reason)
       }
     } else if (plan?.kind === 'loomy') {
-      const candidates = candidatesOf(deps.pool, providerId, modelId)
+      const candidates = candidatesOf(deps.pool, providerId, modelId, excluded)
       const allowPermanent = !deps.pool.permanentLocked(providerId)
       if (candidates.length > 0) {
         const picked = await plan.selector.select(candidates, {
@@ -1398,6 +1402,8 @@ export function createCredentialResolver<TCredential>(
     //   （真实缺陷，Gitee IKJOZ9）。zcode 刻意不接（见 `throwIfAllRateLimited`）。
     config.throwIfAllRateLimited?.(config.product, modelId)
 
+    // 固定 ref 可能正是刚排除的账号，不能绕过上面的权限判断。
+    if (excluded?.size) return undefined
     return await fallback()
   }
 }
