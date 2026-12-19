@@ -21,6 +21,7 @@
 
 import { createServer, type Server } from 'node:http'
 import { randomUUID } from 'node:crypto'
+import { lobsteraiSafeMessage } from './lobsterai-safety.js'
 import {
   LOBSTERAI_CALLBACK_PATH,
   LOBSTERAI_EXCHANGE_PATH,
@@ -155,7 +156,7 @@ export async function exchangeLobsteraiAuthCode(
       signal: signalToUse,
     })
   } catch (error) {
-    throw new Error(`LobsterAI exchange 网络失败：${error instanceof Error ? error.message : String(error)}`)
+    throw new Error(`LobsterAI exchange 网络失败：${lobsteraiSafeMessage(error instanceof Error ? error.message : '', '无法连接服务')}`)
   }
 
   let parsed: unknown
@@ -167,7 +168,7 @@ export async function exchangeLobsteraiAuthCode(
 
   const envelope = parseLobsteraiEnvelope(parsed)
   if (!envelope.ok) {
-    throw new Error(`LobsterAI exchange 失败：${envelope.message}`)
+    throw new Error(`LobsterAI exchange 失败：${lobsteraiSafeMessage(envelope.message, '登录授权失败')}`)
   }
 
   const payload = parseLobsteraiTokenPayload(envelope.data)
