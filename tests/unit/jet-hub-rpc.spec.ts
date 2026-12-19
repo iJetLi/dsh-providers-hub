@@ -1354,6 +1354,16 @@ describe('model.list / model.setDisabled 端点', () => {
    * ⚠️ 并钉住「缺失不写空串」—— 空串会让客户端画出 0 高度的第二行（行距变松），
    * 而且与「上游确实给了空介绍」无法区分。
    */
+  it('model.list 透传目录中的账号级限制，不写入模型开关', async () => {
+    const accountRestrictions = [{ accountId: 'a', reason: 'quota' as const, resetAt: 1800000000000 }]
+    const { call } = registerEndpoints({
+      models: [],
+      modelAdapters: { today: { listAllModels: () => [{ id: 'm', name: 'M · x4', accountRestrictions }] } },
+    })
+    const result = await call('model.list', { provider: 'today' })
+    expect(result.value).toMatchObject({ models: [{ id: 'm', disabled: false, dead: false, accountRestrictions }] })
+  })
+
   describe('★ model.list 的 description（模型介绍）', () => {
     it('★★★ 远端带介绍 ⇒ 原样出现在条目上（不裁前缀、不改写）', async () => {
       const { call } = registerEndpoints({

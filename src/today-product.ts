@@ -83,6 +83,9 @@ export interface TodayModelEntry {
   readonly id: string
   readonly name: string
   readonly creditsRate?: number
+  /** 只要有该字段，该账号就不可选择这个模型。 */
+  readonly restriction?: 'quota' | 'membership' | 'unavailable'
+  readonly resetAt?: number
   readonly description?: string
   /**
    * 目录标签（`data.official.items[].tags[].text`，如 `Pro`）的展示位。

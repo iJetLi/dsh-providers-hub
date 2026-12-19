@@ -291,6 +291,7 @@ describe('Today 官方模型服务', () => {
     const models = await fetchTodayModels(makeCred('a.sig', 'global'), TODAY_INTL, {
       fetcher: async (input, init) => {
         if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+        if (String(input).endsWith('/v1/pricing/status')) return okJson({ data: { status: { plan: 'free' } } })
         expect(String(input)).toBe(TODAY_INTL.apiBase + catalog)
         expect(init?.headers).toMatchObject({
           'X-Client-Platform': 'web', 'X-App-Version': '2.0.0', 'X-Client-Capabilities': 'pricing.model_options.v2',
@@ -301,6 +302,7 @@ describe('Today 官方模型服务', () => {
     expect(models).toMatchObject([
       { id: 'gpt-6-luna', creditsRate: 1, description: '对话、任务执行免费' },
       { id: 'gemini-4-hydrogen', creditsRate: 5.5, badge: { text: 'Pro', tone: 'info' } },
+      { id: 'other', creditsRate: 5.5, restriction: 'membership' },
     ])
     // `Pro` 是**标签**，不是解释性长文本：走 badge（composer 会渲染），不进 description。
     expect(models[1]?.description).toBeUndefined()
@@ -366,7 +368,7 @@ describe('Today 官方模型服务', () => {
     expect(paths).toEqual(['GET ' + catalog, 'GET ' + selection])
   })
 
-  it.each([TODAY, TODAY_INTL])('$id 全部禁用时保留空目录，不回填静态模型或尝试旧接口', async (product) => {
+  it.each([TODAY, TODAY_INTL])('$id 全部受限时只在面板保留模型，不回填静态模型或尝试旧接口', async (product) => {
     const paths: string[] = []
     const adapter = new TodayAdapter({
       product,
@@ -378,8 +380,60 @@ describe('Today 官方模型服务', () => {
       },
     })
     expect(await adapter.listModels(product.id)).toEqual([])
-    expect(adapter.listAllModels()).toEqual([])
-    expect(paths).toEqual([catalog])
+    expect(adapter.listAllModels()).toMatchObject([{
+      id: 'gemini-4-hydrogen', accountRestrictions: [{ accountId: 'a', reason: 'membership' }],
+    }])
+    expect(paths).toEqual([catalog, '/v1/pricing/status'])
+  })
+
+  it.each([TODAY, TODAY_INTL])('$id 额度耗尽时面板保留倍率，聚合只使用可选项，重置后重查', async (product) => {
+    vi.useFakeTimers()
+    const resetAt = Date.now() + 60_000
+    const paths: string[] = []
+    const adapter = new TodayAdapter({
+      product, slots: async () => [{ accountId: 'a', credential: makeCred('quota.sig', product.realm) }],
+      fetchImpl: async (input) => {
+        if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+        const path = new URL(String(input)).pathname
+        paths.push(path)
+        if (path === catalog) return okJson({ data: { official: { items: [
+          { ...pro, disabled: Date.now() < resetAt }, luna,
+        ] } } })
+        if (path === '/v1/pricing/status') return okJson({ data: { status: {
+          plan: 'pro', serviceState: 'usage_locked', usage: { resetAt: new Date(resetAt).toISOString() },
+          modelOptions: { options: [{ id: 'model.legacy' }] },
+        } } })
+        throw new Error(path)
+      },
+    })
+    const active = await adapter.listModels(product.id)
+    expect(active.map((m) => m.id)).toEqual(['gpt-6-luna'])
+    expect(buildVirtualModels({ [product.id]: active }).flatMap((m) => m.candidates.map((c) => c.realId))).toEqual(['gpt-6-luna'])
+    expect(adapter.listAllModels()).toMatchObject([
+      { name: 'Gemini 4 Hydrogen · x5.5', accountRestrictions: [{ accountId: 'a', reason: 'quota', resetAt }] },
+      { id: 'gpt-6-luna' },
+    ])
+    const stream = adapter.stream({ provider: product.id, model: 'gemini-4-hydrogen',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] } as never)
+    await expect(stream.next()).rejects.toThrow('可用目录')
+    vi.advanceTimersByTime(60_001)
+    expect(await adapter.listModels(product.id)).toHaveLength(2)
+    expect(adapter.listAllModels()[0]).not.toHaveProperty('accountRestrictions')
+    expect(paths).toEqual([catalog, '/v1/pricing/status', catalog])
+  })
+
+  it.each(['用量额度已耗尽，当前模型无法选择', 'Usage limit reached'])('额度接口异常时仍保留官方限制 %s', async (message) => {
+    const rows = await fetchTodayModels(makeCred('quota.sig', 'global'), TODAY_INTL, {
+      fetcher: async (input) => {
+        if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+        if (String(input).endsWith(catalog)) return okJson({ data: { official: { items: [
+          { ...pro, disabled: true, action: { toast: { message } } },
+        ] } } })
+        return new Response(null, { status: 503 })
+      },
+    })
+    expect(rows[0]?.restriction).toBe('quota')
+    expect(rows[0]).not.toHaveProperty('resetAt')
   })
 
   it('合并目录后跳过对所选模型无权限的账号，切换失败不发送消息', async () => {
@@ -393,12 +447,14 @@ describe('Today 官方模型服务', () => {
         if (url.endsWith('/api/token')) return okJson({ token: headers.get('cookie')?.includes('free') ? 'free' : 'pro' })
         const token = headers.get('authorization')
         if (url.endsWith(catalog)) return okJson({ data: { official: { items: [{ ...pro, disabled: token === 'Bearer free' }] } } })
+        if (url.endsWith('/v1/pricing/status')) return okJson({ data: { status: { plan: 'free' } } })
         requests.push(token + ' ' + init?.method + ' ' + new URL(url).pathname)
         if (init?.method === 'GET') return okJson({ data: { selection: { type: 'official', optionId: luna.optionId } } })
         return new Response(null, { status: 404 })
       },
     })
     expect(await adapter.listModels('todayintl')).toMatchObject([{ id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen · x5.5' }])
+    expect(adapter.listAllModels()[0]?.accountRestrictions).toEqual([{ accountId: 'free', reason: 'membership' }])
     const stream = adapter.stream({
       provider: 'todayintl', model: 'gemini-4-hydrogen',
       messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
@@ -705,8 +761,8 @@ describe('Today 模型目录解析与有池过滤', () => {
       { id: 'custom-beta', name: 'Custom Beta' },
     ])
     const all = adapter.listAllModels()
-    expect(all[0]).toEqual({ id: 'glm-5.3', name })
-    const models = buildVirtualModels({ [product.id]: all })
+    expect(all[0]).toEqual({ id: 'glm-5.3', name, description: note })
+    const models = buildVirtualModels({ [product.id]: listed })
     const glm = models.find((model) => model.key === 'glm-5-3')
     expect(glm?.candidates).toMatchObject([{ provider: product.id, realId: 'glm-5.3', price: rate }])
     expect(await adapter.resolveModel(product.id, 'glm-5.3')).toMatchObject({ id: 'glm-5.3', name: 'GLM 5.3' })
@@ -727,7 +783,7 @@ describe('Today 模型目录解析与有池过滤', () => {
     expect(model?.creditsRate).toBe(expected)
   })
 
-  it('剔除 disabled 模型、去重重复项，且未知模型不虚构 contextWindow / maxTokens', () => {
+  it('标记 disabled 模型、去重重复项，且未知模型不虚构 contextWindow / maxTokens', () => {
     const parsed = parseTodayModelItems([
       { optionId: 'model.disabled-one', disabled: true, name: 'Disabled' },
       { optionId: 'model.glm-5.3', name: 'GLM 5.3 官方标题' },
@@ -735,6 +791,7 @@ describe('Today 模型目录解析与有池过滤', () => {
       { optionId: 'model.custom-beta', name: 'Custom Beta' },
     ])
     expect(parsed).toEqual([
+      { optionId: 'model.disabled-one', id: 'disabled-one', name: 'Disabled', restriction: 'unavailable' },
       {
         optionId: 'model.glm-5.3',
         id: 'glm-5.3',
@@ -774,7 +831,7 @@ describe('Today 模型目录解析与有池过滤', () => {
 
     const listed = await adapter.listModels('today')
     expect(listed.map((m) => m.id)).toEqual(['deepseek-v4.1-flash'])
-    expect(adapter.listAllModels().map((m) => m.id)).toEqual(['deepseek-v4.1-flash', 'glm-5.3'])
+    expect(adapter.listAllModels().map((m) => m.id)).toEqual(['deepseek-v4.1-flash', 'glm-5.3', 'disabled-m'])
 
     const unknownResolved = await adapter.resolveModel('today', 'unknown-custom-2026')
     expect(unknownResolved.context).toBeUndefined()

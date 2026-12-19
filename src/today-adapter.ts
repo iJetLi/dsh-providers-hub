@@ -32,6 +32,7 @@ import {
   normalizeToolArguments,
   resolveEmptyResponseReason,
 } from './sse.js'
+import type { RpcModelListEntry } from './types.js'
 import { reportLedgerAccount } from './token-ledger.js'
 import {
   TODAY,
@@ -140,7 +141,7 @@ interface CatalogCacheEntry {
   at: number
   accountId: string
   credentialKey: string
-  entries: readonly CatalogEntry[]
+  entries: readonly TodayModelEntry[]
   failed: boolean
 }
 
@@ -362,7 +363,7 @@ export class TodayAdapter extends LlmAdapter {
       this.options.accountPool === undefined ? {} : { accountPool: this.options.accountPool },
       {
         product: this.product,
-        loadCatalog: () => this.loadCatalogEntries(),
+        loadCatalog: () => this.catalog(),
         syncCatalog: () => this.syncCatalogEntries(),
         unknownModelInputModalities: () => ['text'] as const,
       },
@@ -378,8 +379,32 @@ export class TodayAdapter extends LlmAdapter {
     return await this.skeletonCatalog.listModels(provider)
   }
 
-  listAllModels(): readonly { id: string; name: string; isFree?: boolean }[] {
-    return this.skeletonCatalog.listAllModels()
+  /** 管理面板保留全部官方模型。路由只使用 listModels 的可选子集。 */
+  listAllModels() {
+    const all = new Map<string, TodayModelEntry>()
+    for (const { entries } of this.lastCatalog) {
+      for (const model of entries) {
+        if (!all.has(model.id) || (all.get(model.id)?.restriction && !model.restriction)) all.set(model.id, model)
+      }
+    }
+    if (!this.lastCatalog.some((entry) => !entry.failed)) void this.warmCatalog()
+    return Array.from(all.values(), (model) => {
+      const { id, name, description } = toCatalogEntry(model)
+      const accountRestrictions: NonNullable<RpcModelListEntry['accountRestrictions']>[number][] = []
+      for (const { accountId, entries } of this.lastCatalog) {
+        const entry = entries.find((item) => item.id === id)
+        if (entry && !entry.restriction) continue
+        accountRestrictions.push({
+          accountId, reason: entry?.restriction ?? 'unavailable',
+          ...(entry?.resetAt ? { resetAt: entry.resetAt } : {}),
+        })
+      }
+      return {
+        id, name,
+        ...(description ? { description } : {}),
+        ...(accountRestrictions.length ? { accountRestrictions } : {}),
+      }
+    })
   }
 
   async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
@@ -409,24 +434,17 @@ export class TodayAdapter extends LlmAdapter {
     return await this.catalog()
   }
 
-  private async loadCatalogEntries(): Promise<readonly CatalogEntry[]> {
-    const slots = await this.options.slots()
-    if (slots.length === 0) return []
-    return await this.catalog()
-  }
-
   private syncCatalogEntries(): readonly CatalogEntry[] {
     const seen = new Set<string>()
     const merged: CatalogEntry[] = []
     for (const cached of this.lastCatalog) {
       if (cached.failed) continue
       for (const entry of cached.entries) {
-        if (seen.has(entry.id)) continue
+        if (entry.restriction || seen.has(entry.id)) continue
         seen.add(entry.id)
-        merged.push(entry)
+        merged.push(toCatalogEntry(entry))
       }
     }
-    if (!this.lastCatalog.some((entry) => !entry.failed)) void this.warmCatalog()
     return merged
   }
 
@@ -453,10 +471,7 @@ export class TodayAdapter extends LlmAdapter {
 
   private async catalog(): Promise<readonly CatalogEntry[]> {
     const slots = await this.options.slots()
-    if (slots.length === 0) return []
     const now = Date.now()
-    const merged: CatalogEntry[] = []
-    const seen = new Set<string>()
     const nextCache: CatalogCacheEntry[] = []
     let anyFailed = false
 
@@ -464,14 +479,10 @@ export class TodayAdapter extends LlmAdapter {
       const credentialKey = todayCredentialFingerprint(slot.credential.cookie_raw)
       const cached = this.lastCatalog.find((item) => item.accountId === slot.accountId
         && item.credentialKey === credentialKey)
-      if (cached !== undefined && now - cached.at < (cached.failed ? WARM_THROTTLE_MS : CATALOG_TTL_MS)) {
+      if (cached !== undefined && now - cached.at < (cached.failed ? WARM_THROTTLE_MS : CATALOG_TTL_MS)
+        && !cached.entries.some((entry) => entry.resetAt !== undefined && entry.resetAt <= now)) {
         nextCache.push(cached)
-        if (cached.failed) { anyFailed = true; continue }
-        for (const entry of cached.entries) {
-          if (seen.has(entry.id)) continue
-          seen.add(entry.id)
-          merged.push(entry)
-        }
+        if (cached.failed) anyFailed = true
         continue
       }
 
@@ -490,13 +501,7 @@ export class TodayAdapter extends LlmAdapter {
             )
           },
         })
-        const entries = models.map(toCatalogEntry)
-        nextCache.push({ at: Date.now(), accountId: slot.accountId, credentialKey, entries, failed: false })
-        for (const entry of entries) {
-          if (seen.has(entry.id)) continue
-          seen.add(entry.id)
-          merged.push(entry)
-        }
+        nextCache.push({ at: Date.now(), accountId: slot.accountId, credentialKey, entries: models, failed: false })
       } catch (error) {
         /**
          * ⚠️ **目录读取失败必须留痕**（2026-12-19 双审 M2）。
@@ -516,7 +521,7 @@ export class TodayAdapter extends LlmAdapter {
 
     this.lastCatalog = nextCache
     if (anyFailed) this.lastCatalogFailAt = now
-    return merged
+    return this.syncCatalogEntries()
   }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -548,18 +553,24 @@ export class TodayAdapter extends LlmAdapter {
     /**
      * ⚠️ **本条判据依赖「是否预热过目录」，冷热进程不对称**（2026-12-19 双审 S3）。
      *
-     * 冷进程里 `!cached` 恒真 ⇒ **所有账号都 eligible**，同一个固定模型 id 在冷进程
+     * 冷进程里目录为空 ⇒ **所有账号都 eligible**，同一个固定模型 id 在冷进程
      * 能发、在热进程可能被判 `BAD_REQUEST`。这与作者的「两站都不静默兜底」是同一件事
      * 的两面：结构**不改**（去掉判据等于让两站都随便发），改为让报错**带上目录规模**
      * （「本账号目录 N 项」），用户与维护者至少能分辨「目录里没有」与「目录读挂了」。
      */
+    // 聚合可能复用旧候选。已加载过目录时，不能让过期、查询失败的账号绕过权限检查。
+    const now = Date.now()
+    if (this.lastCatalog.some((entry) => now - entry.at >= (entry.failed ? WARM_THROTTLE_MS : CATALOG_TTL_MS)
+      || entry.entries.some((model) => model.resetAt !== undefined && model.resetAt <= now))) {
+      await this.catalog()
+    }
     let catalogSize = 0
     const eligible = slots.filter((slot) => {
       const cached = this.lastCatalog.find((entry) => entry.accountId === slot.accountId
         && entry.credentialKey === todayCredentialFingerprint(slot.credential.cookie_raw))
-      const usable = !cached || cached.failed || Date.now() - cached.at >= CATALOG_TTL_MS
-        || cached.entries.some((entry) => entry.id === modelEntry.id)
-      if (cached !== undefined && !usable) catalogSize = Math.max(catalogSize, cached.entries.length)
+      const usable = this.lastCatalog.length === 0 || (cached !== undefined && !cached.failed
+        && cached.entries.some((entry) => entry.id === modelEntry.id && !entry.restriction))
+      if (cached && !usable) catalogSize = Math.max(catalogSize, cached.entries.filter((m) => !m.restriction).length)
       return usable
     })
     if (eligible.length === 0) {

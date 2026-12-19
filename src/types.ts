@@ -1585,6 +1585,13 @@ export interface RpcModelListRequest {
 export interface RpcModelListEntry {
   id: string
   name: string
+  /** 目录声明的账号级限制，与用户手动关闭模型、运行时 429 冷却相互独立。 */
+  accountRestrictions?: readonly {
+    accountId: string
+    reason: 'quota' | 'membership' | 'unavailable'
+    /** 上游明确给出的额度重置时间（Unix 毫秒）。 */
+    resetAt?: number
+  }[]
   /**
    * 模型介绍（适配器从远端读到的原文，如 CodeArts 的
    * `【限时体验】许愿式编程一键成真`）。

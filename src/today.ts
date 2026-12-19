@@ -790,7 +790,34 @@ export async function fetchTodayModels(
   const data = await requestModelService(credential, product, 'catalog', options)
   const items = asRecord(data.official)?.items
   if (!Array.isArray(items)) throw new TodayUpstreamError('model-services/catalog missing official.items', 502)
-  return parseTodayModelItems(items, options.onIgnored)
+  const models = parseTodayModelItems(items, options.onIgnored)
+  if (!models.some((model) => model.restriction === 'quota' || model.restriction === 'membership')) return models
+
+  // Pro 标签只说明所需套餐。已订阅但用量耗尽时，官网仍带同一标签。
+  // 每份目录最多补查一次额度，不读取旧模型清单，也不让额度查询失败吞掉目录。
+  const timeout = AbortSignal.timeout(5_000)
+  const status = await fetchTodayPricingStatus(credential, product, {
+    ...options, signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+  }).catch(() => undefined)
+  options.signal?.throwIfAborted()
+  const usage = asRecord(status?.usage)
+  const resetAt = typeof usage?.resetAt === 'string' ? Date.parse(usage.resetAt) : NaN
+  const plan = typeof status?.plan === 'string' ? status.plan : asRecord(status?.plan)?.id
+  const proLocked = status?.serviceState === 'usage_locked' && typeof plan === 'string' && /^(pro|ultra)/i.test(plan)
+  return models.map((model) => {
+    if (model.restriction !== 'quota' && !(proLocked && model.restriction === 'membership')) return model
+    return { ...model, restriction: 'quota', ...(resetAt > Date.now() ? { resetAt } : {}) }
+  })
+}
+
+function todayRestriction(item: Record<string, unknown>, tags: unknown[]): TodayModelEntry['restriction'] {
+  if (item.disabled !== true) return undefined
+  const message = asRecord(asRecord(item.action)?.toast)?.message
+  if (typeof message === 'string' && /额度.*(?:耗尽|用完|不足|上限)|(?:usage|quota|credits?).*(?:limit|exhausted|reached|used up)|out of credits/i.test(message)) {
+    return 'quota'
+  }
+  if (tags.some((text) => typeof text === 'string' && /^(?:pro\+?|ultra)$/i.test(text.trim()))) return 'membership'
+  return 'unavailable'
 }
 
 interface TodayModelDisplay {
@@ -825,7 +852,7 @@ export function parseTodayModelItems(items: unknown[], onIgnored?: (ignored: rea
   const seen = new Set<string>()
   for (const raw of items) {
     const item = asRecord(raw)
-    if (!item || item.disabled === true) continue
+    if (!item) continue
     const optionId = typeof item.optionId === 'string' ? item.optionId.trim() : ''
     if (!/^model\.[a-z0-9][a-z0-9._-]*$/.test(optionId)) {
       ignored.push(optionId || '(空 optionId)')
@@ -846,9 +873,11 @@ export function parseTodayModelItems(items: unknown[], onIgnored?: (ignored: rea
     //    相互冲突，按「保留原名、不声明倍率」处理（`parseTodayModelDisplay` 内部
     //    只处理单字段内的重复与冲突，跨字段的冲突要在这里合并）。
     const creditsRate = mergeTodayCreditsRate(description.creditsRate, tagInfo.creditsRate)
+    const restriction = todayRestriction(item, tags)
     out.push({
       optionId,
       id: shortId,
+      ...(restriction ? { restriction } : {}),
       name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : (known?.name ?? shortId),
       ...(creditsRate === undefined ? {} : { creditsRate }),
       ...(description.description === undefined ? {} : { description: description.description }),

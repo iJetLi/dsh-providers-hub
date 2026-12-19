@@ -449,6 +449,7 @@ import type {
   RpcPermanentLockResponse,
   RpcModelListRequest,
   RpcModelListResponse,
+  RpcModelListEntry,
   RpcModelSetDisabledRequest,
   RpcModelSetDisabledResponse,
   RpcAggregateCatalogResponse,
@@ -2493,7 +2494,7 @@ export function registerJetHubRpc(
  * 只声明用到的方法（结构化类型），避免让本模块依赖五个具体适配器类。
  */
 export interface ModelCatalogSource {
-  listAllModels(): readonly { id: string; name: string; isFree?: boolean }[]
+  listAllModels(): readonly Pick<RpcModelListEntry, 'id' | 'name' | 'isFree' | 'description' | 'accountRestrictions'>[]
   /**
    * ★ 本家目录里的**未决**活动候选（方案 A 的悬停出口）。
    *
@@ -11726,7 +11727,7 @@ function registerJetHubEndpoints(
           ? new Set([...models.map((model) => model.id), ...all.map((model) => model.id)])
           : undefined
         const stillOnSale = (id: string): boolean => onSale === undefined || onSale.has(id)
-        let catalog: Array<{ id: string; name: string; description?: string; isFree?: boolean }>
+        let catalog: Array<ReturnType<ModelCatalogSource['listAllModels']>[number]>
         if (all !== undefined) {
           catalog = [...all]
           // ⚠️⚠️ **介绍必须在这里按 id 从 `listModels()` 补回来**（2026-11-18 双审计 + 真机复核，GitHub PR #115）。
@@ -11835,6 +11836,7 @@ function registerJetHubEndpoints(
           models: catalog.map((model) => ({
             id: model.id,
             name: model.name,
+            ...model.accountRestrictions?.length ? { accountRestrictions: model.accountRestrictions } : {},
             // ⚠️ 模型介绍**照实透传**（2026-11-17）：只有适配器真读到才写，
             //    缺失时不落键 ⇒ 客户端保持旧布局（不画空的第二行）。
             //    ⚠️ 文案不改写，也不据它推断活动（见 `types.ts` 的字段注释）。
