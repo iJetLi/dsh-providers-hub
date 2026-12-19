@@ -291,9 +291,13 @@ describe('modelAdapters 的键集合守卫（行为断言）', () => {
      * ⇒ 冷缓存下 `total = 0` 是**如实**的（确实不知道有什么模型），不是「漏接线」。
      * 与 `agnescode` 同一形态。
      */
-    expect(catalogReads.mock.contexts.map((adapter) => (adapter as TodayAdapter).providerInfo('').id)).toContain('todayintl')
-    expect(body.result.value.statuses.todayintl?.models.total).toBe(0)
-    const NO_ACCOUNT_SCOPED_CATALOG = new Set(['agnescode', 'agnescodeintl', 'codearts', 'todayintl'])
+    const todayChannels = ['today', 'todayintl']
+    const readProviders = catalogReads.mock.contexts.map((adapter) => (adapter as TodayAdapter).providerInfo('').id)
+    for (const id of todayChannels) {
+      expect(readProviders).toContain(id)
+      expect(body.result.value.statuses[id]?.models.total).toBe(0)
+    }
+    const NO_ACCOUNT_SCOPED_CATALOG = new Set(['agnescode', 'agnescodeintl', 'codearts', ...todayChannels])
     const missing = channelIds
       .filter((id) => !NO_ACCOUNT_SCOPED_CATALOG.has(id))
       .filter((id) => (body.result.value.statuses[id]?.models.total ?? 0) === 0)

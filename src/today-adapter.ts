@@ -426,9 +426,8 @@ export class TodayAdapter extends LlmAdapter {
         merged.push(entry)
       }
     }
-    if (this.lastCatalog.some((entry) => !entry.failed)) return merged
-    void this.warmCatalog()
-    return this.product.realm === 'cn' ? TODAY_KNOWN_MODELS.map(toCatalogEntry) : []
+    if (!this.lastCatalog.some((entry) => !entry.failed)) void this.warmCatalog()
+    return merged
   }
 
   private async warmCatalog(): Promise<void> {
@@ -483,7 +482,7 @@ export class TodayAdapter extends LlmAdapter {
             /**
              * ⚠️ **按账号聚合一条**，不逐条刷屏（2026-12-19 双审 M2）：
              * 目录里的 `mode.*` / `custom.*` / 大写 id 本来就会被丢弃，一次目录里
-             * 可能有几十条。静默丢弃 + 国际版没有兜底目录 = 用户只看到「暂无可用模型」，
+             * 可能有几十条。静默丢弃 + 两站都没有兜底目录（作者设计）= 用户只看到「暂无可用模型」，
              * 库里零字（本次双审的原始问题）。示例只取第一条，够定位形状即可。
              */
             this.options.warn?.(
@@ -502,7 +501,7 @@ export class TodayAdapter extends LlmAdapter {
         /**
          * ⚠️ **目录读取失败必须留痕**（2026-12-19 双审 M2）。
          *
-         * 本条原本是空 `catch`：国际版没有降级目录（作者明确设计），失败 ⇒
+         * 本条原本是空 `catch`：两站都没有降级目录（作者明确设计），失败 ⇒
          * 选择器「暂无可用模型」，而日志里**一个字都没有** —— 用户与维护者都
          * 无法区分「账号里真没模型」与「这一次读挂了」。
          */
@@ -517,9 +516,7 @@ export class TodayAdapter extends LlmAdapter {
 
     this.lastCatalog = nextCache
     if (anyFailed) this.lastCatalogFailAt = now
-    return this.product.realm === 'cn' && nextCache.every((entry) => entry.failed)
-      ? TODAY_KNOWN_MODELS.map(toCatalogEntry)
-      : merged
+    return merged
   }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -552,8 +549,8 @@ export class TodayAdapter extends LlmAdapter {
      * ⚠️ **本条判据依赖「是否预热过目录」，冷热进程不对称**（2026-12-19 双审 S3）。
      *
      * 冷进程里 `!cached` 恒真 ⇒ **所有账号都 eligible**，同一个固定模型 id 在冷进程
-     * 能发、在热进程可能被判 `BAD_REQUEST`。这与作者的「国际版不静默兜底」是同一件事
-     * 的两面：结构**不改**（去掉判据等于让国际版随便发），改为让报错**带上目录规模**
+     * 能发、在热进程可能被判 `BAD_REQUEST`。这与作者的「两站都不静默兜底」是同一件事
+     * 的两面：结构**不改**（去掉判据等于让两站都随便发），改为让报错**带上目录规模**
      * （「本账号目录 N 项」），用户与维护者至少能分辨「目录里没有」与「目录读挂了」。
      */
     let catalogSize = 0

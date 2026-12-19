@@ -21,7 +21,7 @@ import {
   fetchTodayModels,
   normalizeTodayCookieInput,
   parseTodayCredential,
-  parseTodayModelsFromPricingStatus,
+  parseTodayModelItems,
   pollTodayReply,
   sendTodayMessage,
 } from '../../src/today.js'
@@ -232,14 +232,14 @@ describe('Today JWT 缓存、401 自愈与模型选择 TTL', () => {
     const fetcher: typeof fetch = vi.fn(async (input, init) => {
       const u = String(input)
       if (u.endsWith('/api/token')) return okJson({ token: 'jwt-m', expiresIn: 7200 })
-      if (u.endsWith('/v1/pricing/status')) {
-        statusReads++
-        return okJson({ data: { status: { modelOptions: { selectedOptionId: selected } } } })
-      }
-      if (u.endsWith('/v1/pricing/model-option')) {
-        putCalls++
-        selected = JSON.parse(String(init?.body ?? '{}')).optionId
-        return new Response(null, { status: 204 })
+      if (u.endsWith('/v1/model-services/selection')) {
+        if (init?.method === 'PUT') {
+          putCalls++
+          selected = JSON.parse(String(init.body)).optionId
+        } else {
+          statusReads++
+        }
+        return okJson({ data: { selection: { type: 'official', optionId: selected } } })
       }
       return new Response('not found', { status: 404 })
     })
@@ -265,7 +265,7 @@ describe('Today JWT 缓存、401 自愈与模型选择 TTL', () => {
     expect(statusReads).toBe(3)
     expect(putCalls).toBe(1)
 
-    // 5. pricing/status 返回 429 时不吞错（留给外层冷却换号）
+    // 5. model-services/selection 返回 429 时不吞错（留给外层冷却换号）
     clearTodayRuntimeCaches()
     const rateLimitedFetch: typeof fetch = vi.fn(async (input) => {
       if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt-rl', expiresIn: 3600 })
@@ -326,17 +326,29 @@ describe('Today 官方模型服务', () => {
     expect(paths).toEqual(['GET ' + selection, 'PUT ' + selection, 'GET ' + selection, 'PUT ' + selection])
   })
 
-  it.each([404, 405, 501, 403, 429, 500])('国际版接口返回 %i 不走任何旧模型接口', async (status) => {
-    const requests: string[] = []
-    const cred = makeCred('intl.sig', 'global')
-    const fetcher: typeof fetch = async (input) => {
-      if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
-      requests.push(new URL(String(input)).pathname)
-      return new Response(null, { status })
-    }
-    await expect(fetchTodayModels(cred, TODAY_INTL, { fetcher })).rejects.toMatchObject({ status })
-    await expect(ensureTodayModelOption(cred, TODAY_INTL, luna.optionId, { fetcher })).rejects.toMatchObject({ status })
-    expect(requests).toEqual([catalog, selection])
+  describe.each([TODAY, TODAY_INTL])('$id 模型接口失败', (product) => {
+    it.each([404, 405, 501, 403, 429, 500])('返回 %i 不回退旧模型接口，也不填充静态目录', async (status) => {
+      const requests: string[] = []
+      const cred = makeCred('service.sig', product.realm)
+      const fetcher: typeof fetch = async (input) => {
+        if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+        requests.push(new URL(String(input)).pathname)
+        return new Response(null, { status })
+      }
+      const adapter = new TodayAdapter({
+        product,
+        slots: async () => [{ accountId: 'a', credential: cred }],
+        fetchImpl: fetcher,
+      })
+      await expect(fetchTodayModels(cred, product, { fetcher })).rejects.toMatchObject({ status })
+      expect(await adapter.listModels(product.id)).toEqual([])
+      expect(adapter.listAllModels()).toEqual([])
+      await expect(ensureTodayModelOption(cred, product, luna.optionId, { fetcher })).rejects.toMatchObject({ status })
+      expect(requests).toEqual([catalog, catalog, selection])
+      // ⚠️ 两站都**不回退**：旧切换端点与旧目录接口一个字都不许出现（负向断言）。
+      expect(requests).not.toContain('/v1/pricing/model-option')
+      expect(requests).not.toContain('/v1/pricing/status')
+    })
   })
 
   it.each([TODAY, TODAY_INTL])('$id 不把异常响应当成未选择，也不使用旧接口绕过限流', async (product) => {
@@ -598,53 +610,6 @@ describe('Today 双审补齐（目录告警、badge、204、目录规模与真�
     expect(text.join('')).toContain('PUT 之后真的发出去了')
   })
 
-  it('S4：国内版旧接口 —— catalog 404/405/501 才降级读 pricing/status', async () => {
-    const paths: string[] = []
-    const fetcher: typeof fetch = async (input) => {
-      if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
-      const path = new URL(String(input)).pathname
-      paths.push(path)
-      if (path === catalog) return new Response(null, { status: 404 })
-      return okJson({
-        data: {
-          status: { modelOptions: { options: [{ id: 'model.hy4-flash', display: { title: 'HY4 Flash' } }] } },
-        },
-      })
-    }
-    expect(await fetchTodayModels(makeCred('legacy-catalog.sig', 'cn'), TODAY, { fetcher }))
-      .toMatchObject([{ id: 'hy4-flash', name: 'HY4 Flash', optionId: 'model.hy4-flash' }])
-    expect(paths).toEqual([catalog, '/v1/pricing/status'])
-  })
-
-  it('S4：国内版旧接口 —— selection 404 时走 PUT /v1/pricing/model-option（204 成功、非 2xx 抛出）', async () => {
-    const paths: string[] = []
-    const putStatus = [204, 500]
-    let step = 0
-    const fetcher: typeof fetch = async (input, init) => {
-      if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
-      const path = new URL(String(input)).pathname
-      paths.push((init?.method ?? 'GET') + ' ' + path)
-      if (path === selection) return new Response(null, { status: 404 })
-      if (path === '/v1/pricing/status') {
-        return okJson({ data: { status: { modelOptions: { selectedOptionId: 'model.something-else' } } } })
-      }
-      // PUT /v1/pricing/model-option
-      expect(path).toBe('/v1/pricing/model-option')
-      expect(JSON.parse(String(init?.body))).toEqual({ optionId: luna.optionId })
-      return new Response(null, { status: putStatus[step] })
-    }
-    // ① 旧接口 204（无 body）⇒ 成功，不抛
-    await ensureTodayModelOption(makeCred('legacy-204.sig', 'cn'), TODAY, luna.optionId, { fetcher })
-    // ② 旧接口 500 ⇒ 真实状态码抛出（不是 502、不是静默成功）
-    step = 1
-    await expect(ensureTodayModelOption(makeCred('legacy-500.sig', 'cn'), TODAY, luna.optionId, { fetcher }))
-      .rejects.toMatchObject({ status: 500 })
-    expect(paths).toEqual([
-      'GET ' + selection, 'GET /v1/pricing/status', 'PUT /v1/pricing/model-option',
-      'GET ' + selection, 'GET /v1/pricing/status', 'PUT /v1/pricing/model-option',
-    ])
-  })
-
   it('S4：同一账号并发要两个模型时，切换是账号级的 —— A 的消息可能跑在 B 的模型上（已知行为）', async () => {
     clearTodayThreadCache()
     let upstream = ''
@@ -748,31 +713,27 @@ describe('Today 模型目录解析与有池过滤', () => {
   })
 
   it.each([
-    [{ description: '消耗 16 倍', availabilityLabel: 'Pro' }, 16],
-    [{ subtitle: '消耗 1 倍｜对话、任务执行免费' }, 1],
-    [{ description: 'Consumes 0.5x', subtitle: '0.50×' }, 0.5],
+    [{ description: '消耗 16 倍', tags: [{ text: 'Pro' }] }, 16],
+    [{ description: '消耗 1 倍｜对话、任务执行免费' }, 1],
+    [{ description: 'Consumes 0.5x', tags: [{ text: '0.50×' }] }, 0.5],
     [{ description: '消耗 0 倍' }, 0],
     [{ description: '对话、任务执行免费' }, undefined],
     [{ description: '4x faster' }, undefined],
-    [{ description: '消耗 -1 倍', subtitle: 2 }, undefined],
-    [{ description: '消耗 2 倍', subtitle: '3x' }, undefined],
-  ] as const)('只接受明确且一致的倍率 %j', (display, expected) => {
-    const options = [{ id: 'model.hy4-flash', display }]
-    const [model] = parseTodayModelsFromPricingStatus({ modelOptions: { options } })
+    [{ description: '消耗 -1 倍', tags: [{ text: 2 }] }, undefined],
+    [{ description: '消耗 2 倍', tags: [{ text: '3x' }] }, undefined],
+  ] as const)('只接受明确且一致的倍率 %j', (fields, expected) => {
+    const [model] = parseTodayModelItems([{ optionId: 'model.hy4-flash', ...fields }])
+    expect(model?.id).toBe('hy4-flash')
     expect(model?.creditsRate).toBe(expected)
   })
 
   it('剔除 disabled 模型、去重重复项，且未知模型不虚构 contextWindow / maxTokens', () => {
-    const parsed = parseTodayModelsFromPricingStatus({
-      modelOptions: {
-        options: [
-          { id: 'model.disabled-one', disabled: true, display: { title: 'Disabled' } },
-          { id: 'model.glm-5.3', display: { title: 'GLM 5.3 官方标题' } },
-          { id: 'model.glm-5.3', display: { title: 'GLM 5.3 重复项' } },
-          { id: 'model.custom-beta', display: { title: 'Custom Beta' } },
-        ],
-      },
-    })
+    const parsed = parseTodayModelItems([
+      { optionId: 'model.disabled-one', disabled: true, name: 'Disabled' },
+      { optionId: 'model.glm-5.3', name: 'GLM 5.3 官方标题' },
+      { optionId: 'model.glm-5.3', name: 'GLM 5.3 重复项' },
+      { optionId: 'model.custom-beta', name: 'Custom Beta' },
+    ])
     expect(parsed).toEqual([
       {
         optionId: 'model.glm-5.3',
@@ -801,20 +762,13 @@ describe('Today 模型目录解析与有池过滤', () => {
       } as never,
       fetchImpl: async (input) => {
         if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt-cat', expiresIn: 3600 })
-        if (String(input).endsWith('/v1/model-services/catalog')) return new Response(null, { status: 404 })
-        return okJson({
-          data: {
-            status: {
-              modelOptions: {
-                options: [
-                  { id: 'model.deepseek-v4.1-flash', display: { title: 'DeepSeek V4.1 Flash' } },
-                  { id: 'model.glm-5.3', display: { title: 'GLM 5.3' } },
-                  { id: 'model.disabled-m', disabled: true, display: { title: '已下线' } },
-                ],
-              },
-            },
-          },
-        })
+        expect(String(input)).toBe(TODAY.apiBase + '/v1/model-services/catalog')
+        const items = [
+          { optionId: 'model.deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' },
+          { optionId: 'model.glm-5.3', name: 'GLM 5.3' },
+          { optionId: 'model.disabled-m', disabled: true, name: '已下线' },
+        ]
+        return okJson({ data: { official: { items } } })
       },
     })
 

@@ -1234,8 +1234,8 @@ id: 'autoclaw',
      * `listModels` 或上次进程写过磁盘快照**之后就有值（`diskCatalogSnapshot` 那一级）。
      */
     const ACCOUNT_SCOPED_COLD_EMPTY: ReadonlySet<string> = new Set(['agnescode', 'agnescodeintl', 'codearts'])
-    if (id === 'todayintl') {
-      expect(coldAll, '国际版冷启动不得混入国内版兜底模型').toEqual([])
+    if (id === 'today' || id === 'todayintl') {
+      expect(coldAll, 'Today 两站冷启动不得填充静态模型').toEqual([])
     } else if (ACCOUNT_SCOPED_COLD_EMPTY.has(id)) {
       expect(Array.isArray(coldAll), `${id} 的 listAllModels 必须返回数组（不得抛、不得 null）`).toBe(true)
     } else {
