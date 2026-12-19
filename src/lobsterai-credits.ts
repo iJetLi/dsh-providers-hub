@@ -27,6 +27,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { lobsteraiSafeMessage } from './lobsterai-safety.js'
 import { LOBSTERAI_MAX_NUMERIC_FIELD, LOBSTERAI_REQUEST_TIMEOUT_MS, parseLobsteraiEnvelope } from './lobsterai.js'
 import { lobsteraiAuthHeaders, type LobsteraiCredential } from './lobsterai.js'
 import type { LobsteraiProduct } from './lobsterai-product.js'
@@ -113,24 +114,22 @@ async function requestJson(
     try {
       parsed = JSON.parse(text)
     } catch {
-      return { ok: false, message: describeNonJsonResponse(response.status, text) }
+      return { ok: false, message: describeNonJsonResponse(response.status) }
     }
     if (typeof parsed !== 'object' || parsed === null) {
       return { ok: false, message: UNPARSABLE_RESPONSE_MESSAGE }
     }
     return { ok: true, body: parsed as Record<string, unknown> }
-  } catch (error) {
-    return { ok: false, message: error instanceof Error ? error.message : String(error) }
+  } catch {
+    return { ok: false, message: 'LobsterAI 积分请求未完成' }
   }
 }
 
 /** 把「响应不是 JSON」整理成可读原因（与 `credits.ts` 同款）。 */
-function describeNonJsonResponse(status: number, text: string): string {
-  if (status === 401 || status === 403) {
-    return `凭据已失效（HTTP ${status}），请重新登录该账号`
-  }
-  const snippet = text.trim().slice(0, 80).replace(/\s+/g, ' ')
-  return `服务端返回了非 JSON 响应（HTTP ${status}）：${snippet}`
+function describeNonJsonResponse(status: number): string {
+  if (status === 401) return '凭据已失效（HTTP 401），请重新登录该账号'
+  if (status === 403) return '拒绝访问（HTTP 403），请检查账号权限'
+  return `服务端返回了非 JSON 响应（HTTP ${status}）`
 }
 
 /** 从 JSON 安全读取布尔值。 */
@@ -281,7 +280,7 @@ export async function claimLobsteraiDailyCheckin(
     return { kind: 'failed', code: -1, message: '活动槽位查询失败' }
   }
   if (slot.slotState !== 'available' || slot.activityCode.length === 0) {
-    return { kind: 'inactive', message: `无可用活动（slotState=${slot.slotState}）` }
+    return { kind: 'inactive', message: '无可用活动' }
   }
 
   const context = await fetchLobsteraiActivityContext(credential, product, slot, fetcher)
@@ -312,7 +311,7 @@ export async function claimLobsteraiDailyCheckin(
   }
   const envelope = parseLobsteraiEnvelope(result.body)
   if (!envelope.ok) {
-    return { kind: 'failed', code: envelope.code, message: envelope.message }
+    return { kind: 'failed', code: envelope.code, message: lobsteraiSafeMessage(envelope.message, '签到失败') }
   }
   // 积分字段三级回退（对齐 sigin.py:65-66）：
   // creditsGranted → rewardCredits → credits。不同活动/版本用不同字段名。
@@ -322,7 +321,7 @@ export async function claimLobsteraiDailyCheckin(
   const credit = ['creditsGranted', 'rewardCredits', 'credits']
     .map((key) => bodyResult[key])
     .find((value): value is number => typeof value === 'number' && Number.isFinite(value)) ?? 0
-  const message = typeof bodyResult.message === 'string' ? bodyResult.message : ''
+  const message = lobsteraiSafeMessage(bodyResult.message, '')
   return {
     kind: 'claimed',
     credit,

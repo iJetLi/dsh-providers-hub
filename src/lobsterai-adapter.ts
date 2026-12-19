@@ -21,7 +21,7 @@
  * 它们处理的是 **OpenAI 协议层的通用陷阱**，与具体厂商无关。
  */
 
-import { lobsteraiPaused, lobsteraiRestriction, LobsteraiRestrictionError, stopLobsterai } from './lobsterai-safety.js'
+import { lobsteraiMembershipRequired, lobsteraiSafeMessage, lobsteraiPaused, lobsteraiRestriction, LobsteraiRestrictionError, stopLobsterai } from './lobsterai-safety.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { LlmError } from './llm-error-compat.js'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
@@ -73,7 +73,6 @@ import { planSessionTitleThinking } from './session-title.js'
 // `errorDetail` 各写一条判据必然漂移（IKLBSH A1）。
 import {
   carriesOffloadedImage,
-  detailFieldText,
   OFFLOADED_IMAGE_TEXT,
   TOOL_RESULT_IMAGE_TEXT,
 } from './openai-compat.js'
@@ -490,9 +489,9 @@ export function buildLobsteraiModelsQuery(
 export interface LobsteraiAdapterOptions {
   credentialRef: CredentialRef
   /** 从凭据存储解析凭据。 */
-  resolveCredential: (modelId?: string, sessionId?: string) => Promise<LobsteraiCredential | undefined>
+  resolveCredential: (modelId?: string, sessionId?: string, selection?: { accountId?: string }) => Promise<LobsteraiCredential | undefined>
   /** 静默续期凭据。 */
-  refresh: () => Promise<void>
+  refresh: (id: string, previous: LobsteraiCredential) => Promise<LobsteraiCredential | void>
   /** 动态拉取远端模型列表；失败时回退到 `product.fallbackModels`。 */
   fetchRemoteModels?: () => Promise<LobsteraiRemoteModel[]>
   /** 解析当前客户端版本号（chat 与模型列表都要带）。 */
@@ -862,12 +861,6 @@ export function serializeMessages(
   return wire
 }
 
-/** 安全读取 Error.message。 */
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  try { return String(error) } catch { return 'unknown error' }
-}
-
 /**
  * 上游把错误放进 **SSE 流内帧**（HTTP 200 + `{error:{message}}`）时抛出的错误。
  *
@@ -918,7 +911,8 @@ interface LobsteraiFailureInput {
  */
 function buildLobsteraiFailure(input: LobsteraiFailureInput): LlmError {
   const { kind, status, text, model, fromStream, exhausted } = input
-  const detail = fromStream ? text : errorDetail(text)
+  const detail = lobsteraiSafeMessage(text, kind === 'soft-rate' ? '频率限制'
+    : kind === 'hard-credit' ? '积分不足' : fromStream ? '上游流式响应错误' : `上游请求失败（HTTP ${status}）`)
 
   // 额度耗尽是最主要的失败模式，必须用可读文案明确告知（而非泛泛的 HTTP 错误）。
   if (kind === 'hard-credit') {
@@ -937,25 +931,6 @@ function buildLobsteraiFailure(input: LobsteraiFailureInput): LlmError {
   }
 
   return new LlmError(`lobsterai: ${detail}`, fromStream ? 'SERVER' : httpErrorCode(status), { status })
-}
-
-/** 从错误体提取可读 detail 文本。 */
-function errorDetail(body: string): string {
-  try {
-    const data = JSON.parse(body) as Record<string, unknown>
-    const parts = [
-      typeof data.code === 'number' || typeof data.code === 'string' ? `code=${String(data.code)}` : undefined,
-      typeof data.message === 'string' ? data.message : undefined,
-      typeof data.msg === 'string' ? data.msg : undefined,
-      // ⚠️ 上游代理的 `{"error":"…","detail":"<真实原因>"}` 形态（IKLBSH A1）。
-      // 判据只留一份实现（`openai-compat.ts` 的 `detailFieldText`）；必须是最后一条腿。
-      detailFieldText(data),
-    ].filter((value): value is string => value !== undefined)
-    if (parts.length > 0) return parts.join(' ')
-  } catch {
-    // 非 JSON 错误体
-  }
-  return body
 }
 
 /** 将 HTTP 状态码映射为 harness 错误码。 */
@@ -1441,35 +1416,25 @@ export class LobsteraiAdapter extends LlmAdapter {
       }
     }
 
-    // 1. 获取凭据（过期则先静默续期）
-    let credential = await this.options.resolveCredential(options.model, options.sessionId)
-    if (credential === undefined || isLobsteraiExpired(credential)) {
-      await this.options.refresh()
-      credential = await this.options.resolveCredential(options.model, options.sessionId)
-    }
-    if (credential === undefined || credential.access_token.length === 0) {
+    const selection: { accountId?: string } = {}
+    let credential = await this.options.resolveCredential(options.model, options.sessionId, selection)
+    if (!credential?.access_token) {
       throw new LlmError('lobsterai: no usable credential; log in first', 'MISSING_CREDENTIAL')
     }
-
-    // 2. 记录当前账号（限流时可切换）
-    let currentAccountId = ''
-    if (this.options.accountPool) {
-      try {
-        currentAccountId = await this.options.accountPool.findAccountIdByCredential(
-          this.product.id,
-          credential.access_token,
-        )
-        if (currentAccountId === '') {
-          // 账号池里没有匹配该凭据的账号（例如用的是回退的单凭据），
-          // 此时限流无法归属到具体账号，UI 上也显示不出标记。
-          console.warn('[lobsterai] 当前凭据未匹配到账号池条目，限流记录将被跳过')
-        }
-        // Token 账本（第 2 期）：回报「本笔请求解析出的账号」（空串不回报）。
-        if (currentAccountId !== '') reportLedgerAccount(this.product.id, currentAccountId)
-      } catch (error) {
-        console.warn('[lobsterai] 账号匹配失败（不影响本次请求）:', error)
-      }
+    const pool = this.options.accountPool
+    let currentAccountId = selection.accountId ?? ''
+    if (!currentAccountId && pool) {
+      currentAccountId = await pool.findAccountIdByCredential(this.product.id, credential.access_token)
     }
+    if (currentAccountId) reportLedgerAccount(this.product.id, currentAccountId)
+    const renew = async (previous: LobsteraiCredential) => {
+      if (lobsteraiPaused(pool, currentAccountId)) throw new LobsteraiRestrictionError('LobsterAI 账号已停用')
+      const next = await this.options.refresh(currentAccountId, previous)
+        ?? (currentAccountId ? undefined : await this.options.resolveCredential(options.model, options.sessionId))
+      if (!next?.access_token) throw new LlmError('lobsterai: 凭据已失效，请重新登录', 'AUTH')
+      return next
+    }
+    if (isLobsteraiExpired(credential)) credential = await renew(credential)
 
     // 3. 构造请求体
     const messages = serializeMessages(options.messages, imageUrls)
@@ -1527,9 +1492,7 @@ export class LobsteraiAdapter extends LlmAdapter {
     // **不发 prompt_cache_key**：那是腾讯后端的前缀缓存机制，此处未实测支持。
     const body = JSON.stringify(bodyObj)
 
-    // 4. 发送请求（401/403 时刷新一次凭据后重试）
     const sendChecked = async (current: LobsteraiCredential): Promise<Response> => {
-      const pool = this.options.accountPool
       if (lobsteraiPaused(pool, currentAccountId)) throw new LobsteraiRestrictionError('LobsterAI 账号已停用')
       const result = await this.send(current, body, options)
       if (!result.ok || result.headers.get('content-type')?.includes('application/json')) {
@@ -1538,21 +1501,16 @@ export class LobsteraiAdapter extends LlmAdapter {
         try { payload = JSON.parse(raw) } catch { payload = { message: raw } }
         const reason = lobsteraiRestriction(payload)
         if (reason) await stopLobsterai(pool, currentAccountId, reason)
+        if (result.status === 403 || (!result.ok && lobsteraiMembershipRequired(payload))) {
+          throw new LlmError(lobsteraiMembershipRequired(payload)
+            ? 'LobsterAI 当前模型需要会员权限' : 'LobsterAI 拒绝访问，请核实账号权限', 'PERMISSION', { status: result.status })
+        }
       }
       return result
     }
     let response = await sendChecked(credential)
-    if (!response.ok && (response.status === 401 || response.status === 403)) {
-      await this.options.refresh()
-      const refreshed = await this.options.resolveCredential(options.model, options.sessionId)
-      if (refreshed === undefined || refreshed.access_token.length === 0) {
-        throw new LlmError('lobsterai: credential expired and refresh failed', 'AUTH', { status: response.status })
-      }
-      const credentialBeforeRefresh = credential.access_token
-      credential = refreshed
-      if (this.options.accountPool && refreshed.access_token !== credentialBeforeRefresh) {
-        currentAccountId = await this.options.accountPool.findAccountIdByCredential(this.product.id, refreshed.access_token)
-      }
+    if (response.status === 401) {
+      credential = await renew(credential)
       response = await sendChecked(credential)
     }
 
@@ -1610,7 +1568,7 @@ export class LobsteraiAdapter extends LlmAdapter {
           //
           // 此时如实抛出即可：harness 会重试整个回合，而在那次请求里
           // 本账号的失败通常发生在**首帧**（尚未产出内容），可干净换号。
-          if (emitted) throw error
+          if (emitted) throw new LlmError(error.message, error.kind === 'hard-credit' ? 'QUOTA_EXCEEDED' : 'SERVER')
 
           // 流内业务错误（如额度耗尽）且**尚未产出任何内容**：换号重试。
           // 这正是用户报障「一个账号用完出错但没有切换」的修复点 ——
@@ -1631,6 +1589,7 @@ export class LobsteraiAdapter extends LlmAdapter {
       // 用**本轮**的 kind 判断是否该记徽章：只有 Go 里真正 `Cooldown(...)`
       // 的三类才记（见 `recordsLobsteraiRateLimit` 的说明），且必须记在
       // **真正失败的那个账号**上 —— currentAccountId 在下面会被推进到下一个账号。
+      if (lastStatus === 401) throw new LlmError('LobsterAI 登录已失效，请重新登录', 'AUTH', { status: 401 })
       if (currentAccountId && recordsLobsteraiRateLimit(lastKind)) {
         // 两层取值：优先 `parseRateLimitError` 从错误体里抠出**服务端声明的**
         // 重置时刻；抠不到则用本地兜底。两者都要能落地 ——
@@ -1688,7 +1647,12 @@ export class LobsteraiAdapter extends LlmAdapter {
       tried.add(next.entry.id)
       credential = next.credential
       currentAccountId = next.entry.id
+      if (isLobsteraiExpired(credential)) credential = await renew(credential)
       response = await sendChecked(credential)
+      if (response.status === 401) {
+        credential = await renew(credential)
+        response = await sendChecked(credential)
+      }
     }
   }
 
@@ -1710,7 +1674,7 @@ export class LobsteraiAdapter extends LlmAdapter {
     } catch (error) {
       if (options.signal?.aborted) throw error
       if (isTransportError(error)) {
-        throw new LlmError(`lobsterai: transport error: ${errorMessage(error)}`, 'TRANSPORT', { cause: error as Error })
+        throw new LlmError('lobsterai: transport error', 'TRANSPORT')
       }
       throw error
     }
@@ -1815,7 +1779,7 @@ export class LobsteraiAdapter extends LlmAdapter {
           if (options.signal?.aborted) throw error
           if (error instanceof LlmError) throw error
           if (isTransportError(error)) {
-            throw new LlmError(`lobsterai: sse transport error: ${errorMessage(error)}`, 'TRANSPORT', { cause: error as Error })
+            throw new LlmError('lobsterai: sse transport error', 'TRANSPORT')
           }
           throw error
         }
@@ -1869,9 +1833,10 @@ export class LobsteraiAdapter extends LlmAdapter {
             // 而早期这里抛的是裸 `LlmError`（固定 SERVER），换号循环
             // 既看不到它、也无法判断该不该换号 —— 用户报障
             // 「一个账号用完出错但没有切换」的直接原因。
-            const detail = data.error.message ?? 'unknown error'
+            if (lobsteraiMembershipRequired(data)) throw new LlmError('LobsterAI 当前模型需要会员权限', 'PERMISSION')
+            const detail = typeof data.error?.message === 'string' ? data.error.message : ''
             throw new LobsteraiStreamError(
-              `lobsterai: ${detail}`,
+              'lobsterai: ' + lobsteraiSafeMessage(detail, '上游流式响应错误'),
               classifyLobsteraiStreamError(detail),
               detail,
             )

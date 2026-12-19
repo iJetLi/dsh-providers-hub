@@ -380,11 +380,58 @@ export class LobsteraiAuth extends Service {
    * 静默续期：`refresh_token` + keyfrom 身份载荷换取新令牌。
    *
    * 终态判定（**比 Go 版精确**，见模块头注释）：
-   * - HTTP 401/403、或响应体命中 `session-dead` 标记 → 抛
+   * - HTTP 401、或响应体命中 `session-dead` 标记 → 抛
    *   {@link RefreshTokenExpiredError}，让调度器停止续期；
    * - 其余错误（网络抖动、5xx、429）→ 抛普通 Error，走调度器的可重试路径。
    */
-  async refresh(): Promise<void> {
+  private readonly pendingRefresh = new Map<string, Promise<boolean>>()
+
+  private async runRefresh(ref: string, force: boolean, job: () => Promise<boolean>): Promise<void> {
+    const pending = this.pendingRefresh.get(ref)
+    if (pending) {
+      if (await pending || !force) return
+      return this.runRefresh(ref, force, job)
+    }
+    const task = job()
+    this.pendingRefresh.set(ref, task)
+    try {
+      await task
+    } finally {
+      this.pendingRefresh.delete(ref)
+    }
+  }
+
+  private checkAccount(pool: AccountPool | undefined, id: string | undefined, ref: string, interactive = false): void {
+    if (!id || !pool?.findAccount) return
+    const entry = pool.findAccount(id)
+    if (!entry || entry.provider !== this.product.id || entry.credentialRef !== ref || entry.policyBlockedAtMs
+      || (entry.enabled === false && (interactive || entry.refreshable === false))) {
+      throw new LobsteraiRestrictionError('LobsterAI 账号已停用或已变更')
+    }
+  }
+
+  async refreshForRequest(pool: AccountPool, id: string, previous: LobsteraiCredential): Promise<LobsteraiCredential> {
+    const ref = id ? pool.findAccount(id)?.credentialRef
+      : pool.listAccountsByProvider(this.product.id).length ? undefined : this.credentialRefName
+    if (!ref) throw new LobsteraiRestrictionError('LobsterAI 账号已变更')
+    this.checkAccount(pool, id, ref, true)
+    if (id) await this.refreshAccountCredential(ref, pool, id, previous)
+    else await this.refresh(previous)
+    const stored = await this.ctx.credentials.resolve(credentialRef(ref))
+    this.checkAccount(pool, id, ref, true)
+    const current = stored && parseCredential(stored.value)
+    if (!current || current.uid !== previous.uid || current.user_id !== previous.user_id
+      || current.uuid !== previous.uuid || !this.active) {
+      throw new LobsteraiRestrictionError('LobsterAI 登录状态已变更')
+    }
+    return current
+  }
+
+  async refresh(previous?: LobsteraiCredential): Promise<void> {
+    await this.runRefresh(this.credentialRefName, true, () => this.refreshDefault(previous))
+  }
+
+  private async refreshDefault(previous?: LobsteraiCredential): Promise<boolean> {
     const ref = credentialRef(this.credentialRefName)
     const resolved = await this.ctx.credentials.resolve(ref)
     if (!resolved) throw new Error('未配置凭据，请先登录')
@@ -394,15 +441,18 @@ export class LobsteraiAuth extends Service {
       throw new RefreshTokenExpiredError('无 refresh_token，请重新登录')
     }
     try {
-      const refreshed = await this.refreshCredential(credential)
+      if (previous && previous.access_token !== credential.access_token) return true
+      const refreshed = await this.refreshCredential(credential, this.credentialRefName, resolved.value)
       // 登出竞态保护：在途刷新期间已 logout()/stop() 时，跳过凭据回写与调度武装，
       // 避免已登出的凭据被在途刷新复活。
-      if (!this.active) return
+      if (!this.active) return false
       await this.ctx.credentials.set(ref, JSON.stringify(refreshed))
       this.refreshTokenInvalid = false
       this.lastRefreshError = undefined
       this.scheduleRefresh()
+      return true
     } catch (error) {
+      if (!this.active) return false
       if (error instanceof RefreshTokenExpiredError) this.markRefreshTokenInvalid()
       throw error
     }
@@ -433,30 +483,32 @@ export class LobsteraiAuth extends Service {
     refName: string,
     pool?: AccountPool,
     accountId?: string,
+    previous?: LobsteraiCredential,
   ): Promise<void> {
     const id = accountId ?? pool?.listAccountsByProvider?.(this.product.id).find(a => a.credentialRef === refName)?.id
-    const entry = id ? pool?.findAccount?.(id) : undefined
-    if (entry?.policyBlockedAtMs || (entry?.enabled === false && entry.refreshable === false)) {
-      throw new LobsteraiRestrictionError('LobsterAI 账号已停用')
-    }
-    const ref = credentialRef(refName)
-    const resolved = await this.ctx.credentials.resolve(ref)
-    if (!resolved) throw new Error('凭据未配置')
-    const credential = parseCredential(resolved.value)
-    if (!credential) throw new Error('凭据解析失败')
-    if (!isLobsteraiRefreshable(credential)) {
-      throw new RefreshTokenExpiredError('无 refresh_token，请重新登录')
-    }
-    const refreshed = await this.refreshCredential(credential, pool, id)
-    await this.ctx.credentials.set(ref, JSON.stringify(refreshed))
-    await syncAccountExpiry({
-      pool,
-      provider: this.product.id,
-      credential: refreshed,
-      accessors: LOBSTERAI_EXPIRY_ACCESSORS,
-      accountId,
-      tag: '[lobsterai]',
-      warn: (message) => this.ctx.logger?.warn?.(message),
+    this.checkAccount(pool, id, refName, !!previous)
+    await this.runRefresh(refName, true, async () => {
+      const ref = credentialRef(refName)
+      const resolved = await this.ctx.credentials.resolve(ref)
+      if (!resolved) throw new Error('凭据未配置')
+      const credential = parseCredential(resolved.value)
+      if (!credential) throw new Error('凭据解析失败')
+      if (!isLobsteraiRefreshable(credential)) {
+        throw new RefreshTokenExpiredError('无 refresh_token，请重新登录')
+      }
+      if (previous && previous.access_token !== credential.access_token) return true
+      const refreshed = await this.refreshCredential(credential, refName, resolved.value, pool, id, !!previous)
+      await this.ctx.credentials.set(ref, JSON.stringify(refreshed))
+      await syncAccountExpiry({
+        pool,
+        provider: this.product.id,
+        credential: refreshed,
+        accessors: LOBSTERAI_EXPIRY_ACCESSORS,
+        accountId: id,
+        tag: '[lobsterai]',
+        warn: (message) => this.ctx.logger?.warn?.(message),
+      })
+      return true
     })
   }
 
@@ -523,11 +575,19 @@ export class LobsteraiAuth extends Service {
    * 抽出来供 `refresh()` 与 `refreshAll()` 共用，避免两处各写一遍
    * 「发请求 → 判终态 → 合并字段」的逻辑而逐渐分叉。
    */
-  private async refreshCredential(credential: LobsteraiCredential, pool?: AccountPool, accountId?: string): Promise<LobsteraiCredential> {
-    if (accountId && pool?.findAccount?.(accountId)?.policyBlockedAtMs) {
-      throw new LobsteraiRestrictionError('LobsterAI 账号受限，已暂停续期')
+  private async refreshCredential(
+    credential: LobsteraiCredential, refName: string, snapshot: string,
+    pool?: AccountPool, accountId?: string, interactive = false,
+  ): Promise<LobsteraiCredential> {
+    const assertCurrent = async () => {
+      const current = await this.ctx.credentials.resolve(credentialRef(refName))
+      this.checkAccount(pool, accountId, refName, interactive)
+      if (!this.active || current?.value !== snapshot) {
+        throw new LobsteraiRestrictionError('LobsterAI 凭据已变更，已丢弃旧续期结果')
+      }
     }
     const clientVersion = await this.resolveClientVersion()
+    await assertCurrent()
     const body = lobsteraiRefreshBody(credential, clientVersion)
     let response: Response
     try {
@@ -537,31 +597,27 @@ export class LobsteraiAuth extends Service {
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(LOBSTERAI_REQUEST_TIMEOUT_MS),
       })
-    } catch (error) {
-      // 传输层失败：**不能**判为终态 —— 网络抖动不该让用户重新登录。
-      // 用普通 Error 让 RefreshScheduler 安排重试。
-      throw new Error(`LobsterAI 续期网络失败：${error instanceof Error ? error.message : String(error)}`)
-    }
-
-    let parsed: unknown
-    try {
-      parsed = await response.json()
     } catch {
-      throw new Error(`LobsterAI 续期响应不是 JSON（HTTP ${response.status}）`)
+      throw new Error('LobsterAI 续期网络失败')
     }
 
+    const parsed: unknown = await response.json().catch(() => null)
+    await assertCurrent()
     const reason = lobsteraiRestriction(parsed)
     if (reason) return stopLobsterai(pool, accountId, reason)
+    if (response.status === 401) throw new RefreshTokenExpiredError('LobsterAI 登录已失效，请重新登录')
+    if (response.status === 403) throw new LobsteraiRestrictionError('LobsterAI 拒绝续期，请在官方客户端确认权限')
+    if (!parsed) throw new Error(`LobsterAI 续期响应不是 JSON（HTTP ${response.status}）`)
     const rawText = JSON.stringify(parsed)
     const envelope = parseLobsteraiEnvelope(parsed)
-    if (!envelope.ok) {
+    if (!response.ok || !envelope.ok) {
       // 分类后决定「终态」还是「可重试」：40100/40101 等会话死亡标记
       // 才是终态；业务码里的其他失败（如瞬时 5xx 被包成 code!=0）应可重试。
       const kind = classifyLobsteraiError(response.status, rawText)
-      if (response.status === 401 || response.status === 403 || isLobsteraiTerminalError(kind)) {
-        throw new RefreshTokenExpiredError(envelope.message)
+      if (isLobsteraiTerminalError(kind)) {
+        throw new RefreshTokenExpiredError('LobsterAI 登录已失效，请重新登录')
       }
-      throw new Error(`LobsterAI 续期失败：${envelope.message}`)
+      throw new Error(`LobsterAI 续期失败（HTTP ${response.status}）`)
     }
 
     const payload = parseLobsteraiTokenPayload(envelope.data)
@@ -592,29 +648,32 @@ export class LobsteraiAuth extends Service {
     for (const entry of accounts) {
       if (!entry.refreshable || entry.policyBlockedAtMs) continue
       try {
-        const ref = credentialRef(entry.credentialRef)
-        const resolved = await this.ctx.credentials.resolve(ref)
-        if (!resolved) {
-          await pool.updateAccount(entry.id, { refreshable: false })
-          continue
-        }
-        const credential = parseCredential(resolved.value)
-        if (!credential || !isLobsteraiRefreshable(credential)) {
-          await pool.updateAccount(entry.id, { refreshable: false })
-          continue
-        }
-        await refreshAccountWithReconcile({
-          pool,
-          provider: this.product.id,
-          tag: '[lobsterai]',
-          accountId: entry.id,
-          credential,
-          accessors: LOBSTERAI_EXPIRY_ACCESSORS,
-          current: entry,
-          refresh: (c) => this.refreshCredential(c, pool, entry.id),
-          save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
-          makeTerminalError: (message) => new RefreshTokenExpiredError(message),
-          warn: (message) => this.ctx.logger?.warn?.(message),
+        await this.runRefresh(entry.credentialRef, false, async () => {
+          this.checkAccount(pool, entry.id, entry.credentialRef)
+          const ref = credentialRef(entry.credentialRef)
+          const resolved = await this.ctx.credentials.resolve(ref)
+          if (!resolved) {
+            await pool.updateAccount(entry.id, { refreshable: false })
+            return false
+          }
+          const credential = parseCredential(resolved.value)
+          if (!credential || !isLobsteraiRefreshable(credential)) {
+            await pool.updateAccount(entry.id, { refreshable: false })
+            return false
+          }
+          return refreshAccountWithReconcile({
+            pool,
+            provider: this.product.id,
+            tag: '[lobsterai]',
+            accountId: entry.id,
+            credential,
+            accessors: LOBSTERAI_EXPIRY_ACCESSORS,
+            current: entry,
+            refresh: (c) => this.refreshCredential(c, entry.credentialRef, resolved.value, pool, entry.id),
+            save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
+            makeTerminalError: (message) => new RefreshTokenExpiredError(message),
+            warn: (message) => this.ctx.logger?.warn?.(message),
+          })
         })
       } catch (error) {
         if (error instanceof RefreshTokenExpiredError) {
@@ -633,10 +692,7 @@ export class LobsteraiAuth extends Service {
           // 失败，用户拿不到任何线索。`src/buddy-auth.ts` 的 refreshAll
           // 有同样的静默问题（属既有实现，本次不改动其行为），
           // 但新代码没有理由重复这个可诊断性缺陷。
-          this.ctx.logger?.warn?.(
-            `[lobsterai] 账号 ${entry.id} 续期失败（将按调度器策略重试）: `
-            + `${error instanceof Error ? error.message : String(error)}`,
-          )
+          this.ctx.logger?.warn?.('[lobsterai] 账号续期未完成，请检查登录及权限状态')
         }
         // 单账号失败不中断循环
       }
