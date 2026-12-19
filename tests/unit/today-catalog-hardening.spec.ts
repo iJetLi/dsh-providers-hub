@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { TODAY_INTL } from '../../src/today-product.js'
+import { TODAY, TODAY_INTL } from '../../src/today-product.js'
 import {
   clearTodayRuntimeCaches,
   fetchTodayModels,
@@ -35,6 +35,30 @@ describe('Today 三审补齐（目录失败 fail-open、新账号重读、超时
   const luna = { optionId: 'model.gpt-6-luna', name: 'GPT-6 Luna', description: '消耗 1 倍 | 对话、任务执行免费' }
   const pro = { optionId: 'model.gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', description: '消耗 5.5 倍', tags: [{ text: 'Pro' }] }
   const hi = [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] as never
+
+  it.each([TODAY, TODAY_INTL])('$id 手动刷新绕过账号目录缓存，普通读取继续命中', async product => {
+    let calls = 0
+    const adapter = new TodayAdapter({
+      product,
+      slots: async () => [{ accountId: 'a', credential: { ...makeCred('manual.sig'), realm: product.realm } }],
+      fetchImpl: async input => {
+        const url = String(input)
+        if (url.endsWith('/api/token')) return okJson({ token: 'a' })
+        if (new URL(url).pathname === catalog) {
+          calls++
+          return okJson({ data: { official: { items: [{ ...pro, disabled: calls === 1 }] } } })
+        }
+        throw new Error('不应发起其它请求')
+      },
+    })
+    expect(await adapter.listModels(product.id)).toHaveLength(0)
+    expect(await adapter.listModels(product.id)).toHaveLength(0)
+    expect(calls).toBe(1)
+    await adapter.refreshForPanel()
+    expect(await adapter.listModels(product.id)).toHaveLength(1)
+    expect(adapter.listAllModels()[0]?.accountRestrictions).toBeUndefined()
+    expect(calls).toBe(2)
+  })
 
   /**
    * F1（回归）：目录读取失败是「未知」，不是「该账号没有这个模型」。

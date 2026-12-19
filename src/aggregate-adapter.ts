@@ -477,6 +477,9 @@ export class AggregateAdapter extends LlmAdapter {
   /** 上次目录读取结果（面板与 listModels 共用一次推导）。 */
   private catalog: VirtualModel[] = []
   private baseCatalog: VirtualModel[] = []
+  // 保存路由目录（已过滤账号权限和手动开关），以便只替换点了刷新的渠道。
+  private providerCatalogs: Record<string, readonly { id: string; name?: string }[]> = {}
+  private readonly manualVersions = new Map<string, number>()
   private readonly baseGroups = new Map<string, VirtualModel>()
   private aliasRevision = 0
   /** 上次推导时刻（目录缓存的判据）。 */
@@ -1233,6 +1236,7 @@ export class AggregateAdapter extends LlmAdapter {
     //    ⚠️ 与模块头铁律一致：「中止 **立刻抛 `AbortError`**，绝不折算」。
     signal?.throwIfAborted()
 
+    const versions = new Map(this.manualVersions)
     const providers = this.providerIds()
     const catalogs: Record<string, readonly { id: string; name?: string }[]> = {}
     for (const provider of providers) {
@@ -1280,8 +1284,39 @@ export class AggregateAdapter extends LlmAdapter {
     //
     // ⚠️ `auto` **不参与**任何过滤（它不在 `this.catalog` 里，由 `listModels` /
     //    `listAllModels` 单独合成）。
+    // 较早发起的整表读取不能覆盖期间手动刷新的渠道。
+    for (const provider of providers) {
+      if (versions.get(provider) !== this.manualVersions.get(provider)) {
+        catalogs[provider] = this.providerCatalogs[provider] ?? []
+      }
+    }
+    this.providerCatalogs = catalogs
     this.baseCatalog = buildVirtualModels(catalogs)
     return this.applyCatalog(now)
+  }
+
+  /** 聚合页刷新重算目录。子渠道刷新只替换它的快照，不延长其它渠道的 TTL。 */
+  async refreshForPanel(): Promise<void> {
+    await this.refreshCatalog(true)
+    this.resetRoutingAfterRefresh()
+  }
+
+  async updateProviderCatalog(provider: string, models: readonly { id: string; name?: string }[]): Promise<void> {
+    if (!this.providerIds().includes(provider)) return
+    this.manualVersions.set(provider, (this.manualVersions.get(provider) ?? 0) + 1)
+    this.providerCatalogs[provider] = models
+    if (this.catalogAt !== 0) {
+      this.baseCatalog = buildVirtualModels(this.providerCatalogs)
+      await this.applyCatalog(this.catalogAt)
+    }
+    this.resetRoutingAfterRefresh()
+  }
+
+  private resetRoutingAfterRefresh(): void {
+    // 与别名更新同样隔离在途请求，避免旧候选在清缓存后被写回。
+    this.aliasRevision++
+    this.clearChoiceCache()
+    clearGatewayCatalogCache(this.ctx.llm)
   }
 
   private editingAliases = false

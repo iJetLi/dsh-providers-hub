@@ -134,6 +134,16 @@ describe('TRAE 适配器 · providerInfo', () => {
 })
 
 describe('TRAE 适配器 · listModels', () => {
+  it('手动刷新会立即更新仍在缓存期内的远端目录', async () => {
+    const options = { remoteModels: [{ id: 'remote-1', name: 'Remote One' }] }
+    const { adapter } = makeAdapter(options)
+    expect((await adapter.listModels('trae'))[0]?.id).toBe('remote-1')
+    options.remoteModels = [{ id: 'remote-2', name: 'Remote Two' }]
+    expect((await adapter.listModels('trae'))[0]?.id).toBe('remote-1')
+    await adapter.refreshForPanel()
+    expect((await adapter.listModels('trae'))[0]?.id).toBe('remote-2')
+  })
+
   it('远端可用时采信远端目录', async () => {
     const { adapter } = makeAdapter({
       remoteModels: [{ id: 'remote-1', name: 'Remote One' }],

@@ -1131,6 +1131,12 @@ export class TraeAdapter extends LlmAdapter {
    * ⚠️ **2026-10-08 Task 7c**：骨架（含上面这条理由）已上移到共享实现
    * `src/model-catalog.ts`，此处只剩委托。
    */
+  /** 仅手动刷新时解除目录加载失败的重试等待，不动模型限流。 */
+  async refreshForPanel(): Promise<void> {
+    this.catalogGate.reset()
+    await this.refresh()
+  }
+
   /**
    * ★ **后台目录刷新器入口**（`src/index.ts` 的 `refreshOf` 调 `adapter.refresh?.()`）。
    *

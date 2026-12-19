@@ -36,6 +36,7 @@ import {
   type TraeRemoteModel,
 } from './trae.js'
 import { jwtExpiresAtMs } from './buddy.js'
+import { isCatalogFreshFor } from './model-catalog.js'
 import { TRAE, type TraeProduct } from './trae-product.js'
 import {
   buildTraeLoginURL,
@@ -660,7 +661,7 @@ export class TraeAuth extends Service {
     // 命中缓存直接返回（**含空结果**）—— 见 `modelsCache` 的字段注释：
     // 适配器不缓存空结果，没有这一层就会在未登录时反复发真实请求。
     const cached = this.modelsCache
-    if (cached !== undefined && Date.now() - cached.at < TraeAuth.MODELS_CACHE_TTL_MS) {
+    if (cached !== undefined && isCatalogFreshFor(this.product.id, cached.at, Date.now(), TraeAuth.MODELS_CACHE_TTL_MS)) {
       return cached.models
     }
     const models = await this.fetchModelsUncached(pool)

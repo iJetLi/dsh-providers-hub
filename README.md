@@ -204,6 +204,10 @@ dsh plugin --profile <name> add "https://gitee.com/iJetLi/deepseek-harness-codea
 
 ## 2. 快速上手与面板用法
 
+管理端可在用户手动刷新时向 `model.list` 传入 `{ provider, force: true }`。支持刷新的渠道重新读取模型目录，Today 双站、AgnesCode 和 TRAE 也会绕过目录缓存。聚合路由同步替换该渠道的可选项，保留其它渠道快照、模型开关和自定义映射。直接刷新聚合渠道只重新汇总各渠道已有目录。
+
+`refreshMode` 为 `catalog`、`aggregate` 或 `list`，分别表示调用渠道刷新、重算聚合、仅重读列表。各账号是否读取成功仍以渠道返回的状态为准。普通读取和轮询请省略 `force`。
+
 ### 2.1 基本流程
 
 **登录入口：Jet Hub 设置页的对应 provider 面板。**

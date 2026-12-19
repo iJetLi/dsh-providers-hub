@@ -2494,6 +2494,10 @@ export function registerJetHubRpc(
  * 只声明用到的方法（结构化类型），避免让本模块依赖五个具体适配器类。
  */
 export interface ModelCatalogSource {
+  /** 手动刷新优先走独立钩子，否则复用已有的后台刷新能力。 */
+  refreshForPanel?(): Promise<void>
+  refresh?(): Promise<void>
+  updateProviderCatalog?(provider: string, models: readonly { id: string; name?: string }[]): Promise<void>
   /**
    * 全量目录（同步、零网络）。
    *
@@ -5508,6 +5512,35 @@ function registerJetHubEndpoints(
       }
     }
     return out
+  }
+
+  // 同一宿主、同一渠道的并发点击共用一次刷新。普通读取不主动触发目录请求。
+  type ManualCatalog = {
+    models: Array<{ id: string; name: string; description?: string }>
+    mode: NonNullable<RpcModelListResponse['refreshMode']>
+  }
+  const manualCatalogs = new Map<string, Promise<ManualCatalog>>()
+  async function refreshModels(provider: string, source: ModelCatalogSource, llm: LlmServiceLike): Promise<ManualCatalog> {
+    const pending = manualCatalogs.get(provider)
+    if (pending) return pending
+    const job = (async (): Promise<ManualCatalog> => {
+      const refresh = source.refreshForPanel ?? source.refresh
+      // 先让共用目录时效判据的内层缓存失效（例如 TRAE 的 30 秒缓存）。
+      invalidateCatalogCache(provider)
+      if (refresh) await refresh.call(source)
+      const models = await llm.listModels(provider)
+      if (provider !== AGGREGATE_PROVIDER) {
+        await modelAdapters?.[AGGREGATE_PROVIDER]?.updateProviderCatalog?.(provider, models)
+      }
+      const mode = !refresh ? 'list' : provider === AGGREGATE_PROVIDER ? 'aggregate' : 'catalog'
+      return { models, mode }
+    })()
+    manualCatalogs.set(provider, job)
+    try {
+      return await job
+    } finally {
+      manualCatalogs.delete(provider)
+    }
   }
 
   /**
@@ -11622,9 +11655,19 @@ function registerJetHubEndpoints(
         if (llm === undefined) {
           return { ok: false, error: { code: 'bad-request', message: 'llm 服务不可用' } }
         }
+        const catalogSource = modelAdapters !== undefined && Object.hasOwn(modelAdapters, req.provider)
+          ? modelAdapters[req.provider]
+          : undefined
         let models: Array<{ id: string; name: string; description?: string }>
+        let refreshMode: RpcModelListResponse['refreshMode']
         try {
-          models = await llm.listModels(req.provider)
+          if (req.force === true && catalogSource) {
+            const refreshed = await refreshModels(req.provider, catalogSource, llm)
+            models = refreshed.models
+            refreshMode = refreshed.mode
+          } else {
+            models = await llm.listModels(req.provider)
+          }
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error)
           return { ok: false, error: { code: 'bad-request', message: `读取模型列表失败：${reason}` } }
@@ -11662,9 +11705,6 @@ function registerJetHubEndpoints(
          * 也**不能**用 `try/catch` 兜底代替：那会把「provider 不存在」混成
          * 「读取模型列表失败」（错误归因）。
          */
-        const catalogSource = modelAdapters !== undefined && Object.hasOwn(modelAdapters, req.provider)
-          ? modelAdapters[req.provider]
-          : undefined
         const all = catalogSource?.listAllModels()
         /**
          * ⚠️⚠️ **黑名单补回必须以上游目录为界**（真实缺陷，2026-10-27）。
@@ -11842,6 +11882,7 @@ function registerJetHubEndpoints(
          */
         const benefitOnlyIds = req.provider === 'codearts' ? codeArtsBenefitModelIds() : undefined
         const value: RpcModelListResponse = {
+          ...(refreshMode ? { refreshMode } : {}),
           models: catalog.map((model) => ({
             id: model.id,
             name: model.name,

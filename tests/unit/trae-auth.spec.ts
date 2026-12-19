@@ -480,6 +480,23 @@ describe('fetchModels 的日志与缓存', () => {
     expect(warn, '成功路径不应打日志').not.toHaveBeenCalled()
   })
 
+  it('用户主动失效目录时立即跳过 30 秒内层缓存', async () => {
+    const { invalidateCatalogCache, clearCatalogInvalidations } = await import('../../src/model-catalog.js')
+    const { ctx, credentials, fetcher, calls } = instrument()
+    await credentials.set('TRAE_ACCESS_TOKEN', JSON.stringify(makeCredential()))
+    const service = newService(ctx, { fetcher })
+    await service.fetchModels()
+    await service.fetchModels()
+    expect(calls()).toBe(1)
+    try {
+      invalidateCatalogCache('trae')
+      await service.fetchModels()
+      expect(calls()).toBe(2)
+    } finally {
+      clearCatalogInvalidations()
+    }
+  })
+
   it('空结果也进缓存：第二次调用不再发请求（根治日志刷屏的根因）', async () => {
     const { ctx, credentials, fetcher, calls } = instrument()
     await credentials.set('TRAE_ACCESS_TOKEN', JSON.stringify(makeCredential()))

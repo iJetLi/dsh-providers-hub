@@ -284,6 +284,13 @@ export class AgnescodeAdapter extends LlmAdapter {
     await this.warming
   }
 
+  private catalogRevision = 0
+
+  /** 手动刷新独立于后台刷新器，不改变普通读取的缓存周期。 */
+  async refreshForPanel(): Promise<void> {
+    await this.catalog(true)
+  }
+
   /**
    * 当前生效的目录（远端优先、失败回落兜底表）。
    *
@@ -316,7 +323,8 @@ export class AgnescodeAdapter extends LlmAdapter {
     return this.options.fetchImpl ?? this.options.fetchFor?.(accountId) ?? getChannelFetcher(this.product.id, accountId)
   }
 
-  private async catalog(): Promise<readonly CatalogEntry[]> {
+  private async catalog(force = false): Promise<readonly CatalogEntry[]> {
+    const revision = force ? ++this.catalogRevision : this.catalogRevision
     const slots = await this.options.slots()
     if (slots.length === 0) return []
     const now = Date.now()
@@ -332,7 +340,7 @@ export class AgnescodeAdapter extends LlmAdapter {
       const credentialKey = `${base}|${agnescodeCredentialFingerprint(slot.credential)}`
       const cached = this.lastCatalog.find((item) => item.accountId === accountId
         && item.credentialKey === credentialKey)
-      if (cached !== undefined && now - cached.at < (cached.failed ? WARM_THROTTLE_MS : CATALOG_TTL_MS)) {
+      if (!force && cached !== undefined && now - cached.at < (cached.failed ? WARM_THROTTLE_MS : CATALOG_TTL_MS)) {
         nextCache.push(cached)
         if (cached.failed) { anyFailed = true; continue }
         for (const entry of cached.entries) {
@@ -362,6 +370,8 @@ export class AgnescodeAdapter extends LlmAdapter {
       nextCache.push({ at: Date.now(), accountId, bffBase: base, credentialKey, entries: [], failed: true })
       anyFailed = true
     }
+    // 手动刷新之前开始的慢请求不能覆盖新权限。
+    if (revision !== this.catalogRevision) return this.syncCatalogEntries()
     this.lastCatalog = nextCache
     // ⚠️ 失败时刻只喂给**预热节流**（`warmCatalog`），不影响本次返回值。
     if (anyFailed) this.lastCatalogFailAt = now
