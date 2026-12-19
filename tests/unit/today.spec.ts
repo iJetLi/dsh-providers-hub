@@ -300,8 +300,10 @@ describe('Today 官方模型服务', () => {
     })
     expect(models).toMatchObject([
       { id: 'gpt-6-luna', creditsRate: 1, description: '对话、任务执行免费' },
-      { id: 'gemini-4-hydrogen', creditsRate: 5.5, description: 'Pro' },
+      { id: 'gemini-4-hydrogen', creditsRate: 5.5, badge: { text: 'Pro', tone: 'info' } },
     ])
+    // `Pro` 是**标签**，不是解释性长文本：走 badge（composer 会渲染），不进 description。
+    expect(models[1]?.description).toBeUndefined()
     expect(resolveTodayModelEntry('mode.fast')).toBeUndefined()
     expect(resolveTodayModelEntry('model.mode.balanced')).toBeUndefined()
   })
@@ -343,6 +345,9 @@ describe('Today 官方模型服务', () => {
       expect(adapter.listAllModels()).toEqual([])
       await expect(ensureTodayModelOption(cred, product, luna.optionId, { fetcher })).rejects.toMatchObject({ status })
       expect(requests).toEqual([catalog, catalog, selection])
+      // ⚠️ 两站都**不回退**：旧切换端点与旧目录接口一个字都不许出现（负向断言）。
+      expect(requests).not.toContain('/v1/pricing/model-option')
+      expect(requests).not.toContain('/v1/pricing/status')
     })
   })
 
@@ -400,6 +405,278 @@ describe('Today 官方模型服务', () => {
     } as never)
     await expect(stream[Symbol.asyncIterator]().next()).rejects.toThrow()
     expect(requests).toEqual(['Bearer pro GET ' + selection, 'Bearer pro PUT ' + selection])
+  })
+})
+
+// ── 双审补齐：M2 告警 / S1 badge / S2 PUT 204 / S3 报错文案 / S4 用例 ──
+
+describe('Today 双审补齐（目录告警、badge、204、目录规模与真实发送）', () => {
+  const catalog = '/v1/model-services/catalog'
+  const selection = '/v1/model-services/selection'
+  const luna = { optionId: 'model.gpt-6-luna', name: 'GPT-6 Luna', description: '消耗 1 倍 | 对话、任务执行免费' }
+  const pro = { optionId: 'model.gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', description: '消耗 5.5 倍', tags: [{ text: 'Pro' }] }
+
+  it('M2：目录读取失败按账号打一条 warn（含 HTTP 状态），国际版不回填静态目录', async () => {
+    const warns: string[] = []
+    const adapter = new TodayAdapter({
+      product: TODAY_INTL,
+      slots: async () => [{ accountId: 'acc1', credential: makeCred('catalog-500.sig', 'global') }],
+      warn: (message) => warns.push(message),
+      fetchImpl: async (input) => {
+        if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+        return new Response(null, { status: 500 })
+      },
+    })
+    expect(await adapter.listModels('todayintl')).toEqual([])
+    expect(warns).toEqual(['todayintl: 账号 acc1 模型目录读取失败（HTTP 500），本轮跳过'])
+  })
+
+  it('M2：形状不符的条目被丢弃时按账号聚合一条 warn，合法项仍保留', async () => {
+    const warns: string[] = []
+    const adapter = new TodayAdapter({
+      product: TODAY_INTL,
+      slots: async () => [{ accountId: 'acc1', credential: makeCred('shape.sig', 'global') }],
+      warn: (message) => warns.push(message),
+      fetchImpl: async (input) => {
+        if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+        return okJson({
+          data: {
+            official: {
+              items: [
+                { optionId: 'model.gpt-6-luna', name: 'GPT-6 Luna' },
+                { optionId: 'Model.Upper', name: 'Upper' },
+                { optionId: 'gpt-no-prefix', name: 'No Prefix' },
+                { optionId: 'mode.fast', name: 'Mode Fast' },
+              ],
+            },
+          },
+        })
+      },
+    })
+    expect(await adapter.listModels('todayintl')).toMatchObject([{ id: 'gpt-6-luna', name: 'GPT-6 Luna' }])
+    // **一条**（不是逐条刷屏），且示例取第一个被丢弃的 id。
+    expect(warns).toEqual(['todayintl: 账号 acc1 有 3 个条目因 ID 形状不符被忽略（示例：Model.Upper）'])
+  })
+
+  it('S1：目录标签走 badge（DSH composer 会渲染），不进 name 也不重复进 description', async () => {
+    const adapter = new TodayAdapter({
+      product: TODAY_INTL,
+      slots: async () => [{ accountId: 'a', credential: makeCred('badge.sig', 'global') }],
+      fetchImpl: async (input) => {
+        if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+        return okJson({ data: { official: { items: [pro] } } })
+      },
+    })
+    const [listed] = await adapter.listModels('todayintl')
+    expect(listed).toMatchObject({
+      id: 'gemini-4-hydrogen',
+      name: 'Gemini 4 Hydrogen · x5.5',
+      badge: { text: 'Pro', tone: 'info' },
+    })
+    expect(listed?.name).not.toContain('Pro')
+    expect(listed?.description).toBeUndefined()
+  })
+
+  it.each([TODAY, TODAY_INTL])('S2：$id PUT 返回 204 时紧接 GET selection 确认，未确认仍 502', async (product) => {
+    const paths: string[] = []
+    let honored = false
+    let upstream = ''
+    const fetcher: typeof fetch = async (input, init) => {
+      if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+      const path = new URL(String(input)).pathname
+      paths.push(init?.method + ' ' + path)
+      if (init?.method === 'GET') {
+        return okJson({ data: { selection: upstream ? { type: 'official', optionId: upstream } : null } })
+      }
+      if (honored) upstream = String((JSON.parse(String(init?.body)) as { optionId: string }).optionId)
+      return new Response(null, { status: 204 })
+    }
+    // ① 204 但上游**没真的**切过去 ⇒ 不能把「没确认」当成已切换
+    const never = makeCred('put204-never.sig', product.realm)
+    await expect(ensureTodayModelOption(never, product, luna.optionId, { fetcher }))
+      .rejects.toMatchObject({ status: 502 })
+    expect(paths).toEqual(['GET ' + selection, 'PUT ' + selection, 'GET ' + selection])
+    // ② 204 且确认切过去 ⇒ 成功，并写入选择缓存（第二次不再发请求）
+    honored = true
+    const ok = makeCred('put204-ok.sig', product.realm)
+    await ensureTodayModelOption(ok, product, luna.optionId, { fetcher })
+    expect(paths.slice(3)).toEqual(['GET ' + selection, 'PUT ' + selection, 'GET ' + selection])
+    await ensureTodayModelOption(ok, product, luna.optionId, { fetcher })
+    expect(paths).toHaveLength(6)
+  })
+
+  it('S3：目录里没有该模型时报错带上目录规模（冷热进程不对称的已知行为）', async () => {
+    const adapter = new TodayAdapter({
+      product: TODAY_INTL,
+      slots: async () => [{ accountId: 'a', credential: makeCred('size.sig', 'global') }],
+      fetchImpl: async (input) => {
+        if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+        return okJson({ data: { official: { items: [luna, pro] } } })
+      },
+    })
+    // 先预热目录（热进程路径）：目录里 2 项、都不含目标 id
+    expect(await adapter.listModels('todayintl')).toHaveLength(2)
+    const stream = adapter.stream({
+      provider: 'todayintl',
+      model: 'gpt-6-luna-typo',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    } as never)
+    await expect(stream[Symbol.asyncIterator]().next())
+      .rejects.toThrow('当前账号的可用目录中没有该模型「gpt-6-luna-typo」（本账号目录 2 项）')
+  })
+
+  it('S4：官方目录缺 official.items ⇒ 502（不静默当成空目录）', async () => {
+    const fetcher: typeof fetch = async (input) => {
+      if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+      return okJson({ data: { official: {} } })
+    }
+    await expect(fetchTodayModels(makeCred('missing.sig', 'global'), TODAY_INTL, { fetcher }))
+      .rejects.toMatchObject({ status: 502 })
+  })
+
+  it('S4：大写 optionId 必须丢弃，并触发 M2 的 warn', async () => {
+    const warns: string[] = []
+    const adapter = new TodayAdapter({
+      product: TODAY_INTL,
+      slots: async () => [{ accountId: 'a', credential: makeCred('upper.sig', 'global') }],
+      warn: (message) => warns.push(message),
+      fetchImpl: async (input) => {
+        if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+        return okJson({
+          data: {
+            official: {
+              items: [
+                { optionId: 'model.gpt-6-luna', name: 'GPT-6 Luna' },
+                { optionId: 'model.GPT-UPPER', name: 'Upper' },
+              ],
+            },
+          },
+        })
+      },
+    })
+    expect(await adapter.listModels('todayintl')).toMatchObject([{ id: 'gpt-6-luna' }])
+    expect(warns).toHaveLength(1)
+    expect(warns[0]).toContain('有 1 个条目因 ID 形状不符被忽略')
+  })
+
+  it('S4：切换成功后真正发送消息（PUT 分支不再被跳过）', async () => {
+    clearTodayThreadCache()
+    const events: string[] = []
+    const adapter = new TodayAdapter({
+      product: { ...TODAY_INTL, initialPollIntervalMs: 1, maxPollIntervalMs: 1 },
+      slots: async () => [{ accountId: 'acc1', credential: makeCred('put-send.sig', 'global') }],
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        if (url.endsWith('/api/token')) return okJson({ token: 'jwt' })
+        const path = new URL(url).pathname
+        if (path === catalog) return okJson({ data: { official: { items: [luna] } } })
+        if (path === selection && init?.method === 'GET') {
+          return okJson({ data: { selection: { type: 'official', optionId: pro.optionId } } })
+        }
+        if (path === selection && init?.method === 'PUT') {
+          events.push('PUT ' + String((JSON.parse(String(init.body)) as { optionId: string }).optionId))
+          return okJson({ data: { selection: { type: 'official', optionId: luna.optionId } } })
+        }
+        if (path === '/v1/messages') {
+          events.push('POST messages')
+          return okJson({ threadId: 'th-put', messageId: 'u-put' }, 202)
+        }
+        if (url.includes('/v1/conversations/messages')) {
+          return okJson({
+            data: {
+              items: [{
+                id: 'a-put',
+                threadId: 'th-put',
+                role: 'assistant',
+                state: 'completed',
+                isFinal: true,
+                body: { parts: [{ messageType: 'text', content: { text: 'PUT 之后真的发出去了' } }] },
+              }],
+            },
+          })
+        }
+        throw new Error('unexpected request: ' + url)
+      },
+    })
+    const text: string[] = []
+    for await (const chunk of adapter.stream({
+      provider: 'todayintl',
+      model: 'gpt-6-luna',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    } as never)) {
+      if (chunk.type === 'text-delta') text.push(chunk.text)
+    }
+    expect(events).toEqual(['PUT ' + luna.optionId, 'POST messages'])
+    expect(text.join('')).toContain('PUT 之后真的发出去了')
+  })
+
+  it('S4：同一账号并发要两个模型时，切换是账号级的 —— A 的消息可能跑在 B 的模型上（已知行为）', async () => {
+    clearTodayThreadCache()
+    let upstream = ''
+    const posted: Array<{ marker: string; upstream: string }> = []
+    let releaseB: () => void = () => undefined
+    const bSwitched = new Promise<void>((resolve) => { releaseB = resolve })
+    const adapter = new TodayAdapter({
+      product: { ...TODAY_INTL, initialPollIntervalMs: 1, maxPollIntervalMs: 1 },
+      slots: async () => [{ accountId: 'acc1', credential: makeCred('race.sig', 'global') }],
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        if (url.endsWith('/api/token')) return okJson({ token: 'jwt' })
+        const path = new URL(url).pathname
+        if (path === catalog) return okJson({ data: { official: { items: [luna, pro] } } })
+        if (path === selection && init?.method === 'GET') {
+          return okJson({ data: { selection: upstream ? { type: 'official', optionId: upstream } : null } })
+        }
+        if (path === selection && init?.method === 'PUT') {
+          upstream = String((JSON.parse(String(init.body)) as { optionId: string }).optionId)
+          // B 的切换完成 → 放行 A 的发送（A 因此发在 B 的模型上）
+          if (upstream === pro.optionId) releaseB()
+          return okJson({ data: { selection: { type: 'official', optionId: upstream } } })
+        }
+        if (path === '/v1/messages') {
+          const body = JSON.parse(String(init?.body)) as { content: string }
+          const marker = body.content.includes('B') ? 'B' : 'A'
+          if (marker === 'A') await bSwitched
+          posted.push({ marker, upstream })
+          return okJson({ threadId: 'th-' + marker, messageId: 'u-' + marker }, 202)
+        }
+        if (url.includes('/v1/conversations/messages')) {
+          return okJson({
+            data: {
+              items: ['A', 'B'].map((marker) => ({
+                id: 'a-' + marker,
+                threadId: 'th-' + marker,
+                role: 'assistant',
+                state: 'completed',
+                isFinal: true,
+                body: { parts: [{ messageType: 'text', content: { text: 'reply-' + marker } }] },
+              })),
+            },
+          })
+        }
+        throw new Error('unexpected request: ' + url)
+      },
+    })
+    const run = async (model: string, text: string) => {
+      const deltas: string[] = []
+      for await (const chunk of adapter.stream({
+        provider: 'todayintl',
+        model,
+        messages: [{ role: 'user', content: [{ type: 'text', text }] }],
+      } as never)) {
+        if (chunk.type === 'text-delta') deltas.push(chunk.text)
+      }
+      return deltas.join('')
+    }
+    const [aText, bText] = await Promise.all([run('gpt-6-luna', 'hi-A'), run('gemini-4-hydrogen', 'hi-B')])
+    expect(aText).toContain('reply-A')
+    expect(bText).toContain('reply-B')
+    // ⚠️ 这条断言**钉的是现状**，不是「正确」：选择是**账号级**的上游状态，
+    //    两个并发请求要不同模型时，A 的消息可以跑在 B 的模型上（残余风险 L4）。
+    //    真修它需要串行化或按请求隔离，属另一个改动，本 PR 只登记。
+    expect(posted).toHaveLength(2)
+    expect(posted.find((item) => item.marker === 'A')).toEqual({ marker: 'A', upstream: pro.optionId })
+    expect(posted.find((item) => item.marker === 'B')).toEqual({ marker: 'B', upstream: pro.optionId })
   })
 })
 

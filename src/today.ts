@@ -722,6 +722,17 @@ export async function fetchTodayPricingStatus(
 
 type TodayRequestOptions = { fetcher?: typeof fetch; signal?: AbortSignal }
 
+/**
+ * `fetchTodayModels` 的选项。
+ *
+ * `onIgnored` 只用于**告警**：目录里有条目因 ID 形状不符被丢弃时必须让调用方
+ * 有机会说一句话 —— 两站都**没有降级目录**（作者设计），静默丢弃会表现成「暂无可用模型」。
+ * 回调**按账号触发一次**（带上全部被丢弃的 id），由适配器聚合成一条 warn。
+ */
+export interface TodayFetchModelsOptions extends TodayRequestOptions {
+  onIgnored?: (ignored: readonly string[]) => void
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -739,6 +750,23 @@ async function requestModelService(
   const res = optionId === undefined
     ? await callTodayApi(credential, product, 'GET', path, undefined, options)
     : await callTodayApi(credential, product, 'PUT', path, { optionId }, options)
+  if (optionId !== undefined && res.status === 204) {
+    /**
+     * ⚠️ **PUT 必须认 `200 | 204`**（2026-12-19 双审 S2）。
+     *
+     * 上游若对切换回 **204 无 body**，只认 200 的写法会走 `asRecord(undefined)`
+     * ⇒ 502 ⇒ 归 `server` ⇒ 外层**白换号**（用户看到「消息失败」，账号其实没坏）。
+     *
+     * 204 没有 body 可读，故**紧接一次 GET selection 确认**（复用 `isSelected`）；
+     * 确认不到就仍抛 502（不能把「没确认」当成「已切换」写进选择缓存）。
+     * 确认请求自身的错误照常冒泡（401/429 的语义不能被这里抹平成 502）。
+     */
+    const confirmed = await requestModelService(credential, product, 'selection', options)
+    if (!isSelected(confirmed, optionId)) {
+      throw new TodayUpstreamError(path + ' did not confirm the requested model', 502)
+    }
+    return confirmed
+  }
   if (res.status !== 200) {
     throw new TodayUpstreamError(path + ' failed: HTTP ' + res.status, res.status, parseRetryAfterMs(res.headers))
   }
@@ -757,15 +785,20 @@ async function requestModelService(
 export async function fetchTodayModels(
   credential: TodayCredential,
   product: TodayProduct,
-  options: TodayRequestOptions = {},
+  options: TodayFetchModelsOptions = {},
 ): Promise<TodayModelEntry[]> {
   const data = await requestModelService(credential, product, 'catalog', options)
   const items = asRecord(data.official)?.items
   if (!Array.isArray(items)) throw new TodayUpstreamError('model-services/catalog missing official.items', 502)
-  return parseTodayModelItems(items)
+  return parseTodayModelItems(items, options.onIgnored)
 }
 
-function parseTodayModelDisplay(...fields: unknown[]) {
+interface TodayModelDisplay {
+  readonly creditsRate?: number
+  readonly description?: string
+}
+
+function parseTodayModelDisplay(...fields: unknown[]): TodayModelDisplay {
   const rates = new Set<number>()
   const notes = new Set<string>()
   for (const field of fields) {
@@ -786,24 +819,40 @@ function parseTodayModelDisplay(...fields: unknown[]) {
   }
 }
 
-export function parseTodayModelItems(items: unknown[]): TodayModelEntry[] {
+export function parseTodayModelItems(items: unknown[], onIgnored?: (ignored: readonly string[]) => void): TodayModelEntry[] {
   const out: TodayModelEntry[] = []
+  const ignored: string[] = []
   const seen = new Set<string>()
   for (const raw of items) {
     const item = asRecord(raw)
     if (!item || item.disabled === true) continue
     const optionId = typeof item.optionId === 'string' ? item.optionId.trim() : ''
-    if (!/^model\.[a-z0-9][a-z0-9._-]*$/.test(optionId)) continue
+    if (!/^model\.[a-z0-9][a-z0-9._-]*$/.test(optionId)) {
+      ignored.push(optionId || '(空 optionId)')
+      continue
+    }
     const shortId = optionId.slice('model.'.length)
-    if (/^(?:mode|custom)\./.test(shortId) || seen.has(shortId)) continue
+    if (/^(?:mode|custom)\./.test(shortId)) {
+      ignored.push(optionId)
+      continue
+    }
+    if (seen.has(shortId)) continue
     seen.add(shortId)
     const known = TODAY_KNOWN_MODELS.find((m) => m.id === shortId)
     const tags = Array.isArray(item.tags) ? item.tags.map((tag) => asRecord(tag)?.text) : []
+    const tagInfo = parseTodayModelTags(tags)
+    const description = parseTodayModelDisplay(item.description)
+    // ⚠️ 倍率必须**跨字段**取「唯一值」：`description` 说 2 倍而 `tags` 说 3 倍时是
+    //    相互冲突，按「保留原名、不声明倍率」处理（`parseTodayModelDisplay` 内部
+    //    只处理单字段内的重复与冲突，跨字段的冲突要在这里合并）。
+    const creditsRate = mergeTodayCreditsRate(description.creditsRate, tagInfo.creditsRate)
     out.push({
       optionId,
       id: shortId,
       name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : (known?.name ?? shortId),
-      ...parseTodayModelDisplay(item.description, ...tags),
+      ...(creditsRate === undefined ? {} : { creditsRate }),
+      ...(description.description === undefined ? {} : { description: description.description }),
+      ...(tagInfo.badge === undefined ? {} : { badge: tagInfo.badge }),
       /**
        * ⚠️⚠️ **未知模型不得虚构 `contextWindow` / `maxTokens`**（2026-11-27 正向审计）。
        *
@@ -825,7 +874,42 @@ export function parseTodayModelItems(items: unknown[]): TodayModelEntry[] {
       maxTokens: known?.maxTokens,
     })
   }
+  if (ignored.length > 0) onIgnored?.(ignored)
   return out
+}
+
+/**
+ * `tags[].text` 的投影（S1，2026-12-19 双审）。
+ *
+ * 事实依据：`description` 在 DSH composer **不渲染**（只作搜索键），而宿主
+ * `LlmModelInfo.badge = { text, tone }` **会被渲染**（`aggregate` 已用它承载倍率）。
+ * 故标签（如 `Pro`）走 `badge`，解释性长文本（如「对话、任务执行免费」）
+ * **仍留 `description`** —— 它不该进 `name`（写进 name 会误导聚合的展示名）。
+ *
+ * ⚠️ 倍率型标签不进 badge：倍率已经拼进展示名（`HY4 Flash · x0.5`），
+ * 再画一枚「x0.5」的徽标只是重复。只有**不是纯倍率**的标签才当徽标用。
+ */
+function parseTodayModelTags(tags: readonly unknown[]): {
+  creditsRate?: number
+  badge?: { text: string; tone: 'info' }
+} {
+  const texts = tags
+    .map((tag) => (typeof tag === 'string' ? tag.trim() : ''))
+    .filter((text) => text.length > 0)
+  if (texts.length === 0) return {}
+  const merged = parseTodayModelDisplay(...texts)
+  const badgeText = texts.find((text) => parseTodayModelDisplay(text).description !== undefined)
+  return {
+    ...(merged.creditsRate === undefined ? {} : { creditsRate: merged.creditsRate }),
+    ...(badgeText === undefined ? {} : { badge: { text: badgeText, tone: 'info' as const } }),
+  }
+}
+
+/** 多来源倍率：只保留**一致**的那个值；缺失被忽略，冲突返回 `undefined`。 */
+function mergeTodayCreditsRate(...rates: readonly (number | undefined)[]): number | undefined {
+  const defined = rates.filter((rate): rate is number => rate !== undefined)
+  if (defined.length === 0) return undefined
+  return defined.every((rate) => rate === defined[0]) ? defined[0] : undefined
 }
 
 /** 确保上游选中了目标模型选项（10 分钟内相同选择做内存缓存跳过）。 */

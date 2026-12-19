@@ -149,7 +149,8 @@ function toCatalogEntry(model: TodayModelEntry): CatalogEntry {
     id: model.id,
     name: model.creditsRate === undefined ? model.name : `${model.name} · x${model.creditsRate}`,
     bareName: model.name,
-    description: model.description,
+    ...(model.description === undefined ? {} : { description: model.description }),
+    ...(model.badge === undefined ? {} : { badge: model.badge }),
     inputModalities: ['text'] as const,
     contextWindow: model.contextWindow,
     maxTokens: model.maxTokens,
@@ -477,6 +478,17 @@ export class TodayAdapter extends LlmAdapter {
       try {
         const models = await fetchTodayModels(slot.credential, this.product, {
           fetcher: this.fetcherForAccount(slot.accountId),
+          onIgnored: (ignored) => {
+            /**
+             * ⚠️ **按账号聚合一条**，不逐条刷屏（2026-12-19 双审 M2）：
+             * 目录里的 `mode.*` / `custom.*` / 大写 id 本来就会被丢弃，一次目录里
+             * 可能有几十条。静默丢弃 + 两站都没有兜底目录（作者设计）= 用户只看到「暂无可用模型」，
+             * 库里零字（本次双审的原始问题）。示例只取第一条，够定位形状即可。
+             */
+            this.options.warn?.(
+              `${this.product.id}: 账号 ${slot.accountId} 有 ${ignored.length} 个条目因 ID 形状不符被忽略（示例：${ignored[0]}）`,
+            )
+          },
         })
         const entries = models.map(toCatalogEntry)
         nextCache.push({ at: Date.now(), accountId: slot.accountId, credentialKey, entries, failed: false })
@@ -485,7 +497,18 @@ export class TodayAdapter extends LlmAdapter {
           seen.add(entry.id)
           merged.push(entry)
         }
-      } catch {
+      } catch (error) {
+        /**
+         * ⚠️ **目录读取失败必须留痕**（2026-12-19 双审 M2）。
+         *
+         * 本条原本是空 `catch`：两站都没有降级目录（作者明确设计），失败 ⇒
+         * 选择器「暂无可用模型」，而日志里**一个字都没有** —— 用户与维护者都
+         * 无法区分「账号里真没模型」与「这一次读挂了」。
+         */
+        const status = error instanceof TodayUpstreamError ? error.status : undefined
+        this.options.warn?.(
+          `${this.product.id}: 账号 ${slot.accountId} 模型目录读取失败（${status === undefined ? '请求失败' : `HTTP ${status}`}），本轮跳过`,
+        )
         nextCache.push({ at: Date.now(), accountId: slot.accountId, credentialKey, entries: [], failed: true })
         anyFailed = true
       }
@@ -522,14 +545,28 @@ export class TodayAdapter extends LlmAdapter {
       throw new LlmError(`${this.product.id}: 请求消息内容为空`, 'BAD_REQUEST')
     }
 
+    /**
+     * ⚠️ **本条判据依赖「是否预热过目录」，冷热进程不对称**（2026-12-19 双审 S3）。
+     *
+     * 冷进程里 `!cached` 恒真 ⇒ **所有账号都 eligible**，同一个固定模型 id 在冷进程
+     * 能发、在热进程可能被判 `BAD_REQUEST`。这与作者的「两站都不静默兜底」是同一件事
+     * 的两面：结构**不改**（去掉判据等于让两站都随便发），改为让报错**带上目录规模**
+     * （「本账号目录 N 项」），用户与维护者至少能分辨「目录里没有」与「目录读挂了」。
+     */
+    let catalogSize = 0
     const eligible = slots.filter((slot) => {
       const cached = this.lastCatalog.find((entry) => entry.accountId === slot.accountId
         && entry.credentialKey === todayCredentialFingerprint(slot.credential.cookie_raw))
-      return !cached || cached.failed || Date.now() - cached.at >= CATALOG_TTL_MS
+      const usable = !cached || cached.failed || Date.now() - cached.at >= CATALOG_TTL_MS
         || cached.entries.some((entry) => entry.id === modelEntry.id)
+      if (cached !== undefined && !usable) catalogSize = Math.max(catalogSize, cached.entries.length)
+      return usable
     })
     if (eligible.length === 0) {
-      throw new LlmError(this.product.id + ': 当前账号的可用目录中没有该模型', 'BAD_REQUEST')
+      throw new LlmError(
+        `${this.product.id}: 当前账号的可用目录中没有该模型「${modelEntry.id}」（本账号目录 ${catalogSize} 项）`,
+        'BAD_REQUEST',
+      )
     }
     const tried = new Set<string>()
     const limited: string[] = []
