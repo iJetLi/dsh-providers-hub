@@ -1105,6 +1105,16 @@ describe('AccountPool', () => {
    * ③ **选号按账号排除**（不是按模型）—— 11140 是账号级，换模型也必然 403。
    */
   describe('★ 账号级封禁标记（issue IKS2MV）', () => {
+    it('LobsterAI 账号限制与停用一起写入，清除限制不会自行开启账号', async () => {
+      await pool.addAccount(makeMockAccount({ provider: 'lobsterai', id: 'lobster-a', enabled: true }))
+      await pool.markAccountPolicyBlocked('lobster-a', '账号受限')
+      expect(pool.findAccount('lobster-a')).toMatchObject({
+        enabled: false, policyBlockedAtMs: expect.any(Number), policyBlockedMessage: '账号受限',
+      })
+      await pool.clearAccountPolicyBlocked('lobster-a')
+      expect(pool.findAccount('lobster-a')?.enabled).toBe(false)
+    })
+
     it('★★ 写入后整个账号从选号里消失（与「逐模型限流」不同）', async () => {
       // ⚠️ 选号会去解析凭据：没有凭据的账号恒返回 null（那是「凭据坏」，
       //    不是「封禁」）—— 先把凭据放好，判据才打在过滤逻辑上。

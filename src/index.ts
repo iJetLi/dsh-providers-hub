@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import { guardedLobsteraiFetch } from './lobsterai-safety.js'
 import { LlmError } from './llm-error-compat.js'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 
@@ -3132,14 +3133,19 @@ export function apply(ctx: Context): void {
     product: LOBSTERAI,
     readCreditWindow: safeCreditWindowReader(pool),
     resolveCredential: resolveLobsteraiCredentialByRef,
-    fetchBalance: (credential, product) => fetchLobsteraiCreditBalance(credential, product),
+    fetchBalance: (credential, product, call) => fetchLobsteraiCreditBalance(
+      credential, product, guardedLobsteraiFetch(pool, call?.accountId),
+    ),
   })
   const lobsteraiAccess = new LobsteraiModelAccess(
     () => pool.listAccountsByProvider(LOBSTERAI.id),
     async (ref, id) => {
       const credential = await resolveLobsteraiCredentialByRef(ref)
       return credential?.access_token
-        ? lobsterai.fetchAccountModels(credential, getChannelFetcher(LOBSTERAI.id, id))
+        ? lobsterai.fetchAccountModels(
+          credential,
+          guardedLobsteraiFetch(pool, id, getChannelFetcher(LOBSTERAI.id, id)),
+        )
         : []
     },
   )
@@ -3173,7 +3179,11 @@ export function apply(ctx: Context): void {
           //   ⇒ 判不出、也不该判（见 `NO_FREE_MODEL` 的说明）。
           isFreeModel: NO_FREE_MODEL,
         },
-        fallback: { kind: 'ref', refName: LOBSTERAI.defaultCredentialRef },
+        fallback: {
+          kind: 'custom',
+          resolve: async () => pool.listAccountsByProvider(LOBSTERAI.id).length
+            ? undefined : resolveLobsteraiCredentialByRef(LOBSTERAI.defaultCredentialRef),
+        },
         // 退到单凭据 ref 之前先证明失败原因（见 `throwIfAllAccountsRateLimited`
         // 的说明）：全被模型限流时报明确的限流错误，而不是降级成「请先登录」。
         throwIfAllRateLimited: throwIfAllAccountsRateLimited,
@@ -3194,7 +3204,7 @@ export function apply(ctx: Context): void {
       // `RefreshToken(acct)`（而非某个全局单例）。
       const available = await pool.getAvailableAccount(LOBSTERAI.id, '')
       if (available) await lobsterai.refreshAccountCredential(available.entry.credentialRef, pool, available.entry.id)
-      else await lobsterai.refresh()
+      else if (!pool.listAccountsByProvider(LOBSTERAI.id).length) await lobsterai.refresh()
     },
     fetchRemoteModels: () => pool.listAccountsByProvider(LOBSTERAI.id).length
       ? lobsteraiAccess.refresh()
@@ -7897,6 +7907,7 @@ async function fetchBalanceReading(
    * ⚠️ 用 `expiryOf` 而非下标（原型链键误判），与 `creditsOf` 同因。
    */
   const expiryTable = createProviderExpiry({
+    lobsteraiFetchFor: id => guardedLobsteraiFetch(pool, id),
     // ⚠️⚠️ **MiniMax 国际站的 XFF 必须在这里也接上**（2026-10-20，与 L3858 那处
     //    `creditsTable` 的 `minimaxXff` **同因**）。
     //

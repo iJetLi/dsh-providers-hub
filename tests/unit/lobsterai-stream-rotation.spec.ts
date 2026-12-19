@@ -78,6 +78,8 @@ function makeAdapter(config: {
   responses: Array<() => Response>
   poolAccounts?: Array<{ id: string; token: string }>
 }) {
+  const pause = vi.fn(async () => {})
+  const refresh = vi.fn(async () => {})
   let call = 0
   const rateLimitWrites: Array<{ accountId: string; modelId: string }> = []
   const fetcher = vi.fn(async () => {
@@ -91,11 +93,12 @@ function makeAdapter(config: {
   const adapter = new LobsteraiAdapter({
     credentialRef: credentialRef('LOBSTERAI_ACCOUNT_A'),
     resolveCredential: async () => makeCredential('AT-A'),
-    refresh: async () => {},
+    refresh,
     fetchImpl: fetcher,
     resolveClientVersion: async () => '2026.9.4',
     product: LOBSTERAI,
     accountPool: {
+      markAccountPolicyBlocked: pause,
       findAccountIdByCredential: async () => 'acc-A',
       updateModelRateLimit: async (accountId: string, modelId: string) => {
         rateLimitWrites.push({ accountId, modelId })
@@ -109,7 +112,7 @@ function makeAdapter(config: {
       },
     } as never,
   })
-  return { adapter, rateLimitWrites, callCount: () => call }
+  return { adapter, pause, refresh, rateLimitWrites, callCount: () => call }
 }
 
 interface ThrownLlmError { code?: string; message: string; failure?: { status?: number } }
@@ -212,5 +215,30 @@ describe('额度耗尽必须换号（用户报障的主路径）', () => {
     // 已产出的增量文本已经流给用户了（错误在 block-end 之前抛出，
     // 故这里断言的是 text-delta 而非最终文本块）。
     expect(chunks).toContainEqual({ type: 'text-delta', index: 0, text: '前半段' })
+  })
+})
+
+describe('LobsterAI 账号限制止损', () => {
+  const warning = '账号暂时无法使用相关服务，预计于 2099-01-01 08:00:00 (UTC+08:00) 恢复。'
+  it.each([
+    ['HTTP 403', () => Response.json({ code: 40302, message: 'sensitive-detail' }, { status: 403 })],
+    ['HTTP 200 JSON', () => Response.json({ data: { accountAccess: { state: 'TEMP_RESTRICTED' } } })],
+    ['SSE', () => inStreamError(warning)],
+    ['部分输出后', () => partialThenError('hello', warning)],
+  ] as const)('%s 不续期、不标模型限流、不换号，错误不泄露原文', async (_, response) => {
+    const t = makeAdapter({ responses: [response, () => textSse('unexpected')], poolAccounts: [{ id: 'b', token: 'b' }] })
+    const { error } = await drain(t.adapter)
+    expect(error?.message).toContain('账号受限')
+    expect(error?.message).not.toContain('sensitive-detail')
+    expect(t.callCount()).toBe(1)
+    expect(t.pause).toHaveBeenCalledWith('acc-A', expect.stringContaining('账号受限'))
+    expect(t.refresh).not.toHaveBeenCalled()
+    expect(t.rateLimitWrites).toEqual([])
+  })
+
+  it('正常生成的文本提及限制不触发停用', async () => {
+    const t = makeAdapter({ responses: [() => textSse(warning)] })
+    expect((await drain(t.adapter)).error).toBeUndefined()
+    expect(t.pause).not.toHaveBeenCalled()
   })
 })

@@ -3604,10 +3604,16 @@ export class AccountPool {
     const next = [...accounts]
     next[idx] = {
       ...current,
+      // LobsterAI 明确要求停用时，一次写入同时关闭账号和记录原因。
+      ...(current.provider === 'lobsterai' ? { enabled: false } : {}),
       policyBlockedAtMs: atMs,
       ...trimmed === undefined ? {} : { policyBlockedMessage: trimmed },
     }
     await this.writeAccounts(next)
+    if (current.provider === 'lobsterai') {
+      this.ctx.logger?.warn?.('[lobsterai] 上游已限制账号访问，已暂停该账号，请在官方客户端核实。')
+      return
+    }
     this.ctx.logger?.warn?.(
       `[jet-hub] 账号 ${accountId} 被上游策略封禁（${message ?? '上游未给原因'}）`
       + ' —— 已标记为「需重新登录」，面板会显示红色徽标；实测通过或手动重置后自动清除。',

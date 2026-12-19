@@ -164,6 +164,7 @@ export type ProviderExpiry = NonNullable<ProviderRuntime['expiry']>
  *    那与中国版的实际行为**完全一致**，只对国际站少一层绕行。
  */
 export interface ProviderExpiryDeps {
+  readonly lobsteraiFetchFor?: (id?: string) => typeof fetch
   /**
    * MiniMax 国际站的 `X-Forwarded-For` 绕行头（**惰性**读，用户随时可改）。
    *
@@ -272,6 +273,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        deps.lobsteraiFetchFor?.(context?.accountId),
       ),
     },
     trae: {

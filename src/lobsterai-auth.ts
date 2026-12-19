@@ -16,6 +16,7 @@
  *    refreshToken，还要带身份字段；见 `lobsteraiRefreshBody`）。
  */
 
+import { guardedLobsteraiFetch, lobsteraiRestriction, LobsteraiRestrictionError, stopLobsterai } from './lobsterai-safety.js'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import { credentialRef, type CredentialRef } from '@deepseek-ai/dsh-credentials'
 import {
@@ -434,6 +435,11 @@ export class LobsteraiAuth extends Service {
     pool?: AccountPool,
     accountId?: string,
   ): Promise<void> {
+    const id = accountId ?? pool?.listAccountsByProvider?.(this.product.id).find(a => a.credentialRef === refName)?.id
+    const entry = id ? pool?.findAccount?.(id) : undefined
+    if (entry?.policyBlockedAtMs || (entry?.enabled === false && entry.refreshable === false)) {
+      throw new LobsteraiRestrictionError('LobsterAI 账号已停用')
+    }
     const ref = credentialRef(refName)
     const resolved = await this.ctx.credentials.resolve(ref)
     if (!resolved) throw new Error('凭据未配置')
@@ -442,7 +448,7 @@ export class LobsteraiAuth extends Service {
     if (!isLobsteraiRefreshable(credential)) {
       throw new RefreshTokenExpiredError('无 refresh_token，请重新登录')
     }
-    const refreshed = await this.refreshCredential(credential)
+    const refreshed = await this.refreshCredential(credential, pool, id)
     await this.ctx.credentials.set(ref, JSON.stringify(refreshed))
     await syncAccountExpiry({
       pool,
@@ -518,7 +524,10 @@ export class LobsteraiAuth extends Service {
    * 抽出来供 `refresh()` 与 `refreshAll()` 共用，避免两处各写一遍
    * 「发请求 → 判终态 → 合并字段」的逻辑而逐渐分叉。
    */
-  private async refreshCredential(credential: LobsteraiCredential): Promise<LobsteraiCredential> {
+  private async refreshCredential(credential: LobsteraiCredential, pool?: AccountPool, accountId?: string): Promise<LobsteraiCredential> {
+    if (accountId && pool?.findAccount?.(accountId)?.policyBlockedAtMs) {
+      throw new LobsteraiRestrictionError('LobsterAI 账号受限，已暂停续期')
+    }
     const clientVersion = await this.resolveClientVersion()
     const body = lobsteraiRefreshBody(credential, clientVersion)
     let response: Response
@@ -542,6 +551,8 @@ export class LobsteraiAuth extends Service {
       throw new Error(`LobsterAI 续期响应不是 JSON（HTTP ${response.status}）`)
     }
 
+    const reason = lobsteraiRestriction(parsed)
+    if (reason) return stopLobsterai(pool, accountId, reason)
     const rawText = JSON.stringify(parsed)
     const envelope = parseLobsteraiEnvelope(parsed)
     if (!envelope.ok) {
@@ -566,7 +577,7 @@ export class LobsteraiAuth extends Service {
   /**
    * 批量续期本产品的所有账号。
    *
-   * **包含已停用账号**（只按 `refreshable` 过滤）：停用只应影响账号池的自动
+   * **包含用户手动停用的账号**（上游明确限制的账号除外）：停用只应影响账号池的自动
    * 选号，不该让凭据烂掉 —— 否则用户重新启用时只能重新登录。
    * 详见 `BuddyAuth.refreshAll` 的注释（同一缺陷）。
    * 单账号失败不影响其他账号（与 `BuddyAuth.refreshAll` 同语义）。
@@ -580,7 +591,7 @@ export class LobsteraiAuth extends Service {
   async refreshAll(pool: AccountPool): Promise<void> {
     const accounts = await pool.listAccounts(this.product.id)
     for (const entry of accounts) {
-      if (!entry.refreshable) continue
+      if (!entry.refreshable || entry.policyBlockedAtMs) continue
       try {
         const ref = credentialRef(entry.credentialRef)
         const resolved = await this.ctx.credentials.resolve(ref)
@@ -601,7 +612,7 @@ export class LobsteraiAuth extends Service {
           credential,
           accessors: LOBSTERAI_EXPIRY_ACCESSORS,
           current: entry,
-          refresh: (c) => this.refreshCredential(c),
+          refresh: (c) => this.refreshCredential(c, pool, entry.id),
           save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
           makeTerminalError: (message) => new RefreshTokenExpiredError(message),
           warn: (message) => this.ctx.logger?.warn?.(message),
@@ -689,15 +700,22 @@ export class LobsteraiAuth extends Service {
    * **身份载荷**（keyfrom），发错身份会让服务端返回错误的模型集合。
    */
   async fetchModels(pool?: AccountPool): Promise<LobsteraiRemoteModel[]> {
+    let accountId: string | undefined
     let credential: LobsteraiCredential | undefined
     if (pool) {
       const available = await pool.getAvailableAccount<LobsteraiCredential>(this.product.id, '')
-      if (available) credential = available.credential
+      if (available) {
+        credential = available.credential
+        accountId = available.entry?.id
+      } else if (pool.listAccountsByProvider?.(this.product.id)?.length) return []
     }
     if (credential === undefined) credential = await this.resolveStoredCredential()
     if (credential === undefined || credential.access_token.length === 0) return []
 
-    const result = await this.fetchAccountModels(credential)
+    const result = await this.fetchAccountModels(
+      credential,
+      guardedLobsteraiFetch(pool, accountId, this.fetchImpl),
+    )
     return Array.isArray(result) ? result : []
   }
 
