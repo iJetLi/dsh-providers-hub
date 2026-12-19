@@ -1164,6 +1164,58 @@ describe('Today 多轮 threadId 会话连续性', () => {
     expect(sentBodies[4]!.threadId).toBeUndefined()
     expect(String(sentBodies[4]!.content)).toContain('[历史对话]')
   })
+
+  it('带 tools 的多轮续接：续接轮仍把 DSML 工具提示词随增量一起发给模型', async () => {
+    const sentContents: string[] = []
+    let turn = 0
+    const adapter = new TodayAdapter({
+      product: { ...TODAY, initialPollIntervalMs: 1, maxPollIntervalMs: 1 },
+      slots: async () => [{ accountId: 'acc1', credential: makeCred('tools.sig', 'cn') }],
+      fetchImpl: async (input, init) => {
+        const u = String(input)
+        if (u.endsWith('/api/token')) return okJson({ token: 'jwt-t', expiresIn: 3600 })
+        if (u.endsWith('/v1/model-services/selection')) {
+          return okJson({ data: { selection: { type: 'official', optionId: 'model.deepseek-v4.1-flash' } } })
+        }
+        if (u.endsWith('/v1/messages')) {
+          sentContents.push(String(JSON.parse(String(init?.body ?? '{}')).content ?? ''))
+          turn++
+          const th = typeof JSON.parse(String(init?.body ?? '{}')).threadId === 'string'
+            ? JSON.parse(String(init?.body ?? '{}')).threadId
+            : `th-${turn}`
+          return okJson({ threadId: th, messageId: `u-${turn}` }, 202)
+        }
+        if (u.includes('/v1/conversations/messages')) {
+          return okJson({
+            data: { items: [{ id: `a-${turn}`, threadId: 'th-1', role: 'assistant', state: 'completed', isFinal: true, body: { parts: [{ messageType: 'text', content: { text: `答${turn}` } }] } }] },
+          })
+        }
+        return new Response('not found', { status: 404 })
+      },
+    })
+
+    const tools = [{ name: 'pdsh_run', description: '跑命令', parameters: { type: 'object', properties: {} } }] as never
+    const consume = async (messages: unknown) => {
+      for await (const _ of adapter.stream({
+        provider: 'today', model: 'deepseek-v4.1-flash', tools, messages: messages as never,
+      })) { /* drain */ }
+    }
+
+    // 第 1 轮：全量 prompt，必带 DSML 工具提示
+    await consume([
+      { role: 'user', content: [{ type: 'text', text: '第一问' }] },
+    ])
+    expect(sentContents[0]).toContain(DSML_TOOL_CALLS_OPEN)
+
+    // 第 2 轮：续接（有 assistant 历史 + 新 user），走增量分支。
+    // 模型必须仍拿到 DSML 工具提示，否则它会以为自己没有工具。
+    await consume([
+      { role: 'user', content: [{ type: 'text', text: '第一问' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '答1' }] },
+      { role: 'user', content: [{ type: 'text', text: '继续' }] },
+    ])
+    expect(sentContents[1]).toContain(DSML_TOOL_CALLS_OPEN)
+  })
 })
 
 // ── 组 F：DSML 流内归一化、图片拒绝、400 不换号、冷却时长边界与选号器 ──

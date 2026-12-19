@@ -198,6 +198,8 @@ interface PreparedTodayConversation {
   readonly lastAssistantIdx: number
   readonly prefixTurns: readonly PreparedTurn[]
   readonly incrementalPrompt: string
+  /** 仅 DSML 工具提示词：续接轮必须重发，否则模型以为自己没有工具。 */
+  readonly toolSystemPrompt: string
 }
 
 function computeThreadSessionKey(
@@ -244,6 +246,7 @@ function prepareTodayConversation(options: Pick<GenerateOptions, 'messages' | 's
   if (typeof options.system === 'string' && options.system.trim().length > 0) {
     systems.push(options.system.trim())
   }
+  let toolSystemPrompt = ''
   if (Array.isArray(options.tools) && options.tools.length > 0) {
     const dsmlTools: DsmlToolSpec[] = options.tools.map((tool) => ({
       type: 'function',
@@ -253,7 +256,8 @@ function prepareTodayConversation(options: Pick<GenerateOptions, 'messages' | 's
         parameters: tool.parameters,
       },
     }))
-    systems.push(buildDsmlSystemPrompt(dsmlTools))
+    toolSystemPrompt = buildDsmlSystemPrompt(dsmlTools)
+    systems.push(toolSystemPrompt)
   }
 
   const turns: PreparedTurn[] = []
@@ -310,11 +314,18 @@ function prepareTodayConversation(options: Pick<GenerateOptions, 'messages' | 's
   const canContinue = lastAssistantIdx >= 0 && lastAssistantIdx < turns.length - 1
   const prefixTurns = canContinue ? turns.slice(0, lastAssistantIdx + 1) : []
   const deltaTurns = canContinue ? turns.slice(lastAssistantIdx + 1) : []
-  const incrementalPrompt = deltaTurns.length === 1 && deltaTurns[0]!.roleKey === 'user'
+  const deltaText = deltaTurns.length === 1 && deltaTurns[0]!.roleKey === 'user'
     ? deltaTurns[0]!.text
     : deltaTurns.map((t) => `${t.label}：${t.text}`).join('\n').trim()
+  // ⚠️ 续接轮必须重发 DSML 工具提示（2026-12-19 复发实测）：
+  // thread 续接只发增量，而 `systems`（含工具 schema）只在首轮全量 prompt 里。
+  // 不带工具提示时，模型从第 2 轮起以为自己没有工具 → 零 tool-call、停住编话
+  // （"够不到本机/没有终端工具"）。只补工具提示，不重发用户 system，避免每轮重复 persona。
+  const incrementalPrompt = toolSystemPrompt.length > 0
+    ? `${toolSystemPrompt}\n\n${deltaText}`.trim()
+    : deltaText
 
-  return { systems, turns, fullPrompt, lastAssistantIdx, prefixTurns, incrementalPrompt }
+  return { systems, turns, fullPrompt, lastAssistantIdx, prefixTurns, incrementalPrompt, toolSystemPrompt }
 }
 
 /**
