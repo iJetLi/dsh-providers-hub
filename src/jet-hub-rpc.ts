@@ -2494,6 +2494,15 @@ export function registerJetHubRpc(
  * 只声明用到的方法（结构化类型），避免让本模块依赖五个具体适配器类。
  */
 export interface ModelCatalogSource {
+  /**
+   * 全量目录（同步、零网络）。
+   *
+   * ⚠️ **可能滞后一个刷新周期**：它读的是「上一次目录读数」的快照，不自己发请求，
+   * 因此 `accountRestrictions[].resetAt` 这类**随时间失效**的字段可能仍是旧值
+   * （`model.list` 因为先走 `listModels()` 的自愈路径，看到的是已刷新的那一份）。
+   * 需要「此刻的权威读数」时用 `listModels()` / `refreshCatalog()`；
+   * 这里刻意**不做二次刷新**，否则每次面板渲染都会打一遍全部账号的目录请求。
+   */
   listAllModels(): readonly Pick<RpcModelListEntry, 'id' | 'name' | 'isFree' | 'description' | 'accountRestrictions'>[]
   /**
    * ★ 本家目录里的**未决**活动候选（方案 A 的悬停出口）。
@@ -15007,5 +15016,4 @@ function reply(rpcId: string, result: unknown): Response {
   }
   return Response.json({ type: 'server-response', rpcId, result: value })
 }
-
 

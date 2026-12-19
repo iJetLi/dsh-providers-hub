@@ -578,7 +578,7 @@ describe('Today 双审补齐（目录告警、badge、204、目录规模与真�
       messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
     } as never)
     await expect(stream[Symbol.asyncIterator]().next())
-      .rejects.toThrow('当前账号的可用目录中没有该模型「gpt-6-luna-typo」（本账号目录 2 项）')
+      .rejects.toThrow('当前账号的可用目录中没有该模型「gpt-6-luna-typo」（本账号目录 2 项 / 其中可选 2 项）')
   })
 
   it('S4：官方目录缺 official.items ⇒ 502（不静默当成空目录）', async () => {

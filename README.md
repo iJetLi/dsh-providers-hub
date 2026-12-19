@@ -653,7 +653,12 @@ fail-fast，也**不携带 `general_task_param`**（真机实测：该参数会�
 / Copy as cURL）；`todayintl` 国际版额外支持**邮箱验证码（OTP）**登录（国内版 `todayai.cn` 上游已停用邮箱验证码）。
 会话 Cookie 无 refresh 端点，请求期会在内存按需换取短寿命 API JWT。
 两站使用 `GET /v1/model-services/catalog` 读取当前账号的官方模型。管理端 `model.list` 保留受限条目，
-通过可选的 `accountRestrictions` 区分额度耗尽、会员权限和其他不可用情况。有明确的额度重置时间时附带 `resetAt`（Unix 毫秒）。
+通过可选的 `accountRestrictions` 区分**四种**账号级原因：
+`quota`（额度耗尽）、`membership`（需 Pro 会员）、`unavailable`（官方禁用且不给原因 / 该账号目录里没有这个模型）、
+`catalog-failed`（**这份目录根本没读成功** —— Cookie 401、网关 5xx/429、网络抖动）。
+最后一种对**该账号的每个模型**都成立，故单独成词：把「目录读挂了」显示成「没有该模型」会让用户去查权限，
+而真因是认证或网关。有明确的额度重置时间时附带 `resetAt`（Unix 毫秒）。
+**目录读取失败时发送侧 fail-open**：未知不是否定 —— 失败条目只挡 60s 的重新读取，**不**挡住发送。
 模型选择器和聚合路由只读取至少有一个账号可选的模型。重置时间到达后，下次读取会重新核对官方目录。
 通过 `GET /v1/model-services/selection` 检查当前选择，必要时用 `PUT` 切换并核对返回的模型。
 国内版和国际版均只使用新版模型接口。目录请求失败或没有可用模型时，不回退到旧接口，也不填充静态模型。

@@ -1588,7 +1588,13 @@ export interface RpcModelListEntry {
   /** 目录声明的账号级限制，与用户手动关闭模型、运行时 429 冷却相互独立。 */
   accountRestrictions?: readonly {
     accountId: string
-    reason: 'quota' | 'membership' | 'unavailable'
+    /**
+     * `quota` / `membership` / `unavailable` 是**目录里读到的**限制；
+     * `catalog-failed` 表示**这份目录根本没读成功**（Cookie 401、网关 5xx/429、
+     * 网络抖动）—— 它对该账号的**每个**模型都成立，不能与「目录里没有这个模型」
+     * 混成同一句文案，否则面板会把认证/网关故障误报成权限问题。
+     */
+    reason: 'quota' | 'membership' | 'unavailable' | 'catalog-failed'
     /** 上游明确给出的额度重置时间（Unix 毫秒）。 */
     resetAt?: number
   }[]

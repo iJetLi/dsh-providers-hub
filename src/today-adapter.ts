@@ -384,6 +384,9 @@ export class TodayAdapter extends LlmAdapter {
     const all = new Map<string, TodayModelEntry>()
     for (const { entries } of this.lastCatalog) {
       for (const model of entries) {
+        // ⚠️ **同 id 命中时可选条目优先**：受限账号排在前面时，若直接「先到先得」，
+        // 面板与聚合会拿受限账号的倍率/名称去展示一个**别的账号可选**的模型。
+        // 已选到可选条目后不再被受限条目覆盖（反方向仍允许升级）。
         if (!all.has(model.id) || (all.get(model.id)?.restriction && !model.restriction)) all.set(model.id, model)
       }
     }
@@ -391,11 +394,14 @@ export class TodayAdapter extends LlmAdapter {
     return Array.from(all.values(), (model) => {
       const { id, name, description } = toCatalogEntry(model)
       const accountRestrictions: NonNullable<RpcModelListEntry['accountRestrictions']>[number][] = []
-      for (const { accountId, entries } of this.lastCatalog) {
+      for (const { accountId, entries, failed } of this.lastCatalog) {
         const entry = entries.find((item) => item.id === id)
         if (entry && !entry.restriction) continue
+        // ⚠️ 「目录读取失败」不能与「目录里本来没有 / 官方禁用」写成同一个原因：
+        // 前者对**每个**模型都产一条限制，面板若显示成「没有该模型」会把 Cookie 401
+        // 与网关 5xx 误报成权限问题（2026-12-19 三审 M6）。
         accountRestrictions.push({
-          accountId, reason: entry?.restriction ?? 'unavailable',
+          accountId, reason: failed ? 'catalog-failed' : (entry?.restriction ?? 'unavailable'),
           ...(entry?.resetAt ? { resetAt: entry.resetAt } : {}),
         })
       }
@@ -471,6 +477,15 @@ export class TodayAdapter extends LlmAdapter {
 
   private async catalog(): Promise<readonly CatalogEntry[]> {
     const slots = await this.options.slots()
+    /**
+     * ⚠️ **没有账号时不得清空 `lastCatalog`**（2026-12-19 三审 S4）。
+     *
+     * `lastCatalog` 现在是 `listAllModels()` 里 `accountRestrictions` 的**唯一**
+     * 数据源。清空它，「额度耗尽 / 需会员 / 目录读取失败」这些原因会连带消失，
+     * 面板上受限的模型退化成「从未见过」。槽位为空只说明「此刻没有账号可读」，
+     * 不构成「账号目录里没有这个模型」的证据（未知 ≠ 否定）。
+     */
+    if (slots.length === 0) return []
     const now = Date.now()
     const nextCache: CatalogCacheEntry[] = []
     let anyFailed = false
@@ -556,26 +571,57 @@ export class TodayAdapter extends LlmAdapter {
      * 冷进程里目录为空 ⇒ **所有账号都 eligible**，同一个固定模型 id 在冷进程
      * 能发、在热进程可能被判 `BAD_REQUEST`。这与作者的「两站都不静默兜底」是同一件事
      * 的两面：结构**不改**（去掉判据等于让两站都随便发），改为让报错**带上目录规模**
-     * （「本账号目录 N 项」），用户与维护者至少能分辨「目录里没有」与「目录读挂了」。
+     * （「本账号目录 N 项 / 其中可选 M 项」），用户与维护者至少能分辨
+     * 「目录里没有」与「目录读挂了」（后者已由 `cached.failed` 的 fail-open 放行，
+     * 真正的否定只来自**读成功**的目录）。
      */
     // 聚合可能复用旧候选。已加载过目录时，不能让过期、查询失败的账号绕过权限检查。
+    //
+    // ⚠️ **新账号窗口**（2026-12-19 三审 M5）：`lastCatalog` 是**按账号**的快照。
+    // 新登录 / 换了 Cookie 的账号在里面根本没有条目 ⇒ 下面的判据会把它当成
+    // 「目录里没有该模型」直接拒掉，而它其实**一次都没被读过**。故前置重读条件里
+    // 必须补一条「有账号（或其凭据指纹）不在快照里」。
+    // 性能：`lastCatalog` 是全账号条目，先建 Set 再比，避免 O(slots × entries)。
     const now = Date.now()
-    if (this.lastCatalog.some((entry) => now - entry.at >= (entry.failed ? WARM_THROTTLE_MS : CATALOG_TTL_MS)
-      || entry.entries.some((model) => model.resetAt !== undefined && model.resetAt <= now))) {
+    const knownSlots = new Set(this.lastCatalog.map((entry) => `${entry.accountId}\u0000${entry.credentialKey}`))
+    const needsRefresh = this.lastCatalog.some((entry) => now - entry.at >= (entry.failed ? WARM_THROTTLE_MS : CATALOG_TTL_MS)
+      || entry.entries.some((model) => model.resetAt !== undefined && model.resetAt <= now))
+      // 冷进程（`lastCatalog` 为空）**不**在这里拉目录：那本来就走 fail-open，多打一次
+      // 全账号目录只是为了得到「未知」，白白多一次请求与一条告警。
+      || (this.lastCatalog.length > 0
+        && slots.some((slot) => !knownSlots.has(`${slot.accountId}\u0000${todayCredentialFingerprint(slot.credential.cookie_raw)}`)))
+    if (needsRefresh) {
       await this.catalog()
     }
-    let catalogSize = 0
+    let catalogTotal = 0
+    let catalogSelectable = 0
     const eligible = slots.filter((slot) => {
       const cached = this.lastCatalog.find((entry) => entry.accountId === slot.accountId
         && entry.credentialKey === todayCredentialFingerprint(slot.credential.cookie_raw))
-      const usable = this.lastCatalog.length === 0 || (cached !== undefined && !cached.failed
-        && cached.entries.some((entry) => entry.id === modelEntry.id && !entry.restriction))
-      if (cached && !usable) catalogSize = Math.max(catalogSize, cached.entries.filter((m) => !m.restriction).length)
+      /**
+       * ⚠️ **目录读取失败必须 fail-open**（2026-12-19 三审 F1，AGENTS 三态铁律）。
+       *
+       * 「这个账号的目录里没有该模型」是**否定**，只有真读到一份成功目录才配得上；
+       * 而 `cached.failed`（Cookie 401、网关 5xx/429、网络抖动）是**未知**。
+       * 把它当否定的后果不是少一次重试：失败条目按 `WARM_THROTTLE_MS` 缓存 60s，
+       * 这 60s 内 `catalog()` 不重试、前置重读也不触发 ⇒ 用户看到的是
+       * 「没有该模型（目录 0 项）」，而推理端点当时可能完全正常。
+       */
+      const usable = cached === undefined || cached.failed
+        || cached.entries.some((entry) => entry.id === modelEntry.id && !entry.restriction)
+      if (cached && !usable) {
+        // 两份规模要**出自同一份读数**（分别取 max 会把 A 的总数与 B 的可选数混在一起）。
+        if (cached.entries.length > catalogTotal) {
+          catalogTotal = cached.entries.length
+          catalogSelectable = cached.entries.filter((m) => !m.restriction).length
+        }
+      }
       return usable
     })
     if (eligible.length === 0) {
       throw new LlmError(
-        `${this.product.id}: 当前账号的可用目录中没有该模型「${modelEntry.id}」（本账号目录 ${catalogSize} 项）`,
+        `${this.product.id}: 当前账号的可用目录中没有该模型「${modelEntry.id}」`
+          + `（本账号目录 ${catalogTotal} 项 / 其中可选 ${catalogSelectable} 项）`,
         'BAD_REQUEST',
       )
     }

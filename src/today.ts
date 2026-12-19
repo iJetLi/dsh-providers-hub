@@ -816,7 +816,12 @@ function todayRestriction(item: Record<string, unknown>, tags: unknown[]): Today
   if (typeof message === 'string' && /额度.*(?:耗尽|用完|不足|上限)|(?:usage|quota|credits?).*(?:limit|exhausted|reached|used up)|out of credits/i.test(message)) {
     return 'quota'
   }
-  if (tags.some((text) => typeof text === 'string' && /^(?:pro\+?|ultra)$/i.test(text.trim()))) return 'membership'
+  /**
+   * 会员标签**必须整词匹配**：`promo`（促销）/ `Pro Max`（另一个档位）/ `Pro+ Lite`
+   * 都不等于「需 Pro 会员」，子串或前缀判据会把促销标签误报成会员限制
+   * （面板上会显示成「需 Pro 会员」）。
+   */
+  if (tags.some((text) => typeof text === 'string' && /^(pro|pro\+|ultra)$/i.test(text.trim()))) return 'membership'
   return 'unavailable'
 }
 
