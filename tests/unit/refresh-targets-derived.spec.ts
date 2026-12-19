@@ -30,6 +30,7 @@ import { readFileSync } from 'node:fs'
 import { Context } from '@deepseek-ai/cordis'
 
 import { apply } from '../../src/index.js'
+import { TodayAdapter } from '../../src/today-adapter.js'
 import { JET_HUB_API_PATH } from '../../src/jet-hub-rpc.js'
 import { descriptorOf, PROVIDER_REGISTRY } from '../../src/provider-registry.js'
 import {
@@ -212,7 +213,7 @@ describe('modelAdapters 的键集合守卫（行为断言）', () => {
    * ⚠️ 本用例**刻意不**断言具体目录条数：那是各家上游的快照，会随目录更新腐坏
    * （本仓库已有多次「注释里的条数腐坏」教训）。这里只断言**非空**。
    */
-  it('⑧ 真跑 `apply()` 后，registry 的每个 channel 都能从 `provider.status` 取到目录', async () => {
+  it('⑧ 真跑 `apply()` 后，registry 的每个 channel 都能从 `provider.status` 取到目录', async ({ onTestFinished }) => {
     clearProviderRuntimes()
     const ctx = new Context()
     ctx.provide('credentials', {
@@ -250,6 +251,8 @@ describe('modelAdapters 的键集合守卫（行为断言）', () => {
     expect(handler, 'jet-hub RPC 端点未注册').toBeDefined()
 
     const channelIds = PROVIDER_REGISTRY.filter((d) => d.channel).map((d) => d.id).sort()
+    const catalogReads = vi.spyOn(TodayAdapter.prototype, 'listAllModels')
+    onTestFinished(() => { catalogReads.mockRestore() })
     const res = await handler!(new Request('http://localhost/api/jet-hub', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -288,7 +291,13 @@ describe('modelAdapters 的键集合守卫（行为断言）', () => {
      * ⇒ 冷缓存下 `total = 0` 是**如实**的（确实不知道有什么模型），不是「漏接线」。
      * 与 `agnescode` 同一形态。
      */
-    const NO_ACCOUNT_SCOPED_CATALOG = new Set(['agnescode', 'agnescodeintl', 'codearts'])
+    const todayChannels = ['today', 'todayintl']
+    const readProviders = catalogReads.mock.contexts.map((adapter) => (adapter as TodayAdapter).providerInfo('').id)
+    for (const id of todayChannels) {
+      expect(readProviders).toContain(id)
+      expect(body.result.value.statuses[id]?.models.total).toBe(0)
+    }
+    const NO_ACCOUNT_SCOPED_CATALOG = new Set(['agnescode', 'agnescodeintl', 'codearts', ...todayChannels])
     const missing = channelIds
       .filter((id) => !NO_ACCOUNT_SCOPED_CATALOG.has(id))
       .filter((id) => (body.result.value.statuses[id]?.models.total ?? 0) === 0)

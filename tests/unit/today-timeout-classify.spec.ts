@@ -59,8 +59,8 @@ describe('★★★ TodayAdapter：`TimeoutError` 归 timeout（不换号）', (
         if (u.endsWith('/api/token')) {
           return okJson({ token: (headers.Cookie ?? '').includes('t1') ? 'jwt-t1' : 'jwt-t2', expiresIn: 3600 })
         }
-        if (u.endsWith('/v1/pricing/status')) {
-          return okJson({ data: { status: { modelOptions: { selectedOptionId: 'model.deepseek-v4.1-flash' } } } })
+        if (u.endsWith('/v1/model-services/selection')) {
+          return okJson({ data: { selection: { type: 'official', optionId: 'model.deepseek-v4.1-flash' } } })
         }
         if (u.endsWith('/v1/messages')) {
           tokens.push(headers.Authorization ?? '')

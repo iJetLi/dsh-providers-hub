@@ -972,14 +972,11 @@ id: 'autoclaw',
                 headers: { 'content-type': 'application/json' },
               })
             }
+            if (!u.endsWith('/v1/model-services/catalog')) throw new Error('意外的模型接口')
             return new Response(JSON.stringify({
               data: {
-                status: {
-                  modelOptions: {
-                    options: [
-                      { id: 'model.deepseek-v4.1-flash', display: { title: 'DeepSeek V4.1 Flash' } },
-                    ],
-                  },
+                official: {
+                  items: [{ optionId: 'model.deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }],
                 },
               },
             }), { status: 200, headers: { 'content-type': 'application/json' } })
@@ -1237,7 +1234,9 @@ id: 'autoclaw',
      * `listModels` 或上次进程写过磁盘快照**之后就有值（`diskCatalogSnapshot` 那一级）。
      */
     const ACCOUNT_SCOPED_COLD_EMPTY: ReadonlySet<string> = new Set(['agnescode', 'agnescodeintl', 'codearts'])
-    if (ACCOUNT_SCOPED_COLD_EMPTY.has(id)) {
+    if (id === 'today' || id === 'todayintl') {
+      expect(coldAll, 'Today 两站冷启动不得填充静态模型').toEqual([])
+    } else if (ACCOUNT_SCOPED_COLD_EMPTY.has(id)) {
       expect(Array.isArray(coldAll), `${id} 的 listAllModels 必须返回数组（不得抛、不得 null）`).toBe(true)
     } else {
       expect(

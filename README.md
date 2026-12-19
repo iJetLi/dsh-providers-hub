@@ -652,8 +652,12 @@ fail-fast，也**不携带 `general_task_param`**（真机实测：该参数会�
 登录：两站均支持在面板粘贴浏览器 `__Secure-better-auth.session_token`（或整段 `Cookie:` 请求头
 / Copy as cURL）；`todayintl` 国际版额外支持**邮箱验证码（OTP）**登录（国内版 `todayai.cn` 上游已停用邮箱验证码）。
 会话 Cookie 无 refresh 端点，请求期会在内存按需换取短寿命 API JWT。
-额度与目录：由 `GET /v1/pricing/status` 实时下发（模型清单随账号套餐变化，冷启动保留 3 条已知模型兜底）；
-面板展示套餐剩余百分比与 `resetAt` 重置时刻（**无签到**接口），两站均已接入 `aggregate` 聚合路由。
+两站使用 `GET /v1/model-services/catalog` 读取当前账号的官方模型，跳过上游禁用的条目。
+通过 `GET /v1/model-services/selection` 检查当前选择，必要时用 `PUT` 切换并核对返回的模型。
+国内版和国际版均只使用新版模型接口。目录请求失败或没有可用模型时，不回退到旧接口，也不填充静态模型。
+两站仍通过 `GET /v1/pricing/status` 查询套餐剩余百分比和重置时刻，均无签到接口，均已接入聚合路由。
+两站各自从模型说明中读取消耗倍率，目录显示为 `HY4 Flash · x0.5`，供聚合路由在同一到期档内排序。
+对话、任务执行等特定场景的免费说明单独保留在 `description` 中。倍率缺失、无法识别或相互冲突时保留原名。
 对话与限制：走上游私有轮询协议（切换模型 → 发送消息 → 轮询回复），按账号与历史前缀复用 `threadId`，
 支持 DSML 工具调用桥接；仅支持文本输入（带图片请求会显式报错拒绝）。
 

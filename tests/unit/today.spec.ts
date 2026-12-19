@@ -8,7 +8,7 @@ import { todayExpiry } from '../../src/aggregate-expiry.js'
 import { providerOfAccountRef } from '../../src/jet-hub-store.js'
 import { TodayAuth } from '../../src/today-auth.js'
 import { fetchTodayBalanceDetailed, parseTodayBalanceFromStatus } from '../../src/today-credits.js'
-import { TODAY, TODAY_INTL, type TodayProduct } from '../../src/today-product.js'
+import { TODAY, TODAY_INTL, resolveTodayModelEntry, type TodayProduct } from '../../src/today-product.js'
 import {
   TodayUpstreamError,
   authenticateTodayCookie,
@@ -18,9 +18,10 @@ import {
   exchangeTodayJwt,
   extractTodayCookiesFromHeaders,
   fetchTodayPricingStatus,
+  fetchTodayModels,
   normalizeTodayCookieInput,
   parseTodayCredential,
-  parseTodayModelsFromPricingStatus,
+  parseTodayModelItems,
   pollTodayReply,
   sendTodayMessage,
 } from '../../src/today.js'
@@ -231,14 +232,14 @@ describe('Today JWT 缓存、401 自愈与模型选择 TTL', () => {
     const fetcher: typeof fetch = vi.fn(async (input, init) => {
       const u = String(input)
       if (u.endsWith('/api/token')) return okJson({ token: 'jwt-m', expiresIn: 7200 })
-      if (u.endsWith('/v1/pricing/status')) {
-        statusReads++
-        return okJson({ data: { status: { modelOptions: { selectedOptionId: selected } } } })
-      }
-      if (u.endsWith('/v1/pricing/model-option')) {
-        putCalls++
-        selected = JSON.parse(String(init?.body ?? '{}')).optionId
-        return new Response(null, { status: 204 })
+      if (u.endsWith('/v1/model-services/selection')) {
+        if (init?.method === 'PUT') {
+          putCalls++
+          selected = JSON.parse(String(init.body)).optionId
+        } else {
+          statusReads++
+        }
+        return okJson({ data: { selection: { type: 'official', optionId: selected } } })
       }
       return new Response('not found', { status: 404 })
     })
@@ -264,7 +265,7 @@ describe('Today JWT 缓存、401 自愈与模型选择 TTL', () => {
     expect(statusReads).toBe(3)
     expect(putCalls).toBe(1)
 
-    // 5. pricing/status 返回 429 时不吞错（留给外层冷却换号）
+    // 5. model-services/selection 返回 429 时不吞错（留给外层冷却换号）
     clearTodayRuntimeCaches()
     const rateLimitedFetch: typeof fetch = vi.fn(async (input) => {
       if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt-rl', expiresIn: 3600 })
@@ -278,18 +279,184 @@ describe('Today JWT 缓存、401 自愈与模型选择 TTL', () => {
 
 // ── 组 C：目录解析（disabled / 去重 / 不编造窗口）与 accountPool 过滤 ──
 
-describe('Today 模型目录解析与有池过滤', () => {
-  it('剔除 disabled 模型、去重重复项，且未知模型不虚构 contextWindow / maxTokens', () => {
-    const parsed = parseTodayModelsFromPricingStatus({
-      modelOptions: {
-        options: [
-          { id: 'model.disabled-one', disabled: true, display: { title: 'Disabled' } },
-          { id: 'model.glm-5.3', display: { title: 'GLM 5.3 官方标题' } },
-          { id: 'model.glm-5.3', display: { title: 'GLM 5.3 重复项' } },
-          { id: 'model.custom-beta', display: { title: 'Custom Beta' } },
-        ],
+describe('Today 官方模型服务', () => {
+  const catalog = '/v1/model-services/catalog'
+  const selection = '/v1/model-services/selection'
+  const luna = { optionId: 'model.gpt-6-luna', name: 'GPT-6 Luna', description: '消耗 1 倍 | 对话、任务执行免费' }
+  const pro = { optionId: 'model.gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', description: '消耗 5.5 倍', tags: [{ text: 'Pro' }] }
+
+  it('国际版只读取官方条目，保留小数倍率，按账号的 disabled 判定可用性', async () => {
+    const items = [luna, luna, pro, { ...pro, optionId: 'model.other', disabled: true },
+      { optionId: 'mode.fast' }, { optionId: 'custom.credential_1.model' }, null]
+    const models = await fetchTodayModels(makeCred('a.sig', 'global'), TODAY_INTL, {
+      fetcher: async (input, init) => {
+        if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+        expect(String(input)).toBe(TODAY_INTL.apiBase + catalog)
+        expect(init?.headers).toMatchObject({
+          'X-Client-Platform': 'web', 'X-App-Version': '2.0.0', 'X-Client-Capabilities': 'pricing.model_options.v2',
+        })
+        return okJson({ success: true, data: { official: { items }, custom: { items: [luna] } } })
       },
     })
+    expect(models).toMatchObject([
+      { id: 'gpt-6-luna', creditsRate: 1, description: '对话、任务执行免费' },
+      { id: 'gemini-4-hydrogen', creditsRate: 5.5, description: 'Pro' },
+    ])
+    expect(resolveTodayModelEntry('mode.fast')).toBeUndefined()
+    expect(resolveTodayModelEntry('model.mode.balanced')).toBeUndefined()
+  })
+
+  it.each([TODAY, TODAY_INTL])('$id 切换官方模型并仅缓存确认过的选择', async (product) => {
+    const paths: string[] = []
+    let confirmed = false
+    const fetcher: typeof fetch = async (input, init) => {
+      if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+      paths.push(init?.method + ' ' + new URL(String(input)).pathname)
+      if (init?.method === 'GET') return okJson({ data: { selection: null } })
+      expect(JSON.parse(String(init?.body))).toEqual({ optionId: luna.optionId })
+      return okJson({ success: true, data: { selection: { type: 'official', optionId: confirmed ? luna.optionId : pro.optionId } } })
+    }
+    const select = () => ensureTodayModelOption(makeCred('a.sig', product.realm), product, luna.optionId, { fetcher })
+    await expect(select()).rejects.toMatchObject({ status: 502 })
+    confirmed = true
+    await select()
+    await select()
+    expect(paths).toEqual(['GET ' + selection, 'PUT ' + selection, 'GET ' + selection, 'PUT ' + selection])
+  })
+
+  describe.each([TODAY, TODAY_INTL])('$id 模型接口失败', (product) => {
+    it.each([404, 405, 501, 403, 429, 500])('返回 %i 不回退旧模型接口，也不填充静态目录', async (status) => {
+      const requests: string[] = []
+      const cred = makeCred('service.sig', product.realm)
+      const fetcher: typeof fetch = async (input) => {
+        if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+        requests.push(new URL(String(input)).pathname)
+        return new Response(null, { status })
+      }
+      const adapter = new TodayAdapter({
+        product,
+        slots: async () => [{ accountId: 'a', credential: cred }],
+        fetchImpl: fetcher,
+      })
+      await expect(fetchTodayModels(cred, product, { fetcher })).rejects.toMatchObject({ status })
+      expect(await adapter.listModels(product.id)).toEqual([])
+      expect(adapter.listAllModels()).toEqual([])
+      await expect(ensureTodayModelOption(cred, product, luna.optionId, { fetcher })).rejects.toMatchObject({ status })
+      expect(requests).toEqual([catalog, catalog, selection])
+    })
+  })
+
+  it.each([TODAY, TODAY_INTL])('$id 不把异常响应当成未选择，也不使用旧接口绕过限流', async (product) => {
+    const paths: string[] = []
+    const cred = makeCred('invalid.sig', product.realm)
+    const fetcher: typeof fetch = async (input, init) => {
+      if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+      const path = new URL(String(input)).pathname
+      paths.push(init?.method + ' ' + path)
+      if (path === catalog) return new Response(null, { status: 429, headers: { 'Retry-After': '60' } })
+      return okJson({ success: true, data: {} })
+    }
+    await expect(fetchTodayModels(cred, product, { fetcher })).rejects.toMatchObject({ status: 429, retryAfterMs: 60_000 })
+    await expect(ensureTodayModelOption(cred, product, luna.optionId, { fetcher })).rejects.toMatchObject({ status: 502 })
+    expect(paths).toEqual(['GET ' + catalog, 'GET ' + selection])
+  })
+
+  it.each([TODAY, TODAY_INTL])('$id 全部禁用时保留空目录，不回填静态模型或尝试旧接口', async (product) => {
+    const paths: string[] = []
+    const adapter = new TodayAdapter({
+      product,
+      slots: async () => [{ accountId: 'a', credential: makeCred('no.sig', product.realm) }],
+      fetchImpl: async (input) => {
+        if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt' })
+        paths.push(new URL(String(input)).pathname)
+        return okJson({ data: { official: { items: [{ ...pro, disabled: true }] } } })
+      },
+    })
+    expect(await adapter.listModels(product.id)).toEqual([])
+    expect(adapter.listAllModels()).toEqual([])
+    expect(paths).toEqual([catalog])
+  })
+
+  it('合并目录后跳过对所选模型无权限的账号，切换失败不发送消息', async () => {
+    const requests: string[] = []
+    const adapter = new TodayAdapter({
+      product: TODAY_INTL,
+      slots: async () => ['free', 'pro'].map((id) => ({ accountId: id, credential: makeCred(id + '.sig', 'global') })),
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        const headers = new Headers(init?.headers)
+        if (url.endsWith('/api/token')) return okJson({ token: headers.get('cookie')?.includes('free') ? 'free' : 'pro' })
+        const token = headers.get('authorization')
+        if (url.endsWith(catalog)) return okJson({ data: { official: { items: [{ ...pro, disabled: token === 'Bearer free' }] } } })
+        requests.push(token + ' ' + init?.method + ' ' + new URL(url).pathname)
+        if (init?.method === 'GET') return okJson({ data: { selection: { type: 'official', optionId: luna.optionId } } })
+        return new Response(null, { status: 404 })
+      },
+    })
+    expect(await adapter.listModels('todayintl')).toMatchObject([{ id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen · x5.5' }])
+    const stream = adapter.stream({
+      provider: 'todayintl', model: 'gemini-4-hydrogen',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    } as never)
+    await expect(stream[Symbol.asyncIterator]().next()).rejects.toThrow()
+    expect(requests).toEqual(['Bearer pro GET ' + selection, 'Bearer pro PUT ' + selection])
+  })
+})
+
+describe('Today 模型目录解析与有池过滤', () => {
+  it.each([
+    { product: TODAY, description: '消耗 0.5 倍 | 对话、任务执行免费', rate: 0.5, note: '对话、任务执行免费' },
+    { product: TODAY_INTL, description: '2× usage | Free for chat', rate: 2, note: 'Free for chat' },
+  ])('$product.id 使用本站倍率展示和聚合，调用仍用原名', async ({ product, description, rate, note }) => {
+    const adapter = new TodayAdapter({
+      product,
+      slots: async () => [{ accountId: 'a', credential: makeCred('rates.sig', product.realm) }],
+      fetchImpl: async (input) => {
+        if (String(input) === `${product.appBase}/api/token`) return okJson({ token: 'jwt-rates', expiresIn: 3600 })
+        if (String(input) !== `${product.apiBase}/v1/model-services/catalog`) throw new Error('请求了错误的模型接口')
+        const items = [
+          { optionId: 'model.glm-5.3', name: 'GLM 5.3', description },
+          { optionId: 'model.custom-beta', name: 'Custom Beta', description: '速度提升 4 倍' },
+        ]
+        return okJson({ data: { official: { items } } })
+      },
+    })
+    const listed = await adapter.listModels(product.id)
+    const name = `GLM 5.3 · x${rate}`
+    expect(listed).toMatchObject([
+      { id: 'glm-5.3', name, description: note },
+      { id: 'custom-beta', name: 'Custom Beta' },
+    ])
+    const all = adapter.listAllModels()
+    expect(all[0]).toEqual({ id: 'glm-5.3', name })
+    const models = buildVirtualModels({ [product.id]: all })
+    const glm = models.find((model) => model.key === 'glm-5-3')
+    expect(glm?.candidates).toMatchObject([{ provider: product.id, realId: 'glm-5.3', price: rate }])
+    expect(await adapter.resolveModel(product.id, 'glm-5.3')).toMatchObject({ id: 'glm-5.3', name: 'GLM 5.3' })
+  })
+
+  it.each([
+    [{ description: '消耗 16 倍', tags: [{ text: 'Pro' }] }, 16],
+    [{ description: '消耗 1 倍｜对话、任务执行免费' }, 1],
+    [{ description: 'Consumes 0.5x', tags: [{ text: '0.50×' }] }, 0.5],
+    [{ description: '消耗 0 倍' }, 0],
+    [{ description: '对话、任务执行免费' }, undefined],
+    [{ description: '4x faster' }, undefined],
+    [{ description: '消耗 -1 倍', tags: [{ text: 2 }] }, undefined],
+    [{ description: '消耗 2 倍', tags: [{ text: '3x' }] }, undefined],
+  ] as const)('只接受明确且一致的倍率 %j', (fields, expected) => {
+    const [model] = parseTodayModelItems([{ optionId: 'model.hy4-flash', ...fields }])
+    expect(model?.id).toBe('hy4-flash')
+    expect(model?.creditsRate).toBe(expected)
+  })
+
+  it('剔除 disabled 模型、去重重复项，且未知模型不虚构 contextWindow / maxTokens', () => {
+    const parsed = parseTodayModelItems([
+      { optionId: 'model.disabled-one', disabled: true, name: 'Disabled' },
+      { optionId: 'model.glm-5.3', name: 'GLM 5.3 官方标题' },
+      { optionId: 'model.glm-5.3', name: 'GLM 5.3 重复项' },
+      { optionId: 'model.custom-beta', name: 'Custom Beta' },
+    ])
     expect(parsed).toEqual([
       {
         optionId: 'model.glm-5.3',
@@ -318,19 +485,13 @@ describe('Today 模型目录解析与有池过滤', () => {
       } as never,
       fetchImpl: async (input) => {
         if (String(input).endsWith('/api/token')) return okJson({ token: 'jwt-cat', expiresIn: 3600 })
-        return okJson({
-          data: {
-            status: {
-              modelOptions: {
-                options: [
-                  { id: 'model.deepseek-v4.1-flash', display: { title: 'DeepSeek V4.1 Flash' } },
-                  { id: 'model.glm-5.3', display: { title: 'GLM 5.3' } },
-                  { id: 'model.disabled-m', disabled: true, display: { title: '已下线' } },
-                ],
-              },
-            },
-          },
-        })
+        expect(String(input)).toBe(TODAY.apiBase + '/v1/model-services/catalog')
+        const items = [
+          { optionId: 'model.deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' },
+          { optionId: 'model.glm-5.3', name: 'GLM 5.3' },
+          { optionId: 'model.disabled-m', disabled: true, name: '已下线' },
+        ]
+        return okJson({ data: { official: { items } } })
       },
     })
 
@@ -393,8 +554,8 @@ describe('Today 轮询游标状态机、改写防护、空完成与超时不烧�
       fetchImpl: async (input) => {
         const u = String(input)
         if (u.endsWith('/api/token')) return okJson({ token: 'jwt-rw', expiresIn: 3600 })
-        if (u.endsWith('/v1/pricing/status')) {
-          return okJson({ data: { status: { modelOptions: { selectedOptionId: 'model.deepseek-v4.1-flash' } } } })
+        if (u.endsWith('/v1/model-services/selection')) {
+          return okJson({ data: { selection: { type: 'official', optionId: 'model.deepseek-v4.1-flash' } } })
         }
         if (u.endsWith('/v1/messages')) return okJson({ threadId: 'th-rw', messageId: 'u-1' }, 202)
         if (u.includes('/v1/conversations/messages')) {
@@ -439,8 +600,8 @@ describe('Today 轮询游标状态机、改写防护、空完成与超时不烧�
           const ck = headers.Cookie ?? ''
           return okJson({ token: ck.includes('empty1') ? 'jwt-e1' : 'jwt-e2', expiresIn: 3600 })
         }
-        if (u.endsWith('/v1/pricing/status')) {
-          return okJson({ data: { status: { modelOptions: { selectedOptionId: 'model.deepseek-v4.1-flash' } } } })
+        if (u.endsWith('/v1/model-services/selection')) {
+          return okJson({ data: { selection: { type: 'official', optionId: 'model.deepseek-v4.1-flash' } } })
         }
         if (u.endsWith('/v1/messages')) {
           sentTokens.push(headers.Authorization ?? '')
@@ -492,8 +653,8 @@ describe('Today 轮询游标状态机、改写防护、空完成与超时不烧�
         if (u.endsWith('/api/token')) {
           return okJson({ token: (headers.Cookie ?? '').includes('f1') ? 'jwt-f1' : 'jwt-f2', expiresIn: 3600 })
         }
-        if (u.endsWith('/v1/pricing/status')) {
-          return okJson({ data: { status: { modelOptions: { selectedOptionId: 'model.deepseek-v4.1-flash' } } } })
+        if (u.endsWith('/v1/model-services/selection')) {
+          return okJson({ data: { selection: { type: 'official', optionId: 'model.deepseek-v4.1-flash' } } })
         }
         if (u.endsWith('/v1/messages')) {
           failedTokens.push(headers.Authorization ?? '')
@@ -535,8 +696,8 @@ describe('Today 轮询游标状态机、改写防护、空完成与超时不烧�
         if (u.endsWith('/api/token')) {
           return okJson({ token: (headers.Cookie ?? '').includes('t1') ? 'jwt-t1' : 'jwt-t2', expiresIn: 3600 })
         }
-        if (u.endsWith('/v1/pricing/status')) {
-          return okJson({ data: { status: { modelOptions: { selectedOptionId: 'model.deepseek-v4.1-flash' } } } })
+        if (u.endsWith('/v1/model-services/selection')) {
+          return okJson({ data: { selection: { type: 'official', optionId: 'model.deepseek-v4.1-flash' } } })
         }
         if (u.endsWith('/v1/messages')) {
           timeoutTokens.push(headers.Authorization ?? '')
@@ -577,8 +738,8 @@ describe('Today 多轮 threadId 会话连续性', () => {
       fetchImpl: async (input, init) => {
         const u = String(input)
         if (u.endsWith('/api/token')) return okJson({ token: `jwt-${currentAccount}`, expiresIn: 3600 })
-        if (u.endsWith('/v1/pricing/status')) {
-          return okJson({ data: { status: { modelOptions: { selectedOptionId: 'model.deepseek-v4.1-flash' } } } })
+        if (u.endsWith('/v1/model-services/selection')) {
+          return okJson({ data: { selection: { type: 'official', optionId: 'model.deepseek-v4.1-flash' } } })
         }
         if (u.endsWith('/v1/messages')) {
           const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
@@ -683,8 +844,8 @@ describe('Today DSML 流内归一化、错误处理与选号器边界', () => {
       fetchImpl: async (input, init) => {
         const u = String(input)
         if (u.endsWith('/api/token')) return okJson({ token: 'jwt-d', expiresIn: 3600 })
-        if (u.endsWith('/v1/pricing/status')) {
-          return okJson({ data: { status: { modelOptions: { selectedOptionId: 'model.deepseek-v4.1-flash' } } } })
+        if (u.endsWith('/v1/model-services/selection')) {
+          return okJson({ data: { selection: { type: 'official', optionId: 'model.deepseek-v4.1-flash' } } })
         }
         if (u.endsWith('/v1/messages')) {
           postedContent = String(JSON.parse(String(init?.body ?? '{}')).content ?? '')
@@ -767,8 +928,8 @@ describe('Today DSML 流内归一化、错误处理与选号器边界', () => {
         const u = String(input)
         const headers = (init?.headers ?? {}) as Record<string, string>
         if (u.endsWith('/api/token')) return okJson({ token: (headers.Cookie ?? '').includes('b1') ? 'jwt-b1' : 'jwt-b2', expiresIn: 3600 })
-        if (u.endsWith('/v1/pricing/status')) {
-          return okJson({ data: { status: { modelOptions: { selectedOptionId: 'model.deepseek-v4.1-flash' } } } })
+        if (u.endsWith('/v1/model-services/selection')) {
+          return okJson({ data: { selection: { type: 'official', optionId: 'model.deepseek-v4.1-flash' } } })
         }
         if (u.endsWith('/v1/messages')) {
           callOrder.push(headers.Authorization ?? '')
@@ -803,8 +964,8 @@ describe('Today DSML 流内归一化、错误处理与选号器边界', () => {
         fetchImpl: async (input) => {
           const u = String(input)
           if (u.endsWith('/api/token')) return okJson({ token: 'jwt-cd', expiresIn: 3600 })
-          if (u.endsWith('/v1/pricing/status')) {
-            return okJson({ data: { status: { modelOptions: { selectedOptionId: 'model.deepseek-v4.1-flash' } } } })
+          if (u.endsWith('/v1/model-services/selection')) {
+            return okJson({ data: { selection: { type: 'official', optionId: 'model.deepseek-v4.1-flash' } } })
           }
           if (u.endsWith('/v1/messages')) {
             return new Response('limited', {
@@ -950,6 +1111,7 @@ describe('Today 双站隔离、主机分离与 todayExpiry 三态（含 NEVER）
       const u = new URL(String(input))
       bucket.push(u.host)
       if (u.pathname === '/api/token') return okJson({ token: 'jwt-bal', expiresIn: 3600 })
+      expect(u.pathname).toBe('/v1/pricing/status')
       return okJson({ data: { status: { plan: 'pro', usage: { progress: 20 } } } })
     }
     const cnBal = await fetchTodayBalanceDetailed(TODAY, makeCred('bal1.sig', 'cn'), hostRecorder(cnHosts))
@@ -1315,8 +1477,8 @@ async function runTodayDsmlStream(config: {
     fetchImpl: async (input, init) => {
       const u = String(input)
       if (u.endsWith('/api/token')) return okJson({ token: `jwt-${product.id}`, expiresIn: 3600 })
-      if (u.endsWith('/v1/pricing/status')) {
-        return okJson({ data: { status: { modelOptions: { selectedOptionId: 'model.deepseek-v4.1-flash' } } } })
+      if (u.endsWith('/v1/model-services/selection')) {
+        return okJson({ data: { selection: { type: 'official', optionId: 'model.deepseek-v4.1-flash' } } })
       }
       if (u.endsWith('/v1/messages')) {
         return okJson({ threadId, messageId: 'u-dsml' }, 202)

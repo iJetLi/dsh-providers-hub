@@ -43,9 +43,8 @@ import {
 import {
   TodayUpstreamError,
   ensureTodayModelOption,
-  fetchTodayPricingStatus,
+  fetchTodayModels,
   parseTodayCredential,
-  parseTodayModelsFromPricingStatus,
   pollTodayReply,
   registerTodayCacheCleaner,
   sendTodayMessage,
@@ -148,7 +147,9 @@ interface CatalogCacheEntry {
 function toCatalogEntry(model: TodayModelEntry): CatalogEntry {
   return {
     id: model.id,
-    name: model.name,
+    name: model.creditsRate === undefined ? model.name : `${model.name} · x${model.creditsRate}`,
+    bareName: model.name,
+    description: model.description,
     inputModalities: ['text'] as const,
     contextWindow: model.contextWindow,
     maxTokens: model.maxTokens,
@@ -389,7 +390,7 @@ export class TodayAdapter extends LlmAdapter {
     return {
       provider,
       id: model,
-      name: matched?.name ?? known?.name ?? model,
+      name: matched?.bareName ?? matched?.name ?? known?.name ?? model,
       inputModalities: ['text'] as const,
       ...(typeof contextWindow === 'number' && contextWindow > 0 ? { context: { contextWindow } } : {}),
       ...(typeof maxTokens === 'number' && maxTokens > 0 ? { defaultMaxTokens: maxTokens } : {}),
@@ -424,9 +425,8 @@ export class TodayAdapter extends LlmAdapter {
         merged.push(entry)
       }
     }
-    if (merged.length > 0) return merged
-    void this.warmCatalog()
-    return TODAY_KNOWN_MODELS.map(toCatalogEntry)
+    if (!this.lastCatalog.some((entry) => !entry.failed)) void this.warmCatalog()
+    return merged
   }
 
   private async warmCatalog(): Promise<void> {
@@ -475,10 +475,9 @@ export class TodayAdapter extends LlmAdapter {
       }
 
       try {
-        const status = await fetchTodayPricingStatus(slot.credential, this.product, {
+        const models = await fetchTodayModels(slot.credential, this.product, {
           fetcher: this.fetcherForAccount(slot.accountId),
         })
-        const models = parseTodayModelsFromPricingStatus(status)
         const entries = models.map(toCatalogEntry)
         nextCache.push({ at: Date.now(), accountId: slot.accountId, credentialKey, entries, failed: false })
         for (const entry of entries) {
@@ -494,7 +493,7 @@ export class TodayAdapter extends LlmAdapter {
 
     this.lastCatalog = nextCache
     if (anyFailed) this.lastCatalogFailAt = now
-    return merged.length > 0 ? merged : TODAY_KNOWN_MODELS.map(toCatalogEntry)
+    return merged
   }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -523,10 +522,19 @@ export class TodayAdapter extends LlmAdapter {
       throw new LlmError(`${this.product.id}: 请求消息内容为空`, 'BAD_REQUEST')
     }
 
+    const eligible = slots.filter((slot) => {
+      const cached = this.lastCatalog.find((entry) => entry.accountId === slot.accountId
+        && entry.credentialKey === todayCredentialFingerprint(slot.credential.cookie_raw))
+      return !cached || cached.failed || Date.now() - cached.at >= CATALOG_TTL_MS
+        || cached.entries.some((entry) => entry.id === modelEntry.id)
+    })
+    if (eligible.length === 0) {
+      throw new LlmError(this.product.id + ': 当前账号的可用目录中没有该模型', 'BAD_REQUEST')
+    }
     const tried = new Set<string>()
     const limited: string[] = []
     for (;;) {
-      const slot = slots.find((s) => !tried.has(s.accountId))
+      const slot = eligible.find((s) => !tried.has(s.accountId))
       if (slot === undefined) {
         throw new LlmError(
           `${this.product.id}: 所有账号均受限${limited.length > 0 ? `（${limited.join('、')}）` : ''}`,
@@ -554,13 +562,13 @@ export class TodayAdapter extends LlmAdapter {
           throw wrapped
         }
         if (classified.kind === 'auth') {
-          if (tried.size >= slots.length) throw wrapped
+          if (tried.size >= eligible.length) throw wrapped
           limited.push(`${slot.accountId}(认证失败)`)
           continue
         }
         if (classified.kind === 'server' || classified.kind === 'transport') {
           this.options.warn?.(`${this.product.id}: 账号 ${slot.accountId} ${classified.kind}，换下一个`)
-          if (tried.size >= slots.length) throw wrapped
+          if (tried.size >= eligible.length) throw wrapped
           continue
         }
 
@@ -571,7 +579,7 @@ export class TodayAdapter extends LlmAdapter {
           : Date.now() + defaultCooldown
         await this.options.markLimited?.(slot.accountId, options.model, resetAtMs)
         limited.push(`${slot.accountId}(${classified.kind})`)
-        if (tried.size >= slots.length) throw wrapped
+        if (tried.size >= eligible.length) throw wrapped
       }
     }
   }
