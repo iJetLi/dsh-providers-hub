@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
-import { LobsteraiModelAccess } from '../../src/lobsterai-model-access.js'
+import { lobsteraiCatalogBlock, LobsteraiModelAccess } from '../../src/lobsterai-model-access.js'
 import { LobsteraiAdapter } from '../../src/lobsterai-adapter.js'
 import { AgnescodeAdapter } from '../../src/agnescode-adapter.js'
 import { AGNESCODE, AGNESCODE_INTL } from '../../src/agnescode-product.js'
@@ -48,6 +48,36 @@ describe('LobsterAI 逐账号订阅', () => {
     paid = false
     await adapter.refreshForPanel()
     expect(await ids()).not.toContain(model)
+  })
+
+  it('40302 只暂停该账号，恢复前手动刷新不重复查询，不暴露上游原文', async () => {
+    const until = Date.now() + 3600_000
+    const body = { code: 40302, data: { accountAccess: { restrictedUntil: new Date(until).toISOString() } } }
+    expect(lobsteraiCatalogBlock(403, { code: 403 })).toBeUndefined()
+    expect(lobsteraiCatalogBlock(403, { code: 40302 })).toBeUndefined()
+    const block = lobsteraiCatalogBlock(403, body)!
+    const load = vi.fn(async (ref: string) => ref === 'a' ? block : [{ id: model, name: 'Max' }])
+    const accounts = [account('a')]
+    const access = new LobsteraiModelAccess(() => accounts, load)
+    await access.refresh()
+    await access.refresh()
+    expect(load).toHaveBeenCalledTimes(1)
+    expect(access.blockedLabel()).toContain('UTC')
+    expect(access.restrictions(model)).toEqual([{ accountId: 'a', reason: 'unavailable' }])
+    expect(access.permitted(model, true)).toBe(false)
+    accounts.push(account('b'))
+    await access.refresh()
+    expect(access.blockedLabel()).toBeUndefined()
+    expect(access.permitted(model, true)).toBe(true)
+    expect(load).toHaveBeenCalledTimes(2)
+    const now = vi.spyOn(Date, 'now').mockReturnValue(until + 1)
+    try {
+      expect(access.needsRefresh()).toBe(true)
+      await access.refresh()
+      expect(load).toHaveBeenCalledTimes(4)
+    } finally {
+      now.mockRestore()
+    }
   })
 
   it('失败、账号替换、禁用和目录缺项互相隔离', async () => {

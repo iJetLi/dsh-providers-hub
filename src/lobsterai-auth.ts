@@ -34,6 +34,7 @@ import {
   type LobsteraiCredential,
 } from './lobsterai.js'
 import { LOBSTERAI_REFRESH_PATH } from './lobsterai.js'
+import { lobsteraiCatalogBlock } from './lobsterai-model-access.js'
 import { buildLobsteraiModelsUrl, parseLobsteraiModels, type LobsteraiRemoteModel } from './lobsterai-adapter.js'
 import { LOBSTERAI, type LobsteraiProduct } from './lobsterai-product.js'
 import { classifyLobsteraiError, isLobsteraiTerminalError } from './lobsterai-errors.js'
@@ -696,10 +697,11 @@ export class LobsteraiAuth extends Service {
     if (credential === undefined) credential = await this.resolveStoredCredential()
     if (credential === undefined || credential.access_token.length === 0) return []
 
-    return this.fetchAccountModels(credential)
+    const result = await this.fetchAccountModels(credential)
+    return Array.isArray(result) ? result : []
   }
 
-  async fetchAccountModels(credential: LobsteraiCredential, fetcher = this.fetchImpl): Promise<LobsteraiRemoteModel[]> {
+  async fetchAccountModels(credential: LobsteraiCredential, fetcher = this.fetchImpl) {
     const clientVersion = await this.resolveClientVersion()
     const url = buildLobsteraiModelsUrl(this.product, credential, clientVersion)
     try {
@@ -710,6 +712,7 @@ export class LobsteraiAuth extends Service {
         headers: lobsteraiModelsHeaders(credential, this.product, clientVersion),
         signal: AbortSignal.timeout(LOBSTERAI_REQUEST_TIMEOUT_MS),
       })
+      if (response.status === 403) return lobsteraiCatalogBlock(response.status, await response.json()) ?? []
       if (!response.ok) return []
       return parseLobsteraiModels(await response.json() as unknown)
     } catch {
