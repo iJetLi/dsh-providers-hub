@@ -1277,9 +1277,11 @@ export class LobsteraiAdapter extends LlmAdapter {
   }
 
   listAllModels() {
+    const blocked = this.options.modelAccess?.blockedLabel()
     return this.catalog.listAllModels().map(model => {
       const accountRestrictions = this.options.modelAccess?.restrictions(model.id)
       if (!accountRestrictions?.length) return model
+      if (blocked) return { ...model, accountRestrictions, name: model.name + ' · ' + blocked, description: '上游限制账号访问，请在官方客户端核实状态，避免连续重试。' }
       const remote = this.remoteMeta.get(model.id)
       const description = remote && descriptionWithHint(remote)
       return { ...model, accountRestrictions, ...(description ? { description } : {}) }
@@ -1425,6 +1427,8 @@ export class LobsteraiAdapter extends LlmAdapter {
     // `inputModalities` 决定要不要把图片投影成文本占位符，声明支持就必须真支持。
     const access = this.options.modelAccess
     if (access && !access.permitted(options.model)) {
+      const blocked = access.blockedLabel()
+      if (blocked) throw new LlmError('lobsterai: ' + blocked + '，请在官方客户端核实状态，避免连续重试。', 'PERMISSION')
       const rules = access.restrictions(options.model)
       const reason = rules.some(r => r.reason === 'catalog-failed') ? '账号目录读取失败，请刷新后重试'
         : rules.some(r => r.reason === 'membership') ? '该模型需要有效订阅' : '当前账号不可用'
