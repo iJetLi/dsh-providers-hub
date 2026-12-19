@@ -543,7 +543,7 @@ export async function fetchAgnescodeCatalog(
         && Number.isFinite(model.points_cost_multiplier) && model.points_cost_multiplier >= 0
         ? model.points_cost_multiplier
         : undefined
-      // 订阅门控：空数组 = 不需要订阅。只做展示（不得据此摘模型）。
+      // 空数组表示无订阅要求。是否可选由适配器逐账号匹配。
       const subscriptions = Array.isArray(model.allowed_subscription)
         ? model.allowed_subscription.filter((tier): tier is string => typeof tier === 'string' && tier !== '')
         : undefined
@@ -576,10 +576,27 @@ export async function fetchAgnescodeBalance(
   product: AgnescodeProduct,
   fetcher: typeof fetch = globalThis.fetch,
 ): Promise<{ total: number; timeSensitive: number; permanent: number } | null> {
+  const data = await readSubscriptionData(credential, product, fetcher, 'credits-balance')
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  const balance = data as Record<string, unknown>
+  const total = nonNegativeNumber(balance.total_balance)
+  if (total === null) return null
+  return {
+    total,
+    timeSensitive: nonNegativeNumber(balance.time_sensitive_balance) ?? 0,
+    permanent: nonNegativeNumber(balance.permanent_balance) ?? 0,
+  }
+}
+
+async function readSubscriptionData(
+  credential: AgnescodeCredential, product: AgnescodeProduct, fetcher: typeof fetch,
+  endpoint: 'credits-balance' | 'plans',
+): Promise<unknown> {
   const base = trustAgnescodeBffBase(credential.bff_base)
   if (base === null) return null
   try {
-    const response = await fetcher(`${agnescodeApiRoot(base)}/api/v2/subscription/credits-balance`, {
+    const response = await fetcher(`${agnescodeApiRoot(base)}/api/v2/subscription/${endpoint}`, {
+      redirect: 'error',
       headers: agnescodeHeaders(credential),
       signal: AbortSignal.timeout(product.fetchTimeoutMs),
     })
@@ -587,23 +604,35 @@ export async function fetchAgnescodeBalance(
     const envelope = await response.json().catch(() => ({})) as Record<string, unknown>
     // 信封：`code` 是**字符串** `"000000"`（成功），不是数字。
     if (envelope.code !== '000000') return null
-    const data = typeof envelope.data === 'object' && envelope.data !== null
-      ? envelope.data as Record<string, unknown>
-      : null
-    if (data === null) return null
-    const total = nonNegativeNumber(data.total_balance)
-    if (total === null) return null
-    return {
-      total,
-      timeSensitive: nonNegativeNumber(data.time_sensitive_balance) ?? 0,
-      permanent: nonNegativeNumber(data.permanent_balance) ?? 0,
-    }
+    return envelope.data
   } catch {
     return null
   }
 }
 
-/** 只接受**正**整数（0 / 负数 / 小数一律视为「未声明」）。 */
+/** 只用当前账号的套餐。余额、剩余赠送积分和模型倍率都不能证明订阅。 */
+export async function fetchAgnescodeSubscription(
+  credential: AgnescodeCredential, product: AgnescodeProduct, fetcher: typeof fetch,
+): Promise<string | undefined> {
+  const data = await readSubscriptionData(credential, product, fetcher, 'credits-balance')
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return undefined
+  const { level_name: name, level } = data as Record<string, unknown>
+  if (typeof name === 'string' && name.trim()) return name.trim()
+  if (level === 0) return 'Free'
+  if (typeof level !== 'number' || !Number.isSafeInteger(level) || level < 1) return undefined
+  // 仅数字时向同站核对映射，不能假定所有站的付费档位顺序相同。
+  const plans = await readSubscriptionData(credential, product, fetcher, 'plans')
+  const rows = Array.isArray(plans) ? plans : (plans as { plans?: unknown } | null)?.plans
+  if (!Array.isArray(rows)) return undefined
+  const names = new Set<string>()
+  for (const row of rows) {
+    if (row?.level === level && typeof row.level_name === 'string' && row.level_name.trim()) {
+      names.add(row.level_name.trim().toLowerCase())
+    }
+  }
+  return names.size === 1 ? [...names][0] : undefined
+}
+
 function positiveInt(raw: unknown): number | undefined {
   return typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0 ? raw : undefined
 }

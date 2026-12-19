@@ -219,6 +219,12 @@ dsh plugin --profile <name> add "https://gitee.com/iJetLi/deepseek-harness-codea
 4. 回到 dsh 的模型选择器，选中该渠道的模型即可开始对话。
 
 
+**LobsterAI 与 AgnesCode 双站的模型权限**
+
+管理端保留受限模型并按账号显示原因。LobsterAI 以各账号目录的 `accessible` 为准，AgnesCode 按模型的 `allowed_subscription` 匹配本账号订阅。只有具备权限的账号参与选号，若全部账号受限，该渠道的模型退出聚合候选。账号权限与临时限流分开记录，权限读取失败不视为免费档。
+
+支持手动刷新目录的管理端可在套餐变动后点击渠道「可用模型」的刷新按钮。单独刷新聚合列表不会强制重新查询每个账号。
+
 ### 2.2 「面板入口」：两个入口二选一
 
 上面那两条进入路径是**互斥**的，只能保留一条。改法在**插件详情页**：
