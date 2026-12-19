@@ -60,6 +60,7 @@ import {
 const TRAE_PROMOTION_TIME_ZONE = 'Asia/Shanghai'
 import { classifyTraeError, classifyTraeStreamCode, isRotatableTraeStreamCode, recordsTraeRateLimit, shouldRotateTraeAccount } from './trae-errors.js'
 import { traeCooldownFor } from './trae-cooldown-table.js'
+import type { TraeModelAccess } from './trae-model-access.js'
 import { normalizeHarnessMessages } from './message-shape.js'
 import { createBlankReasoningSuppressor, createDsmlMarkerNormalizer, createReasoningLoopDetector, fixDsmlMarkers, hasUsableToolName, classifyToolArguments, toolArgsInvalidBlocks, toolArgsInvalidIsSoleOutput, isProseTruncatedByStopString, isReasoningLoopGuardEnabled, isTruncatedArguments, normalizeToolArguments, readWithIdleTimeout, reasoningLoopFailure, resolveEmptyResponseReason, resolveToolPairing, splitThinkTaggedContent, stripBareThinkCloseTagIfEnabled, stripCourseLeakFromHistoryContent, stripCourseLeakIfEnabled, toolArgsInvalidFailure } from './sse.js'
 import {
@@ -312,6 +313,7 @@ export interface TraeAdapterOptions {
   refresh: () => Promise<void>
   /** 动态拉取远端模型列表；失败时回退到 `product.fallbackModels`。 */
   fetchRemoteModels?: () => Promise<TraeRemoteModel[]>
+  modelAccess?: TraeModelAccess
   fetchImpl?: typeof fetch
   /** 多账号池（用于限流时切换账号）。 */
   accountPool?: AccountPool
@@ -894,6 +896,7 @@ export class TraeAdapter extends LlmAdapter {
     // ⚠️ **不是**照抄 aggregate-adapter.ts 那条 —— 那边另有两处本家没有的前提
     //    （`force` 与 `options.catalogTtlMs` 覆盖的 60s TTL），本家用 20 分钟默认周期。
     if (this.remoteModels !== undefined
+      && !this.options.modelAccess?.needsRefresh()
       && isCatalogFreshFor(this.product.id, this.catalogAt, this.options.now?.() ?? Date.now())) {
       return
     }
@@ -1146,8 +1149,12 @@ export class TraeAdapter extends LlmAdapter {
     await this.catalog.refresh?.()
   }
 
-  listAllModels(): readonly { id: string; name: string }[] {
-    return this.catalog.listAllModels()
+  listAllModels() {
+    // 账号权限只在内存中合并，不能写入各账号共享的磁盘模型目录。
+    return this.catalog.listAllModels().map(model => {
+      const accountRestrictions = this.options.modelAccess?.restrictions(model.id)
+      return accountRestrictions?.length ? { ...model, accountRestrictions } : model
+    })
   }
 
   /**
@@ -1230,7 +1237,9 @@ export class TraeAdapter extends LlmAdapter {
   }
 
   async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
-    return this.catalog.listModels(_provider)
+    const listed = await this.catalog.listModels(_provider)
+    const access = this.options.modelAccess
+    return access ? listed.filter(model => access.permitted(model.id)) : listed
   }
 
   /**
@@ -1297,6 +1306,14 @@ export class TraeAdapter extends LlmAdapter {
     //    这里只作兜底（已加载时是空操作）。
     await this.ensureRemoteModels()
 
+    // 聚合缓存可能仍有旧候选，显式指定模型也必须在真正发请求前复查。
+    const access = this.options.modelAccess
+    if (access && access.excluded(options.model).size && !access.routable(options.model)) {
+      const membership = access.restrictions(options.model).some(r => r.reason === 'membership')
+      const hint = membership ? '请检查会员权限或换号' : '请检查模型目录或稍后重试'
+      throw new LlmError(`trae: 模型 ${options.model} 当前没有可用账号，${hint}`, 'QUOTA_EXCEEDED')
+    }
+
     // 1. 获取凭据（过期则先静默续期）
     //
     // ⚠️ **必须传 `options.model`**：这是选号主路径，`resolveCredential` 会把
@@ -1315,16 +1332,30 @@ export class TraeAdapter extends LlmAdapter {
 
     // 2. 记录当前账号
     let currentAccountId = ''
-    if (this.options.accountPool) {
+    const identifyAccount = async (current: TraeCredential) => {
+      currentAccountId = ''
+      if (!this.options.accountPool) return
       try {
         currentAccountId = await this.options.accountPool.findAccountIdByCredential(
           this.product.id,
-          credential.access_token,
+          current.access_token,
         )
         // Token 账本（第 2 期）：回报「本笔请求解析出的账号」（空串不回报）。
         if (currentAccountId !== '') reportLedgerAccount(this.product.id, currentAccountId)
       } catch {
         // 账号不匹配不影响请求
+      }
+    }
+
+    await identifyAccount(credential)
+    const markRestriction = async (kind: ReturnType<typeof classifyTraeError> | undefined, cooldown: number) => {
+      if (!currentAccountId) return
+      const until = Date.now() + cooldown
+      if (access && kind === 'hard-plan') {
+        access.reject(currentAccountId, options.model, until)
+        this.options.onCatalogLoaded?.()
+      } else {
+        await this.options.accountPool?.updateModelRateLimit(currentAccountId, options.model, until)
       }
     }
 
@@ -1530,77 +1561,9 @@ export class TraeAdapter extends LlmAdapter {
         throw new LlmError('trae: credential expired and refresh failed', 'AUTH', { status: response.status })
       }
       credential = refreshed
+      await identifyAccount(credential)
       response = await this.send(credential, body, options)
     }
-    if (!response.ok) {
-      let errorText = await response.text().catch(() => '')
-      let lastStatus = response.status
-      let lastKind = classifyTraeError(response.status, errorText)
-
-      if (this.options.accountPool && shouldRotateTraeAccount(lastKind)) {
-        const tried = new Set<string>()
-        if (currentAccountId) tried.add(currentAccountId)
-        // ⚠️ 必须先取出局部变量：闭包里 TS 不会保留 `this.options.accountPool`
-        // 的非空窄化（`if` 判据只作用于本块），直接用会报 TS2532。
-        const pool = this.options.accountPool
-
-        /**
-         * 给**当前**账号记冷却。认证类不记（见 `recordsTraeRateLimit`）。
-         *
-         * ⚠️ 必须**每次失败后立刻调用**，不能挪到 `for` 循环开头：挪在开头时
-         * 最后一个失败账号等不到下一次迭代就被循环结束跳过，就此漏记 ——
-         * 下次请求又选中它。用户报障形态与 loomy/raccoon 同款（PR !71 审计）。
-         */
-        const markCurrentAccount = async (): Promise<void> => {
-          if (currentAccountId === '' || !recordsTraeRateLimit(lastKind)) return
-          // 冷却时长按**类别**取（2026-09-26 修）：原实现一律用 1 小时兜底 ⇒
-          // quota-exceeded（4008 = ide_credits **月度**耗尽）也只冷却 1 小时，
-          // 1 小时后耗尽的账号被再次选中，又是 4008 —— 用户看到的就是
-          // 「轮换好像不行，每次都我手动切」。月度级耗尽必须长冷却（7 天，
-          // 覆盖到下次配额重置）；上游若给出明确重置时间应以那个为准，
-          // 但 4008 响应里没有可靠的重置字段，故改的是兜底值本身。
-          const cooldownMs = traeCooldownFor(lastKind)
-          await pool.updateModelRateLimit(
-            currentAccountId,
-            options.model,
-            Date.now() + cooldownMs,
-          )
-        }
-        await markCurrentAccount()
-
-        const maxRotate = TRAE_MAX_ROTATE - 1
-        for (let round = 0; round < maxRotate; round++) {
-          const next = await pool.getAvailableAccount<TraeCredential>(
-            this.product.id, options.model, tried,
-          )
-          if (!next || tried.has(next.entry.id)) break
-          tried.add(next.entry.id)
-          credential = next.credential
-          currentAccountId = next.entry.id
-          response = await this.send(credential, body, options)
-          if (response.ok) {
-            yield* this.consumeSse(response, options)
-            return
-          }
-          errorText = await response.text().catch(() => '')
-          lastStatus = response.status
-          lastKind = classifyTraeError(response.status, errorText)
-          await markCurrentAccount()
-          if (!shouldRotateTraeAccount(lastKind)) break
-        }
-        throw new LlmError(
-          `trae: 模型 ${options.model} 所有账号均不可用（${errorDetail(errorText)}）`,
-          lastKind === 'quota-exceeded' ? 'QUOTA_EXCEEDED' : httpErrorCode(lastStatus),
-          { status: lastStatus },
-        )
-      }
-
-      if (lastKind === 'quota-exceeded') {
-        throw new LlmError(`trae: 积分不足（${errorDetail(errorText)}）`, 'QUOTA_EXCEEDED', { status: lastStatus })
-      }
-      throw new LlmError(`trae: ${errorDetail(errorText)}`, httpErrorCode(lastStatus), { status: lastStatus })
-    }
-
     // 5. 消费 SSE 流（SOLO → OpenAI 转换）
     //
     // ## 两条重试路径，共用同一个循环
@@ -1625,11 +1588,44 @@ export class TraeAdapter extends LlmAdapter {
     // **必须都**置真，且只在**真正 yield 之后**（被 suppressor / 死循环守卫 /
     // 空名字拦下的分片一个 chunk 都没发，重发不产生幽灵调用）。
     // 守卫：`tests/unit/trae-adapter.spec.ts` 的两条 `★★★ P0` 用例。
-    const triedStreamAccounts = new Set<string>()
-    if (currentAccountId.length > 0) triedStreamAccounts.add(currentAccountId)
+    // HTTP 和流内错误可能交替出现，必须共享已尝试账号、权限排除集和换号预算。
+    const tried = new Set<string>()
     let rotateBudget = TRAE_MAX_ROTATE - 1
+    const rotate = async (): Promise<boolean> => {
+      const pool = this.options.accountPool
+      if (!pool || rotateBudget <= 0) return false
+      if (currentAccountId) tried.add(currentAccountId)
+      for (const id of access?.excluded(options.model) ?? []) tried.add(id)
+      const next = await pool.getAvailableAccount<TraeCredential>(this.product.id, options.model, tried)
+      if (!next || tried.has(next.entry.id)) return false
+      rotateBudget--
+      credential = next.credential
+      currentAccountId = next.entry.id
+      reportLedgerAccount(this.product.id, currentAccountId)
+      response = await this.send(credential, body, options)
+      return true
+    }
 
     for (let attempt = 0; ; attempt++) {
+      if (!response.ok) {
+        const text = await response.text().catch(() => '')
+        const status = response.status
+        const kind = classifyTraeError(status, text)
+        if (this.options.accountPool && shouldRotateTraeAccount(kind)) {
+          // 先标记再换号，避免最后一个账号在预算耗尽时漏记。
+          if (recordsTraeRateLimit(kind)) await markRestriction(kind, traeCooldownFor(kind))
+          if (await rotate()) continue
+          throw new LlmError(
+            `trae: 模型 ${options.model} 所有账号均不可用（${errorDetail(text)}）`,
+            kind === 'quota-exceeded' || kind === 'hard-plan' ? 'QUOTA_EXCEEDED' : httpErrorCode(status),
+            { status },
+          )
+        }
+        if (kind === 'quota-exceeded') {
+          throw new LlmError(`trae: 积分不足（${errorDetail(text)}）`, 'QUOTA_EXCEEDED', { status })
+        }
+        throw new LlmError(`trae: ${errorDetail(text)}`, httpErrorCode(status), { status })
+      }
       try {
         yield* this.consumeSse(response, options)
         return
@@ -1678,45 +1674,10 @@ export class TraeAdapter extends LlmAdapter {
               ? classifyTraeStreamCode(streamErr.code)
               : undefined
             const cooldownMs = kind !== undefined ? traeCooldownFor(kind) : TRAE_RATE_LIMIT_FALLBACK_MS
-            await this.options.accountPool.updateModelRateLimit(
-              currentAccountId,
-              options.model,
-              Date.now() + cooldownMs,
-            )
+            await markRestriction(kind, cooldownMs)
           }
-          // ⚠️ **标记之后**才判预算（2026-10-25 审计 P1，见上面那条注释）：
-          // 预算用尽时当前账号已经写好冷却，此处抛出不会漏标。
-          if (rotateBudget <= 0) {
-            throw new LlmError(error.message, 'QUOTA_EXCEEDED')
-          }
-          rotateBudget -= 1
-          // 取下一个账号。
-          //
-          // ⚠️ **必须传真实 modelId 且传 `tried`**：
-          // - 传空串会让限流过滤整体短路（`if (modelId.length === 0) return true`），
-          //   刚标记的账号立刻又被选中 —— 换号形同虚设；
-          // - 不传 `tried` 会在 A/B 之间反复空转（Qoder 已踩过，见
-          //   `qoder-adapter.ts` 的 `switchAccountOnQuota` 注释）。
-          const next = await this.options.accountPool.getAvailableAccount<TraeCredential>(
-            this.product.id, options.model, triedStreamAccounts,
-          )
-          if (next === null || next === undefined || triedStreamAccounts.has(next.entry.id)) {
-            throw new LlmError(error.message, 'QUOTA_EXCEEDED')
-          }
-          triedStreamAccounts.add(next.entry.id)
-          credential = next.credential
-          currentAccountId = next.entry.id
-          response = await this.send(credential, body, options)
-          if (!response.ok) {
-            const text = await response.text().catch(() => '')
-            const kind = classifyTraeError(response.status, text)
-            if (!shouldRotateTraeAccount(kind)) {
-              throw new LlmError(`trae: ${errorDetail(text)}`, httpErrorCode(response.status), { status: response.status })
-            }
-            // 新账号在 HTTP 层就失败 → 继续下一轮（受 rotateBudget 约束）。
-            continue
-          }
-          continue
+          if (await rotate()) continue
+          throw new LlmError(error.message, 'QUOTA_EXCEEDED')
         }
 
         // ① 空响应重试（同账号，一次）。
@@ -1725,10 +1686,6 @@ export class TraeAdapter extends LlmAdapter {
         if (!empty || attempt >= 1) throw error
         if (options.signal?.aborted) throw error
         response = await this.send(credential, body, options)
-        if (!response.ok) {
-          const text = await response.text().catch(() => '')
-          throw new LlmError(`trae: ${errorDetail(text)}`, httpErrorCode(response.status), { status: response.status })
-        }
       }
     }
   }

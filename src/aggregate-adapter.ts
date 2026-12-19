@@ -385,6 +385,8 @@ interface RateLimitAccountView {
 }
 
 export interface AggregateAdapterOptions {
+  /** 对已缓存的候选也复查当前账号权限。无信息的渠道沿用账号池判定。 */
+  modelRoutable?: (provider: string, model: string) => boolean
   accountPool: AccountPool
   /** 注入的当前时刻（测试用）。 */
   now?: () => number
@@ -3007,6 +3009,10 @@ export class AggregateAdapter extends LlmAdapter {
     if (typeof accountPool.getAvailableAccount !== 'function') return out
     for (const candidate of pool) {
       signal?.throwIfAborted()
+      if (this.options.modelRoutable?.(candidate.provider, candidate.realId) === false) {
+        out.set(candidate, false)
+        continue
+      }
       const reused = known?.get(sourceKey(candidate))
       if (reused !== undefined) {
         out.set(candidate, reused)
@@ -3050,6 +3056,7 @@ export class AggregateAdapter extends LlmAdapter {
     const accountPool = this.options.accountPool as unknown as {
       getAvailableAccount?: (provider: string, modelId: string) => Promise<unknown>
     }
+    if (this.options.modelRoutable?.(target.provider, target.realId) === false) return false
     if (typeof accountPool.getAvailableAccount !== 'function') return true
     try {
       const available = await accountPool.getAvailableAccount(target.provider, target.realId)

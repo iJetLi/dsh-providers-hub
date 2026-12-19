@@ -681,6 +681,11 @@ export class TraeAuth extends Service {
       credential = parseCredential(resolved.value)
       if (credential === undefined) return []
     }
+    return this.fetchAccountModels(credential)
+  }
+
+  /** 按账号读取，不能复用另一个账号的目录或权益缓存。 */
+  async fetchAccountModels(credential: TraeCredential, fetcher: typeof fetch = this.fetchImpl): Promise<TraeRemoteModel[]> {
     if (credential.access_token.length === 0) return []
 
     try {
@@ -709,7 +714,7 @@ export class TraeAuth extends Service {
         show_custom_model: true,
       }
       const url = `${this.product.agentHost}${TRAE_BATCH_MODELS_PATH}`
-      const response = await this.fetchImpl(url, {
+      const response = await fetcher(url, {
         method: 'POST',
         headers: traeSOLOHeaders(credential, this.product, false),
         body: JSON.stringify(bodyObj),

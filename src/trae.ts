@@ -724,6 +724,8 @@ export function applyTraeRefresh(
 
 /** TRAE 远端模型条目。 */
 export interface TraeRemoteModel {
+  /** 官方 access 功能声明的套餐身份白名单，未声明时不推断权限。 */
+  allowedIdentities?: readonly number[]
   id: string
   name: string
   /**
@@ -1047,6 +1049,18 @@ function readReasoningEffortConfig(entry: Record<string, unknown>): TraeReasonin
   }
 }
 
+/** 对齐客户端 access 判定。空名单、关闭的功能和格式异常均不能证明账号无权使用。 */
+export function readTraeAllowedIdentities(entry: Record<string, unknown>): number[] | undefined {
+  const raw = entry.display_contact_config ?? entry.DisplayContactConfig
+  if (typeof raw !== 'string') return undefined
+  const feature = parseJsonObject(raw)?.access
+  if (!feature || typeof feature !== 'object' || !('enable' in feature) || feature.enable !== true) return undefined
+  const data = 'data' in feature ? feature.data : undefined
+  const ids = data && typeof data === 'object' && 'identity_list' in data ? data.identity_list : undefined
+  return Array.isArray(ids) && ids.length > 0 && ids.every(id => Number.isSafeInteger(id) && id >= 0)
+    ? ids : undefined
+}
+
 /**
  * 解析 `display_contact_config` 里的**消耗倍率**。
  *
@@ -1337,6 +1351,7 @@ function parseTraeConfigEntry(
       ?? readBooleanField(displayRecord, 'ToolResponseMultimodal')
   const reasoningConfig = readReasoningEffortConfig(entry)
   // 计费：`display_contact_config` 里的倍率与活动折扣（两次 JSON.parse）。
+  const allowedIdentities = readTraeAllowedIdentities(entry)
   const creditsRate = readConsumptionRate(entry)
   const discount = readActivityDiscount(entry)
   // 闲时折扣：与上一条**互不重叠**的两支（见 readTraeOffPeakDiscount 的说明）。
@@ -1357,6 +1372,7 @@ function parseTraeConfigEntry(
     ...maxModeOutputTokens === undefined ? {} : { maxModeOutputTokens },
     ...contextWindow === undefined ? {} : { contextWindow },
     ...maxOutputTokens === undefined ? {} : { maxOutputTokens },
+    ...allowedIdentities === undefined ? {} : { allowedIdentities },
     ...creditsRate === undefined ? {} : { creditsRate },
     ...discount === undefined ? {} : { originalCreditsRate: discount.originalRate },
     ...discount?.endsAtSec === undefined ? {} : { discountEndsAtSec: discount.endsAtSec },
