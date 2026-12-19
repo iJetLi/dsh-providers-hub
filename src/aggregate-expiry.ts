@@ -126,7 +126,11 @@ import { runtimeOf, type ProviderExpiryContext } from './provider-runtime.js'
  * | loomy | `daily > 0` → 当日 24:00；否则 `permanent > 0 ? NEVER : UNUSABLE` | 命名池，无时间戳 |
  * | codearts | **`NEVER`（长期）** | ⚠️ **报文无任何时间字段**（实测三字段全空）⇒ 不臆造 |
  * | zcode | 各桶 `expiresAt`（秒）最小值；**有余额但无到期时间 → 当日**；余额为 0 → `UNUSABLE`；**企业版（`enterprise`）→ `NEVER`** | `zcode-upstream.ts` |
- * | 其余（qoder / qodercn / cline / raccoon / minimax / gemini / opencode） | **本插件未接入** → `UNUSABLE` | 见设计文档 §9.1 |
+ * | qoder / qodercn | 顶层 `expiresAt` 是 `9999-12-31` 永久哨兵（**不是**到期时刻）、`addOnQuota` 只有聚合标量 ⇒ 有余额即 `NEVER`、烧光即 `UNUSABLE` | `qoder-credits.ts` |
+ * | minimax / minimaxintl | `details[].expire_at_ms` 的**最早**到期时刻；无有效包 ⇒ `UNUSABLE` | `minimax-credits.ts` |
+ * | raccoon | 钱包四个标量池（奖励 / 每日 / 会员 / 充值）**没有任何时间字段** ⇒ 有余额即 `NEVER`、烧光即 `UNUSABLE` | `raccoon-credits.ts` |
+ * | deveco | 积分端点只有三个聚合标量；配额回退只有**窗口级** `nextResetTime`（映射到 `cycleEndTime`，**不是**逐包 `deductionEndTime`）⇒ 有余额即 `NEVER`、烧光即 `UNUSABLE` | `deveco-credits.ts` |
+ * | 其余（cline / codely / gemini / opencode / qiniu / qurwork） | **本插件未接入** → `UNUSABLE` | 见设计文档 §9.1 |
  *
  * ## ⚠️ 未接入的渠道必须返回 `UNUSABLE`，**不能**返回 `NEVER`
  *
@@ -1564,7 +1568,7 @@ export async function agnescodeExpiry(
 }
 
 /**
- * 商汤小浣熊（raccoon，2026-12-19）：钱包三个池（奖励 / 每日 / 会员 / 充值）都是
+ * 商汤小浣熊（raccoon，2026-12-19）：钱包**四个**池（奖励 / 每日 / 会员 / 充值）都是
  * 标量余额，`makePackage` 的 `deductionEndTime` / `cycleEndTime` / `expiredTime`
  * **全空** ⇒ 与 modelscope / marvis **同格**：有 `active && remaining > 0` 的包
  * ⇒ `NEVER`（可路由）、一个都没有 ⇒ `UNUSABLE`（剔除）。

@@ -1580,7 +1580,8 @@ export class AggregateAdapter extends LlmAdapter {
     // ⚠️⚠️ **本数组只是第一道门**（模型层归并）。决定「在不在候选表里」的是
     //    `aggregate-expiry.ts` 的 `WIRED_EXPIRY_PROVIDERS` —— 而 qiniu **刻意不进
     //    那张表**：七牛云**没有余额端点**（用量只在控制台可见）⇒ 折算恒
-    //    `UNUSABLE`，与 cline / raccoon / gemini 同格。它已登记在
+    //    `UNUSABLE`，与 cline / gemini / opencode / codely / qurwork 同格
+    //    （raccoon **已于 2026-12-19 接入**，不再是同格样本）。它已登记在
     //    `expiry-runtime-parity.spec.ts` 的 `NOT_EXPIRY_WIRED` 豁免表里，
     //    由「豁免理由被验证」那条用例钉住。
     'qiniu',
@@ -1624,21 +1625,29 @@ export class AggregateAdapter extends LlmAdapter {
     //
     // ⚠️⚠️ **本数组只是第一道门**（模型层归并）。第二道门是
     //    `aggregate-expiry.ts` 的 `WIRED_EXPIRY_PROVIDERS`（决定「在不在候选表里」）
-    //    —— 本家**不接临期折算**，理由**不是**「没有额度端点」：它**有**
-    //    （registry 里 `credits: { balance: true, dailyCheckin: false }`，且
+    //    —— 本家**已接入**（2026-12-19，PR #266）：折算原语 `devecoExpiry`，
+    //    口径与 modelscope / autoclaw / marvis **同格** ——
+    //    **无逐包到期时间 ⇒ 有余额即 `NEVER`、烧光即 `UNUSABLE`**。
+    //
+    //    📌 **它有余额端点**（registry 里 `credits: { balance: true, dailyCheckin: false }`，
     //    `src/deveco-credits.ts` 的 `fetchDevecoCreditBalance` 真的接了
-    //    `/codeGenie/credit/query` + 配额回退）。真正缺的是**临期档的数据源**：
+    //    `/codeGenie/credit/query` + 配额回退），缺的**只是逐包临期档的数据源**：
     //    积分端点只回三个聚合标量（`availableCredit` / `totalUsedCredit` /
     //    `totalGrantedCredit`），配额回退端点只有**窗口级** `nextResetTime`
-    //    （映射为包的 `cycleEndTime`）—— 两者都**没有逐包到期 / 永久锁定元数据**
-    //    ⇒ 本家没有 `expiry` 域（`expiryOf('deveco')` 恒 `undefined`），
-    //    折算层拿不到「哪一包什么时候到期、还能用多久」。
-    //    ⇒ 它登记在 `expiry-runtime-parity.spec.ts` 的 `NOT_EXPIRY_WIRED`
-    //    豁免表里（理由与本文一致：窗口级重置时刻、无逐包到期 ⇒ 暂不接）。
-    //    ⚠️ **别照抄 qiniu 那条「没有余额/额度端点」的理由** —— 那句话对本家不成立；
-    //    也别把它加进 `WIRED_EXPIRY_PROVIDERS`：清单与豁免表**重叠**本身就是
-    //    「豁免是假的」那条不变式的失败形态（清单才是真的），而 runtime 侧又没有
-    //    对应的 `expiry` 域可挂。
+    //    （映射为包的 `cycleEndTime`）—— 两者都**没有逐包到期 / 永久锁定元数据**。
+    //    ⇒ **窗口级重置时刻不得当逐包扣费截止**（那会把长期积分误判成「马上作废」，
+    //    轻则排到最前、重则在重置瞬间被整渠道剔除），故按「有余额即长期、
+    //    烧光即剔除」折算。
+    //    ⚠️ 已知代价（用户已知并接受）：烧光时不会被提前剔出轮换，会先失败一次再换号。
+    //
+    //    ⚠️⚠️ **不要按旧注释把它加回豁免表**：这段注释在 2026-12-12 曾写「本家
+    //    **不接**临期折算 / `expiryOf('deveco')` 恒 `undefined` / 登记在
+    //    `NOT_EXPIRY_WIRED` / **也别把它加进 `WIRED_EXPIRY_PROVIDERS`**」——
+    //    那是**反向指令**，照做会把 PR #266 的修复整块撤掉，症状是用户再次报障
+    //    「有额度却进不了候选池」且**零报错零日志**。清单与豁免表**重叠**本身就是
+    //    「豁免是假的」那条不变式的失败形态（清单才是真的）。
+    //    ⚠️ 三处必须同改：本数组 + `aggregate-expiry.ts` 的清单 + `provider-expiry.ts`
+    //    的条目（客户端 `AGG_WIRED_CHANNEL_IDS` 也要集合相等，有 spec 守着）。
     'deveco',
     // ⚠️ AgnesCode（两站，2026-11-19）：`channel: true` ⇒ 必须进本清单，否则
     //    它的模型**永不进聚合、静默不可见**。

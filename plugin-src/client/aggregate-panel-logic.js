@@ -501,8 +501,8 @@ export function describeCandidateState(candidate, resolved) {
   }
   if (state === 'default-rejected') {
     // ⚠️⚠️ **文案必须与真实行为一致**（2026-12-19 双审 F2）：
-    //    这类渠道（`WIRED_EXPIRY_PROVIDERS` 之外的 8 家：cline / raccoon / opencode /
-    //    gemini / qiniu / codely / qurwork / deveco）在 `auto` 路由里**会**作为
+    //    这类渠道（`WIRED_EXPIRY_PROVIDERS` 之外的 6 家：cline / codely / gemini /
+    //    opencode / qiniu / qurwork）在 `auto` 路由里**会**作为
     //    「末位后备」被尝试 —— 常规候选都不可用时才轮到它（宿主 `candidatesFor` 的
     //    `backup`）。旧文案只写「默认不参与轮换」，与真实行为矛盾。
     //

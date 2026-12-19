@@ -31,10 +31,13 @@
  * ## ⚠️ 只覆盖**已接入临期折算**的渠道（刻意不在此写数字：权威是
  * `aggregate-expiry.ts` 的 `WIRED_EXPIRY_PROVIDERS`，抄一份必然漂移）
  *
- * 未接入的渠道（`qoder` / `qodercn` / `cline` / `raccoon` / `minimax` /
- * `gemini` / `opencode`）**刻意缺席**：它们的余额响应没有跨账号的到期口径
- *（见 `aggregate-expiry.ts` 的逐渠道判据表）。缺席的**运行时后果**是
- * `credentialExpiry` 返回 `UNUSABLE`（该候选本轮被剔除）。
+ * 未接入的渠道（`cline` / `codely` / `gemini` / `opencode` / `qiniu` /
+ * `qurwork`）**刻意缺席**：它们的余额响应没有跨账号的到期口径（`qiniu` 甚至
+ * 没有余额端点，见 `aggregate-expiry.ts` 的逐渠道判据表与
+ * `expiry-runtime-parity.spec.ts` 的 `NOT_EXPIRY_WIRED` 逐条理由）。
+ * 缺席的**运行时后果**是 `credentialExpiry` 返回 `UNUSABLE`（该候选本轮被剔除）。
+ * ⚠️ `qoder` / `qodercn` / `minimax` / `minimaxintl` / `raccoon` / `deveco`
+ * **都已接入**（旧注释把前四家与 raccoon 当作未接入样本，已过期）。
  *
  * ## ⚠️⚠️ **但「哪些虚拟模型可以播报」不由本表派生**（2026-10-08 设计复审更正）
  *

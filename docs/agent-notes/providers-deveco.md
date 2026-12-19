@@ -227,8 +227,30 @@ GET /codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.0.2.0
 - 本仓库本机 2026-12-12 的探测范围只覆盖登录、目录和推理，并未探测用量查询端点；当前集成测试只用 fake fetch 验证查询与解析，不发真实华为账号请求。余额查询已接入，但 endpoint/schema 仍须标为第一方客户端内部实现及二手字段推断，而非公开稳定 API。
 - **token 配额回退（2026-12-13 实测驱动，2026-12-14 修正两处）**：本机真实账号打 `/codeGenie/credit/query` 收到 `HTTP 401 + "用户修改的审核状态非法"`。按第一方客户端的回退条件（409 / 404 / 501 / 401 含 124002；401 无业务码时也回退；`HTTP 200 + code: 409` 的信封形态同样回退），`deveco-credits.ts` 会改查 `POST /sse/codeGenie/queryUsageQuota`。⚠️ 两处实测修正：① 配额端点在 `/sse/` 网关下，**必带 `Chat-Id` 头**（32 位 hex）—— 首版没带，网关回 `HTTP 400`，错误正文藏在 `param.originalMessage`（"SSE request missing header:Chat-Id"）而不是顶层 `message`，这就是「配额查询也失败（HTTP 400）」那次报障的根因；② 真实 schema 不是社区 README 简写的窗口级标量，而是 `data.userHourly/userWeekly/userMonthly` 各为 `{ enabled, usage: Record<model, { used, total }>, nextResetTime? }` —— **逐模型**给出 used/total，窗口级数值须对 usage 求和；`enabled: false` 的窗口整体跳过；`nextResetTime` 映射为包的 `cycleEndTime`。配额端点也失败时错误原文读 `message` / `param.originalMessage` / `error.msg` 三种形态，保留两段 HTTP 状态，不伪造 0。
 
+## 7.1 聚合临期折算（2026-12-19 **已接入**，PR #266）
+
+- **口径**：与 modelscope / autoclaw / marvis **同格** —— 折算原语 `devecoExpiry`
+  走共享 `sharedPackageExpiry`：**无逐包到期时间 ⇒ 有余额即 `NEVER`（可路由、
+  排最后但有资格被选中）、烧光即 `UNUSABLE`（剔除）**，查不到余额（null / 抛错）
+  同样记 `UNUSABLE`（不把「不知道」当「可用」；`AbortError` 原样逃逸，不被吞成
+  `UNUSABLE`）。
+- **为什么不是「未接入」**：本渠道**有**余额端点（`/codeGenie/credit/query`，
+  失败回退 `/sse/codeGenie/queryUsageQuota`），缺的只是**逐包临期档的数据源** ——
+  积分端点只回三个聚合标量（`availableCredit` / `totalUsedCredit` /
+  `totalGrantedCredit`），配额回退只有**窗口级** `nextResetTime`（映射为包的
+  `cycleEndTime`）。窗口级重置时刻**不是**逐包扣费截止，拿它当临期会把长期积分
+  误判成「马上作废」（有单测钉住：`cycleEndTime` 无论即将到来还是已过，折算恒
+  `NEVER`）。
+- **已知代价（用户已知并接受）**：积分烧光时**不会被提前剔出轮换**（上游既不下发
+  逐包到期、也没有别的额度端点）⇒ 耗尽后仍可能被选中、失败一次再换号。
+  ⚠️ **不许**用「猜一个每日 / 窗口级重置时刻」消除它（本仓红线「绝不编造数字」）。
+- **三处同改**（漏一处即**静默**失效：用户报障「有额度却进不了候选池」且零日志）：
+  `aggregate-expiry.ts` 的 `WIRED_EXPIRY_PROVIDERS` + `provider-expiry.ts` 的
+  `createProviderExpiry()` 条目 + 客户端 `AGG_WIRED_CHANNEL_IDS`（集合相等有 spec 守着）。
+  ⚠️ **不要**把它加回 `expiry-runtime-parity.spec.ts` 的 `NOT_EXPIRY_WIRED`
+  豁免表 —— 清单与豁免表重叠 = 豁免是假的。
+
 ## 8. 暂不接入
 
-- **临期折算**：本渠道已有聚合余额查询，但报文未提供逐包、周期或到期元数据，暂不接入临期折算；登记在 `expiry-runtime-parity.spec.ts` 的 `NOT_EXPIRY_WIRED`。
 - **图片生成 / 语音**：产物目录里没有这类模型，不做。
 - **国际站**：登录页只接受 `siteId=1`（中国站），没有第二套站点 ⇒ 不做「同族两站」。

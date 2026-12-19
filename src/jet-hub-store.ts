@@ -77,8 +77,9 @@ export type AggregateRejectionMap = Record<string, Record<string, Record<string,
  * 形状与 {@link AggregateRejectionMap} **逐格相同**，但语义相反：本表只记录「用户**手工打开**」的候选。
  *
  * ⚠️⚠️ **为什么需要白名单，而不是「拒绝表里没有就是允许」**：
- *    未接入临期折算的渠道（7 家）的默认态是**不参与**（见 `aggregate-core.ts` 的
- *    `CandidateGate`）。若用「拒绝表里没有 = 允许」表达这个例外，老用户升级后这 7 家的
+ *    未接入临期折算的渠道（6 家：cline / codely / gemini / opencode / qiniu /
+ *    qurwork）的默认态是**不参与**（见 `aggregate-core.ts` 的
+ *    `CandidateGate`）。若用「拒绝表里没有 = 允许」表达这个例外，老用户升级后这 6 家的
  *    全部候选会**立刻参与轮换** —— 配额未知的渠道被静默放行，请求打到用户没打算用的渠道。
  *    ⇒ 默认态必须由「该渠道是否接入折算」（渠道级编译期事实）**推导**，而**例外**（手工打开）
  *    需要本表才能表达。
