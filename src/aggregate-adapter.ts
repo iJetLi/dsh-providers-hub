@@ -2529,18 +2529,34 @@ export class AggregateAdapter extends LlmAdapter {
     //    ⚠️ `auto` 分支的拒绝键是**空串**（`auto` 不是虚拟模型，没有自己的拒绝表）——
     //    这不代表「auto 不受拒绝影响」：`auto` 的池是**所有虚拟模型的候选并集**，
     //    故下面在遍历每个 virtual 时**按那个 virtual 的键**取拒绝集。
+    // ⚠️⚠️ `auto` 分支并行构建**两张池**：
+    //   - `pool`（常规）：只纳入 `gateOf === 'allowed'` 的候选。
+    //   - `autoFallbackPool`：纳入 `gateOf !== 'rejected'` 的候选（allowed + default-rejected），
+    //     即所有**未被用户显式拒绝**的候选，含未接入临期折算、默认不参与轮换的渠道。
+    //     用途：作为后备排在常规候选之后，让「探测说有余额、推理额度不足」的候选失败后
+    //     dispatch 仍有下一家可切，而不是把 QUOTA 抛给整个 run 或报「无供应商可用」。
+    //   **不**改 `resolveCandidateGate` 默认态——那会推翻既有门控语义，影响面板展示。
+    const isAuto = model === AGGREGATE_AUTO_MODEL
     const pool: RankedCandidate[] = []
-    if (model === AGGREGATE_AUTO_MODEL) {
+    let autoFallbackPool: RankedCandidate[] | undefined
+    if (isAuto) {
+      autoFallbackPool = []
       for (const virtual of this.catalog) {
         const rejected = this.rejectedFor(virtual)
         for (const candidate of virtual.candidates) {
+          const gate = this.gateOf(virtual.key, candidate.provider, candidate.realId, rejected)
           // ⚠️⚠️ **门控必须在建池阶段**（早于 `availableByModel` 与探针）：
           //    ① 被排除的候选不该触发账号池查询与上游余额请求（纯浪费）；
           //    ② 与既有「显式拒绝」的过滤位置**同处**，避免出现两套时序。
           //    判据 = `resolveCandidateGate`（显式拒绝 > 显式允许 > 默认；
           //    未接入临期折算的渠道**默认不参与**，可手工打开）。
-          if (this.gateOf(virtual.key, candidate.provider, candidate.realId, rejected) !== 'allowed') continue
-          pool.push({ provider: candidate.provider, realId: candidate.realId, expiry: NEVER, price: candidate.price })
+          if (gate === 'allowed') {
+            pool.push({ provider: candidate.provider, realId: candidate.realId, expiry: NEVER, price: candidate.price })
+          }
+          // ⚠️ 兜底池收「未被显式拒绝」的候选；显式拒绝的永不进入。
+          if (gate !== 'rejected') {
+            autoFallbackPool.push({ provider: candidate.provider, realId: candidate.realId, expiry: NEVER, price: candidate.price })
+          }
         }
       }
     } else {
@@ -2647,6 +2663,41 @@ export class AggregateAdapter extends LlmAdapter {
     signal?.throwIfAborted()
 
     const ranked = rankCandidates(pool, this.manualRankOf(model))
+    // ⚠️⚠️ **auto 后备候选**（修复「额度耗尽后报无供应商可用 / 探测有余额但推理额度
+    //   不足的末位候选把 QUOTA 抛给整个 run」）：
+    //
+    // 常规 `pool` 只纳入 `gateOf === 'allowed'` 的候选。常用渠道额度耗尽后被剔除；
+    // 但探测与实际推理存在漂移，池里可能只剩一两个额度将尽的候选，它失败后
+    // `dispatch` 无处可切 ⇒ `QUOTA_EXCEEDED` 抛给整个 run。
+    //
+    // 修法：`auto`（仅 auto）把 `autoFallbackPool`（所有未被显式拒绝的候选）**作为后备
+    // 追加在常规候选之后**：只保留有可用账号的、统一 `expiry = NEVER`、按 provider|realId
+    // 去重。后备排在常规之后 ⇒ 常规够用时被 `limit` 自然截断、正常路径逐字节不变；
+    // 常规失败/不足时后备才被选中，dispatch 得以切换。
+    //
+    // 边界：① 只对 auto 生效（具名模型是用户明确指定的）；② 显式拒绝的永不进兜底；
+    // ③ 已在常规池的不重复追加；④ 后备不重复探针（NEVER = 可用但无临期信息）。
+    let rankedFinal = ranked
+    if (isAuto && autoFallbackPool !== undefined && autoFallbackPool.length > 0) {
+      const fallbackAvailable = await this.availableByModel(autoFallbackPool, signal)
+      const seenKeys = new Set(ranked.map((c) => `${c.provider}|${c.realId}`))
+      const backup: RankedCandidate[] = []
+      for (const candidate of autoFallbackPool) {
+        const key = `${candidate.provider}|${candidate.realId}`
+        if (seenKeys.has(key)) continue
+        seenKeys.add(key)
+        if (fallbackAvailable.get(candidate) === false) continue
+        candidate.expiry = NEVER
+        backup.push(candidate)
+      }
+      if (backup.length > 0) {
+        rankedFinal = [...ranked, ...backup]
+        this.ctx.logger?.warn?.(
+          `[aggregate] auto 追加 ${backup.length} 个后备候选（未显式拒绝、排在常规之后）：`
+          + `${backup.map((c) => `${c.provider}/${c.realId}`).join('、')}。`,
+        )
+      }
+    }
     // 尝试上限 = **所有虚拟模型里最长候选表的长度**。
     //
     // ## 为什么这个值同时满足两个看似矛盾的要求
@@ -2708,8 +2759,8 @@ export class AggregateAdapter extends LlmAdapter {
     //    `interleaveByProvider` 让不同渠道交叉排布（组内保序、纯函数、一家时退化为原序）。
     //    `auto` 仍走 `pickDiversified`（名额配额：一家最多 `quota` 个、给别家留名额）。
     const picked = model === AGGREGATE_AUTO_MODEL
-      ? pickDiversified(ranked, limit)
-      : interleaveByProvider(ranked).slice(0, limit)
+      ? pickDiversified(rankedFinal, limit)
+      : interleaveByProvider(rankedFinal).slice(0, limit)
     const capabilities = await Promise.all(
       picked.map((candidate) => this.capabilityOf(candidate.provider, candidate.realId, signal)),
     )
