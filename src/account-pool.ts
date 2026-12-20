@@ -3604,8 +3604,10 @@ export class AccountPool {
     const next = [...accounts]
     next[idx] = {
       ...current,
-      // LobsterAI 明确要求停用时，一次写入同时关闭账号和记录原因。
-      ...(current.provider === 'lobsterai' ? { enabled: false } : {}),
+      // ⚠️ **不得顺手写 `enabled: false`**：`enabled` 是用户手动停用开关，
+      // 上游受限是另一件事（选号已按 `isPolicyBlockedAccount` 排除）。
+      // 把它写成 false 会让「重置」只清 policy 标记却仍不可用（还要再点启用），
+      // 也会把手动停用的账号和上游受限的账号混成同一个标志。
       policyBlockedAtMs: atMs,
       ...trimmed === undefined ? {} : { policyBlockedMessage: trimmed },
     }

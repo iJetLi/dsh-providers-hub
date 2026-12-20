@@ -142,6 +142,26 @@ function parseCredential(value: string): LobsteraiCredential | undefined {
   }
 }
 
+/**
+ * 身份字段（`uid` / `user_id` / `uuid`）至少有一个非空，且逐项一致。
+ *
+ * 跨进程续期会换掉 `access_token`，但同一账号的身份字段不变 —— 这是判断
+ * 「同一账号的新凭据」与「换了一个账号的凭据」的唯一依据。三个字段全缺时
+ * **不认**为同一身份（宁可报错，也不把未知当肯定）。
+ */
+function lobsteraiIdentityMatches(a: LobsteraiCredential, b: LobsteraiCredential): boolean {
+  const keys = ['uid', 'user_id', 'uuid'] as const
+  const hasIdentity = keys.some(key =>
+    (typeof a[key] === 'string' && a[key] !== '') || (typeof b[key] === 'string' && b[key] !== ''))
+  return hasIdentity && keys.every(key => (a[key] ?? '') === (b[key] ?? ''))
+}
+
+/** 同一账号：`access_token` 未变，或身份字段一致且新 token 非空。 */
+function sameLobsteraiAccount(previous: LobsteraiCredential, current: LobsteraiCredential | undefined): current is LobsteraiCredential {
+  if (!current || current.access_token.length === 0) return false
+  return current.access_token === previous.access_token || lobsteraiIdentityMatches(previous, current)
+}
+
 /** `LobsteraiAuth` 的构造选项。 */
 export interface LobsteraiAuthOptions {
   /** 注入的 fetch（测试用）。 */
@@ -390,7 +410,20 @@ export class LobsteraiAuth extends Service {
   private async runRefresh(ref: string, force: boolean, job: () => Promise<boolean>): Promise<void> {
     const pending = this.pendingRefresh.get(ref)
     if (pending) {
-      if (await pending || !force) return
+      if (!force) {
+        // 后台刷新：与 leader 共用同一个结果（含 rejection 的如实上抛）。
+        await pending
+        return
+      }
+      let ok = false
+      try {
+        ok = await pending
+      } catch {
+        // 在飞的后台续期失败了：强制请求**不继承** leader 的 rejection，按 force 自己重试。
+        ok = false
+        if (this.pendingRefresh.get(ref) === pending) this.pendingRefresh.delete(ref)
+      }
+      if (ok) return
       return this.runRefresh(ref, force, job)
     }
     const task = job()
@@ -405,9 +438,12 @@ export class LobsteraiAuth extends Service {
   private checkAccount(pool: AccountPool | undefined, id: string | undefined, ref: string, interactive = false): void {
     if (!id || !pool?.findAccount) return
     const entry = pool.findAccount(id)
-    if (!entry || entry.provider !== this.product.id || entry.credentialRef !== ref || entry.policyBlockedAtMs
-      || (entry.enabled === false && (interactive || entry.refreshable === false))) {
-      throw new LobsteraiRestrictionError('LobsterAI 账号已停用或已变更')
+    // ⚠️ **不看 `enabled`**：用户手动停用只影响自动选号，续期仍要保持凭据新鲜
+    // （AGENTS §4.2：续期绝不看 enabled）。上游受限（policyBlockedAtMs）只在
+    // **请求路径**（interactive）拒绝；后台 refreshAll 照样续期，避免凭据烂掉。
+    if (!entry || entry.provider !== this.product.id || entry.credentialRef !== ref
+      || (interactive && !!entry.policyBlockedAtMs)) {
+      throw new LobsteraiRestrictionError('LobsterAI 账号已变更或受限')
     }
   }
 
@@ -421,8 +457,7 @@ export class LobsteraiAuth extends Service {
     const stored = await this.ctx.credentials.resolve(credentialRef(ref))
     this.checkAccount(pool, id, ref, true)
     const current = stored && parseCredential(stored.value)
-    if (!current || current.uid !== previous.uid || current.user_id !== previous.user_id
-      || current.uuid !== previous.uuid || !this.active) {
+    if (!current || !sameLobsteraiAccount(previous, current) || !this.active) {
       throw new LobsteraiRestrictionError('LobsterAI 登录状态已变更')
     }
     return current
@@ -580,15 +615,22 @@ export class LobsteraiAuth extends Service {
     credential: LobsteraiCredential, refName: string, snapshot: string,
     pool?: AccountPool, accountId?: string, interactive = false,
   ): Promise<LobsteraiCredential> {
-    const assertCurrent = async () => {
+    const assertCurrent = async (): Promise<LobsteraiCredential | undefined> => {
       const current = await this.ctx.credentials.resolve(credentialRef(refName))
       this.checkAccount(pool, accountId, refName, interactive)
-      if (!this.active || current?.value !== snapshot) {
+      if (!this.active) {
         throw new LobsteraiRestrictionError('LobsterAI 凭据已变更，已丢弃旧续期结果')
       }
+      if (current?.value === snapshot) return undefined
+      const parsedCurrent = current ? parseCredential(current.value) : undefined
+      // 同账号被**另一个进程**续期了（快照变了，但身份字段一致且 access_token 非空）：
+      // 直接采用新凭据，不要把这次请求打成 PERMISSION。只有身份真的变了才报错。
+      if (sameLobsteraiAccount(credential, parsedCurrent)) return parsedCurrent
+      throw new LobsteraiRestrictionError('LobsterAI 凭据已变更，已丢弃旧续期结果')
     }
     const clientVersion = await this.resolveClientVersion()
-    await assertCurrent()
+    const replacedBefore = await assertCurrent()
+    if (replacedBefore) return replacedBefore
     const body = lobsteraiRefreshBody(credential, clientVersion)
     let response: Response
     try {
@@ -603,7 +645,8 @@ export class LobsteraiAuth extends Service {
     }
 
     const parsed: unknown = await response.json().catch(() => null)
-    await assertCurrent()
+    const replacedAfter = await assertCurrent()
+    if (replacedAfter) return replacedAfter
     const reason = lobsteraiRestriction(parsed)
     if (reason) return stopLobsterai(pool, accountId, reason)
     if (response.status === 401) throw new RefreshTokenExpiredError('LobsterAI 登录已失效，请重新登录')
@@ -633,8 +676,9 @@ export class LobsteraiAuth extends Service {
   /**
    * 批量续期本产品的所有账号。
    *
-   * **包含用户手动停用的账号**（上游明确限制的账号除外）：停用只应影响账号池的自动
-   * 选号，不该让凭据烂掉 —— 否则用户重新启用时只能重新登录。
+   * **包含用户手动停用的账号，也包含上游受限（`policyBlockedAtMs`）的账号**：
+   * 两者都只应在选号 / 请求 / 积分 / 签到路径暂停，不该让凭据烂掉 —— 否则用户
+   * 重新启用或受限解除时只能重新登录。
    * 详见 `BuddyAuth.refreshAll` 的注释（同一缺陷）。
    * 单账号失败不影响其他账号（与 `BuddyAuth.refreshAll` 同语义）。
    *
@@ -647,7 +691,7 @@ export class LobsteraiAuth extends Service {
   async refreshAll(pool: AccountPool): Promise<void> {
     const accounts = await pool.listAccounts(this.product.id)
     for (const entry of accounts) {
-      if (!entry.refreshable || entry.policyBlockedAtMs) continue
+      if (!entry.refreshable) continue
       try {
         await this.runRefresh(entry.credentialRef, false, async () => {
           this.checkAccount(pool, entry.id, entry.credentialRef)

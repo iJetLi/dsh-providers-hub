@@ -34,3 +34,21 @@ describe('封禁红条的自救入口文案（issue IKS2MV）', () => {
     expect(policyBlockedHint(false)).toContain('全部模型')
   })
 })
+
+describe('LobsterAI 的封禁提示文案（PR #272 双审 C）', () => {
+  it('★ 不照抄 Buddy 的 code 11140 / 需重新登录；要说清「官方核实 → 重置（不验证）→ 无需再启用」', () => {
+    for (const canTest of [true, false]) {
+      const hint = policyBlockedHint(canTest, 'lobsterai')
+      expect(hint).not.toContain('11140')
+      expect(hint).not.toContain('需重新登录')
+      expect(hint).not.toContain('本渠道没有探活按钮')
+      expect(hint).toContain('受限')
+      expect(hint).toContain('官方客户端')
+      expect(hint).toContain('官网')
+      expect(hint).toContain('核实')
+      expect(hint).toContain('「重置」')
+      expect(hint).toContain('不会验证')
+      expect(hint).toContain('无需额外启用')
+    }
+  })
+})

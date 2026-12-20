@@ -1105,14 +1105,25 @@ describe('AccountPool', () => {
    * ③ **选号按账号排除**（不是按模型）—— 11140 是账号级，换模型也必然 403。
    */
   describe('★ 账号级封禁标记（issue IKS2MV）', () => {
-    it('LobsterAI 账号限制与停用一起写入，清除限制不会自行开启账号', async () => {
+    it('LobsterAI 账号限制只写 policy 标记、绝不写 enabled:false；清除限制后一步恢复', async () => {
       await pool.addAccount(makeMockAccount({ provider: 'lobsterai', id: 'lobster-a', enabled: true }))
       await pool.markAccountPolicyBlocked('lobster-a', '账号受限')
+      // ⚠️ 历史缺陷：mark 顺手写 enabled:false ⇒ 用户点「重置」只清 policy、enabled
+      //    仍是 false，账号依旧不可用（还要再点一次启用）。上游受限 ≠ 用户手动停用。
       expect(pool.findAccount('lobster-a')).toMatchObject({
-        enabled: false, policyBlockedAtMs: expect.any(Number), policyBlockedMessage: '账号受限',
+        enabled: true, policyBlockedAtMs: expect.any(Number), policyBlockedMessage: '账号受限',
       })
       await pool.clearAccountPolicyBlocked('lobster-a')
-      expect(pool.findAccount('lobster-a')?.enabled).toBe(false)
+      expect(pool.findAccount('lobster-a')?.policyBlockedAtMs).toBeUndefined()
+      expect(pool.findAccount('lobster-a')?.enabled).toBe(true)
+    })
+
+    it('清除限制不会自行开启用户手动停用的账号（重置不清 enabled）', async () => {
+      await pool.addAccount(makeMockAccount({ provider: 'lobsterai', id: 'lobster-b', enabled: false }))
+      await pool.markAccountPolicyBlocked('lobster-b', '账号受限')
+      expect(pool.findAccount('lobster-b')?.enabled).toBe(false)
+      await pool.clearAccountPolicyBlocked('lobster-b')
+      expect(pool.findAccount('lobster-b')?.enabled).toBe(false)
     })
 
     it('★★ 写入后整个账号从选号里消失（与「逐模型限流」不同）', async () => {

@@ -496,8 +496,10 @@ export function createProviderCredits(
        *（外部再查一次纯属重复请求）。
        */
       claim: async (credential, entry, call) => {
-        if (entry?.enabled === false || entry?.policyBlockedAtMs || lobsteraiPaused(call?.accountPool, entry?.id)) {
-          return { kind: 'failed', code: -1, message: 'LobsterAI 账号已停用，未发起签到' }
+        // ⚠️ 只看**上游受限**（policyBlockedAtMs）—— `enabled === false` 是用户
+        // 手动停用，只影响自动选号；停用账号同样有当日积分可领（AGENTS §4.2）。
+        if (entry?.policyBlockedAtMs || lobsteraiPaused(call?.accountPool, entry?.id)) {
+          return { kind: 'failed', code: -1, message: 'LobsterAI 账号受限，已暂停签到' }
         }
         const clientVersion = deps.lobsteraiClientVersion !== undefined
           ? await deps.lobsteraiClientVersion()

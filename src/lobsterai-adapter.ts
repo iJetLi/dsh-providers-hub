@@ -21,7 +21,7 @@
  * 它们处理的是 **OpenAI 协议层的通用陷阱**，与具体厂商无关。
  */
 
-import { lobsteraiMembershipRequired, lobsteraiSafeMessage, lobsteraiPaused, lobsteraiRestriction, LobsteraiRestrictionError, stopLobsterai } from './lobsterai-safety.js'
+import { lobsteraiSafeMessage, lobsteraiPaused, lobsteraiRestriction, LobsteraiRestrictionError, stopLobsterai } from './lobsterai-safety.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { LlmError } from './llm-error-compat.js'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
@@ -1461,7 +1461,9 @@ export class LobsteraiAdapter extends LlmAdapter {
     }
     if (currentAccountId) reportLedgerAccount(this.product.id, currentAccountId)
     const renew = async (previous: LobsteraiCredential) => {
-      if (lobsteraiPaused(pool, currentAccountId)) throw new LobsteraiRestrictionError('LobsterAI 账号已停用')
+      if (lobsteraiPaused(pool, currentAccountId)) {
+        throw new LobsteraiRestrictionError('LobsterAI 账号受限，已暂停访问，请通过官方客户端或官网核实。')
+      }
       const next = await this.options.refresh(currentAccountId, previous)
         ?? (currentAccountId ? undefined : await this.options.resolveCredential(options.model, options.sessionId))
       if (!next?.access_token) throw new LlmError('lobsterai: 凭据已失效，请重新登录', 'AUTH')
@@ -1526,7 +1528,9 @@ export class LobsteraiAdapter extends LlmAdapter {
     const body = JSON.stringify(bodyObj)
 
     const sendChecked = async (current: LobsteraiCredential): Promise<Response> => {
-      if (lobsteraiPaused(pool, currentAccountId)) throw new LobsteraiRestrictionError('LobsterAI 账号已停用')
+      if (lobsteraiPaused(pool, currentAccountId)) {
+        throw new LobsteraiRestrictionError('LobsterAI 账号受限，已暂停访问，请通过官方客户端或官网核实。')
+      }
       const result = await this.send(current, body, options)
       if (!result.ok || result.headers.get('content-type')?.includes('application/json')) {
         const raw = await result.clone().text()
@@ -1534,15 +1538,15 @@ export class LobsteraiAdapter extends LlmAdapter {
         try { payload = JSON.parse(raw) } catch { payload = { message: raw } }
         const reason = lobsteraiRestriction(payload)
         if (reason) await stopLobsterai(pool, currentAccountId, reason)
-        if (result.status === 403 || (!result.ok && lobsteraiMembershipRequired(payload))) {
-          throw new LlmError(lobsteraiMembershipRequired(payload)
-            ? 'LobsterAI 当前模型需要会员权限' : 'LobsterAI 拒绝访问，请核实账号权限', 'PERMISSION', { status: result.status })
-        }
+        // ⚠️ **只有 `lobsteraiRestriction` 命中才「停用 + 不换号」**。
+        // 普通 403 / `subscription_required` 是单账号 / 单模型权限（池里别的号
+        // 可能有会员）或 WAF/CDN 抖动 —— 恢复旧路径：401/403 先续期一次重试，
+        // 仍失败再按 classifyLobsteraiError / shouldRotateLobsteraiAccount 换号。
       }
       return result
     }
     let response = await sendChecked(credential)
-    if (response.status === 401) {
+    if (!response.ok && (response.status === 401 || response.status === 403)) {
       credential = await renew(credential)
       response = await sendChecked(credential)
     }
@@ -1867,7 +1871,6 @@ export class LobsteraiAdapter extends LlmAdapter {
             // 而早期这里抛的是裸 `LlmError`（固定 SERVER），换号循环
             // 既看不到它、也无法判断该不该换号 —— 用户报障
             // 「一个账号用完出错但没有切换」的直接原因。
-            if (lobsteraiMembershipRequired(data)) throw new LlmError('LobsterAI 当前模型需要会员权限', 'PERMISSION')
             const detail = typeof data.error?.message === 'string' ? data.error.message : ''
             throw new LobsteraiStreamError(
               'lobsterai: ' + lobsteraiSafeMessage(detail, '上游流式响应错误'),

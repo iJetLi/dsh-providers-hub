@@ -556,7 +556,7 @@ describe('H2 · 续期路径刻意不按模型过滤（与上一组的反面）'
     '%s：唯一账号被该模型限流 ⇒ 续期仍必须定位到它（不得按模型过滤）',
     async (provider) => {
       const ctx = boot()
-      const { ref } = await addRateLimitedAccount(ctx, provider)
+      const { id, ref } = await addRateLimitedAccount(ctx, provider)
 
       // ① 前提：池层面确实因这个标记把账号筛掉了（按模型问池拿不到它）。
       const pooled = await (ctx.accountPool as unknown as {
@@ -576,12 +576,22 @@ describe('H2 · 续期路径刻意不按模型过滤（与上一组的反面）'
 
       // ③ 调**真实**续期闭包。
       const adapter = ctx.llm.adapterByProvider.get(provider) as {
-        options?: { refresh?: () => Promise<void> }
+        options?: { refresh?: (...args: unknown[]) => Promise<unknown> }
       } | undefined
       const refresh = adapter?.options?.refresh
       expect(refresh, `${provider} 适配器没有 refresh 选项`).toBeTypeOf('function')
       // 各家的 refresh 都是箭头函数（闭包），故无需绑定 `this`。
-      await refresh!()
+      if (provider === 'lobsterai') {
+        // PR #272 起 LobsterAI 的 refresh 是 `(id, previous)`：凭据必须绑定到
+        // 解析凭据时选中的那个账号，不再零参自己去找号。这里显式传该账号的 id
+        // 与池里存的凭据（与本组「续期定位到被该模型限流的账号」的意图一致）。
+        const stored = await ctx.credentials.resolve(credentialRef(ref))
+        expect(stored, '前提：账号凭据必须已写入').toBeDefined()
+        const previous = JSON.parse(stored!.value) as Record<string, unknown>
+        await refresh!(id, previous)
+      } else {
+        await refresh!()
+      }
 
       // ④ 必须命中那个被限流的账号；若续期改成了按模型过滤，它会先被筛掉，
       //    于是回落到单凭据 `refresh()`（下面的 fallback 计数会变成 1）。

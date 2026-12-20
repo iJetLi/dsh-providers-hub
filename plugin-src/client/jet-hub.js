@@ -2450,7 +2450,8 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
     // ★ 封禁（账号级）必须排在限流（模型级）**前面**、且用红色：它才是「这个号废了」。
     policyBlocked
       ? React.createElement('div', { className: 'dim-jh-policyBlocked', role: 'alert' },
-          React.createElement('span', { className: 'dim-jh-policyBlockedLabel' }, '已限制 · 需重新登录'),
+          React.createElement('span', { className: 'dim-jh-policyBlockedLabel' },
+            provider === 'lobsterai' ? '已限制 · 已暂停访问' : '已限制 · 需重新登录'),
           policyBlockedMessage === ''
             ? null
             : React.createElement('span', {
@@ -2463,7 +2464,7 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
           //   等于指一个不存在的入口，比不写更糟。
           //   `onTest` 就是那个能力位在客户端的落点（`undefined` = 没登记）。
           React.createElement('span', { className: 'dim-jh-policyBlockedHint' },
-            policyBlockedHint(onTest !== undefined)))
+            policyBlockedHint(onTest !== undefined, provider)))
       : null,
     rateLimits.length > 0
       ? React.createElement('div', { className: 'dim-jh-rateLimits' },

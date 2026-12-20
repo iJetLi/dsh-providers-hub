@@ -10,8 +10,8 @@ const here = fileURLToPath(new URL('.', import.meta.url))
  *
  * ## 为什么需要这条守卫（独立审计实测的真实缺口）
  *
- * 本仓库有 **6 份**同义的 `errorDetail`（`openai-compat` / `llm-adapter` /
- * `buddy-adapter` / `lobsterai-adapter` / `trae-adapter` / `accio-adapter`）。
+ * 本仓库有 **5 份**同义的 `errorDetail`（`openai-compat` / `llm-adapter` /
+ * `buddy-adapter` / `trae-adapter` / `accio-adapter`）。
  * 我修 A1 时给 6 处都接了 `detailFieldText`，但**只有 `llm-adapter` 那 1 处有
  * 行为守卫**（它的 4 条用例）。
  *
@@ -27,8 +27,15 @@ const here = fileURLToPath(new URL('.', import.meta.url))
  * 逐文件的 `expect(源码).toMatch(...)` 在**新增第 7 份 `errorDetail`** 时会静默
  * 漏掉（新文件不在清单里）。故这里用**扫描 + 计数**：
  * 遍历 `src/` 下所有 `.ts`，找出每份 `errorDetail` 的函数体，
- * 断言①**份数恰好是 6**（新增/删除会红）、②**每一份都调了 `detailFieldText`**。
+ * 断言①**份数恰好是 5**（新增/删除会红）、②**每一份都调了 `detailFieldText`**。
  * 这样「漏接一处」与「新增一份没接」都会被抓住。
+ *
+ * ⚠️ **2026-12-20（PR #272 双审）**：`lobsterai-adapter.ts` 的 `errorDetail`
+ * 被删除，展示出口改走 `lobsterai-safety.ts` 的 `lobsteraiSafeMessage`（不再叫
+ * `errorDetail`）⇒ 分布从 6 降为 5。但它的 `detail` 腿**仍必须**走
+ * `detailFieldText`（嵌套 `detail.message` 不能丢），故 `detailFieldText(` 的
+ * 调用方仍是 5 处：上面 4 个适配器各一处 + `lobsterai-safety.ts`。
+ * 即：删掉的是一份同名 `errorDetail`，不是 `detail` 腿。
  *
  * ⚠️ 与既有教训一致：并列断言必须用**计数**，源码级断言必须**锚定片段**
  *（本文件同时用两者）。
@@ -73,7 +80,7 @@ describe('★ errorDetail 的 detail 腿必须逐处接线（Issue IKLBSH A1 审
     return bodies
   }
 
-  it('★ src/ 下恰好有 6 份 errorDetail（新增一份会红，提醒同步接线）', async () => {
+  it('★ src/ 下恰好有 5 份 errorDetail（新增一份会红，提醒同步接线）', async () => {
     const fs = await import('node:fs/promises')
     const files = (await fs.readdir(SRC_DIR, { recursive: true }))
       .filter((f) => typeof f === 'string' && f.endsWith('.ts'))
@@ -87,9 +94,9 @@ describe('★ errorDetail 的 detail 腿必须逐处接线（Issue IKLBSH A1 审
         where.push(`${file}×${bodies.length}`)
       }
     }
-    // ⚠️ 计数是**刻意的**：本仓库 6 份同义实现是「同一语义多套判据」的既成事实，
-    // 数量变化意味着又有人复制第七份（或删了一份）—— 两者都要人来看一眼。
-    expect(total, `实际分布：${where.join(', ')}`).toBe(6)
+    // ⚠️ 计数是**刻意的**：本仓库 5 份同义实现是「同一语义多套判据」的既成事实，
+    // 数量变化意味着又有人复制第六份（或删了一份）—— 两者都要人来看一眼。
+    expect(total, `实际分布：${where.join(', ')}`).toBe(5)
   })
 
   it('★★ 每一份 errorDetail 都必须接 detailFieldText（漏一处即红）', async () => {
@@ -105,7 +112,7 @@ describe('★ errorDetail 的 detail 腿必须逐处接线（Issue IKLBSH A1 审
         if (!body.includes('detailFieldText(')) missing.push(file)
       }
     }
-    expect(checked, '应恰好检查 6 份（与上一条同源）').toBe(6)
+    expect(checked, '应恰好检查 5 份（与上一条同源）').toBe(5)
     // ⚠️ 这条断言是本次审计的**核心产出**：改坏任何一处接线都会红。
     expect(missing, '这些 errorDetail 没接 detailFieldText（A1 的 detail 腿漏了）').toEqual([])
   })
@@ -122,10 +129,12 @@ describe('★ errorDetail 的 detail 腿必须逐处接线（Issue IKLBSH A1 审
       else if (source.includes('detailFieldText(')) callers.push(file)
     }
     // ⚠️ 「一文件两套同义判据」是本仓库首条红线：这条腿**只留一份实现**，
-    // 其余 5 份必须 import 它。各写一份会在上游改报文形态时分别漂移。
+    // 其余 4 个 errorDetail 必须 import 它。各写一份会在上游改报文形态时分别漂移。
     expect(definers, 'detailFieldText 的实现只允许有一份').toEqual(['openai-compat.ts'])
-    // 5 份 import 它（6 份 errorDetail 减去 openai-compat 自己那份）。
+    // 5 处调用它：4 份 errorDetail（5 份减去 openai-compat 自己那份）
+    // + lobsterai-safety.ts 的 lobsteraiSafeMessage（PR #272 的展示出口）。
     expect(callers.length).toBe(5)
+    expect(callers).toContain('lobsterai-safety.ts')
   })
 
   /**
@@ -171,7 +180,7 @@ describe('★ errorDetail 的 detail 腿必须逐处接线（Issue IKLBSH A1 审
       .toMatch(/httpErrorCode\([\s\S]{0,60}errorDetailForClassify|errorDetailForClassify\(body\)/)
   })
 
-  it('对照：openai-compat 自己的 errorDetail 也在 6 份之内（不是第 7 份）', () => {
+  it('对照：openai-compat 自己的 errorDetail 也在 5 份之内（不是第 6 份）', () => {
     // 上一条断言 definers 只有 openai-compat ⇒ 它自己那份 errorDetail 也算在内。
     // 这条只是把该事实写成可读断言，防止有人把「定义处」从计数里排除。
     const source = readFileSync(resolve(SRC_DIR, 'openai-compat.ts'), 'utf8')

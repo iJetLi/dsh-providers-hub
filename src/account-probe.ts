@@ -332,7 +332,11 @@ async function probeWithAdapter(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     if (error instanceof LobsteraiRestrictionError && entry.provider === 'lobsterai') {
-      await pool?.markAccountPolicyBlocked?.(entry.id, error.message)
+      try {
+        await pool?.markAccountPolicyBlocked?.(entry.id, error.message)
+      } catch {
+        // 标记落盘失败不能打断整个重测循环：本模型照样返回失败结果。
+      }
       return { modelId, ok: false, message: error.message }
     }
     if (isRateLimitFailure(error)) {
@@ -421,8 +425,12 @@ function makeDefaultProbe(pool: ProbePool, timeoutMs: number) {
   return async (entry: ProviderAccountEntry, modelId: string): Promise<ProbeModelResult> => {
     if (entry.provider === 'lobsterai') {
       const account = pool.findAccount(entry.id)
-      if (!account || !account.enabled || account.policyBlockedAtMs) {
-        return { modelId, ok: false, message: 'LobsterAI 账号已停用，未发起探测' }
+      // ⚠️ **只看上游受限标记**：`enabled === false` 是用户手动停用（只影响自动选号），
+      // 手动停用的账号仍要能重测（「重测/重置」是用户唯一的自救入口）。
+      // 「重测被 policy 拦」是有意的：受限账号发起探测只会再撞一次上游限制，
+      // 清标记后（重置）一步即可重测。
+      if (!account || account.policyBlockedAtMs) {
+        return { modelId, ok: false, message: 'LobsterAI 账号受限，未发起探测' }
       }
     }
     const credential = await pool.resolveCredentialForAccount(entry.id)

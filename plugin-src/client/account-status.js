@@ -94,10 +94,23 @@ export function accountLimitActionState(account, nowMs = Date.now()) {
  * —— `supportsAccountTest` **只在 gemini 登记** ⇒ buddy / workbuddy（也就是
  * 本 issue 的 provider）**根本没有那个按钮**。用户照着文案找会以为面板坏了。
  *
+ * ## LobsterAI 是另一套语义（不能照抄 Buddy 的 code 11140 文案）
+ *
+ * LobsterAI 的 `policyBlockedAtMs` 来自**推断出的上游账号受限信号**
+ * （40302 / accountAccess.state / 中文 warning，未真机取证）。它不是「需重新
+ * 登录」，也不是 code 11140；标记只做选号 / 请求 / 积分 / 签到侧的暂停，
+ * **不再顺手写 `enabled:false`**。所以「重置」清标记后即可一步恢复访问，
+ * 但重置**不会验证**上游是否真的解除了限制 —— 要用户自己在官方客户端 / 官网核实。
+ *
  * @param canTest - 面板上**是否真的渲染了「测试」按钮**（= `onTest` 是否存在）。
+ * @param provider - provider id；缺省 / 非 lobsterai 走 Buddy 系（code 11140）文案。
  * @returns 该行提示文案。
  */
-export function policyBlockedHint(canTest) {
+export function policyBlockedHint(canTest, provider) {
+  if (provider === 'lobsterai') {
+    return '上游提示该账号受限，已暂停访问。请在官方客户端或官网核实后点「重置」清除限制'
+      + '（重置不会验证账号是否已恢复）；重置后即可再次使用，无需额外启用。'
+  }
   const base = '上游以「账号存在异常行为」拒绝了该账号（code 11140，全部模型都不可用）。'
   return base + (canTest
     ? '点「测试」确认已恢复（会用掉一点额度），或「重置」直接清除这条标记。'

@@ -60,7 +60,9 @@ describe('适配器必须把 sessionId 透传给 resolveCredential', () => {
       it('★ 类型签名含第二参 `sessionId`', () => {
         const source = read(file)
         expect(source).toMatch(
-          /resolveCredential\??:\s*\(\s*modelId\?\s*:\s*string\s*,\s*sessionId\?\s*:\s*string\s*\)/,
+          // 第三参（可选，如 lobsterai 的 `selection?: { accountId?: string }`）
+          // 是合法扩展：`[^)]*` 容忍它，但第二参 `sessionId` 仍然必须存在。
+          /resolveCredential\??:\s*\(\s*modelId\?\s*:\s*string\s*,\s*sessionId\?\s*:\s*string[^)]*\)/,
         )
       })
 
@@ -76,6 +78,15 @@ describe('适配器必须把 sessionId 透传给 resolveCredential', () => {
       })
     })
   }
+})
+
+describe('lobsterai：选择回调的第三参 selection 必须被用上（PR #272）', () => {
+  const source = read('lobsterai-adapter.ts')
+
+  it('★ 调用点把 selection 传给 resolveCredential，并读出 selection.accountId', () => {
+    expect(source).toMatch(/resolveCredential\(\s*options\.model\s*,\s*options\.sessionId\s*,\s*selection\s*\)/)
+    expect(source).toMatch(/selection\.accountId/)
+  })
 })
 
 describe('autoclaw（内部私有转发，形态不同）', () => {
