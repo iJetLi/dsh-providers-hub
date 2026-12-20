@@ -1101,10 +1101,19 @@ export class LobsteraiAdapter extends LlmAdapter {
     // ⚠️ **入口用 `isCatalogFreshFor`**：用户在 Jet Hub 改开关后要**立即**重拉
     //    （规格 §6 的正确性要求，见 `invalidateCatalogCache`）。本方法只有这一处
     //    判据，且它在 gate **之前**（拉不到就用旧值），故整条路径都安全。
-    if (this.remoteModels !== undefined && !this.options.modelAccess?.needsRefresh()
-      && isCatalogFreshFor(this.product.id, this.catalogAt, this.options.now?.() ?? Date.now())) {
+    const access = this.options.modelAccess
+    const nowMs = this.options.now?.() ?? Date.now()
+    if (this.remoteModels !== undefined && !access?.needsRefresh()
+      && isCatalogFreshFor(this.product.id, this.catalogAt, nowMs)) {
       return
     }
+    // ⚠️ 冷启动全部账号失败时 `merged` 为空 ⇒ `remoteModels` 仍是 undefined，
+    //    上面那条早退被短路。若直接交给 catalogGate，重查节奏会落回 gate 的 30s 冷却，
+    //    而不是 `access.retryAt` 的 60s 退避（或 40302 的 until）——gate 并不认识
+    //    `access.needsRefresh()`。⇒ 这里让 access 的退避同样作用于「尚未有目录」的状态。
+    //    ⚠️ 只在池里有账号时约束：账号池为空时接线回落到单凭据 `fetchModels(pool)`，
+    //    那条路不归 modelAccess 管（`hasPoolAccounts()` 为 false ⇒ 照常放行）。
+    if (this.remoteModels === undefined && access?.hasPoolAccounts() && !access.needsRefresh()) return
     // 闸门：并发去重 + 失败/空结果冷却（依据见 src/remote-catalog-gate.ts）。
     await this.catalogGate.run(async () => {
       const models = await fetchRemote()
@@ -1271,19 +1280,18 @@ export class LobsteraiAdapter extends LlmAdapter {
     await this.catalog.refresh?.()
   }
 
-  async refreshForPanel(): Promise<void> {
-    this.catalogGate.reset()
-    await this.refresh()
-  }
-
   listAllModels() {
     const blocked = this.options.modelAccess?.blockedLabel()
     return this.catalog.listAllModels().map(model => {
       const accountRestrictions = this.options.modelAccess?.restrictions(model.id)
       if (!accountRestrictions?.length) return model
-      if (blocked) return { ...model, accountRestrictions, name: model.name + ' · ' + blocked, description: '上游限制账号访问，请在官方客户端核实状态，避免连续重试。' }
       const remote = this.remoteMeta.get(model.id)
-      const description = remote && descriptionWithHint(remote)
+      const upstream = remote && descriptionWithHint(remote)
+      // ⚠️ 不改 `name`：倍率/短标签由 displayNameFor 拼好，聚合按**末尾锚定**解析倍率
+      //    （` · x倍率` 被挤出末尾会让倍率变成 Infinity）。全号受限是账号级信息，
+      //    整句放 `description`（`model.list` 透传），只**追加**、不覆盖上游原文。
+      const reason = blocked === undefined ? '' : `${blocked}，请在官方客户端核实状态，避免连续重试。`
+      const description = [upstream, reason].filter((part): part is string => part !== undefined && part.length > 0).join('\n')
       return { ...model, accountRestrictions, ...(description ? { description } : {}) }
     })
   }
@@ -1430,8 +1438,7 @@ export class LobsteraiAdapter extends LlmAdapter {
       const blocked = access.blockedLabel()
       if (blocked) throw new LlmError('lobsterai: ' + blocked + '，请在官方客户端核实状态，避免连续重试。', 'PERMISSION')
       const rules = access.restrictions(options.model)
-      const reason = rules.some(r => r.reason === 'catalog-failed') ? '账号目录读取失败，请刷新后重试'
-        : rules.some(r => r.reason === 'membership') ? '该模型需要有效订阅' : '当前账号不可用'
+      const reason = rules.some(r => r.reason === 'membership') ? '该模型需要有效订阅' : '当前账号不可用'
       throw new LlmError(`lobsterai: ${options.model} ${reason}`, 'PERMISSION')
     }
     const imageRefs = new Map<string, unknown>()

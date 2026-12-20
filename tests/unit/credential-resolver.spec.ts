@@ -548,6 +548,120 @@ describe('createCredentialResolver · 骨架 C（buddy 协议分档）', () => {
   })
 })
 
+/**
+ * F7/A8：`excludedAccounts`（模型权限排除集）此前**没有直接用例** ——
+ * 只有「接线源码里出现过 `excludedAccounts`」之类的文本断言，行为链路上
+ * 「部分账号受限时三条选号腿各自是否真的跳过它」全无覆盖。
+ *
+ * 三条腿（缺任一条都会把受限账号派出去）：
+ * 1. **免费首发**（buddy 的 `free` 短路，不经 selector）；
+ * 2. **余额分档**（`pickBuddyAccount` 的候选集）；
+ * 3. **池兜底**（`getAvailableAccount` 的 `tried` 集合，以及「被排除后不得退固定 ref」）。
+ */
+describe('createCredentialResolver · excludedAccounts（模型权限排除集）贯穿三条选号腿', () => {
+  const ENTRIES = [
+    { id: 'restricted', provider: 'buddy', credentialRef: 'R1' },
+    { id: 'allowed', provider: 'buddy', credentialRef: 'R2' },
+  ]
+  const RAW = { R1: '{"from":"restricted"}', R2: '{"from":"allowed"}' }
+  const EXCLUDED = new Set(['restricted'])
+  const read = async (ref: string): Promise<unknown> => {
+    if (ref === 'R1') return { from: 'restricted' }
+    if (ref === 'R2') return { from: 'allowed' }
+    return undefined
+  }
+  function resolverOf(options: {
+    pool?: ResolverPool
+    selector: unknown
+    isFreeModel: (modelId?: string) => Promise<boolean> | boolean
+  }) {
+    return createCredentialResolver<unknown>(
+      { pool: options.pool ?? poolOf(ENTRIES, RAW) },
+      {
+        product: { id: 'buddy', displayName: 'CodeBuddy' },
+        excludedAccounts: () => EXCLUDED,
+        readCredential: read,
+        fallback: { kind: 'ref', refName: 'FALLBACK' },
+        balance: {
+          kind: 'buddy',
+          selector: options.selector as never,
+          lockedError: (reason) => new Error(reason.kind),
+          isFreeModel: options.isFreeModel,
+        },
+      },
+    )
+  }
+
+  it('部分账号受限 ⇒ 免费首发 / 余额分档 / 池兜底都跳过受限号', async () => {
+    // ① 免费首发：不调 selector，只按候选顺序读凭据；restricted 排在池首也不得选中
+    const freeSelectorCalls: string[][] = []
+    const free = resolverOf({
+      selector: {
+        select: async (candidates: readonly { id: string }[]) => {
+          freeSelectorCalls.push(candidates.map(c => c.id))
+          return { ok: false as const, reason: { kind: 'no-candidates' } }
+        },
+      },
+      isFreeModel: () => true,
+    })
+    expect(await free('m')).toEqual({ from: 'allowed' })
+    expect(freeSelectorCalls, '免费路径本来就不该调 selector').toEqual([])
+
+    // ② 余额分档：selector 收到的候选里不得出现受限号
+    const selectorCalls: string[][] = []
+    const paid = resolverOf({
+      selector: {
+        select: async (candidates: readonly { id: string }[]) => {
+          selectorCalls.push(candidates.map(c => c.id))
+          const account = candidates[0]
+          return account
+            ? { ok: true as const, account, balance: { id: account.id, ok: true } }
+            : { ok: false as const, reason: { kind: 'no-candidates' } }
+        },
+      },
+      isFreeModel: () => false,
+    })
+    expect(await paid('m')).toEqual({ from: 'allowed' })
+    expect(selectorCalls).toEqual([['allowed']])
+
+    // ③ 池兜底：分档耗尽时把 restricted 放进 tried ⇒ pool 不会选回它
+    const fallbackPool = poolOf(ENTRIES, RAW)
+    const fallback = resolverOf({
+      pool: fallbackPool,
+      selector: { select: async () => ({ ok: false as const, reason: { kind: 'exhausted' } }) },
+      isFreeModel: () => false,
+    })
+    expect(await fallback('m')).toEqual({ from: 'allowed' })
+    expect(fallbackPool.calls, '池兜底的排除集必须含受限号').toEqual(['buddy|m|restricted'])
+  })
+
+  it('唯一账号被排除 ⇒ 池兜底取不到，也不回落固定 ref 绕过权限判断', async () => {
+    const refs: string[] = []
+    const pool = poolOf([ENTRIES[0]!], RAW)
+    const resolve = createCredentialResolver<unknown>(
+      { pool },
+      {
+        product: { id: 'buddy', displayName: 'CodeBuddy' },
+        excludedAccounts: () => EXCLUDED,
+        readCredential: async (ref) => {
+          refs.push(ref)
+          return read(ref)
+        },
+        fallback: { kind: 'ref', refName: 'FALLBACK' },
+        balance: {
+          kind: 'buddy',
+          selector: { select: async () => ({ ok: false as const, reason: { kind: 'exhausted' } }) } as never,
+          lockedError: (reason) => new Error(reason.kind),
+          isFreeModel: NO_FREE_MODEL,
+        },
+      },
+    )
+    expect(await resolve('m')).toBeUndefined()
+    expect(pool.calls).toEqual(['buddy|m|restricted'])
+    expect(refs, '被排除的账号不得经固定 ref 回落复活').toEqual([])
+  })
+})
+
 describe('createCredentialResolver · 骨架 D（loomy 协议分档）', () => {
   function make(overrides: {
     pool: ResolverPool

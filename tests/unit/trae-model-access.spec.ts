@@ -352,6 +352,37 @@ describe('TRAE 模型访问 · 双审补齐', () => {
     expect(block).toMatch(/excludedAccounts:\s*[A-Za-z_$][\w$]*\s*=>\s*traeAccess\.excluded\(\s*[A-Za-z_$][\w$]*\s*\)/)
   })
 
+  it('F1/M16 源码级接线守卫：聚合 modelRoutable 四家都判（删任一家即红）', () => {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const index = readFileSync(join(here, '../../src/index.ts'), 'utf8')
+    const code = index
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .filter(line => !line.trim().startsWith('//'))
+      .join('\n')
+    const registration = code.indexOf('registerAggregateLlm(ctx, {')
+    expect(registration).toBeGreaterThan(-1)
+    const start = code.indexOf('modelRoutable:', registration)
+    expect(start).toBeGreaterThan(registration)
+    const end = code.indexOf('aliases:', start)
+    expect(end).toBeGreaterThan(start)
+    const block = code.slice(start, end)
+    // 逐个分支核对：provider id 与它调用的权限判据必须**出现在同一个 if 分支里**，
+    // 不能只看整段文本里两个字符串都出现过（那可能一个是注释/一个是别家的调用）。
+    const branches = block.split(/if\s*\(\s*provider\s*===\s*/).slice(1)
+    const guarded = (id: RegExp, call: RegExp) => {
+      const hit = branches.find(branch => id.test(branch) && call.test(branch))
+      expect(hit, `modelRoutable 缺少 ${id} 分支（或不再调用 ${call}）`).toBeDefined()
+    }
+    // #269 的 TRAE 账号级预过滤：机械取 PR 侧会把它静默删掉（fail-open）。
+    guarded(/TRAE\.id/, /traeAccess\.routable\(/)
+    guarded(/LOBSTERAI\.id/, /lobsteraiAccess\.permitted\(/)
+    guarded(/AGNESCODE\.id/, /agnescodeAdapter\.routable\(/)
+    guarded(/AGNESCODE_INTL\.id/, /agnescodeIntlAdapter\.routable\(/)
+    // 旧的单家条件式写法（只判 TRAE）若回来，也必须红。
+    expect(block).not.toMatch(/provider\s*!==\s*TRAE\.id/)
+  })
+
   it('F3 429 换号后的空 SSE 仍能在该账号上重试一次并拿到有效流', async () => {
     const { adapter, accounts, pool, fetcher, tiers } = fixture()
     accounts.splice(0, accounts.length, account('a'), account('b'))

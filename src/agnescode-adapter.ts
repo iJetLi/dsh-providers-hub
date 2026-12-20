@@ -170,7 +170,7 @@ export class AgnescodeAdapter extends LlmAdapter {
     const models = await this.skeletonCatalog.listModels(provider)
     if (!this.options.readSubscription) return models
     const ids = this.accountIds()
-    return models.filter(m => ids.some(id => !this.reason(id, m.id)))
+    return models.filter(m => ids.some(id => !this.blocks(id, m.id)))
   }
 
   /**
@@ -214,14 +214,26 @@ export class AgnescodeAdapter extends LlmAdapter {
     return row.restrictions?.get(model)
   }
 
+  /**
+   * 该账号是否**明确**挡住这个模型。
+   *
+   * `catalog-failed`（目录/套餐读取失败、档位未知、尚无快照）是「未知」而不是否定：
+   * 与 #269 TRAE 及今日文档同口径，发送侧 fail-open，照常尝试请求。
+   * 展示用的 `reason()` 仍保留 `catalog-failed`，供 `accountRestrictions` 说明原因。
+   */
+  private blocks(accountId: string, model: string): boolean {
+    const reason = this.reason(accountId, model)
+    return reason !== undefined && reason !== 'catalog-failed'
+  }
+
   private permitted(model: string): boolean {
-    return this.accountIds().some(id => !this.reason(id, model))
+    return this.accountIds().some(id => !this.blocks(id, model))
   }
 
   routable(model: string): boolean {
     const accounts = this.options.accountPool?.listAccountsByProvider?.(this.product.id)
     if (!accounts) return this.permitted(model)
-    return accounts.some(a => a.enabled && !isPolicyBlockedAccount(a) && !this.reason(a.id, model)
+    return accounts.some(a => a.enabled && !isPolicyBlockedAccount(a) && !this.blocks(a.id, model)
       && !(Number(a.modelRateLimits?.[model]) > Date.now()))
   }
 
@@ -326,13 +338,6 @@ export class AgnescodeAdapter extends LlmAdapter {
     await this.warming
   }
 
-  private catalogRevision = 0
-
-  /** 手动刷新独立于后台刷新器，不改变普通读取的缓存周期。 */
-  async refreshForPanel(): Promise<void> {
-    await this.catalog(true)
-  }
-
   /**
    * 当前生效的目录（远端优先、失败回落兜底表）。
    *
@@ -365,11 +370,10 @@ export class AgnescodeAdapter extends LlmAdapter {
     return this.options.fetchImpl ?? this.options.fetchFor?.(accountId) ?? getChannelFetcher(this.product.id, accountId)
   }
 
-  private async catalog(force = false): Promise<readonly CatalogEntry[]> {
-    const revision = force ? ++this.catalogRevision : this.catalogRevision
+  private async catalog(): Promise<readonly CatalogEntry[]> {
     const slots = await this.options.slots()
     if (slots.length === 0) {
-      if (this.options.readSubscription && revision === this.catalogRevision) this.lastCatalog = []
+      if (this.options.readSubscription) this.lastCatalog = []
       return []
     }
     const now = Date.now()
@@ -385,7 +389,7 @@ export class AgnescodeAdapter extends LlmAdapter {
       const credentialKey = `${base}|${agnescodeCredentialFingerprint(slot.credential)}`
       const cached = this.lastCatalog.find((item) => item.accountId === accountId
         && item.credentialKey === credentialKey)
-      if (!force && cached !== undefined && now - cached.at < ((cached.failed || cached.unknownTier) ? WARM_THROTTLE_MS : CATALOG_TTL_MS)) {
+      if (cached !== undefined && now - cached.at < ((cached.failed || cached.unknownTier) ? WARM_THROTTLE_MS : CATALOG_TTL_MS)) {
         nextCache.push(cached)
         if (cached.failed) { anyFailed = true; continue }
         for (const entry of cached.entries) {
@@ -426,8 +430,6 @@ export class AgnescodeAdapter extends LlmAdapter {
       nextCache.push({ at: Date.now(), accountId, bffBase: base, credentialKey, entries: [], failed: true })
       anyFailed = true
     }
-    // 手动刷新之前开始的慢请求不能覆盖新权限。
-    if (revision !== this.catalogRevision) return this.syncCatalogEntries()
     this.lastCatalog = nextCache
     // ⚠️ 失败时刻只喂给**预热节流**（`warmCatalog`），不影响本次返回值。
     if (anyFailed) this.lastCatalogFailAt = now
@@ -459,13 +461,13 @@ export class AgnescodeAdapter extends LlmAdapter {
       await this.catalog()
       const available = slots.filter(s => {
         const row = this.lastCatalog.find(c => c.accountId === s.accountId)
-        return row && row.credentialKey === `${trustAgnescodeBffBase(s.credential.bff_base)}|${agnescodeCredentialFingerprint(s.credential)}`
-          && !this.reason(s.accountId, options.model)
+        // 尚无快照 / 快照属于旧凭据 ⇒ 目录未知（catalog-failed）⇒ fail-open，照常尝试。
+        if (!row || row.credentialKey !== `${trustAgnescodeBffBase(s.credential.bff_base)}|${agnescodeCredentialFingerprint(s.credential)}`) return true
+        return !this.blocks(s.accountId, options.model)
       })
       if (!available.length) {
         const reasons = slots.map(s => this.reason(s.accountId, options.model))
-        const why = reasons.includes('catalog-failed') ? '目录或套餐读取失败，请刷新后重试'
-          : reasons.includes('membership') ? '该模型需要更高订阅权限' : '当前账号不可用'
+        const why = reasons.includes('membership') ? '该模型需要更高订阅权限' : '当前账号不可用'
         throw new LlmError(`${this.product.id}: ${options.model} ${why}`, 'PERMISSION')
       }
       slots = available

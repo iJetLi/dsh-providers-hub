@@ -14,9 +14,14 @@ export function lobsteraiCatalogBlock(status: number, body: unknown): Block | un
   const access = envelope?.data?.accountAccess
   if (String(envelope?.code) !== '40302' || !access || typeof access !== 'object') return undefined
   const until = typeof access.restrictedUntil === 'string' ? Date.parse(access.restrictedUntil) : NaN
-  return Number.isFinite(until) && until > Date.now()
-    ? { until, retryAt: until }
-    : { retryAt: Date.now() + 20 * 60_000 }
+  if (Number.isFinite(until)) {
+    // 明确的恢复时间已过期 ⇒ 不再当作受限（返回 undefined），由下一次正常目录请求重试。
+    // 不能回退成 +20min 退避：上游若反复回同一个过期时间戳，每次刷新都会再续 20 分钟，
+    // 可能无限期挡住已经到期的用户。
+    return until > Date.now() ? { until, retryAt: until } : undefined
+  }
+  // 没有可用的恢复时间（缺字段 / 无法解析）⇒ 只作短期退避，不伪造恢复时刻。
+  return { retryAt: Date.now() + 20 * 60_000 }
 }
 
 /** 一个账号的 accessible 只对该账号有效。目录里保留各号的并集。 */
@@ -37,6 +42,17 @@ export class LobsteraiModelAccess {
     const accounts = this.enabled()
     return Date.now() >= this.retryAt || accounts.length !== this.snapshots.size
       || accounts.some(a => this.snapshots.get(a.id)?.ref !== a.credentialRef)
+  }
+
+  /**
+   * 账号池里是否有账号（不论启用与否）。
+   *
+   * 目录接线在**账号池为空**时回落到单凭据 `fetchModels(pool)`（见 `src/index.ts`），
+   * 那条路不归本类管；只有池里有账号时，`needsRefresh()` 的退避才可作为「别重查」
+   * 的依据（冷启动全失败时尤其如此，见 `ensureRemoteModels`）。
+   */
+  hasPoolAccounts(): boolean {
+    return this.accounts().length > 0
   }
 
   async refresh(): Promise<LobsteraiRemoteModel[]> {
@@ -95,9 +111,11 @@ export class LobsteraiModelAccess {
     for (const a of accounts) {
       const row = this.snapshots.get(a.id)
       if (row?.ref !== a.credentialRef || !row.block) return undefined
-      earliest = Math.min(earliest, row.block.until ?? 0)
+      // ⚠️ 没有 `until` 的账号不参与最早恢复时刻：`?? 0` 会让 min 恒为 0，
+      //    把其它账号明确给出的恢复时间一起抹掉。
+      if (row.block.until !== undefined) earliest = Math.min(earliest, row.block.until)
     }
-    return earliest > Date.now()
+    return Number.isFinite(earliest) && earliest > Date.now()
       ? '账号受限，预计 ' + new Date(earliest).toISOString().slice(0, 19).replace('T', ' ') + ' UTC 恢复'
       : '账号受限'
   }
@@ -110,15 +128,19 @@ export class LobsteraiModelAccess {
   }
 
   excluded(id: string): Set<string> {
-    // 冷启动时凭据解析器也服务于目录加载和独立探测。推理前由适配器先读目录。
-    if (!this.snapshots.size) return new Set()
-    return new Set(this.restrictions(id).map(r => r.accountId))
+    // 与 #269 TRAE 同口径：明确受限才排除；目录读取失败 / 尚未读到（catalog-failed）
+    // 是「未知 ≠ 否定」，fail-open（照常尝试）。冷启动尚无快照时同样如此。
+    return new Set(this.restrictions(id).filter(r => r.reason !== 'catalog-failed').map(r => r.accountId))
   }
 
   permitted(id: string, checkCooldown = false): boolean {
     const enabled = this.enabled()
     if (!enabled.length) return !this.accounts().length
-    return enabled.some(a => !this.reason(a, id)
-      && (!checkCooldown || !(Number(a.modelRateLimits?.[id]) > Date.now())))
+    return enabled.some(a => {
+      const reason = this.reason(a, id)
+      // 目录读取失败（catalog-failed）不是否定：与 #269 TRAE 的 permitted 同口径放行。
+      if (reason !== undefined && reason !== 'catalog-failed') return false
+      return !checkCooldown || !(Number(a.modelRateLimits?.[id]) > Date.now())
+    })
   }
 }

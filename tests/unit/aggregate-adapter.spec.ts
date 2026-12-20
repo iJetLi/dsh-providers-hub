@@ -4970,3 +4970,70 @@ describe('★★★ 下游拿到 finish 就收工（issue #214 衍生）', () =>
     ).toBe('buddy')
   })
 })
+
+/**
+ * F7/A7：`modelRoutable` 在聚合层有**两处**检查（建池时的 `availableByModel`
+ * 与请求期间的 `targetAvailableNow`）。只锁其中一处，另一处被删/被绕过时仍会
+ * 把受限模型派发出去 —— 故两处各写一条阳性 + 阴性对照。
+ */
+describe('modelRoutable：聚合层的两处复核都有牙', () => {
+  type Target = { provider: string; realId: string }
+  function whitebox(adapter: AggregateAdapter) {
+    return adapter as unknown as {
+      availableByModel(
+        targets: readonly Target[],
+        signal?: AbortSignal,
+        known?: ReadonlyMap<string, boolean>,
+      ): Promise<Map<Target, boolean>>
+      targetAvailableNow(target: Target, signal?: AbortSignal): Promise<boolean>
+    }
+  }
+  const target: Target = { provider: 'lobsterai', realId: 'qwen4-max' }
+  const blocked = (provider: string, model: string) =>
+    !(provider === target.provider && model === target.realId)
+
+  it('routable=false ⇒ targetAvailableNow 为 false，且不再去池里取号', async () => {
+    let poolCalls = 0
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async () => {
+        poolCalls++
+        return { entry: { id: 'a1' }, credential: {} }
+      },
+    } as never
+    const adapter = new AggregateAdapter({} as never, {
+      accountPool: pool, modelRoutable: blocked, expiryProbe: async () => 0,
+    })
+    expect(await whitebox(adapter).targetAvailableNow(target)).toBe(false)
+    expect(poolCalls, 'modelRoutable=false 时不得再去池里取号').toBe(0)
+    // 阳性对照：别的模型照常问池（否则一个恒 false 的实现也能过上面那条）
+    expect(await whitebox(adapter).targetAvailableNow({ provider: 'lobsterai', realId: 'other' })).toBe(true)
+    expect(poolCalls).toBe(1)
+  })
+
+  it('routable=false ⇒ availableByModel 为 false，不被 known=true 或池可用改回 true', async () => {
+    let poolCalls = 0
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async () => {
+        poolCalls++
+        return { entry: { id: 'a1' }, credential: {} }
+      },
+    } as never
+    const adapter = new AggregateAdapter({} as never, {
+      accountPool: pool, modelRoutable: blocked, expiryProbe: async () => 0,
+    })
+    // known 里写着 true（例如上一轮查池可用）：modelRoutable 的否定必须优先。
+    const known = new Map([[`${target.provider}\u0000${target.realId}`, true]])
+    const result = await whitebox(adapter).availableByModel([target], undefined, known)
+    expect(result.get(target)).toBe(false)
+    expect(poolCalls, 'modelRoutable=false 时不得再查池').toBe(0)
+    // 阳性对照：可路由的模型沿用 known=true / 或现查池为真
+    const other: Target = { provider: 'lobsterai', realId: 'other' }
+    const knownOther = new Map([[`${other.provider}\u0000${other.realId}`, true]])
+    expect((await whitebox(adapter).availableByModel([other], undefined, knownOther)).get(other)).toBe(true)
+    const fresh: Target = { provider: 'lobsterai', realId: 'fresh' }
+    expect((await whitebox(adapter).availableByModel([fresh])).get(fresh)).toBe(true)
+    expect(poolCalls, '可路由的模型仍要走原来的查池路径').toBe(1)
+  })
+})

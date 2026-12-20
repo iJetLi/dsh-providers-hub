@@ -221,9 +221,22 @@ dsh plugin --profile <name> add "https://gitee.com/iJetLi/deepseek-harness-codea
 
 **LobsterAI 与 AgnesCode 双站的模型权限**
 
-管理端保留受限模型并按账号显示原因。LobsterAI 以各账号目录的 `accessible` 为准，AgnesCode 按模型的 `allowed_subscription` 匹配本账号订阅。只有具备权限的账号参与选号，若全部账号受限，该渠道的模型退出聚合候选。账号权限与临时限流分开记录，权限读取失败不视为免费档。
+管理端保留受限模型并按账号显示原因。LobsterAI 以各账号目录的 `accessible` 为准，AgnesCode 按模型的 `allowed_subscription` 匹配本账号订阅。只有具备权限的账号参与选号；若全部账号都**明确**受限，该渠道的模型退出聚合候选。账号权限与临时限流分开记录。
 
-支持手动刷新目录的管理端可在套餐变动后点击渠道「可用模型」的刷新按钮。单独刷新聚合列表不会强制重新查询每个账号。
+**目录读取失败或订阅档未知时发送侧 fail-open**：未知不是否定 —— 管理端仍在 `accountRestrictions` 里标 `catalog-failed` 供展示，但不再把该账号当作无可选权限，`listModels` 与发送都会照常尝试（对齐 Today / TRAE 的既有约定）。明确的 `accessible === false`、订阅档不匹配、40302 账号受限、套餐拒绝（`subscription_required` / 1005）仍然阻断。
+
+权限随目录刷新重判：LobsterAI 目录读时 TTL 20 分钟（另有 20 分钟的后台目录刷新器），失败后按 60 秒退避重试；AgnesCode 读时 TTL 5 分钟，目录/档位未知的条目按 60 秒节流重查。升级或到期后，下一次目录刷新（TTL 到期重读或后台刷新器）就会按新权限重判；本版本**没有**「点击刷新按钮立刻重查」的入口。
+
+**依据强度（LobsterAI / AgnesCode 权限判定）**
+
+- **有实测依据**：LobsterAI 目录的 `accessible` / `subscriptionPriority` / `restrictionHint`（2026-11-17 未订阅账号的一份 21 条快照）；AgnesCode `allowed_subscription` 的取值（`agnes-*` 为 `[]`，其余为 `["Starter","Plus","Pro"]`，2026-11-19 两站目录）与免费档请求回 403 `subscription_required`（同日真机）。
+- **推断、未用真实订阅账号验证**：`40302`、`data.accountAccess.restrictedUntil`、`credits-balance` 的 `level_name` / `level`、`/api/v2/subscription/plans`、以及 `level_name` 与 `allowed_subscription` 是否同名 —— 这些字段/端点在本仓**零取证**（只有 `allowed_subscription` 的取值有上条文档），实现按字段名与语义推断写成。`level === 0 ⇒ 'Free'`、`plans` 的数组 / `{plans:[…]}` 两种形态同样未经真实账号核对。
+- **`subscriptionPriority === true ⇒ membership`** 只是 2 条样本的共现观察（见 `docs/agent-notes/misc.md` 的「订阅闸门三件套」），不是独立取证：样本只有 21 条、2 条受限模型恰好同时 `subscriptionPriority:true`；若该字段真实语义不是「订阅专享」，这个归类整体错。
+- **字段不符时静默降级成 `catalog-failed`**（面板可见）：上游改名/改形状时读不到档位或 `accessible`。现在 fail-open 后 = **不阻断**，但仍**拿不到权限判定** —— 受限模型会照常出现在选择器里，直到上游在请求时明确拒绝（如 AgnesCode 的 403 `subscription_required`）。
+
+**已知限制（只登记，不改行为）**
+
+- AgnesCode 的 `subscription_required` 运行期记忆记在当前目录缓存里（`cached.restrictions`）；目录 TTL 到期重拉后会丢失这条记忆，需要等上游再次 403 才重新记录。它只影响提示与选号，不影响鉴权，也不写临时限流。
 
 ### 2.2 「面板入口」：两个入口二选一
 
