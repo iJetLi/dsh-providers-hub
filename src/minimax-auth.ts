@@ -11,6 +11,7 @@
 import { Service } from '@deepseek-ai/cordis'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { Context } from '@deepseek-ai/cordis'
+import { parseMinimaxAccess } from './minimax-model-access.js'
 import type { AccountPool } from './account-pool.js'
 import {
   refreshAccountWithReconcile,
@@ -1287,6 +1288,22 @@ export class MinimaxAuth extends Service {
   ): Promise<readonly MinimaxModelEntry[]> {
     const raw = await this.fetchRawModels(credential, accountId)
     return raw ?? this.product.fallbackModels.map(fallbackToEntry)
+  }
+
+  /** 只读账号的模型权益，使用与该账号目录查询一致的站点和网络配置。 */
+  async fetchModelAccess(credential: MinimaxCredential, accountId: string) {
+    const pool = ownAccountPool<AccountPool>(this.ctx)
+    const response = await minimaxFetch(
+      this.product.apiHost + '/matrix/api/v1/commerce/get_membership_info',
+      () => {
+        const headers = minimaxHeadersFor(credential, pool?.minimaxXff?.(), this.product.id)
+        headers.set('Content-Type', 'application/json')
+        return { method: 'POST', headers, body: '{}', signal: AbortSignal.timeout(10_000) }
+      },
+      { fetcher: this.fetcherFor(accountId) },
+    )
+    if (!response.ok) return undefined
+    return parseMinimaxAccess(await response.json())
   }
 
   /**

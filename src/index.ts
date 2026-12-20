@@ -142,6 +142,7 @@ import { fetchCreditBalance, type CreditBalance } from './credits.js'
 import { fetchAutoclawBalanceDetailed, fetchAutoclawCreditBalance } from './autoclaw-credits.js'
 import type { RaccoonCredential } from './raccoon.js'
 import { MinimaxAuth } from './minimax-auth.js'
+import { MinimaxModelAccess } from './minimax-model-access.js'
 import { registerMinimaxLlm } from './minimax-adapter.js'
 // ⚠️ 2026-10-24 本地试验版：journal 落盘根目录（`~/.dsh`，与 state.json 同源）。
 import { resolveJetHubHome } from './jet-hub-store.js'
@@ -4136,7 +4137,17 @@ export function apply(ctx: Context): void {
   //    **精准续它** —— 旧写法续的是「池内第一个可用账号」，那可能是另一个号
   //    （选号器与 401 时刻之间隔着一整轮请求，池序没变但账号状态变了）。
   let lastPickedMinimaxAccount = ''
+  const minimaxAccessFor = (auth: MinimaxAuth, provider: string) => new MinimaxModelAccess(
+    () => pool.listAccountsByProvider(provider),
+    async (ref, id) => {
+      const credential = await resolveMinimaxCredentialByRef(ref)
+      if (!credential?.access_token) return undefined
+      return auth.fetchModelAccess(credential, id)
+    },
+  )
+  const minimaxAccess = minimaxAccessFor(minimax, MINIMAX.id)
   const minimaxAdapter = registerMinimaxLlm(ctx, {
+    modelAccess: minimaxAccess,
     credentialRef: credentialRef(MINIMAX.defaultCredentialRef),
     // provider 实参用 MINIMAX 而非字面量：写死字面量在改名/多产品场景下
     // 会静默查不到账号（本插件在 workbuddy 上踩过同类坑）。
@@ -4153,6 +4164,7 @@ export function apply(ctx: Context): void {
         //    与下面 MINIMAX_INTL 那份逐字重复 ⇒ 改一处漏一处；已抽成
         //    `resolveMinimaxCredentialByRef`）。历史形态是**裸 `JSON.parse`**，
         //    逐字保留，不在此处加形状校验（那会是行为变更）。
+        excludedAccounts: model => minimaxAccess.excluded(model),
         readCredential: resolveMinimaxCredentialByRef,
         /**
          * ⚠️ **2026-10-20 新增**（用户报障：「MiniMax Code 积分也有到期时间，
@@ -4185,7 +4197,8 @@ export function apply(ctx: Context): void {
            */
           reportPickedAccount: true,
         },
-        fallback: { kind: 'ref', refName: MINIMAX.defaultCredentialRef },
+        fallback: { kind: 'custom', resolve: async () => pool.listAccountsByProvider(MINIMAX.id).length
+          ? undefined : resolveMinimaxCredentialByRef(MINIMAX.defaultCredentialRef) },
         // 区分「全部限流」与「没登录」（见该助手的说明，IKJOZ9）。
         throwIfAllRateLimited: throwIfAllAccountsRateLimited,
       },
@@ -4264,7 +4277,9 @@ export function apply(ctx: Context): void {
   })
   // ⚠️ 与中国版同因（2026-10-24）：记住「上一次选中的账号」，精准续期。
   let lastPickedMinimaxIntlAccount = ''
+  const minimaxIntlAccess = minimaxAccessFor(minimaxIntl, MINIMAX_INTL.id)
   const minimaxIntlAdapter = registerMinimaxLlm(ctx, {
+    modelAccess: minimaxIntlAccess,
     credentialRef: credentialRef(MINIMAX_INTL.defaultCredentialRef),
     // ⚠️ provider 实参必须是 MINIMAX_INTL：写死 MINIMAX 会让国际站永远查不到
     // 自己的账号（本插件在 workbuddy 上踩过同类坑）。
@@ -4277,6 +4292,7 @@ export function apply(ctx: Context): void {
         product: MINIMAX_INTL,
         // ⚠️ 与中国版**共用同一个**解析器（见 `resolveMinimaxCredentialByRef` 的说明）。
         //    两站凭据形状逐字相同（同一套 OAuth 实现，只换主机与 ref 前缀）。
+        excludedAccounts: model => minimaxIntlAccess.excluded(model),
         readCredential: resolveMinimaxCredentialByRef,
         // ⚠️ 与中国版**同因同日**新增（2026-10-20）：两站共用同一个
         //    `fetchMinimaxCreditBalanceDetailed`。
@@ -4293,7 +4309,8 @@ export function apply(ctx: Context): void {
           //    必须 `true`，写 `false` 会让 token 用量记不到国际站上（见中国版处说明）。
           reportPickedAccount: true,
         },
-        fallback: { kind: 'ref', refName: MINIMAX_INTL.defaultCredentialRef },
+        fallback: { kind: 'custom', resolve: async () => pool.listAccountsByProvider(MINIMAX_INTL.id).length
+          ? undefined : resolveMinimaxCredentialByRef(MINIMAX_INTL.defaultCredentialRef) },
         throwIfAllRateLimited: throwIfAllAccountsRateLimited,
       },
     ),
@@ -7388,6 +7405,8 @@ async function fetchBalanceReading(
     //    删掉任何一家都会静默 fail-open（聚合候选放行该家受限模型）。
     //    接线守卫见 tests/unit/trae-model-access.spec.ts 的 modelRoutable 四家断言。
     modelRoutable: (provider, model) => {
+      if (provider === MINIMAX.id) return minimaxAccess.permitted(model, true)
+      if (provider === MINIMAX_INTL.id) return minimaxIntlAccess.permitted(model, true)
       if (provider === TRAE.id) return traeAccess.routable(model)
       if (provider === LOBSTERAI.id) return lobsteraiAccess.permitted(model, true)
       if (provider === AGNESCODE.id) return agnescodeAdapter.routable(model)

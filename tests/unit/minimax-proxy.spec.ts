@@ -119,17 +119,18 @@ describe('② 接线：每个消费点都必须接上按账号的 fetcher（源�
    * 粗判据（源码文本断言对死分支无感），故**行为级判据在 ⑦ / ⑨ 组**；
    * 本组只负责「别把腿删了还不响」。
    */
-  it('⚠️ MinimaxAuth 登录 / 续期 / 目录 / 身份四条腿都接了 fetcherFor（精确计数）', () => {
-    // 6 处调用点：183（设备码）、212（轮询）、451（续期，经 grantOnce）、534（目录）、
-    // 670（身份自愈）、persistLogin 身份查询
+  it('⚠️ MinimaxAuth 登录 / 续期 / 目录 / 身份 / 模型权限都接了 fetcherFor（精确计数）', () => {
+    // 7 处调用点：设备码、轮询、续期、目录、身份自愈、登录身份查询、模型权益。
     // —— 逐条点名而不是只数总数，删掉任意一条都能立刻看出是哪条。
     expect(authSource).toContain('startMinimaxDeviceAuthorization(this.fetcherFor(accountId ?? \'\')')
     expect(authSource).toContain('fetcher: this.fetcherFor(options.accountId ?? \'\')')
     expect(authSource).toContain('this.fetcherFor(accountId ?? \'\')')      // grantOnce（续期）
     expect(authSource).toContain('fetcher: this.fetcherFor(accountId ?? \'\')') // fetchRawModels
     expect(authSource).toContain('this.fetcherFor(entry.id)')              // 自愈身份
-    // 总数兜底（防止有人用别的写法绕开上面的锚点后总数却变少）。
-    expect((authSource.match(/this\.fetcherFor\(/g) ?? []).length).toBe(6)
+    const access = authSource.slice(authSource.indexOf('async fetchModelAccess('), authSource.indexOf('async fetchRawModels('))
+    expect(access).toContain('fetcher: this.fetcherFor(accountId)')
+    // 新增查询也必须复用账号的网络通道。
+    expect((authSource.match(/this\.fetcherFor\(/g) ?? []).length).toBe(7)
   })
 
   it('⚠️ MinimaxAdapter 推理主路径走 fetcherFor(activeAccountId)，且在 send() 里现取', () => {
