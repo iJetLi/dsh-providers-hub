@@ -279,3 +279,26 @@ describe('★★ AStudio 思考档位本地拦截（上游对非法档位回 200
     expect(warnings, '不得为单档模型打「未声明任何档位」的假告警').toEqual([])
   })
 })
+/**
+ * PR #270 双审 C 补（2026-12-20）：astudio 的 `refreshCatalog` 先清 `remoteModels`
+ * 再拉；失败时不能把上一份成功的完整目录丢掉（否则手动刷新一次失败就退成兜底子集）。
+ */
+describe('★ AStudio 手动刷新失败保留旧目录（PR #270 双审 C）', () => {
+  it('refreshForPanel：前一次成功 → 刷新抛错 ⇒ 仍返回旧的完整目录且返回 false', async () => {
+    let broken = false
+    const clock = makeClock()
+    const { adapter } = makeAdapter({
+      remote: async () => {
+        if (broken) throw new Error('upstream 500')
+        return [remoteModel('xopglm52')]
+      },
+      clock,
+    })
+    const first = await adapter.listModels('astudio')
+    expect(first.map(m => m.id)).toContain('xopglm52')
+    broken = true
+    await expect(adapter.refreshForPanel()).resolves.toBe(false)
+    const after = await adapter.listModels('astudio')
+    expect(after.map(m => m.id), '刷新失败后退回了编译期兜底子集（丢掉了旧远端目录）').toContain('xopglm52')
+  })
+})

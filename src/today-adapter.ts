@@ -381,9 +381,15 @@ export class TodayAdapter extends LlmAdapter {
 
   private catalogRevision = 0
 
-  /** 手动刷新独立于后台刷新器，不改变普通读取的缓存周期。 */
-  async refreshForPanel(): Promise<void> {
-    await this.catalog(true)
+  /**
+   * 手动刷新独立于后台刷新器，不改变普通读取的缓存周期。
+   *
+   * 返回值只在这一轮**至少一个账号真的拿到了上游目录**时为 `true`；
+   * 全部失败 / 没有账号时为 `false` —— 调用方据此决定是否用这次读数覆盖聚合快照
+   * （失败时旧目录仍保留在 `lastCatalog` / `listModels` 里）。
+   */
+  async refreshForPanel(): Promise<boolean> {
+    return (await this.readCatalog(true)).ok
   }
 
   /** 管理面板保留全部官方模型。路由只使用 listModels 的可选子集。 */
@@ -451,7 +457,9 @@ export class TodayAdapter extends LlmAdapter {
     const seen = new Set<string>()
     const merged: CatalogEntry[] = []
     for (const cached of this.lastCatalog) {
-      if (cached.failed) continue
+      // ⚠️ `failed` 只表示「**这一次**刷新没读到」（见 catalog 的 catch 分支）：
+      //    上一份成功的 entries 会在失败时**保留**（不能把上游 500 当成模型消失），
+      //    故这里不能再按 `failed` 跳过整条 —— 否则旧模型仍会被清空。
       for (const entry of cached.entries) {
         if (entry.restriction || seen.has(entry.id)) continue
         seen.add(entry.id)
@@ -483,6 +491,10 @@ export class TodayAdapter extends LlmAdapter {
   }
 
   private async catalog(force = false): Promise<readonly CatalogEntry[]> {
+    return (await this.readCatalog(force)).entries
+  }
+
+  private async readCatalog(force: boolean): Promise<{ entries: readonly CatalogEntry[]; ok: boolean }> {
     const revision = force ? ++this.catalogRevision : this.catalogRevision
     const slots = await this.options.slots()
     /**
@@ -493,10 +505,11 @@ export class TodayAdapter extends LlmAdapter {
      * 面板上受限的模型退化成「从未见过」。槽位为空只说明「此刻没有账号可读」，
      * 不构成「账号目录里没有这个模型」的证据（未知 ≠ 否定）。
      */
-    if (slots.length === 0) return []
+    if (slots.length === 0) return { entries: [], ok: false }
     const now = Date.now()
     const nextCache: CatalogCacheEntry[] = []
     let anyFailed = false
+    let anySuccess = false
 
     for (const slot of slots) {
       const credentialKey = todayCredentialFingerprint(slot.credential.cookie_raw)
@@ -525,6 +538,7 @@ export class TodayAdapter extends LlmAdapter {
           },
         })
         nextCache.push({ at: Date.now(), accountId: slot.accountId, credentialKey, entries: models, failed: false })
+        anySuccess = true
       } catch (error) {
         /**
          * ⚠️ **目录读取失败必须留痕**（2026-12-19 双审 M2）。
@@ -537,16 +551,27 @@ export class TodayAdapter extends LlmAdapter {
         this.options.warn?.(
           `${this.product.id}: 账号 ${slot.accountId} 模型目录读取失败（${status === undefined ? '请求失败' : `HTTP ${status}`}），本轮跳过`,
         )
-        nextCache.push({ at: Date.now(), accountId: slot.accountId, credentialKey, entries: [], failed: true })
+        /**
+         * ⚠️ **失败不得把上一份成功目录清空**（2026-12-20 双审 C）：
+         * 上游 500 只说明「这一次没读到」，不是「这些模型消失了」。
+         * 同一账号 + 同一凭据的旧 entries 原样保留，只把 `failed` 与 `at` 记上
+         * ⇒ 60s（`WARM_THROTTLE_MS`）后重试；旧条目照常出现在 `listModels` 里。
+         * 冷启动（没有旧条目）才落空失败条目，行为与原来一致。
+         */
+        if (cached !== undefined && cached.entries.length > 0) {
+          nextCache.push({ ...cached, at: Date.now(), failed: true })
+        } else {
+          nextCache.push({ at: Date.now(), accountId: slot.accountId, credentialKey, entries: [], failed: true })
+        }
         anyFailed = true
       }
     }
 
     // 手动刷新之前开始的慢请求不能覆盖新权限。
-    if (revision !== this.catalogRevision) return this.syncCatalogEntries()
+    if (revision !== this.catalogRevision) return { entries: this.syncCatalogEntries(), ok: false }
     this.lastCatalog = nextCache
     if (anyFailed) this.lastCatalogFailAt = now
-    return this.syncCatalogEntries()
+    return { entries: this.syncCatalogEntries(), ok: anySuccess }
   }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {

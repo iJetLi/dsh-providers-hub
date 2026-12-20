@@ -418,3 +418,127 @@ describe('Today 三审补齐（目录失败 fail-open、新账号重读、超时
     expect(adapter.listAllModels()).toMatchObject([{ id: 'gemini-4-hydrogen', accountRestrictions: [{ accountId: 'a', reason: 'membership' }] }])
   })
 })
+
+/**
+ * 2026-12-20 双审 C / M12（PR #270）：
+ * - 手动刷新失败**不得清空**上一次成功的目录（上游 500 只是「这次没读到」）；
+ * - 失败如实回 `false`（RPC 据此报 `degraded`，不覆盖聚合快照）；
+ * - 手动刷新**之前**开始的慢读取不得覆盖刷新结果（`catalogRevision` 守卫）。
+ */
+describe('Today 双审补齐：强制刷新失败保留旧目录 / 慢读不得覆盖刷新', () => {
+  const catalog = '/v1/model-services/catalog'
+  const pro = { optionId: 'model.gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', description: '消耗 5.5 倍', tags: [{ text: 'Pro' }] }
+
+  function adapterWith(fetchImpl: (input: RequestInfo | URL) => Promise<Response>, accountId = 'a') {
+    return new TodayAdapter({
+      product: TODAY,
+      slots: async () => [{ accountId, credential: { ...makeCred('keep.sig'), realm: TODAY.realm } }],
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    })
+  }
+
+  it('前一次成功 → force 刷新上游 500 ⇒ listModels 仍保留旧模型，refreshForPanel 返回 false', async () => {
+    let calls = 0
+    const adapter = adapterWith(async input => {
+      const url = String(input)
+      if (url.endsWith('/api/token')) return okJson({ token: 'a' })
+      if (new URL(url).pathname === catalog) {
+        calls++
+        if (calls === 1) return okJson({ data: { official: { items: [pro] } } })
+        return new Response('upstream down', { status: 500 })
+      }
+      throw new Error('不应发起其它请求')
+    })
+    const first = await adapter.listModels('today')
+    expect(first.map(m => m.id)).toEqual(['gemini-4-hydrogen'])
+    await expect(adapter.refreshForPanel(), '上游 500 不是可信成功').resolves.toBe(false)
+    expect(calls).toBe(2)
+    const after = await adapter.listModels('today')
+    expect(after.map(m => m.id), '失败不得把上一份成功目录清空').toEqual(['gemini-4-hydrogen'])
+    expect(adapter.listAllModels().map(m => m.id), '面板同步视图同样保留').toContain('gemini-4-hydrogen')
+  })
+
+  it('失败后的旧目录按 60s 节流重试：60s 内不重打上游，过 60s 普通读取会再试', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const T0 = new Date('2026-12-20T00:00:00Z').getTime()
+    vi.setSystemTime(T0)
+    let calls = 0
+    let broken = false
+    const adapter = adapterWith(async input => {
+      const url = String(input)
+      if (url.endsWith('/api/token')) return okJson({ token: 'a' })
+      if (new URL(url).pathname === catalog) {
+        calls++
+        if (broken) return new Response('down', { status: 500 })
+        return okJson({ data: { official: { items: [pro] } } })
+      }
+      throw new Error('不应发起其它请求')
+    })
+    await adapter.listModels('today')
+    expect(calls).toBe(1)
+
+    // T0+61s：TTL（300s）内，但 force 仍绕过缓存 → 打上游并失败。
+    vi.setSystemTime(T0 + 61_000)
+    broken = true
+    await expect(adapter.refreshForPanel()).resolves.toBe(false)
+    expect(calls).toBe(2)
+
+    // 失败后 60s 内：普通读取命中「保留的旧目录」，不再打上游（节流）。
+    vi.setSystemTime(T0 + 61_000 + 59_000)
+    expect((await adapter.listModels('today')).map(m => m.id)).toEqual(['gemini-4-hydrogen'])
+    expect(calls, '失败后 60s 内不得重打').toBe(2)
+
+    // 过了 60s 节流（但仍未满 300s TTL）：普通读取必须再试一次。
+    broken = false
+    vi.setSystemTime(T0 + 61_000 + 60_001)
+    expect((await adapter.listModels('today')).map(m => m.id)).toEqual(['gemini-4-hydrogen'])
+    expect(calls, '失败 60s 后应重试（旧实现的 300s TTL 不会这么早重试）').toBe(3)
+  })
+
+  it('E：刷新成功后 listAllModels 的 accountRestrictions 仍保留', async () => {
+    const adapter = adapterWith(async input => {
+      const url = String(input)
+      if (url.endsWith('/api/token')) return okJson({ token: 'a' })
+      if (new URL(url).pathname === catalog) {
+        return okJson({ data: { official: { items: [{ ...pro, disabled: true }] } } })
+      }
+      return okJson({ data: { status: { plan: 'free' } } })
+    })
+    await adapter.listModels('today')
+    expect(adapter.listAllModels().find(m => m.id === 'gemini-4-hydrogen')?.accountRestrictions)
+      .toEqual([{ accountId: 'a', reason: 'membership' }])
+    await expect(adapter.refreshForPanel()).resolves.toBe(true)
+    expect(adapter.listAllModels().find(m => m.id === 'gemini-4-hydrogen')?.accountRestrictions,
+      '刷新后账号级限制丢失（面板会把受限账号误报成可选）').toEqual([{ accountId: 'a', reason: 'membership' }])
+  })
+
+  it('M12：手动刷新之前开始的慢读取不得覆盖刷新后的新目录', async () => {
+    const pending: Array<(response: Response) => void> = []
+    let calls = 0
+    const adapter = adapterWith(async input => {
+      const url = String(input)
+      if (url.endsWith('/api/token')) return okJson({ token: 'a' })
+      if (new URL(url).pathname === catalog) {
+        calls++
+        const n = calls
+        return await new Promise<Response>((resolve) => { pending.push((r) => resolve(r)) })
+      }
+      throw new Error('不应发起其它请求')
+    })
+    const newModel = { optionId: 'model.deepseek-v4-1-flash', name: 'New Model' }
+    // ① 先发起普通读取（修订 0），它的远端响应挂起（旧读）。
+    const slow = adapter.listModels('today')
+    await vi.waitFor(() => expect(pending.length).toBe(1))
+    // ② 期间手动刷新（修订 1）并先返回新目录。
+    const refresh = adapter.refreshForPanel()
+    await vi.waitFor(() => expect(pending.length).toBe(2))
+    pending[1]!(okJson({ data: { official: { items: [newModel] } } }))
+    await expect(refresh).resolves.toBe(true)
+    // ③ 迟到的旧读才返回旧目录。
+    pending[0]!(okJson({ data: { official: { items: [pro] } } }))
+    await slow
+    // ④ 旧读不得把 lastCatalog 改回旧目录。
+    const final = await adapter.listModels('today')
+    expect(final.map(m => m.id), '慢的旧读覆盖了手动刷新结果').toEqual(['deepseek-v4-1-flash'])
+  })
+})

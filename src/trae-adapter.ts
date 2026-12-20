@@ -1152,10 +1152,19 @@ export class TraeAdapter extends LlmAdapter {
    * ⚠️ **2026-10-08 Task 7c**：骨架（含上面这条理由）已上移到共享实现
    * `src/model-catalog.ts`，此处只剩委托。
    */
-  /** 仅手动刷新时解除目录加载失败的重试等待，不动模型限流。 */
-  async refreshForPanel(): Promise<void> {
+  /**
+   * 手动刷新（Jet Hub `model.list { force: true }` 专用）。
+   *
+   * ⚠️ 仅手动刷新时解除目录加载失败的重试等待（`catalogGate` 的 30 秒冷却），
+   * 不动模型限流，也不得把 `reset()` 塞进 `refresh()`（后台刷新器要守冷却）。
+   *
+   * 返回 `true` 仅当这一轮确实拿到了可信的远端目录（`catalogAt !== 0`）；
+   * 失败时退回编译期兜底子集 ⇒ 调用方不得拿它覆盖聚合快照。
+   */
+  async refreshForPanel(): Promise<boolean> {
     this.catalogGate.reset()
     await this.refresh()
+    return this.catalogAt !== 0
   }
 
   /**

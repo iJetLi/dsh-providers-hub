@@ -206,7 +206,24 @@ dsh plugin --profile <name> add "https://gitee.com/iJetLi/deepseek-harness-codea
 
 管理端可在用户手动刷新时向 `model.list` 传入 `{ provider, force: true }`。支持刷新的渠道重新读取模型目录，Today 双站、AgnesCode 和 TRAE 也会绕过目录缓存。聚合路由同步替换该渠道的可选项，保留其它渠道快照、模型开关和自定义映射。直接刷新聚合渠道只重新汇总各渠道已有目录。
 
-`refreshMode` 为 `catalog`、`aggregate` 或 `list`，分别表示调用渠道刷新、重算聚合、仅重读列表。各账号是否读取成功仍以渠道返回的状态为准。普通读取和轮询请省略 `force`。
+> **RPC-only**：目前只有外部管理端可以传 `{ provider, force: true }`；**Jet Hub 客户端本 PR 未接刷新按钮**（客户端现有三处 `model.list` 调用仍只传 `{ provider }`），也不消费 `refreshMode`。普通读取和定时轮询请省略 `force`。
+
+`refreshMode` 的取值与含义：
+
+| 值 | 含义 |
+|---|---|
+| `catalog` | 调用了渠道刷新钩子并拿到**可信**目录（非空、非兜底子集）；已同步该渠道的聚合快照 |
+| `aggregate` | 直接刷新聚合路由：重算各渠道已有目录（不重读各渠道上游） |
+| `list` | 未传 `force`，或该渠道**没有刷新钩子**：仅重读现有目录。吃失效表的渠道（如 officeace）在 `force` 下仍会因目录被标记失效而重新拉取上游 |
+| `degraded` | 调用了刷新钩子，但这一轮没有拿到可信目录（上游失败 / 只拿到编译期兜底子集 / 空目录）：**保留旧目录、不覆盖聚合快照**，`models` 照常返回旧模型 |
+
+失败语义：Today 双站 / AgnesCode / AStudio 的强制刷新失败时保留该账号上一份成功的目录（按 60s 节流重试），不会清空；其他渠道沿用各自的失败语义（多数保留 `remoteModels`、必要时回退到兜底表）。只有可信成功才会调用 `updateProviderCatalog`，因此上游 500 不会让聚合候选消失。手动刷新只解除**该渠道**的目录失败冷却（`refreshForPanel`），不会解除 `refresh()` 中给后台 20 分钟刷新器用的冷却。
+
+已知限制（本 PR 记录、未改）：
+
+- `aggregate` 的整表刷新在某个 provider 的 `listModels` 抛错时会跳过该渠道并写回本轮推导结果，该渠道的旧快照会丢一轮（既有降级形态）；下一轮成功读取即可恢复。
+- `resetRoutingAfterRefresh` 只清候选序 / 能力缓存与网关目录缓存，不清 `activeProviderByModel` / `activeProviderBySession`（只影响上次渠道徽标）。
+- `updateProviderCatalog` 在聚合目录从未推导过（`catalogAt === 0`）时只记下该渠道快照、不重算，沿用既有冷启动语义。
 
 ### 2.1 基本流程
 

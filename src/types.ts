@@ -1656,8 +1656,16 @@ export interface RpcModelListEntry {
 /** RPC: 列出某 provider 的模型响应 */
 export interface RpcModelListResponse {
   models: RpcModelListEntry[]
-  /** 表示实际调用的刷新路径，不承诺每个账号的上游请求均成功。 */
-  refreshMode?: 'catalog' | 'aggregate' | 'list'
+  /**
+   * 表示实际调用的刷新路径：
+   * - `catalog`：调用了渠道刷新且拿到了可信目录（已同步聚合快照）；
+   * - `aggregate`：重算聚合目录；
+   * - `list`：没有刷新钩子 / 未传 force，仅重读现有目录；
+   * - `degraded`：调用了刷新但上游失败或只拿到兜底子集，保留旧目录、**未**覆盖聚合快照。
+   *
+   * `degraded` 是 2026-12-20 双审补的态：刷新失败时不能再报 `catalog` 装作成功。
+   */
+  refreshMode?: 'catalog' | 'aggregate' | 'list' | 'degraded'
 }
 
 /** RPC: 打开/关闭某个模型请求 */

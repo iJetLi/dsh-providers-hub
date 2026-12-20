@@ -546,6 +546,23 @@ export class ClineAdapter extends LlmAdapter {
    * ⚠️ **并发去重**：`listModels` 与 `resolveModel` 会在启动时被 DSH 并发调用，
    * 不去重会打出多份重复的远端请求（两个端点各一次，乘以并发数）。
    */
+  /**
+   * 手动刷新（Jet Hub `model.list { force: true }` 专用）。
+   *
+   * `remoteComplete` 是目录加载的短路判据（{@link ensureRemoteModels} 的第一行）
+   * ⇒ 不清它，force 对 cline 就是静默 no-op。只清 `remoteComplete`（保留
+   * `remoteModels`：失败时旧目录仍然可见），并解除闸门冷却，让本次真的发上游请求。
+   * ⚠️ 不得把这段塞进普通过 `ensureRemoteModels` 路径 —— 后台刷新要守冷却与短路。
+   *
+   * 返回 `true` 仅当本次三源全部取齐（`remoteComplete`）；残缺结果不覆盖聚合快照。
+   */
+  async refreshForPanel(): Promise<boolean> {
+    this.catalogGate.reset()
+    this.remoteComplete = false
+    await this.ensureRemoteModels()
+    return this.remoteComplete
+  }
+
   private async ensureRemoteModels(): Promise<void> {
     // ⚠️⚠️ **短路判据是「已完整」，不是「已定义」**（issue IKJVTF 的核心修复点）。
     //

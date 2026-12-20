@@ -1007,6 +1007,13 @@ export class AggregateAdapter extends LlmAdapter {
    */
   async describeCatalog(force = false, signal?: AbortSignal): Promise<RpcAggregateCatalogResponse> {
     const catalog = await this.refreshCatalog(force, signal)
+    /**
+     * 面板的「刷新」是**真的重读了渠道目录** ⇒ 路由缓存必须跟着失效：否则
+     * `choiceCache`（60 秒）里仍留着刷新前的候选序，紧接着的请求仍会打到
+     * 已被替换掉的旧候选（双审 B 实测：目录已变、`candidatesFor` 仍返回旧候选）。
+     * 只在 force 时清 —— 普通读目录不需要也不应该动路由缓存。
+     */
+    if (force) this.resetRoutingAfterRefresh()
     const store = this.options.aliases
     const metadata = (key: string) => ({
       defaultName: canonicalDisplayName(key),

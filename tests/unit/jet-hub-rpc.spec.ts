@@ -43,6 +43,9 @@ import { LoomyAdapter } from '../../src/loomy-adapter.js'
 import { LOOMY, type LoomyProduct } from '../../src/loomy-product.js'
 import { RACCOON } from '../../src/raccoon-product.js'
 import { AggregateAdapter } from '../../src/aggregate-adapter.js'
+import { OfficeAceAdapter } from '../../src/officeace-adapter.js'
+import { TodayAdapter } from '../../src/today-adapter.js'
+import { TODAY } from '../../src/today-product.js'
 
 /**
  * ★ **等一个广播合并窗口过去**（2026-11-20）。
@@ -1535,7 +1538,7 @@ describe('model.list / model.setDisabled 端点', () => {
      * 省略时退化为「listModels + 裸 id 补回」的历史行为。
      */
     modelAdapters?: Record<string, {
-      refreshForPanel?(): Promise<void>
+      refreshForPanel?(): Promise<boolean | void>
       refresh?(): Promise<void>
       updateProviderCatalog?(provider: string, models: readonly { id: string; name?: string }[]): Promise<void>
       listAllModels(): readonly { id: string; name: string }[]
@@ -1588,6 +1591,13 @@ describe('model.list / model.setDisabled 端点', () => {
      * 审计实测缺陷：提前读会误报「没有产生任何变更」）。
      */
     onListModels?: () => Promise<void>
+    /**
+     * 覆盖 `ctx.llm.listModels`（PR #270 双审补）。
+     *
+     * 真适配器（officeace 的失效表 / Today 的目录）的 force 行为必须经由**真实**
+     * `listModels` 才量得到 —— 默认替身只回 `options.models`，验不了「重读上游 +1」。
+     */
+    llmListModels?: (provider: string) => Promise<Array<{ id: string; name: string; description?: string }>>
   }) {
     // settings 替身：内存里保存 namespace 的值，语义与真实服务一致的
     // 「整体 replace」。
@@ -1639,6 +1649,7 @@ describe('model.list / model.setDisabled 端点', () => {
         if (key === 'llm' && options.withoutLlm !== true) {
           return {
             listModels: async (provider: string) => {
+              if (options.llmListModels !== undefined) return await options.llmListModels(provider)
               if (options.listModelsError !== undefined) throw new Error(options.listModelsError)
               // 永不落定：复刻「远端卡住」的真实形态（核对必须自己带超时，
               // 不能指望下游会及时 reject）。
@@ -3930,6 +3941,220 @@ describe('model.list / model.setDisabled 端点', () => {
       // 长句必须**原样**在（那正是本端点存在的理由）。
       expect(JSON.stringify(providers.buddy)).toContain('每日赠送免费额度')
     })
+
+  // ── PR #270 双审补齐（2026-12-20）────────────────────────────────────────────
+
+  it('C：force 刷新降级（refreshForPanel=false）⇒ refreshMode=degraded，且不调用 updateProviderCatalog', async () => {
+    const models = [{ id: 'old-model', name: 'Old' }]
+    const refreshForPanel = vi.fn(async () => false)
+    const updateProviderCatalog = vi.fn(async () => {})
+    const { call } = registerEndpoints({
+      models,
+      modelAdapters: {
+        today: { listAllModels: () => models, refreshForPanel },
+        aggregate: { listAllModels: () => [], updateProviderCatalog },
+      },
+    })
+    const result = await call('model.list', { provider: 'today', force: true })
+    expect(result.ok).toBe(true)
+    expect(result.value, '刷新失败不得再谎报 catalog').toMatchObject({
+      refreshMode: 'degraded', models: [{ id: 'old-model' }],
+    })
+    expect(refreshForPanel).toHaveBeenCalledTimes(1)
+    expect(updateProviderCatalog, '上游 500 后绝不能把空/兜底子集写进聚合快照').not.toHaveBeenCalled()
+  })
+
+  it('C：刷新成功但目录为空 ⇒ degraded，不把空目录写进聚合', async () => {
+    const refreshForPanel = vi.fn(async () => true)
+    const updateProviderCatalog = vi.fn(async () => {})
+    const { call } = registerEndpoints({
+      models: [],
+      modelAdapters: {
+        agnescode: { listAllModels: () => [], refreshForPanel },
+        aggregate: { listAllModels: () => [], updateProviderCatalog },
+      },
+    })
+    const result = await call('model.list', { provider: 'agnescode', force: true })
+    expect(result.value).toMatchObject({ refreshMode: 'degraded', models: [] })
+    expect(updateProviderCatalog).not.toHaveBeenCalled()
+  })
+
+  it.each(['today', 'agnescode'])('%s：刷新成功映射 catalog、失败映射 degraded', async provider => {
+    let ok = true
+    const models = [{ id: 'm', name: 'M' }]
+    const updateProviderCatalog = vi.fn(async () => {})
+    const { call } = registerEndpoints({
+      models,
+      modelAdapters: {
+        [provider]: { listAllModels: () => models, refreshForPanel: async () => ok },
+        aggregate: { listAllModels: () => [], updateProviderCatalog },
+      },
+    })
+    expect((await call('model.list', { provider, force: true })).value).toMatchObject({ refreshMode: 'catalog' })
+    expect(updateProviderCatalog).toHaveBeenCalledTimes(1)
+    ok = false
+    expect((await call('model.list', { provider, force: true })).value).toMatchObject({ refreshMode: 'degraded' })
+    expect(updateProviderCatalog).toHaveBeenCalledTimes(1)
+  })
+
+  it('joiner：同渠道并发点击共享同一次失败，两者都 ok:false 且只调一次 refresh；失败后可重试', async () => {
+    let release!: () => void
+    const wait = new Promise<void>(resolve => { release = resolve })
+    const refresh = vi.fn()
+      .mockImplementationOnce(async () => { await wait; throw new Error('upstream 500') })
+      .mockResolvedValue(undefined)
+    const { call } = registerEndpoints({
+      models: [{ id: 'a', name: 'A' }],
+      modelAdapters: { trae: { listAllModels: () => [], refresh } },
+    })
+    const p1 = call('model.list', { provider: 'trae', force: true })
+    const p2 = call('model.list', { provider: 'trae', force: true })
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1))
+    release()
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1.ok).toBe(false)
+    expect(r2.ok, '并发的第二个调用必须共享同一次失败（不是再发一次、也不是假成功）').toBe(false)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    // finally 清掉 map：下一次点击真的重试并成功。
+    expect((await call('model.list', { provider: 'trae', force: true })).ok).toBe(true)
+    expect(refresh).toHaveBeenCalledTimes(2)
+  })
+
+  it('A4：invalidateCatalogCache 必须在 refreshForPanel 之前登记（TRAE auth 的 30s 内层缓存靠它）', async () => {
+    clearCatalogInvalidations()
+    try {
+      const seen: number[] = []
+      const refreshForPanel = vi.fn(async () => { seen.push(catalogInvalidatedAt('trae')); return true })
+      const { call } = registerEndpoints({
+        models: [{ id: 'm', name: 'M' }],
+        modelAdapters: { trae: { listAllModels: () => [], refreshForPanel } },
+      })
+      const result = await call('model.list', { provider: 'trae', force: true })
+      expect(result.ok).toBe(true)
+      expect(seen).toHaveLength(1)
+      expect(seen[0], 'x4：把 invalidate 挪到 refresh 之后 ⇒ 这里仍是 0，内层 30s 缓存不会被绕过').toBeGreaterThan(0)
+    } finally { clearCatalogInvalidations() }
+  })
+
+  it('M5/A4：无刷新钩子但吃失效表的 officeace：force 仍会让上游请求 +1', async () => {
+    clearCatalogInvalidations()
+    try {
+      let probes = 0
+      const fetchImpl = (async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.includes('/v2/models')) {
+          probes += 1
+          return new Response(JSON.stringify({ data: [{ id: 'glm-5.2' }] }), {
+            status: 200, headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+      }) as typeof fetch
+      const credential = {
+        modelAppKey: 'k', modelAppSecret: 's', maasBaseUrl: 'https://officeace.example',
+        access: 'ak', secret: 'sk', securityToken: 'tok', projectId: 'p',
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        refreshToken: 'r', dpopPrivateJwk: {},
+      }
+      const adapter = new OfficeAceAdapter({
+        credentialProvider: async () => credential,
+        fetchImpl,
+        now: () => Date.now(),
+      } as never)
+      const { call } = registerEndpoints({
+        models: [],
+        llmListModels: provider => adapter.listModels(provider) as Promise<Array<{ id: string; name: string }>>,
+        modelAdapters: { officeace: adapter as never, aggregate: { listAllModels: () => [], updateProviderCatalog: async () => {} } },
+      })
+      expect((await call('model.list', { provider: 'officeace' })).ok).toBe(true)
+      expect(probes, '冷启动打一次上游').toBe(1)
+      expect((await call('model.list', { provider: 'officeace' })).ok).toBe(true)
+      expect(probes, '前置：20 分钟 TTL 内普通读取不重拉').toBe(1)
+      const forced = await call('model.list', { provider: 'officeace', force: true })
+      expect(forced.ok).toBe(true)
+      expect(probes, '删掉 refreshModels 的 invalidateCatalogCache 后这里仍是 1').toBe(2)
+      expect(forced.value).toMatchObject({ refreshMode: 'list' })
+    } finally { clearCatalogInvalidations() }
+  })
+
+  it('A5：aggregate 的 force 映射 aggregate 且不调用 updateProviderCatalog；aggregate 跳过 invalidate', async () => {
+    clearCatalogInvalidations()
+    try {
+      const refreshForPanel = vi.fn(async () => {})
+      const updateProviderCatalog = vi.fn(async () => {})
+      const { call } = registerEndpoints({
+        models: [{ id: 'a', name: 'A' }],
+        modelAdapters: { aggregate: { listAllModels: () => [], refreshForPanel, updateProviderCatalog } },
+      })
+      const result = await call('model.list', { provider: 'aggregate', force: true })
+      expect(result.ok).toBe(true)
+      expect(result.value, 'aggregate 必须映射 aggregate（不是 catalog/list）').toMatchObject({ refreshMode: 'aggregate' })
+      expect(refreshForPanel).toHaveBeenCalledTimes(1)
+      expect(updateProviderCatalog).not.toHaveBeenCalled()
+      expect(catalogInvalidatedAt('aggregate'), 'aggregate 跳过 invalidate（否则 catalogAt 同毫秒被判旧 → 多余全渠道刷新）').toBe(0)
+    } finally { clearCatalogInvalidations() }
+  })
+
+  it('C（集成）：Today 上游 500 的 force 刷新不清空聚合候选快照，且仍返回旧模型', async () => {
+    let phase = 1
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+      status, headers: { 'content-type': 'application/json' },
+    })
+    const todayAdapter = new TodayAdapter({
+      product: TODAY,
+      accountPool: { disabledModelsFor: () => new Set<string>(), providerClosedFor: () => false } as never,
+      slots: async () => [{
+        accountId: 'a',
+        credential: { cookie_raw: '__Secure-better-auth.session_token=x.sig', realm: TODAY.realm },
+      }],
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/api/token')) return json({ token: 't' })
+        if (new URL(url).pathname === '/v1/model-services/catalog') {
+          if (phase === 2) return new Response('upstream down', { status: 500 })
+          return json({ data: { official: { items: [{ optionId: 'model.gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }] } } })
+        }
+        throw new Error('unexpected ' + url)
+      }) as unknown as typeof fetch,
+    })
+    const aggregateAdapter = new AggregateAdapter({
+      logger: { warn: () => {}, info: () => {} },
+      llm: {
+        listProviders: () => [{ id: 'today', name: 'today' }],
+        listModels: async (provider: string) => provider === 'today' ? [...await todayAdapter.listModels(provider)] : [],
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: () => { throw new Error('不应调用 stream') },
+      },
+    } as never, {
+      accountPool: {
+        disabledModelsFor: () => new Set<string>(),
+        getAvailableAccount: async () => ({ entry: { id: 'a1' }, credential: {} }),
+      } as never,
+      expiryProbe: async () => Date.now() + 60_000,
+    } as never)
+    await aggregateAdapter.refreshCatalog()
+    const candidates = async () => (await (aggregateAdapter as unknown as {
+      candidatesFor(model: string): Promise<Array<{ provider: string }>>
+    }).candidatesFor('gemini-4-hydrogen')).map(t => t.provider)
+    expect(await candidates(), '前置：聚合快照里有 today 的候选').toEqual(['today'])
+
+    const { call } = registerEndpoints({
+      models: [],
+      llmListModels: async (provider) => (provider === 'today'
+        ? [...await todayAdapter.listModels(provider)]
+        : provider === 'aggregate'
+          ? [...await aggregateAdapter.listModels(provider)]
+          : []) as Array<{ id: string; name: string; description?: string }>,
+      modelAdapters: { today: todayAdapter as never, aggregate: aggregateAdapter as never },
+    })
+    phase = 2
+    const res = await call('model.list', { provider: 'today', force: true })
+    expect(res.ok).toBe(true)
+    expect(res.value, '上游 500 时 refreshMode 不得谎报 catalog').toMatchObject({ refreshMode: 'degraded' })
+    expect((res.value as { models: Array<{ id: string }> }).models.map(m => m.id),
+      'Today 失败必须保留旧模型').toContain('gemini-4-hydrogen')
+    expect(await candidates(), '上游 500 的 force 刷新把聚合快照清空了').toEqual(['today'])
+  })
   })
 /**
  * `provider.closed` —— **徽标专用**的极轻只读端点（Gitee issue IKWS0A，2026-11-21）。

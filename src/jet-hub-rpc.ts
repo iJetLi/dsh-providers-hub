@@ -2494,8 +2494,14 @@ export function registerJetHubRpc(
  * 只声明用到的方法（结构化类型），避免让本模块依赖五个具体适配器类。
  */
 export interface ModelCatalogSource {
-  /** 手动刷新优先走独立钩子，否则复用已有的后台刷新能力。 */
-  refreshForPanel?(): Promise<void>
+  /**
+   * 手动刷新优先走独立钩子，否则复用已有的后台刷新能力。
+   *
+   * 返回 `false` 表示「调用了刷新，但这一轮没有拿到可信的远端目录」（上游失败 /
+   * 只拿到编译期兜底子集）：调用方保留旧目录，**不得**用这次读数覆盖聚合快照。
+   * 返回 `true` 或 `void`（既有实现）按「刷新成功」处理。
+   */
+  refreshForPanel?(): Promise<boolean | void>
   refresh?(): Promise<void>
   updateProviderCatalog?(provider: string, models: readonly { id: string; name?: string }[]): Promise<void>
   /**
@@ -5525,14 +5531,32 @@ function registerJetHubEndpoints(
     if (pending) return pending
     const job = (async (): Promise<ManualCatalog> => {
       const refresh = source.refreshForPanel ?? source.refresh
-      // 先让共用目录时效判据的内层缓存失效（例如 TRAE 的 30 秒缓存）。
-      invalidateCatalogCache(provider)
-      if (refresh) await refresh.call(source)
+      // 先让共用目录时效判据的内层缓存失效（例如 TRAE 的 30 秒缓存）——
+      // 必须在 refresh 调用**之前**：refresh 内部的 30s 内层缓存（TRAE auth 等）
+      // 要看到失效时刻；放到后面就白等一个缓存周期。
+      // ⚠️ aggregate 自己就是「重算聚合」：它刚写完 catalogAt，若同毫秒再被失效
+      // ⇒ isCatalogFresh 的 `at <= invalidatedAt` 判旧 ⇒ 之后的 listModels('aggregate')
+      // 会多余地再起一轮全渠道后台刷新。故 aggregate 跳过失效。
+      if (provider !== AGGREGATE_PROVIDER) invalidateCatalogCache(provider)
+      let trusted = true
+      if (refresh) {
+        const outcome = await refresh.call(source)
+        // 只有显式 `false` 才算降级（旧实现返回 void 仍按成功处理）。
+        if (outcome === false) trusted = false
+      }
       const models = await llm.listModels(provider)
-      if (provider !== AGGREGATE_PROVIDER) {
+      // 只有「可信成功」且非空的目录才能覆盖聚合快照：上游 500 时 Today/Agnes
+      // 会保留旧条目（models 仍非空），但 refreshForPanel 已返回 false ⇒ 不写；
+      // 其余渠道失败时退回编译期兜底子集（子集！）同样不得写进聚合。
+      const trustworthy = trusted && models.length > 0
+      if (provider !== AGGREGATE_PROVIDER && trustworthy) {
         await modelAdapters?.[AGGREGATE_PROVIDER]?.updateProviderCatalog?.(provider, models)
       }
-      const mode = !refresh ? 'list' : provider === AGGREGATE_PROVIDER ? 'aggregate' : 'catalog'
+      const mode = !refresh
+        ? 'list'
+        : provider === AGGREGATE_PROVIDER
+          ? 'aggregate'
+          : trustworthy ? 'catalog' : 'degraded'
       return { models, mode }
     })()
     manualCatalogs.set(provider, job)

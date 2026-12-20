@@ -76,6 +76,8 @@ function makeAdapter(options: {
   }>
   /** 注入时钟（徽标必须在**装配时刻**吃它）。 */
   now?: () => number
+  /** 覆盖 `fetchRemoteModels`（默认按 `remoteModels` 数组返回）；可用来制造失败/冷却。 */
+  fetchRemoteModels?: () => Promise<Array<{ id: string; name: string }>>
   /** 桥接图片字节（`readImage`）；省略时适配器收到图片会报「需要附件服务」。 */
   readImage?: (attachment: unknown) => Promise<{ data: Uint8Array; mediaType: string } | undefined>
   accountPool?: unknown
@@ -97,9 +99,11 @@ function makeAdapter(options: {
     resolveCredential: async () => credential,
     refresh,
     fetchImpl: fetcher as unknown as typeof fetch,
-    ...options.remoteModels === undefined
-      ? {}
-      : { fetchRemoteModels: async () => options.remoteModels! },
+    ...options.fetchRemoteModels !== undefined
+      ? { fetchRemoteModels: options.fetchRemoteModels }
+      : options.remoteModels === undefined
+        ? {}
+        : { fetchRemoteModels: async () => options.remoteModels! },
     ...options.now === undefined ? {} : { now: options.now },
     ...options.accountPool === undefined ? {} : { accountPool: options.accountPool as never },
     ...options.readImage === undefined ? {} : { readImage: options.readImage },
@@ -142,6 +146,25 @@ describe('TRAE 适配器 · listModels', () => {
     expect((await adapter.listModels('trae'))[0]?.id).toBe('remote-1')
     await adapter.refreshForPanel()
     expect((await adapter.listModels('trae'))[0]?.id).toBe('remote-2')
+  })
+
+  it('M13：目录失败后的 30s 冷却期内，refreshForPanel 仍真打上游并恢复完整目录', async () => {
+    let calls = 0
+    const { adapter } = makeAdapter({
+      fetchRemoteModels: async () => {
+        calls++
+        if (calls === 1) throw new Error('upstream down')
+        return [{ id: 'remote-back', name: 'Remote Back' }]
+      },
+    })
+    // 第一次失败：RemoteCatalogGate 进入 30s 冷却，目录退回编译期兜底表。
+    const failed = await adapter.listModels('trae')
+    expect(calls).toBe(1)
+    expect(failed.map(m => m.id), '前置：第一次确实失败并走兜底').not.toContain('remote-back')
+    // 冷却期内（时钟未推进）手动刷新：必须 reset 冷却 → 真发一次上游 → 恢复完整目录。
+    await expect(adapter.refreshForPanel()).resolves.toBe(true)
+    expect(calls, '去掉 catalogGate.reset() 后这里仍是 1').toBe(2)
+    expect((await adapter.listModels('trae')).map(m => m.id)).toContain('remote-back')
   })
 
   it('远端可用时采信远端目录', async () => {

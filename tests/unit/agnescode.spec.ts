@@ -9,7 +9,7 @@
  */
 
 import { createCipheriv, randomBytes } from 'node:crypto'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 
 import {
@@ -921,5 +921,102 @@ describe('fetchAgnescodeBalanceDetailed（订阅积分池 → CreditBalance）',
     const badCred = await fetchAgnescodeBalanceDetailed(AGNESCODE, '{}', fake({}))
     expect(badCred.balance).toBeNull()
     expect(badCred.error).toBeTruthy()
+  })
+})
+
+
+/**
+ * 2026-12-20 双审 C / M12 / A9（PR #270）：
+ * - force 刷新失败**不得清空**上一份成功目录；失败如实回 `false`；
+ * - 手动刷新之前开始的慢读取不得覆盖刷新结果（`catalogRevision` 守卫）；
+ * - `unknownTier` 只是 60s 节流（不是 300s TTL）—— 取消它会让权限未知持续 5 分钟。
+ */
+describe('AgnescodeAdapter 双审补齐（PR #270）', () => {
+  const product = AGNESCODE
+  const credential = parseAgnescodeCredential(
+    JSON.stringify({ access_token: 'spec-token', bff_base: BFF_CN }),
+    product,
+  )!
+  const okJson = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  })
+  const catalogBody = (id: string, name: string) => ({
+    data: [{ id, name, model_type: 'text', max_input_tokens: 200_000, max_output_tokens: 8_192 }],
+  })
+  const make = (fetchImpl: (input: RequestInfo | URL) => Promise<Response>, extra: Record<string, unknown> = {}) =>
+    new AgnescodeAdapter({
+      product,
+      slots: async () => [{ accountId: 'a1', credential }],
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      ...extra,
+    } as never)
+
+  afterEach(() => { vi.useRealTimers() })
+
+  it('C：force 刷新上游 500 ⇒ 保留上一份成功目录，refreshForPanel 返回 false', async () => {
+    let calls = 0
+    const adapter = make(async () => {
+      calls++
+      if (calls === 1) return okJson(catalogBody('m-old', 'Old Model'))
+      return new Response('down', { status: 500 })
+    })
+    const first = await adapter.listModels('agnescode')
+    expect(first.map(m => m.id)).toEqual(['m-old'])
+    await expect(adapter.refreshForPanel(), '上游 500 不是可信成功').resolves.toBe(false)
+    expect(calls).toBe(2)
+    const after = await adapter.listModels('agnescode')
+    expect(after.map(m => m.id), '失败不得把上一份成功目录清空').toEqual(['m-old'])
+    expect(adapter.listAllModels().map(m => m.id)).toContain('m-old')
+  })
+
+  it('A9：unknownTier 只节流 60s（不是 300s），过期后普通读取会重读', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const T0 = new Date('2026-12-20T00:00:00Z').getTime()
+    vi.setSystemTime(T0)
+    let calls = 0
+    const adapter = make(async () => {
+      calls++
+      return okJson({
+        data: [{
+          id: 'm-gated', name: 'Gated', model_type: 'text',
+          allowed_subscription: ['pro'],
+        }],
+      })
+    }, { readSubscription: async () => '' })   // 订阅档未知 ⇒ unknownTier
+    await adapter.listModels('agnescode')
+    expect(calls).toBe(1)
+    vi.setSystemTime(T0 + 60_001)
+    await adapter.listModels('agnescode')
+    expect(calls, 'unknownTier 只应节流 60s（去掉这一腿会变成 300s TTL）').toBe(2)
+  })
+
+  it('E：刷新成功后 listAllModels 的 accountRestrictions 仍保留', async () => {
+    const adapter = make(async () => okJson({
+      data: [{ id: 'm-gated', name: 'Gated', model_type: 'text', allowed_subscription: ['pro'] }],
+    }), { readSubscription: async () => 'free' })
+    await adapter.listModels('agnescode')
+    expect(adapter.listAllModels().find(m => m.id === 'm-gated')?.accountRestrictions)
+      .toEqual([{ accountId: 'a1', reason: 'membership' }])
+    await expect(adapter.refreshForPanel()).resolves.toBe(true)
+    expect(adapter.listAllModels().find(m => m.id === 'm-gated')?.accountRestrictions,
+      '刷新后账号级限制丢失（面板会把受限账号误报成可选）').toEqual([{ accountId: 'a1', reason: 'membership' }])
+  })
+
+  it('M12：手动刷新之前开始的慢读取不得覆盖刷新后的新目录', async () => {
+    const pending: Array<(r: Response) => void> = []
+    const adapter = make(async () => {
+      return await new Promise<Response>((resolve) => { pending.push(r => resolve(r)) })
+    })
+    const slow = adapter.listModels('agnescode')
+    await vi.waitFor(() => expect(pending.length).toBe(1))
+    const refresh = adapter.refreshForPanel()
+    await vi.waitFor(() => expect(pending.length).toBe(2))
+    pending[1]!(okJson(catalogBody('m-new', 'New Model')))
+    await expect(refresh).resolves.toBe(true)
+    pending[0]!(okJson(catalogBody('m-old', 'Old Model')))
+    await slow
+    const final = await adapter.listModels('agnescode')
+    expect(final.map(m => m.id), '慢的旧读覆盖了手动刷新结果').toEqual(['m-new'])
   })
 })

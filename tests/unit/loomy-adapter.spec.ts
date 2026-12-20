@@ -149,6 +149,29 @@ describe('LoomyAdapter.listModels', () => {
     expect((adapter as unknown as { remoteModels: unknown }).remoteModels).toBeUndefined()
   })
 
+  it('手动刷新解除目录失败冷却：冷却期内 refreshForPanel 真打上游并恢复完整目录（不降级兜底）', async () => {
+    let now = 1_000_000
+    let calls = 0
+    const adapter = makeAdapter({
+      now: () => now,
+      fetchRemoteModels: async () => {
+        calls += 1
+        if (calls === 1) throw new Error('boom')
+        return parseLoomyRemoteModels({ data: [remoteEntry(), remoteEntry({ id: 'spark-x', name: 'Spark X2.5（x0.1）' })] })
+      },
+    })
+    // ① 第一次失败：gate 进入 30s 冷却；目录是兜底表（9 条）。
+    const fallback = await adapter.listModels('loomy')
+    expect(fallback).toHaveLength(9)
+    expect(calls).toBe(1)
+    // ② 冷却期内（now 不推进）手动刷新：必须 reset 冷却并真发一次上游。
+    await expect(adapter.refreshForPanel()).resolves.toBe(true)
+    expect(calls, '去掉 refreshForPanel 里的 catalogGate.reset() 后这里仍是 1').toBe(2)
+    // ③ 不得把兜底子集写进 remoteModels：刷新后是远端完整目录。
+    const models = await adapter.listModels('loomy')
+    expect(models.map(m => m.id)).toEqual(['MiniMax-M3', 'spark-x'])
+  })
+
   it('★ 远端成功时缓存生效：后续调用不再打网络', async () => {
     let calls = 0
     const adapter = makeAdapter({

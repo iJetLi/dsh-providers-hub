@@ -375,12 +375,14 @@ export class AstudioAdapter extends LlmAdapter {
     if (fetcher === undefined) {
       // 没注入认证服务也没注入目录回调 ⇒ 只能用兜底表（不报错，但要留痕）。
       this.warnImpl('[astudio] 未注入凭据/目录来源，模型列表退用内置兜底表')
-      return this.product.fallbackModels
+      return this.remoteModels ?? this.product.fallbackModels
     }
     // ⚠️ 冷却与 TTL **必须走同一份可注入时钟**（2026-10-18 审计规范化）：
     //    修前冷却用 `Date.now()`、TTL 用 `now` 注入点 ⇒ 两个时钟分叉，
     //    单测推进 `now` 也推不动冷却窗口（其余 11 家统一用 `now`）。
-    if (this.nowImpl() < this.catalogCooldownUntil) return this.product.fallbackModels
+    // ⚠️ 冷却期只表示「别重打上游」，不表示「扔掉上一份成功目录」：有旧远端目录就用旧目录
+    //    （兜底表是编译期子集，一次手动刷新失败不应让它顶掉完整列表）。
+    if (this.nowImpl() < this.catalogCooldownUntil) return this.remoteModels ?? this.product.fallbackModels
     const inFlight = (async (): Promise<readonly AstudioFallbackModel[]> => {
       try {
         // ⚠️ 上游 39 字段的全量 `raw` 在 `parseAstudioCatalog` 里保留（内核逐字段强
@@ -388,7 +390,7 @@ export class AstudioAdapter extends LlmAdapter {
         const visible = astudioVisibleModels(await fetcher())
         if (visible.length === 0) {
           this.catalogCooldownUntil = this.nowImpl() + REMOTE_CATALOG_COOLDOWN_MS
-          return this.product.fallbackModels
+          return this.remoteModels ?? this.product.fallbackModels
         }
         const converted = visible.map((model) => astudioCatalogToFallback(model))
         this.remoteModels = converted
@@ -410,7 +412,8 @@ export class AstudioAdapter extends LlmAdapter {
       } catch (error) {
         this.catalogCooldownUntil = this.nowImpl() + REMOTE_CATALOG_COOLDOWN_MS
         this.warnImpl(`[astudio] 模型目录读取失败，退用兜底表：${error instanceof Error ? error.message : String(error)}`)
-        return this.product.fallbackModels
+        // 有上一份成功目录时保留它（与 Today/Agnes/officeace 同口径：失败不得清空旧目录）。
+        return this.remoteModels ?? this.product.fallbackModels
       } finally {
         this.catalogInFlight = undefined
       }
@@ -442,10 +445,15 @@ export class AstudioAdapter extends LlmAdapter {
    *    故「不传 force ⇒ 点刷新看不到任何变化」在那里是真缺陷。
    */
   async refreshCatalog(): Promise<readonly LlmModelInfo[]> {
+    const previousModels = this.remoteModels
     this.catalogAt = 0
     this.remoteModels = undefined
     this.catalogCooldownUntil = 0
     await this.loadModels()
+    // ⚠️ 手动刷新失败（catalogAt 仍为 0）时把上一份成功的**完整**目录放回去：
+    //    刷新前先清了 remoteModels 是为了强制重拉；失败后若让它保持 undefined，
+    //    紧接着的 listModels 只会回兜底子集（一次失败的手动刷新反而让模型变少）。
+    if (this.catalogAt === 0 && previousModels !== undefined) this.remoteModels = previousModels
     return await this.listModels(this.product.id)
   }
 
@@ -467,6 +475,20 @@ export class AstudioAdapter extends LlmAdapter {
    */
   async refresh(): Promise<void> {
     await this.catalog.refresh?.()
+  }
+
+  /**
+   * 手动刷新（Jet Hub `model.list { force: true }` 专用）。
+   *
+   * 本家没有 `RemoteCatalogGate`，自有 `catalogCooldownUntil`（30 秒失败冷却）
+   * 正由 {@link refreshCatalog} 一并清掉（后台 `refresh()` 不走它，仍受冷却保护）。
+   *
+   * 返回 `true` 仅当这一轮确实读到了可信的远端目录（`catalogAt !== 0`）。
+   * 失败 / 空目录时 `loadModels` 退回编译期兜底子集 ⇒ 调用方不得覆盖聚合快照。
+   */
+  async refreshForPanel(): Promise<boolean> {
+    await this.refreshCatalog()
+    return this.catalogAt !== 0
   }
 
   // ── 推理 ──

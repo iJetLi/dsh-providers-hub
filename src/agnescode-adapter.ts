@@ -287,7 +287,9 @@ export class AgnescodeAdapter extends LlmAdapter {
     const seen = new Set<string>()
     const merged: CatalogEntry[] = []
     for (const cached of this.lastCatalog) {
-      if (cached.failed) continue
+      // ⚠️ `failed` 只表示「**这一次**刷新没读到」（见 readCatalog 的失败分支）：
+      //    上一份成功的 entries 会在失败时**保留**（不能把上游 500 当成模型消失），
+      //    故这里不能再按 `failed` 跳过整条 —— 否则旧模型仍会被清空。
       for (const entry of cached.entries) {
         if (seen.has(entry.id)) continue
         seen.add(entry.id)
@@ -340,9 +342,15 @@ export class AgnescodeAdapter extends LlmAdapter {
 
   private catalogRevision = 0
 
-  /** 手动刷新独立于后台刷新器，不改变普通读取的缓存周期。 */
-  async refreshForPanel(): Promise<void> {
-    await this.catalog(true)
+  /**
+   * 手动刷新独立于后台刷新器，不改变普通读取的缓存周期。
+   *
+   * 返回值只在这一轮**至少一个账号真的拿到了上游目录**时为 `true`；
+   * 全部失败 / 没有账号时为 `false` —— 调用方据此决定是否用这次读数覆盖聚合快照
+   * （失败时旧目录仍保留在 `lastCatalog` / `listModels` 里）。
+   */
+  async refreshForPanel(): Promise<boolean> {
+    return (await this.readCatalog(true)).ok
   }
 
   /**
@@ -378,17 +386,22 @@ export class AgnescodeAdapter extends LlmAdapter {
   }
 
   private async catalog(force = false): Promise<readonly CatalogEntry[]> {
+    return (await this.readCatalog(force)).entries
+  }
+
+  private async readCatalog(force: boolean): Promise<{ entries: readonly CatalogEntry[]; ok: boolean }> {
     const revision = force ? ++this.catalogRevision : this.catalogRevision
     const slots = await this.options.slots()
     if (slots.length === 0) {
       if (this.options.readSubscription) this.lastCatalog = []
-      return []
+      return { entries: [], ok: false }
     }
     const now = Date.now()
     const merged: CatalogEntry[] = []
     const seen = new Set<string>()
     const nextCache: CatalogCacheEntry[] = []
     let anyFailed = false
+    let anySuccess = false
     for (const slot of slots) {
       const base = trustAgnescodeBffBase(slot.credential.bff_base)
       // 站址不可信 ⇒ 这个账号产不出目录（**不**把它算成「这一家没模型」）。
@@ -399,7 +412,7 @@ export class AgnescodeAdapter extends LlmAdapter {
         && item.credentialKey === credentialKey)
       if (!force && cached !== undefined && now - cached.at < ((cached.failed || cached.unknownTier) ? WARM_THROTTLE_MS : CATALOG_TTL_MS)) {
         nextCache.push(cached)
-        if (cached.failed) { anyFailed = true; continue }
+        if (cached.failed) anyFailed = true
         for (const entry of cached.entries) {
           if (seen.has(entry.id)) continue
           seen.add(entry.id)
@@ -426,6 +439,7 @@ export class AgnescodeAdapter extends LlmAdapter {
           }
         }
         nextCache.push({ at: Date.now(), accountId, bffBase: base, credentialKey, entries, failed: false, restrictions, unknownTier })
+        anySuccess = true
         for (const entry of entries) {
           if (seen.has(entry.id)) continue
           seen.add(entry.id)
@@ -435,16 +449,32 @@ export class AgnescodeAdapter extends LlmAdapter {
       }
       // ⚠️ 这里**不能再走** `syncCatalogEntries()`：那会触发一次预热，而本次调用
       //    本身就是预热（失败时构成无限自激）。失败也缓存，见上。
-      nextCache.push({ at: Date.now(), accountId, bffBase: base, credentialKey, entries: [], failed: true })
+      /**
+       * ⚠️ **失败不得把上一份成功目录清空**（2026-12-20 双审 C）：
+       * 上游 500 只说明「这一次没读到」，不是「这些模型消失了」。
+       * 同一账号 + 同一凭据的旧 entries 原样保留（并照旧并入本次并集），只把
+       * `failed` 与 `at` 记上 ⇒ 60s（`WARM_THROTTLE_MS`）后重试；冷启动没有旧条目
+       * 才落空失败条目，行为与原来一致。
+       */
+      if (cached !== undefined && cached.entries.length > 0) {
+        nextCache.push({ ...cached, at: Date.now(), failed: true })
+        for (const entry of cached.entries) {
+          if (seen.has(entry.id)) continue
+          seen.add(entry.id)
+          merged.push(entry)
+        }
+      } else {
+        nextCache.push({ at: Date.now(), accountId, bffBase: base, credentialKey, entries: [], failed: true })
+      }
       anyFailed = true
     }
     // 手动刷新之前开始的慢请求不能覆盖新权限。
-    if (revision !== this.catalogRevision) return this.syncCatalogEntries()
+    if (revision !== this.catalogRevision) return { entries: this.syncCatalogEntries(), ok: false }
     this.lastCatalog = nextCache
     // ⚠️ 失败时刻只喂给**预热节流**（`warmCatalog`），不影响本次返回值。
     if (anyFailed) this.lastCatalogFailAt = now
     // 一个账号都没拉到 ⇒ 回兜底表（本家刻意留空）。
-    return merged.length > 0 ? merged : this.fallbackEntries()
+    return { entries: merged.length > 0 ? merged : this.fallbackEntries(), ok: anySuccess }
   }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
