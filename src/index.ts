@@ -4164,8 +4164,8 @@ export function apply(ctx: Context): void {
         //    与下面 MINIMAX_INTL 那份逐字重复 ⇒ 改一处漏一处；已抽成
         //    `resolveMinimaxCredentialByRef`）。历史形态是**裸 `JSON.parse`**，
         //    逐字保留，不在此处加形状校验（那会是行为变更）。
-        excludedAccounts: model => minimaxAccess.excluded(model),
         readCredential: resolveMinimaxCredentialByRef,
+        excludedAccounts: model => minimaxAccess.excluded(model),
         /**
          * ⚠️ **2026-10-20 新增**（用户报障：「MiniMax Code 积分也有到期时间，
          * 也应当有相同功能」）。
@@ -4292,8 +4292,8 @@ export function apply(ctx: Context): void {
         product: MINIMAX_INTL,
         // ⚠️ 与中国版**共用同一个**解析器（见 `resolveMinimaxCredentialByRef` 的说明）。
         //    两站凭据形状逐字相同（同一套 OAuth 实现，只换主机与 ref 前缀）。
-        excludedAccounts: model => minimaxIntlAccess.excluded(model),
         readCredential: resolveMinimaxCredentialByRef,
+        excludedAccounts: model => minimaxIntlAccess.excluded(model),
         // ⚠️ 与中国版**同因同日**新增（2026-10-20）：两站共用同一个
         //    `fetchMinimaxCreditBalanceDetailed`。
         //    ⚠️⚠️ 但**选号器必须是国际站那一个实例** —— 它透传 `pool.minimaxXff()`
@@ -7400,10 +7400,10 @@ async function fetchBalanceReading(
 
   const aliasHome = resolveJetHubHome(ctx)
   const aggregateAdapter = registerAggregateLlm(ctx, {
-    // ⚠️ 聚合候选的模型级门禁必须四家都判：#269 的 TRAE 账号级预过滤
-    //    （会员模型按账号判断）与 #271 的 LobsterAI / AgnesCode 双站过滤是并列关系，
-    //    删掉任何一家都会静默 fail-open（聚合候选放行该家受限模型）。
-    //    接线守卫见 tests/unit/trae-model-access.spec.ts 的 modelRoutable 四家断言。
+    // ⚠️ 聚合候选的模型级门禁必须六家都判：MINIMAX / MINIMAX_INTL 的按账号会员权限，
+    //    #269 的 TRAE 账号级预过滤（会员模型按账号判断）与 #271 的 LobsterAI / AgnesCode
+    //    双站过滤是并列关系，删掉任何一家都会静默 fail-open（聚合候选放行该家受限模型）。
+    //    接线守卫见 tests/unit/trae-model-access.spec.ts 的 modelRoutable 六家断言。
     modelRoutable: (provider, model) => {
       if (provider === MINIMAX.id) return minimaxAccess.permitted(model, true)
       if (provider === MINIMAX_INTL.id) return minimaxIntlAccess.permitted(model, true)

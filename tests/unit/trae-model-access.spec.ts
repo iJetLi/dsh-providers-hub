@@ -352,7 +352,7 @@ describe('TRAE 模型访问 · 双审补齐', () => {
     expect(block).toMatch(/excludedAccounts:\s*[A-Za-z_$][\w$]*\s*=>\s*traeAccess\.excluded\(\s*[A-Za-z_$][\w$]*\s*\)/)
   })
 
-  it('F1/M16 源码级接线守卫：聚合 modelRoutable 四家都判（删任一家即红）', () => {
+  it('F1/M16 源码级接线守卫：聚合 modelRoutable 六家都判（删任一家即红）', () => {
     const here = dirname(fileURLToPath(import.meta.url))
     const index = readFileSync(join(here, '../../src/index.ts'), 'utf8')
     const code = index
@@ -374,6 +374,10 @@ describe('TRAE 模型访问 · 双审补齐', () => {
       const hit = branches.find(branch => id.test(branch) && call.test(branch))
       expect(hit, `modelRoutable 缺少 ${id} 分支（或不再调用 ${call}）`).toBeDefined()
     }
+    // MINIMAX / MINIMAX_INTL 的按账号模型权限（#274）：只守「存在性」会漏接线，
+    // 必须逐家点名 provider id 与它自己的权限判据。
+    guarded(/MINIMAX\.id/, /minimaxAccess\.permitted\(/)
+    guarded(/MINIMAX_INTL\.id/, /minimaxIntlAccess\.permitted\(/)
     // #269 的 TRAE 账号级预过滤：机械取 PR 侧会把它静默删掉（fail-open）。
     guarded(/TRAE\.id/, /traeAccess\.routable\(/)
     guarded(/LOBSTERAI\.id/, /lobsteraiAccess\.permitted\(/)
@@ -381,6 +385,32 @@ describe('TRAE 模型访问 · 双审补齐', () => {
     guarded(/AGNESCODE_INTL\.id/, /agnescodeIntlAdapter\.routable\(/)
     // 旧的单家条件式写法（只判 TRAE）若回来，也必须红。
     expect(block).not.toMatch(/provider\s*!==\s*TRAE\.id/)
+  })
+
+  it('C 源码级接线守卫：MiniMax 双站的 modelAccess / excludedAccounts 必须接在各自的注册块（删任一处即红）', () => {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const index = readFileSync(join(here, '../../src/index.ts'), 'utf8')
+    const code = index
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .filter(line => !line.trim().startsWith('//'))
+      .join('\n')
+    const cnStart = code.indexOf('const minimaxAdapter = registerMinimaxLlm(ctx, {')
+    const cnEnd = code.indexOf('const minimaxIntl = new MinimaxAuth(ctx, {', cnStart)
+    expect(cnStart).toBeGreaterThan(-1)
+    expect(cnEnd).toBeGreaterThan(cnStart)
+    const cn = code.slice(cnStart, cnEnd)
+    const intlStart = code.indexOf('const minimaxIntlAdapter = registerMinimaxLlm(ctx, {')
+    const intlEnd = code.indexOf('const gemini = new GeminiAuth(ctx, {', intlStart)
+    expect(intlStart).toBeGreaterThan(cnEnd)
+    expect(intlEnd).toBeGreaterThan(intlStart)
+    const intl = code.slice(intlStart, intlEnd)
+    for (const [name, block] of [['minimaxAccess', cn], ['minimaxIntlAccess', intl]] as const) {
+      expect(block, `${name}: modelAccess 没接（发送侧权限校验会整体失效）`)
+        .toMatch(new RegExp(`modelAccess:\\s*${name}\\b`))
+      expect(block, `${name}: excludedAccounts 没接（resolver 与换号候选不会排除受限账号）`)
+        .toMatch(new RegExp(`excludedAccounts:\\s*[A-Za-z_$][\\w$]*\\s*=>\\s*${name}\\.excluded\\(\\s*[A-Za-z_$][\\w$]*\\s*\\)`))
+    }
   })
 
   it('F3 429 换号后的空 SSE 仍能在该账号上重试一次并拿到有效流', async () => {

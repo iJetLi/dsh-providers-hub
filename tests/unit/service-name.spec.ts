@@ -355,7 +355,7 @@ describe('★ 注册面守卫加固（递归 + 计数 + 参数形状）', () => 
     expect(total).toBe(27) // 25 个 super + 2 个 provide
   })
 
-  it('ownAccountPool 的 4 个生产调用点：minimax-auth 3 + zcode-auth 1，且两文件不得退回裸读（A4/A5）', () => {
+  it('ownAccountPool 的 5 个生产调用点：minimax-auth 4 + zcode-auth 1，且两文件不得退回裸读（A4/A5）', () => {
     const callFiles: string[] = []
     let total = 0
     for (const [file, code] of TS_CODES) {
@@ -366,7 +366,7 @@ describe('★ 注册面守卫加固（递归 + 计数 + 参数形状）', () => 
         callFiles.push(file)
       }
     }
-    expect(total).toBe(4)
+    expect(total).toBe(5)
     expect([...new Set(callFiles)].sort()).toEqual(['minimax-auth.ts', 'zcode-auth.ts'])
 
     const minimax = TS_CODES.find(([file]) => file === 'minimax-auth.ts')?.[1] ?? ''
@@ -374,7 +374,7 @@ describe('★ 注册面守卫加固（递归 + 计数 + 参数形状）', () => 
     const bareRead = /ctx\s*(?:\.\s*accountPool\b|\??\.\s*get\s*\(\s*['"`]accountPool['"`]|\s*\[\s*['"`]accountPool['"`]\s*\])/
     expect(minimax).not.toMatch(bareRead)
     expect(zcode).not.toMatch(bareRead)
-    expect((minimax.match(/ownAccountPool\s*</g) ?? []).length).toBe(3)
+    expect((minimax.match(/ownAccountPool\s*</g) ?? []).length).toBe(4)
     expect((zcode.match(/ownAccountPool\s*</g) ?? []).length).toBe(1)
   })
 })

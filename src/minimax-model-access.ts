@@ -15,7 +15,10 @@ function object(value: unknown): Record<string, unknown> | undefined {
 export function parseMinimaxAccess(body: unknown): Restrictions | undefined {
   const root = object(body)
   const display = object(root?.model_display)
-  if (!display || object(root?.base_resp)?.status_code !== 0) return undefined
+  if (!display) return undefined
+  // 对齐官网页的容错：官方 bundle 是 `if (i.base_resp && 0 !== i.base_resp.status_code) throw`
+  // ⇒ **缺 base_resp 视为成功**；只有 base_resp 存在且 status_code 非 0 才拒。
+  if (root?.base_resp && object(root.base_resp)?.status_code !== 0) return undefined
   const rules = new Map<string, Rule['reason']>()
   for (const [key, value] of Object.entries(display)) {
     if (!key.startsWith('minimax/') || key === 'minimax/') continue
@@ -38,6 +41,11 @@ export class MinimaxModelAccess {
 
   private enabled() {
     return this.accounts().filter(a => a.enabled && !isPolicyBlockedAccount(a))
+  }
+
+  /** 池里确有账号，但没有任何启用且未被策略暂停的账号（发送侧据此给出准确文案）。 */
+  hasNoEnabledAccounts(): boolean {
+    return this.enabled().length === 0 && this.accounts().length > 0
   }
 
   private row(a: Account) {

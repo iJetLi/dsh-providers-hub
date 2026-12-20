@@ -1004,6 +1004,26 @@ describe('★ 接线层：apply() 出来的真实闭包（替代源码文本断�
   }, 30_000)
 
   /**
+   * ⚠️ M14（#274）：池里**确有该站账号**时，凭据解析不得回落到旧的单凭据 ref。
+   * 变异：把 fallback 改回 `{ kind: 'ref', refName: … }`（或让 custom 分支在池有账号时
+   * 仍读默认 ref）⇒ 本条红（会返回 legacy 凭据）。
+   */
+  it.each([
+    ['minimax', 'MINIMAX_ACCESS_TOKEN'],
+    ['minimaxintl', 'MINIMAXINTL_ACCESS_TOKEN'],
+  ])('⚠️ M14 %s：池里有账号但全停用时，不回落到旧单凭据 ref', async (provider, legacyRef) => {
+    const ctx = boot()
+    const id = await addAccount(ctx, provider)
+    await ctx.credentials.set(credentialRef(legacyRef), JSON.stringify({
+      access_token: 'legacy-token', expires_at: Date.now() + 3_600_000,
+    }))
+    await (ctx.accountPool as unknown as {
+      updateAccount(id: string, patch: Record<string, unknown>): Promise<void>
+    }).updateAccount(id, { enabled: false })
+    expect(await resolveOf(ctx, provider)('MiniMax-M4')).toBeUndefined()
+  }, 30_000)
+
+  /**
    * ⚠️ **qoder 的「当前账号」标记**：池命中时写入，池未命中时**清空**。
    *
    * 这条是 `reportAccount` 契约里「`undefined` 是有意义事件」的唯一行为守卫。

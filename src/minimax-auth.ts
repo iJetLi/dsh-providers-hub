@@ -51,6 +51,9 @@ import {
 } from './minimax-oauth.js'
 import { resolveServiceName, ownAccountPool } from './service-name.js'
 
+/** 模型权限查询失败/地理路由告警的限频窗口：同账号同类别 60s 内只打一条。 */
+const MINIMAX_ACCESS_WARN_INTERVAL_MS = 60_000
+
 /**
  * 过期信息提取器（供共享实现 `refreshAccountWithReconcile` 用）。
  *
@@ -302,6 +305,8 @@ export class MinimaxAuth extends Service {
   readonly credentialRefName: string
 
   private lastRefreshError: string | undefined
+  /** 模型权限查询告警限频：`${kind}:${accountId}` → 上次告警时刻（ms）。 */
+  private readonly accessWarnAt = new Map<string, number>()
   /**
    * 每 ref **单飞**闸门：巡检 / 请求路径 / 401 强刷可能同时想续同一个账号，
    * 并发轮换同一 RT = 双方都在用一把正在被作废的钥匙（轮换式令牌的
@@ -1290,20 +1295,75 @@ export class MinimaxAuth extends Service {
     return raw ?? this.product.fallbackModels.map(fallbackToEntry)
   }
 
+  /**
+   * 模型权限查询失败/地理路由的告警（**限频**：同账号同类别 60s 一条）。
+   *
+   * ⚠️ 文案只带 provider、账号 id、HTTP 状态与简短原因；**绝不打 token，也绝不
+   *    打响应原文**（`model_display` / `base_resp` 的原文都不得进日志）。
+   */
+  private warnModelAccess(
+    accountId: string,
+    kind: 'status' | 'parse' | 'error' | 'geo',
+    status: number,
+    detail?: string,
+  ): void {
+    const key = `${kind}:${accountId}`
+    const now = Date.now()
+    const last = this.accessWarnAt.get(key)
+    if (last !== undefined && now - last < MINIMAX_ACCESS_WARN_INTERVAL_MS) return
+    this.accessWarnAt.set(key, now)
+    const statusText = status > 0 ? `HTTP ${status}` : '无 HTTP 状态'
+    const suffix = detail === undefined || detail === '' ? '' : `，${detail}`
+    if (kind === 'geo') {
+      this.ctx.logger?.warn?.(
+        `[${this.product.id}] 账号 ${accountId} 查询模型权限时被地理路由：${describeMinimaxGeoRoute()}`,
+      )
+      return
+    }
+    this.ctx.logger?.warn?.(
+      `[${this.product.id}] 模型权限查询失败（账号 ${accountId}，${statusText}${suffix}），本次按无权限记录处理`,
+    )
+  }
+
   /** 只读账号的模型权益，使用与该账号目录查询一致的站点和网络配置。 */
   async fetchModelAccess(credential: MinimaxCredential, accountId: string) {
     const pool = ownAccountPool<AccountPool>(this.ctx)
-    const response = await minimaxFetch(
-      this.product.apiHost + '/matrix/api/v1/commerce/get_membership_info',
-      () => {
-        const headers = minimaxHeadersFor(credential, pool?.minimaxXff?.(), this.product.id)
-        headers.set('Content-Type', 'application/json')
-        return { method: 'POST', headers, body: '{}', signal: AbortSignal.timeout(10_000) }
-      },
-      { fetcher: this.fetcherFor(accountId) },
-    )
-    if (!response.ok) return undefined
-    return parseMinimaxAccess(await response.json())
+    let geoRouted = false
+    try {
+      const response = await minimaxFetch(
+        this.product.apiHost + '/matrix/api/v1/commerce/get_membership_info',
+        () => {
+          const headers = minimaxHeadersFor(credential, pool?.minimaxXff?.(), this.product.id)
+          headers.set('Content-Type', 'application/json')
+          return { method: 'POST', headers, body: '{}', signal: AbortSignal.timeout(10_000) }
+        },
+        {
+          fetcher: this.fetcherFor(accountId),
+          // 与 fetchRawModels 同一口径：国际站被 307 到中国站时必须留下可操作的 warn。
+          onGeoRoute: () => {
+            geoRouted = true
+            this.warnModelAccess(accountId, 'geo', 0)
+          },
+        },
+      )
+      if (!response.ok) {
+        this.warnModelAccess(accountId, 'status', response.status, geoRouted ? '同时被地理路由' : undefined)
+        return undefined
+      }
+      // ⚠️ 响应体不可解析时**不把 json() 的异常文案写进日志**（Node 的异常文案会带原文片段），
+      //    统一按「响应无法解析」告警；语义与旧版抛错一致（调用方仍得到 undefined）。
+      const body: unknown = await response.json().catch(() => undefined)
+      const rules = parseMinimaxAccess(body)
+      if (rules === undefined) {
+        this.warnModelAccess(accountId, 'parse', response.status,
+          geoRouted ? '被地理路由，响应无法解析或缺少 model_display' : '响应无法解析或缺少 model_display')
+      }
+      return rules
+    } catch (error) {
+      this.warnModelAccess(accountId, 'error', 0,
+        error instanceof Error ? error.message : String(error))
+      return undefined
+    }
   }
 
   /**

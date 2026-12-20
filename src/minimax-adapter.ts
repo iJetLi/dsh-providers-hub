@@ -643,11 +643,18 @@ export class MinimaxAdapter extends LlmAdapter {
    *
    * 返回 `true` 仅当这一轮确实拿到了可信的远端目录（`catalogAt !== 0`）。
    * 失败时渠道可能退回编译期兜底子集 ⇒ 调用方不得拿它覆盖聚合快照。
+   *
+   * ⚠️ **权限查询的成败不得混进目录可信度**：账号权限只影响过滤与路由判据
+   *    （查询失败按 fail-open 走，见 `MinimaxModelAccess`），而 `refreshForPanel`
+   *    的返回值由 RPC 用来决定 `refreshMode` 与是否 `updateProviderCatalog`。
+   *    混入 ⇒ 任一账号权限查询失败就让一次成功的目录刷新变成 `degraded`、面板
+   *    目录永不更新（对齐 Agnes 的 any-success 与 LobsterAI 不把 access 算进
+   *    `refreshForPanel` 的口径）。
    */
   async refreshForPanel(): Promise<boolean> {
     this.catalogGate.reset()
-    const [, accessOk] = await Promise.all([this.refresh(), this.options.modelAccess?.refresh(true)])
-    return this.catalogAt !== 0 && accessOk !== false
+    await Promise.all([this.refresh(), this.options.modelAccess?.refresh(true)])
+    return this.catalogAt !== 0
   }
 
   async refresh(): Promise<void> {
@@ -743,6 +750,10 @@ export class MinimaxAdapter extends LlmAdapter {
     if (access) {
       await access.refresh()
       if (!access.permitted(options.model)) {
+        // ⚠️ 全停用/全被策略暂停（池里确有账号）不是套餐问题，不能把人引去升级套餐。
+        if (access.hasNoEnabledAccounts()) {
+          throw new LlmError('MiniMax 当前无可用账号（账号均已停用或被策略暂停），请先启用账号', 'PERMISSION')
+        }
         throw new LlmError('MiniMax 当前没有可使用该模型的账号，请检查套餐权限', 'PERMISSION')
       }
     }
@@ -1298,7 +1309,9 @@ export class MinimaxAdapter extends LlmAdapter {
        *   不可用」会丢掉服务端真正说的东西（buddy 上的同款教训）。
        * - ⚠️ 换到的号**不经过**任何余额选号器（本家没有），池的手动顺序就是次序。
        */
-      const tried = new Set<string>(access?.excluded(options.model))
+      // ⚠️ 受限（会员/目录失败被排除）的账号在每轮候选前重新加入 `tried`（单一入口：
+      //    原先还在初始化处再预置一遍，两份冗余会让删掉任一处都没有可观察差异）。
+      const tried = new Set<string>()
       if (activeAccountId !== '') tried.add(activeAccountId)
       await markCurrentAccount()
 
