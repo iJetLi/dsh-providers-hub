@@ -9,7 +9,7 @@ import { deflateSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { DoubaoAdapter } from '../../src/doubao-adapter.js'
-import { uploadDoubaoImagesViaBrowser } from '../../src/doubao-image.js'
+import { uploadDoubaoImages } from '../../src/doubao-image.js'
 import type { DoubaoCredential } from '../../src/doubao.js'
 import { credentialFor, enabledAccountRef } from './image-probe-shared.js'
 
@@ -91,7 +91,7 @@ suite('豆包生产图片通路（真实上传 + 真实识图）', () => {
       readImageRequest: async () => undefined,
       uploadImages: async (credential, images, options) => {
         uploadBatches += 1
-        return await uploadDoubaoImagesViaBrowser(credential, images, {
+        return await uploadDoubaoImages(credential, images, {
           ...options,
           timeoutMs: Number(process.env.DSH_DOUBAO_IMAGE_PROBE_UPLOAD_TIMEOUT_MS ?? 120_000),
         })
