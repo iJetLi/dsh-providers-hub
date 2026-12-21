@@ -5,7 +5,7 @@
 ## 测试环境与口径
 
 - **工具**：[Dubias (`lmfpd`)](https://github.com/Ikaleio/dubias)，参考库 `built_at: 2026-12-18`，共 84 个模型。
-- **采样命令**：`lmfpd detect -a cc --count 3 -p 1 -n 1 -r 0 --no-update-check --json`（串行执行，避免同账号并发撞锁；3 个慢模型补测放宽至 `--timeout 180` / 进程上限 480s）。
+- **采样命令**：`lmfpd detect -a cc --count 3 -p 1 -n 1 -r 0 --no-update-check --json`（串行执行，避免同账号并发撞锁；首批 3 个慢模型补测放宽至 `--timeout 180` / 进程上限 480s；后续剩余 10 个模型采用跨渠道穿插补测、同渠道 15s 冷却、先导探针区分连通与限额，慢模型 `modelscope/deepseek-ai/DeepSeek-V4-Pro-0813` 放宽至 `--timeout 240` / 660s）。
 - **参考库收录的 DeepSeek 型号（仅 8 个）**：
   - `deepseek-v3.2`
   - `deepseek-v4-flash`
@@ -16,11 +16,11 @@
   - `deepseek-v4.1-flash-1017`
   - `deepseek-v4.1-flash-1214`
 - **判定边界**：Dubias 为基于随机数分布偏置的封闭集合概率匹配；**不在上述 8 模型参考库内的结果一律排除不算数**，也不作为默认路由变更依据。
-- **覆盖总数**：**28 个**非聚合 DeepSeek 模型（在库有效 **16** / 库外排除 **2** / 未完成 **10**）。
+- **覆盖总数**：**28 个**非聚合 DeepSeek 模型（在库采样 **22**〔完整 3/3 为 **20** 个、部分采样为 **2** 个：`lobsterai/deepseek-v4-pro` 2/3、`modelscope/deepseek-ai/DeepSeek-V4.1-Flash-1214` 1/3〕/ 库外排除 **3** / 账号受限未完成 **3**）。
 
 ---
 
-## 一、在样本库内、完成采样（16 个）
+## 一、在样本库内、完成采样（22 个）
 
 | 渠道 / 模型 ID | 默认规范键 | Top-1（概率 / 排序分） | Top-2（概率 / 排序分） | 采样说明 |
 |---|---|---|---|---|
@@ -34,35 +34,36 @@
 | `lobsterai/deepseek-flash` | `deepseek-v4-1-flash` | `deepseek-v4.1-flash-1017`（75.4%） | `deepseek-v4.1-flash-1214`（23.8%） | 3/3 有效样本；符合 V4.1 Flash（偏 1017） |
 | `lobsterai/deepseek-v4-flash` | `deepseek-v4-flash` | `deepseek-v4.1-flash-1214`（100.0%） | `gpt-5.5`（0.0%） | 3/3 有效样本；槽位名 `v4-flash`，实测偏向 1214 |
 | `lobsterai/deepseek-v4-pro` | `deepseek-v4-pro` | `deepseek-v4-pro-0813`（score `2.89`） | `deepseek-v4-pro`（score `2.37`） | 补测 2/3 有效样本（200.3s；无概率仅排序分） |
+| `modelscope/deepseek-ai/DeepSeek-V4-Pro-0813` | `deepseek-v4-pro` | `deepseek-v4-pro-0813`（89.2%，score `4.44`） | `deepseek-v4-pro`（10.8%，score `3.95`） | 跨渠道补测 3/3 有效样本（SSE，330.4s）；符合 V4 Pro 0813 |
 | `modelscope/deepseek-ai/DeepSeek-V4.1-Flash-1017` | `deepseek-v4-1-flash` | `deepseek-v4.1-flash-1017`（86.1%） | `deepseek-v4.1-flash`（12.7%） | 3/3 有效样本；符合 V4.1 Flash 1017 |
+| `modelscope/deepseek-ai/DeepSeek-V4.1-Flash-1214` | `deepseek-v4-1-flash-1214` | `deepseek-v4.1-flash-1017`（score `2.75`） | `deepseek-v4.1-flash-1214`（score `2.74`） | 跨渠道补测仅 1/3 有效样本（另 2 次返回空文本 `text_len=0`，无概率且两项近乎打平，样本不足） |
 | `today/deepseek-v4.1-flash` | `deepseek-v4-1-flash` | `deepseek-v4.1-flash-1017`（62.8%） | `qwen3.8-max-0902`（29.4%） | 3/3 有效样本；中等置信度偏向 1017 |
 | `todayintl/deepseek-v4.1-flash` | `deepseek-v4-1-flash` | `deepseek-v4.1-flash`（58.9%） | `claude-fable-5`（16.8%） | 3/3 有效样本；中等置信度偏向原版 V4.1 Flash |
 | `trae/DeepSeek-V4-Flash` | `deepseek-v4-flash` | `deepseek-v4-flash-0731`（97.7%） | `deepseek-v4-flash`（1.6%） | 单独复测 3/3 有效样本（SSE，108.9s；先导探针 HTTP 200 / 1.67s，带 `reasoning_content`）；首轮批量扫描疑因短时限流失败 |
+| `trae/DeepSeek-V4-Pro` | `deepseek-v4-pro` | `deepseek-v4-pro-0813`（81.6%，score `3.95`） | `deepseek-v4-pro`（18.4%，score `3.60`） | 跨渠道补测 3/3 有效样本（SSE，273.6s）；偏向 V4 Pro 0813 |
+| `trae/DeepSeek-V4-Pro-Official` | `deepseek-v4-pro-official` | `deepseek-v4-pro-0813`（53.8%，score `3.44`） | `deepseek-v4-pro`（46.0%，score `3.40`） | 跨渠道补测 3/3 有效样本（SSE，247.5s）；`0813` 与普通版接近（非流式瞬断，流式正常） |
+| `trae/deepseek-v4.1-flash` | `deepseek-v4-1-flash` | `deepseek-v4.1-flash-1017`（86.6%，score `3.24`） | `deepseek-v4.1-flash`（8.7%，score `2.71`） | 跨渠道补测 3/3 有效样本（SSE，56.3s）；实测偏向 1017 |
+| `trae/deepseek-v4.1-flash-1214` | `deepseek-v4-1-flash-1214` | `deepseek-v4.1-flash-1214`（95.7%，score `3.15`） | `deepseek-v4.1-flash-1017`（4.0%，score `2.41`） | 跨渠道补测 3/3 有效样本（SSE，117.6s）；符合 V4.1 Flash 1214 |
 | `workbuddy/deepseek-v4.1-flash` | `deepseek-v4-1-flash` | `deepseek-v4.1-flash-1214`（99.8%） | `deepseek-v4.1-flash-1017`（0.1%） | 补测 3/3 有效样本（68.9s）；符合 V4.1 Flash 1214 |
 | `workbuddy/deepseek-v4.1-flash-sg` | `deepseek-v4-1-flash-sg` | `deepseek-v4.1-flash-1214`（98.1%） | `deepseek-v4.1-flash`（1.8%） | 3/3 有效样本；符合 V4.1 Flash 1214（新加坡独立通道） |
 
 ---
 
-## 二、不在参考库内（2 个，排除不算数）
+## 二、不在参考库内（3 个，排除不算数）
 
 - `trae/deepseek-V3`：参考库未收录 V3，结果无效，不作参考。
+- `trae/deepseek-V3.1`：探针 HTTP 200 连通正常，但参考库未收录 V3.1，结果无效，不作参考。
 - `lobsterai/deepseek-v4-flash-vision-exp`：参考库未收录视觉实验版，结果无效，不作参考。
 
 ---
 
-## 三、未完成采样（10 个）
+## 三、未完成采样（3 个，账号受限）
 
-- **慢超时**：`modelscope/deepseek-ai/DeepSeek-V4-Pro-0813`（480s 补测仍超时）。
-- **快速失败 / 受限 / 不可用（1.5s–7s 返回错误）**：
-  - `modelscope/deepseek-ai/DeepSeek-V4.1-Flash-1214`
-  - `opencode/deepseek-v4-pro`
-  - `opencode/deepseek-v4.1-flash`
-  - `opencode/deepseek-v4.1-flash-free`
-  - `trae/deepseek-V3.1`
-  - `trae/DeepSeek-V4-Pro`
-  - `trae/DeepSeek-V4-Pro-Official`
-  - `trae/deepseek-v4.1-flash`
-  - `trae/deepseek-v4.1-flash-1214`
+以下 3 个 `opencode` 模型在跨渠道补测中均因上游账号额度受限返回 HTTP 502 `QUOTA_EXCEEDED`：
+
+- `opencode/deepseek-v4.1-flash-free`（`free_usage_limit`）
+- `opencode/deepseek-v4.1-flash`（余额不足）
+- `opencode/deepseek-v4-pro`（非流式瞬断；流式返回 502 `QUOTA_EXCEEDED`，余额不足）
 
 ---
 
