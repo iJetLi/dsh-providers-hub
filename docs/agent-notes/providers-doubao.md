@@ -717,3 +717,63 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
 页面刷新不会重载宿主模块，必须完整退出并重启 DSH，再重新选择模型（必要时新建会话）。
 截图中的 MiniMax M4 当时尚未开放；真实目录确认 key=`person-minimax-m4`，
 按本仓当前路由四色实测通过。最终已按用户要求取消整个豆包白名单。
+
+## 7. `item_id` 路由与模型选择（PR #279）
+
+### 7.1 目录字段与两个路由字段
+
+`brief_list` 的模型目录行可能带 `item_id`。`doubaoRemoteModels` 只统计**最终选中模式**
+（`modeId`：`1` = 对话、`3` = 工作任务）下的出现行：
+
+- `item_id` 接受 **number 或纯数字字符串**，统一转为 number；`0` 是合法编号，必须用
+  `??` 保留（改成 `||` 会错误回落到兜底编号）。
+- 只接受 `/^\d+$/` 且 `Number.isSafeInteger` 的值；小数、负数、非数字字符串、超出安全整数
+  范围的值一律视为无效。
+- 同一所选模式下，有效且去重后**恰好一个**值才采用；没有任何有效值（缺失 / 全部无效）或
+  出现多个不同有效值（冲突）时，`itemId` 为 `undefined`。
+
+请求体有两个路由字段，**同值**但类型不同：
+
+- `option.need_deep_think`：number；
+- `ext.use_deep_think`：该数字的 String 形式。
+
+取值：`remote.itemId ?? fallbackItemId`。兜底编号（`buildDoubaoChatBody`）：
+
+| 模式 | 条件 | 兜底值 |
+|---|---|---|
+| 工作任务（`modeId='3'`） | key `'5'` / `'9'` | `5` / `9` |
+| 工作任务（`modeId='3'`） | 其余 key | `10001`（旧的任务模式常量） |
+| 对话（`modeId='1'`） | key `'3'` 或显式 `reasoningEffort` | `3` |
+| 对话（`modeId='1'`） | 其余情况 | `0` |
+
+> ⚠️ 这些数字来自**作者真机抓包（Qwen 4 Max 文本 / 图片）**，仓内**没有**对应 fixture。
+> 单测里的目录、SSE 帧与图片 URI 全是**合成数据**，只能锁住代码语义，不是抓包证据。
+
+### 7.2 切换模型重建会话、`model_choice` 拦截与清缓存
+
+- 会话缓存条目新增 `modelKey`（写入时为 `remote.key`）。读缓存时
+  `cachedConversation?.modelKey !== remote.key` 即视为未命中：请求带
+  `conversation_id: ''`、`need_create_conversation: true`，并全量重发 system、全部历史、
+  工具契约与历史活图（旧图重新上传）。同 key 命中则只发增量，不重发 system / 旧消息
+  （工具契约签名不变时也不重发）/ 旧图。
+- `model_choice` 只从 `STREAM_CHUNK` 的 `patch_op[].patch_value.ext.model_choice` 读取
+  非空字符串；后值覆盖前值，大小写敏感。
+- 仅当所选模型 key 以 `person-` 开头、且本轮最终 `model_choice === 'default'` 时：
+  在交付任何 chunk 前删除该会话缓存并抛 `INVALID_RESPONSE`（零 chunk 交付）。内置模型
+  （如 `9`）不拦截，有测试。
+- 该 throw 位于 `for (const slot of slots)` 循环内且未被捕获，因此**不换号**。抛错时上游
+  已收下本轮 user 消息（ACK 一到就写过缓存），本地只清缓存；下一轮以空会话重建 —— 与
+  既有 `718013001` 的处置同型。
+
+### 7.3 待作者真机确认 / 后续（本轮未改行为）
+
+- **`model_choice` 只有一条读取路径**：`STREAM_CHUNK → patch_op[] → patch_value.ext.model_choice`。
+  若上游在 notify / ack / 其它层级下发，会被漏掉；当前末值覆盖、大小写敏感。缺真实帧证据，
+  不盲扩。
+- **`itemId` + 显式 `reasoningEffort` 组合**：合成探针（modeId `3` + itemId `10002` +
+  efforts 含 `7` + 显式 effort `'7'`）结果是 `need_deep_think=10002`、
+  `use_deep_think='10002'`，且 `conversation_init_ext` / `model_config` /
+  `aggregate_params` 三处 `reasoning_effort='7'`。当前锁定语义为「`itemId` 驱动路由、
+  档位独立校验」；若作者真机显示带档位时 `itemId` 会破坏档位，再另行修改。
+- 作者环境报告的 2 条 `rail-pinned-aggregate` 失败（`Intl.Collator collation=default`）
+  是其 Node 缺 full-icu 的环境项；本机 39 passed，**不为它 skip 测试**。
