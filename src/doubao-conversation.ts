@@ -46,6 +46,7 @@ export const DOUBAO_CONVERSATION_MAX_ENTRIES = 200
 
 export interface DoubaoConversationEntry {
   readonly conversationId: string
+  readonly modelKey?: string
   /** 上一次**成功应答**之后累计发出去的 user 消息条数（用于算增量）。 */
   readonly sentUserCount: number
   /**
@@ -81,7 +82,7 @@ export function getDoubaoConversation(key: string, now: number = Date.now()): Do
 /** 写入/更新。超上限时按 `updatedAt` 淘汰最旧的一条（不做 LRU 精细记账，够用即可）。 */
 export function setDoubaoConversation(
   key: string,
-  value: { conversationId: string; sentUserCount: number; toolContractSignature?: string },
+  value: Omit<DoubaoConversationEntry, 'updatedAt'>,
   now: number = Date.now(),
 ): void {
   if (cache.size >= DOUBAO_CONVERSATION_MAX_ENTRIES && !cache.has(key)) {
@@ -93,9 +94,7 @@ export function setDoubaoConversation(
     if (oldestKey !== undefined) cache.delete(oldestKey)
   }
   cache.set(key, {
-    conversationId: value.conversationId,
-    sentUserCount: value.sentUserCount,
-    ...(value.toolContractSignature === undefined ? {} : { toolContractSignature: value.toolContractSignature }),
+    ...value,
     updatedAt: now,
   })
 }

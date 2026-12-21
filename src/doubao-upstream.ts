@@ -310,6 +310,7 @@ export interface DoubaoRemoteModel {
   readonly name: string
   /** 模式号：1 = 对话，3 = 工作任务。 */
   readonly modeId: string
+  readonly itemId?: number
   /** 倍率 / 活动标签（实测「0.65x」「限时优惠 0.01x」「小额免费」）。 */
   readonly tags: readonly string[]
   /**
@@ -366,6 +367,7 @@ function doubaoModeId(value: unknown): DoubaoModeId | undefined {
 
 export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel[] {
   type Appearance = {
+    readonly itemId: number | undefined
     readonly name: string
     readonly tags: readonly string[]
     readonly menuMode: DoubaoModeId | undefined
@@ -388,7 +390,10 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
     if ((typeof key === 'string' || typeof key === 'number') && key !== '') {
       const id = String(key)
       const rows = found.get(id) ?? []
+      const itemId = typeof record.item_id === 'number' || typeof record.item_id === 'string'
+        ? String(record.item_id) : ''
       rows.push({
+        itemId: /^\d+$/.test(itemId) && Number.isSafeInteger(Number(itemId)) ? Number(itemId) : undefined,
         name: typeof record.name === 'string' ? record.name.trim() : '',
         tags: doubaoTagList(record.tag_list),
         menuMode: mode,
@@ -417,6 +422,8 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
     // Prefer an unambiguous default present in the menu. On conflict, avoid task billing if chat exists.
     const modeId = preferred !== undefined && modes.has(preferred) ? preferred : modes.has('1') || !modes.has('3') ? '1' : '3'
     const chosen = candidates.filter((row) => modeOf(row) === modeId)
+    const ids = new Set(chosen.flatMap(row => row.itemId === undefined ? [] : [row.itemId]))
+    const itemId = ids.size === 1 ? [...ids][0] : undefined
     const reasoning = chosen[0]?.reasoning
     // Conflicting descriptions of the same route are not a reliable capability declaration.
     const sameEfforts = reasoning !== undefined && chosen.every((row) => JSON.stringify(row.reasoning) === JSON.stringify(reasoning))
@@ -425,6 +432,7 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
       key,
       name: display.find((row) => row.name.length > 0)?.name ?? key,
       modeId,
+      ...(itemId === undefined ? {} : { itemId }),
       tags: display.find((row) => row.tags.length > 0)?.tags ?? [],
       ...(sameEfforts ? { reasoning } : {}),
       ...(contextWindow === undefined ? {} : { contextWindow }),

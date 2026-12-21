@@ -425,15 +425,16 @@ export function buildDoubaoChatBody(
   const agentMode = isTask ? 1 : 2
   const conversationMode = isTask ? 2 : 1
   let reasoningEffort = '4'
-  let needDeepThink = 0
+  const fallbackItemId = isTask
+    ? (remote.key === '5' || remote.key === '9' ? Number(remote.key) : 10001)
+    : (remote.key === '3' || options.reasoningEffort !== undefined ? 3 : 0)
+  const needDeepThink = remote.itemId ?? fallbackItemId
   if (options.reasoningEffort !== undefined) {
     const selected = String(options.reasoningEffort)
     if (!remote.reasoning?.efforts.some((item) => item.id === selected)) {
       throw new LlmError('豆包：该模型未声明所选思考档位 ' + selected, 'UNSUPPORTED_REASONING_EFFORT')
     }
     reasoningEffort = selected
-    // 工作任务的上游开关是独立常量 10001，不是档位编号的偏移。
-    needDeepThink = isTask ? 10001 : 3
   }
   const textBlock = {
     block_type: 10000,
@@ -535,6 +536,7 @@ function doubaoBlockId(value: unknown): string | undefined {
 
 /** Stream-local owner-aware accumulator for Doubao reasoning and answer blocks. */
 class DoubaoTextTracker {
+  modelChoice?: string
   private readonly thinkingHeaders = new Set<string>()
   private readonly blocks = new Map<DoubaoTextKind, DoubaoAccumulatedBlock>()
   private readonly owners = new Map<string, DoubaoTextKind>()
@@ -592,6 +594,8 @@ class DoubaoTextTracker {
       for (const operation of operations) {
         if (typeof operation !== 'object' || operation === null) continue
         const op = operation as Record<string, unknown>
+        const choice = (op.patch_value as { ext?: { model_choice?: unknown } } | null)?.ext?.model_choice
+        if (typeof choice === 'string' && choice.length > 0) this.modelChoice = choice
         if (String(op.patch_object) === '111') continue
         this.pushBlocks(doubaoContentBlocks(op.patch_value), false, out)
       }
@@ -1025,7 +1029,7 @@ export class DoubaoAdapter extends LlmAdapter {
       */
       const conversationKey = doubaoConversationKeyOf(slot.accountId, options.sessionId)
       const cachedConversation = getDoubaoConversation(conversationKey)
-      const cachedSession: DoubaoChatSession | undefined = cachedConversation === undefined
+      const cachedSession: DoubaoChatSession | undefined = cachedConversation?.modelKey !== remote.key
         ? undefined
         : {
             conversationId: cachedConversation.conversationId,
@@ -1195,6 +1199,7 @@ export class DoubaoAdapter extends LlmAdapter {
           if (ackConversationId !== undefined) {
             setDoubaoConversation(conversationKey, {
               conversationId: ackConversationId,
+              modelKey: remote.key,
               // 记「这一轮发出去时的消息条数」——下次从这里开始裁增量。
               sentUserCount: nextSentMessageCount,
               // 记下这轮实际生效的工具契约签名：下一轮一致就不再重发整段契约。
@@ -1229,6 +1234,10 @@ export class DoubaoAdapter extends LlmAdapter {
           throw new LlmError(`豆包：上游错误 ${streamError.code}${detail}`, 'SERVER')
         }
         for (const chunk of tracker.push(frame)) chunks.push(chunk)
+      }
+      if (remote.key.startsWith('person-') && tracker.modelChoice === 'default') {
+        deleteDoubaoConversation(conversationKey)
+        throw new LlmError(`豆包：指定的 ${remote.key} 未生效，上游回落到了默认模型`, 'INVALID_RESPONSE')
       }
       tracker.flush(chunks)
       let visibleText = tracker.answerText

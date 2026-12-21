@@ -187,12 +187,79 @@ describe('doubao chat body', () => {
     expect(body.option.conversation_init_ext.reasoning_effort).toBe('6')
   })
 
-  it('keeps the existing deep-think-off request when no effort is selected', () => {
-    const model = DOUBAO_FALLBACK_MODELS.find((m) => m.key === 'person-deepseek-v4-1-flash-261017')!
-    const body = JSON.parse(buildDoubaoChatBody({ ...options }, model))
-    expect(body.option.need_deep_think).toBe(0)
-    expect(body.ext.use_deep_think).toBe('0')
+  it.each([
+    ['0', 0], ['3', 3], ['5', 5], ['9', 9], ['seed-lite-7b', 10001],
+    ['person-qwen4-max', 10001], ['person-glm-5-3-flash-261111', 10001],
+    ['person-deepseek-v4-1-flash-261017', 10001],
+  ] as const)('未选思考档位时，离线目录仍按 %s 路由', (key, itemId) => {
+    const model = DOUBAO_FALLBACK_MODELS.find((m) => m.key === key)!
+    const body = JSON.parse(buildDoubaoChatBody({ ...options, model: key }, model))
+    expect(body.option.need_deep_think).toBe(itemId)
+    expect(body.ext.use_deep_think).toBe(String(itemId))
     expect(body.option.conversation_init_ext.reasoning_effort).toBe('4')
+    expect(body.option.model_config.model_item_key).toBe(key)
+  })
+
+  it('只从所选模式读取 item_id，数字和字符串均可，保留 0', () => {
+    const key = 'person-new'
+    const item = { model_item_key: key, default_mode: 3 }
+    const models = doubaoRemoteModels([
+      { mode_id: '1', items: [{ ...item, item_id: 3 }, { model_item_key: '0', item_id: 0 }] },
+      { mode_id: '3', items: [{ ...item, item_id: '10002' }, { ...item, item_id: 10002 }] },
+    ])
+    expect(models[1]?.itemId).toBe(0)
+    const body = JSON.parse(buildDoubaoChatBody({ ...options, model: key }, models[0]!))
+    expect(body.option.need_deep_think).toBe(10002)
+    expect(body.ext.use_deep_think).toBe('10002')
+  })
+
+  it('同一模式下的编号冲突或无效时按已知工作任务编号兜底', () => {
+    const key = 'person-qwen4-max'
+    for (const ids of [[5, 9], [null, -1, '1.2', '9007199254740992']]) {
+      const [model] = doubaoRemoteModels(ids.map(item_id => ({ model_item_key: key, item_id, default_mode: 3 })))
+      expect(model?.itemId).toBeUndefined()
+      const body = JSON.parse(buildDoubaoChatBody({ ...options, model: key }, model!))
+      expect(body.option.need_deep_think).toBe(10001)
+      expect(body.ext.use_deep_think).toBe('10001')
+    }
+  })
+
+  it('明确指定第三方模型时拒绝默认模型回复，不根据 ACK 的回显误判成功', async () => {
+    const raw = [
+      'event: SSE_ACK', 'data: {"ack_client_meta":{"conversation_info":{"extra":{"model_item_key":"person-qwen4-max"}}}}', '',
+      'event: CHUNK_DELTA', 'data: {"text":"错误模型的回答"}', '',
+      'event: STREAM_CHUNK', 'data: {"patch_op":[{"patch_value":{"ext":{"model_choice":"default"}}}]}', '',
+    ].join('\n')
+    const chunks: StreamChunk[] = []
+    await expect(async () => {
+      for await (const c of adapterWithResponse(raw).stream({ ...options, model: 'person-qwen4-max' })) chunks.push(c)
+    }).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
+    expect(chunks).toHaveLength(0)
+    for await (const c of adapterWithResponse(raw).stream({ ...options, model: '9' })) chunks.push(c)
+    expect(chunks.length).toBeGreaterThan(0)
+    const selected = raw.replace('"model_choice":"default"', '"model_choice":"qwen4-max"')
+    const answer: StreamChunk[] = []
+    for await (const c of adapterWithResponse(selected).stream({ ...options, model: 'person-qwen4-max' })) answer.push(c)
+    expect(answer.some(c => c.type === 'text-delta')).toBe(true)
+  })
+
+  it('同一会话切换模型时不复用旧模型的 conversation_id', async () => {
+    const creates: boolean[] = []
+    const adapter = new DoubaoAdapter({
+      credentialRef: credentialRef('DOUBAO_TEST'),
+      slots: async () => [{ accountId: 'switch-test', credential: { cookie: 'sessionid=test' } }],
+      fetchImpl: async (url, init) => {
+        if (String(url).includes(DOUBAO_BRIEF_LIST_PATH)) return Response.json({ code: 0, data: {} })
+        creates.push(JSON.parse(String(init?.body)).option.need_create_conversation)
+        return new Response('event: SSE_ACK\ndata: {"ack_client_meta":{"conversation_id":"123"}}\n\nevent: CHUNK_DELTA\ndata: {"text":"ok"}\n\n')
+      },
+    })
+    const messages = [...options.messages]
+    for (const model of ['person-qwen4-max', 'person-qwen4-max', 'person-glm-5-3-261111']) {
+      for await (const c of adapter.stream({ ...options, messages, model, sessionId: 'switch' })) void c
+      messages.push(...options.messages)
+    }
+    expect(creates).toEqual([true, false, true])
   })
 
   it('rejects an effort not advertised for the selected model', () => {
