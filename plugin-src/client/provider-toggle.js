@@ -62,15 +62,14 @@ export function splitPinnedProviders(providers) {
  *
  * @param {readonly {id?: string, label?: string}[]} providers 全量供应商（`PROVIDERS`）
  * @param {Record<string, {closed?: boolean}> | null} statuses 供应商状态；`null` = 还没读到
- * @param {boolean} [alphabetical] 仅对普通渠道按显示名排序，分组时保留这个顺序
  * @returns {{ pinned: {id?: string}[], channels: {id?: string}[], open: {id?: string}[], closed: {id?: string}[] }}
  *   `pinned` 是置顶渠道（不进任何一组）、`channels` 是拆掉置顶后的普通渠道、
  *   `open`/`closed` 只在 `statuses !== null` 时有内容（`null` 时都是 `[]`）。
  */
-export function buildRailSections(providers, statuses, alphabetical = false) {
+export function buildRailSections(providers, statuses) {
   const { pinned, channels } = splitPinnedProviders(providers);
   // splitPinnedProviders 创建了新数组，排序不会改注册表、弹窗拖拽顺序或聚合候选。
-  if (alphabetical) channels.sort(compareRailNames);
+  channels.sort(compareRailNames);
   if (statuses === null) return { pinned, channels, open: [], closed: [] };
   const { open, closed } = groupProviders(channels, statuses);
   return { pinned, channels, open, closed };
@@ -98,7 +97,7 @@ function railInitial(name) {
 }
 
 function railName(provider) {
-  // 去掉厂商和站点后缀，同名的国内版、国际版用稳定排序保留注册先后。
+  // 去掉厂商和站点后缀，让同名站点相邻。
   return (provider.label || provider.id || '').normalize('NFKC').trim()
     .replace(/\s*\([^()]*\)$/, '').replace(/\s+国际站$/, '');
 }
@@ -106,7 +105,11 @@ function railName(provider) {
 function compareRailNames(a, b) {
   const left = railName(a);
   const right = railName(b);
-  return railCollator.compare(railInitial(left), railInitial(right)) || railCollator.compare(left, right);
+  // 同名站点国内版在前，最后按 ID 消除对注册先后的依赖。
+  return railCollator.compare(railInitial(left), railInitial(right))
+    || railCollator.compare(left, right)
+    || Number(/国际[版站]/.test(a.label)) - Number(/国际[版站]/.test(b.label))
+    || railCollator.compare(a.id, b.id);
 }
 
 /**
@@ -254,9 +257,7 @@ export function summarizeProviderToggle(enabled, res) {
  *   2026-10-26（`47f2dfc7`）已被「已关闭的供应商也应该支持调整顺序」覆盖：
  *   现在「供应商开关」弹窗的已打开、已关闭两组都调用本函数（见
  *   {@link providerSwitchRows}），`order` 为空时才回落到声明顺序。
- * - 左侧 rail 的已关闭组是**例外**：默认仍按声明序（2026-10-06 口径），只有
- *   opt-in 开关 `closedProviderFollowsOrder`（缺省 false，2026-12-09）打开时
- *   才经 {@link closedProviderGroupRows} 调用本函数。
+ * - 侧栏独立使用 {@link buildRailSections} 按名称分组排列。
  *
  * ⚠️ 排序必须**稳定**：`Array.prototype.sort` 自 ES2019 起规范保证稳定，
  * 两个都未定位的条目保持声明相对顺序 —— 依赖该保证，勿换成非稳定排序。
@@ -514,7 +515,7 @@ export function nextProviderOrderAfterGroupDrop(
 }
 
 /**
- * 左侧 rail 的「已关闭」组按开关决定是否跟随自定义顺序（纯函数）。
+ * @deprecated 兼容旧客户端的已关闭组手动排序逻辑。当前侧栏只用 {@link buildRailSections}。
  *
  * ## 双态（2026-12-09，opt-in）
  *

@@ -85,28 +85,28 @@ describe('侧栏按名称排序', () => {
 
   it('加载期间按显示名混排拼音、英文和数字，新增渠道无需写入手动顺序', () => {
     const next = [...rows, { id: 'new', label: '腾讯 Marvis' }]
-    const view = buildRailSections(next, null, true)
+    const view = buildRailSections(next, null)
     expect(ids(view.pinned)).toEqual(['aggregate'])
     expect(ids(view.channels)).toEqual(['a', 'b', 'c2', 'c10', 'd', 'new', 'z'])
     expect(view.open).toEqual([])
     expect(view.closed).toEqual([])
   })
 
-  it('开关分组独立排序，关闭 A–Z 后仍能拿到原始顺序', () => {
+  it('开关分组独立排序，不受注册顺序影响，也不改变注册表', () => {
     const status = { z: { closed: true }, b: { closed: true } }
-    const view = buildRailSections(rows, status, true)
+    const view = buildRailSections(rows, status)
     expect(ids(view.open)).toEqual(['a', 'c2', 'c10', 'd'])
     expect(ids(view.closed)).toEqual(['b', 'z'])
-    expect(ids(buildRailSections(rows, status).open)).toEqual(['c10', 'd', 'c2', 'a'])
-    expect(ids(buildRailSections(rows, status, false).closed)).toEqual(['z', 'b'])
+    expect(buildRailSections([...rows].reverse(), status)).toEqual(view)
+    expect(rows[0].id).toBe('z')
   })
 
-  it('同名不同站点保留注册顺序，比较时忽略厂商括注', () => {
+  it('同名国内版在国际版前，比较时忽略厂商括注', () => {
     const view = buildRailSections([
-      { id: 'cn', label: 'AutoClaw (智谱)' },
       { id: 'intl', label: 'AutoClaw (国际版)' },
+      { id: 'cn', label: 'AutoClaw (智谱)' },
       { id: 'early', label: 'Accio (阿里)' },
-    ], {}, true)
+    ], {})
     expect(ids(view.open)).toEqual(['early', 'cn', 'intl'])
   })
 })
@@ -122,9 +122,8 @@ describe('左侧导航接线（源码级）', () => {
     .replace(/^\s*\/\/.*$/gm, '')
 
   it('renderRail 的分区来自 buildRailSections（拆分 + 分组都在纯函数里）', () => {
-    expect(rail).toContain('buildRailSections(PROVIDERS, providerStatuses, railAlphabetical)')
-    expect(rail).toMatch(/railAlphabetical\s*\? sections\.open\s*: sortOpenProvidersByOrder\(/)
-    expect(rail).toMatch(/railAlphabetical\s*\? sections\.closed\s*: closedProviderGroupRows\(/)
+    expect(hub).toContain('const railSections = React.useMemo(() => buildRailSections(PROVIDERS, providerStatuses)')
+    expect(rail).toContain('const sections = railSections;')
     // ⚠️ 拆分/分组**不得**写回这个闭包：闭包没有导出、只能靠源码正则验证，
     // 而实测有两种写法（`const { pinned } = splitPinnedProviders(PROVIDERS); const channels = PROVIDERS;`
     // 与把 `groupProviders(channels, …)` 换成别名）能让「拆出置顶块」「分组只吃普通渠道」

@@ -594,7 +594,6 @@ export class AccountPool {
    * 展示顺序的扩大，不能替老用户默认做主。
    */
   private closedProviderFollowsOrderCache = false
-  private providerAlphabeticalOrderCache = true
   /**
    * MiniMax **国际站**绕过分流用的 `X-Forwarded-For` 值（进程内副本）。
    *
@@ -737,7 +736,6 @@ export class AccountPool {
       // 供应商顺序同理：老文档没有该键 → 空数组（未自定义）。
       this.providerOrderCache = state.providerOrder ?? []
       this.closedProviderFollowsOrderCache = state.closedProviderFollowsOrder === true
-      this.providerAlphabeticalOrderCache = state.providerAlphabeticalOrder !== false
       // MiniMax 国际站 XFF 同理：老文档没有该键 → `undefined`（不附头，
       // 与修复前行为逐字节一致）。**过一遍 sanitize**：老文档里可能有脏值。
       this.minimaxXffCache = sanitizeMinimaxXff(state.minimaxXff)
@@ -909,7 +907,6 @@ export class AccountPool {
         //    打开的「已关闭供应商跟随手动排序」在**任何**一次账号 / 黑名单 /
         //    网关 / 顺序写入时被抹掉，重启后**静默回到声明序**。
         closedProviderFollowsOrder: this.closedProviderFollowsOrderCache,
-        providerAlphabeticalOrder: this.providerAlphabeticalOrderCache,
         // ⚠️ **必须带上本键**（同 `nativeWebSearchEnabled` 的坑）：
         //    `write` 是整体替换语义 ⇒ 漏键会让用户设的 XFF 在**任何**一次
         //    改账号 / 改黑名单 / 改网关 / 拖顺序时被静默清掉，
@@ -2284,24 +2281,6 @@ export class AccountPool {
   closedProviderFollowsOrder(): boolean {
     this.ensureLoaded()
     return this.closedProviderFollowsOrderCache
-  }
-
-  providerAlphabeticalOrder(): boolean {
-    this.ensureLoaded()
-    return this.providerAlphabeticalOrderCache
-  }
-
-  /** 只切换展示方式，保留手动顺序及已关闭组的跟随偏好。 */
-  async setProviderAlphabeticalOrder(enabled: boolean): Promise<void> {
-    this.ensureLoaded()
-    if (this.providerAlphabeticalOrderCache === enabled) return
-    this.providerAlphabeticalOrderCache = enabled
-    this.loaded = true
-    if (this.store.kind === 'memory') {
-      this.ctx.logger?.warn?.('[jet-hub] 无持久化后端，侧栏按名称排序设置仅本次会话有效')
-      return
-    }
-    await this.queueStoreSave()
   }
 
   /**

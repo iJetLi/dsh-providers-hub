@@ -1201,6 +1201,15 @@ describe('底部操作行的「网关」按钮：运行态圆点必须接上（2
  * （本仓 `client-ui.md` 记的 `if (false)` 短路禁用）。
  */
 describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审计 F2）', { timeout: 30_000 }, () => {
+  // 这些用例只给 CodeArts 提供模拟状态，显式点击该渠道，不依赖侧栏首项。
+  function selectCodeArts() {
+    const row = find(node => node.props?.['data-provider'] === 'codearts')
+    expect(row).toBeDefined()
+    const tab = find(node => node.props?.role === 'tab' && subtreeContains(row!, node))
+    expect(tab).toBeDefined()
+    ;(tab!.props.onClick as () => void)()
+  }
+
   beforeEach(() => {
     slots = []
     committed = []
@@ -1209,12 +1218,32 @@ describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审�
     root = undefined
   })
 
+  it('旧手动顺序不会覆盖侧栏 A–Z 排序，状态刷新也不会改掉用户的选择', async () => {
+    page = (await import('../../plugin-src/client/jet-hub.js') as unknown as { JetHubPage: (p: unknown) => unknown }).JetHubPage
+    const rpcCall = async (method: string) => {
+      if (method === 'provider.getOrder') {
+        return { order: ['zcode', 'codearts', 'buddy', 'accio'], closedFollowsOrder: true }
+      }
+      if (method === 'provider.status') return { statuses: { accio: { closed: true }, buddy: { closed: true } } }
+      return {}
+    }
+    await render({ rpcCall })
+    const rows = findAll(node => typeof node.props?.['data-provider'] === 'string')
+    const ids = rows.map(node => node.props['data-provider'])
+    expect(ids[0]).toBe('aggregate')
+    expect(ids.indexOf('codearts')).toBeGreaterThan(0)
+    expect(ids.indexOf('codearts')).toBeLessThan(ids.indexOf('zcode'))
+    expect(ids.slice(-2)).toEqual(['accio', 'buddy'])
+    const selected = () => find(node => node.props?.role === 'tab' && node.props['aria-selected'] === true)
+    expect(subtreeContains(rows[1], selected()!)).toBe(true)
+    selectCodeArts()
+    await render({ rpcCall })
+    expect(subtreeContains(find(node => node.props?.['data-provider'] === 'codearts')!, selected()!)).toBe(true)
+  })
+
   it('★★ 已有状态之后读失败 ⇒ 开关必须保持可点（只降级成「可能旧」，不是「全不可用」）', async () => {
     page = (await import('../../plugin-src/client/jet-hub.js') as unknown as { JetHubPage: (p: unknown) => unknown }).JetHubPage
 
-    // ⚠️ 「已打开」而不是「已关闭」：页面有个一次性纠偏 effect 会把 `selected`
-    //    切到自定义序里第一个**已打开**的供应商，用「已关闭」会把 codearts
-    //    从渲染里换掉（本用例就找不到它了）。
     const OPEN = { models: { total: 3, disabled: 0 } }
     // ⚠️ 用**开关**而不是「第几次调用」来切失败：本文件的 react 替身里
     //    `useCallback` 每次渲染都返回新函数 ⇒ effect 依赖恒变 ⇒ 首屏就会
@@ -1234,7 +1263,9 @@ describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审�
     try {
       // ⚠️ 多渲染几拍：本文件的 react 替身里 `root` 存的是**上一次**创建的
       //    元素，props 永远滞后一拍（状态更新要下一拍才反映出来）。
-      for (let i = 0; i < 6; i += 1) await render({ rpcCall })
+      await render({ rpcCall })
+      selectCodeArts()
+      for (let i = 1; i < 6; i += 1) await render({ rpcCall })
 
       // ⚠️ 本文件的 react 替身**不渲染子组件**（见 `__providersPanelForTest`
       //    的注释），所以拿不到真正的 `<button role=switch>`。退一步读**传给
@@ -1310,6 +1341,7 @@ describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审�
     }
 
     await render({ rpcCall })
+    selectCodeArts()
     // 再渲染一拍 ⇒ effect 依赖（stub 里 `useCallback` 每次返回新函数）变化 ⇒
     // 发出第 2 次 `provider.status`（慢的那个）。
     await render({ rpcCall })
@@ -1360,6 +1392,8 @@ describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审�
       return {}
     }
 
+    await render({ rpcCall })
+    selectCodeArts()
     await render({ rpcCall })
     const panel = findAll(
       (node) => typeof node.type === 'function'

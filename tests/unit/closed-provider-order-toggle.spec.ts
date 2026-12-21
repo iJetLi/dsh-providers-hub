@@ -15,25 +15,7 @@ const toggleSource = readFileSync(resolve(HERE, '../../plugin-src/client/provide
 const storeSource = readFileSync(resolve(HERE, '../../src/jet-hub-store.ts'), 'utf8')
 const poolSource = readFileSync(resolve(HERE, '../../src/account-pool.ts'), 'utf8')
 
-/**
- * 「已关闭供应商跟随手动排序」开关（opt-in，缺省关闭；2026-12-09）。
- *
- * ## 为什么必须有三层
- *
- * 这个开关是**对既有展示顺序的扩大**：2026-10-06 的口径是「已关闭组恒按声明
- * 顺序沉底」，默认打开会替所有老用户改掉他们没要求过的顺序。故守卫必须同时锁住
- * 「缺省不生效」与「打开后真生效」，只锁一侧等于没锁：
- *
- * 1. **缺省态**：不设字段 ⇒ rail 的已关闭组与升级前**逐字节相同**（乱序
- *    `providerOrder` 证明它没生效）；
- * 2. **打开态**：`true` ⇒ 按 `providerOrder` 排，`providerOrder` 为空回落声明序；
- * 3. **接线**：宿主三处（schema 默认值 / 读写两侧 sanitize / replace 载荷）与
- *    池的缓存/落盘都在位 —— 少一处就是「关了重启又回来」或「开了重启就没了」。
- *
- * ⚠️ 弹窗侧（`providerSwitchRows`）**不在本开关范围**：自 2026-10-26 起它无条件
- * 跟随 `providerOrder`，本节最后一条用例把这个边界锁死（防止有人「顺手统一」）。
- */
-
+// 旧客户端仍可读写跟随开关。保留接口和持久化测试，当前侧栏不再消费这个偏好。
 /** 注册表声明顺序；自定义顺序与它**不同**，才能区分「按 order」与「按声明」。 */
 const DECLARED = ['aa', 'bb', 'cc', 'dd']
 const asProviders = (ids: string[]): Array<{ id: string }> => ids.map(id => ({ id }))
@@ -60,15 +42,9 @@ describe('已关闭供应商跟随手动排序：缺省态（不设字段）', (
     }
   })
 
-  it('rail 默认值 / 读取降级都是关闭（源码级闸门）', () => {
-    // 初值 false：升级后第一次渲染就是旧顺序，不会先闪一下自定义顺序。
-    expect(clientSource).toContain(
-      'const [closedFollowsOrder, setClosedFollowsOrder] = React.useState(false);',
-    )
-    // 读取：只有宿主明确回 true 才算开（旧宿主没有该字段 ⇒ undefined ⇒ false）。
-    expect(clientSource).toContain('setClosedFollowsOrder(res?.closedFollowsOrder === true);')
-    // 读取失败：降级为关闭，不能猜成打开。
-    expect(clientSource).toContain('setClosedFollowsOrder(false);')
+  it('侧栏不再从旧宿主开关恢复其他排序', () => {
+    expect(clientSource).not.toContain('res?.closedFollowsOrder')
+    expect(clientSource).not.toContain('setClosedFollowsOrder(')
   })
 })
 
@@ -104,13 +80,10 @@ describe('已关闭供应商跟随手动排序：打开态', () => {
       .toEqual(sortOpenProvidersByOrder(closed, order, DECLARED).map((p: { id: string }) => p.id))
   })
 
-  it('rail 调用点带了开关值（源码级闸门：漏第 4 个实参 = 静默恒声明序）', () => {
-    expect(clientSource).toMatch(
-      /closedProviderGroupRows\(\s*sections\.closed,\s*providerOrder,\s*PROVIDERS\.map\(p => p\.id\),\s*closedFollowsOrder\b/,
-    )
-    // 设置页开关必须真的接到同一个 toggle（否则开关点了没反应）。
-    expect(clientSource).toContain('onChange: (event) => void toggleClosedFollowsOrder(event.target.checked)')
-    expect(clientSource).toContain("rpcCall('provider.setClosedFollowsOrder', { enabled: nextEnabled })")
+  it('侧栏没有旧开关入口，已关闭组也按名称排列', () => {
+    expect(clientSource).not.toContain('closedProviderGroupRows(')
+    expect(clientSource).not.toContain('provider.setClosedFollowsOrder')
+    expect(clientSource).toContain("sections.closed, 'closed')")
   })
 })
 

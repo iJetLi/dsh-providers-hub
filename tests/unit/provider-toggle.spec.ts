@@ -417,7 +417,7 @@ describe('providerToggleSummary（页头与弹窗的计数）', () => {
 describe('供应商开关的接线（源码级回归）', () => {
   it('引用了纯逻辑模块，而不是在本文件里另写一份判定', () => {
     expect(source).toContain("from './provider-toggle.js'")
-    expect(source).toContain('groupProviders(')
+    expect(source).toContain('buildRailSections(PROVIDERS, providerStatuses)')
     expect(source).toContain('providerSwitchRows(')
     expect(source).toContain('providerToggleSummary(')
   })
@@ -1889,47 +1889,23 @@ describe('供应商弹窗的自定义排序（2026-10-06 拖拽需求）', () =>
     })
   })
 
-  // ⚠️ 2026-10-06 续作：主页 rail 跟随自定义排序 + 打开 Jet Hub 默认选中
-  // 自定义序第一位的供应商（用户需求，本机已验收）。
-  describe('自定义顺序的贯穿展示（主页 rail + 默认选中）', () => {
-    it('主页 rail 的已打开组恒按 providerOrder 排序；已关闭组由 opt-in 开关决定', () => {
-      // ⚠️ renderRail 在 JetHubPage 里（ProviderSwitchPanel 之后），panelBody()
-      // 的结束锚切不到它 —— 用整份 source 断言。
-      //
-      // ⚠️ 2026-10-17：调用点**多传了第三个实参**（声明顺序），用于把
-      // `providerOrder` 里缺失的新增 provider 补回声明位置
-      //（否则 `minimaxintl` 会被缀到末尾）。故判据不能写死旧的两参形态 ——
-      // 用正则在「已打开组」那段里找调用，允许任意实参列表。
-      expect(source).toMatch(/sortOpenProvidersByOrder\(\s*sections\.open,\s*providerOrder\b/)
-      /**
-       * ⚠️ **第三个实参必须真的传**（否则修复静默失效）：
-       * `sortOpenProvidersByOrder` 在缺省第三参时会退化为「缺失项缀尾」的旧行为 ——
-       * 那正是用户报障的形态。这条断言是本修复的**唯一源码级闸门**。
-       */
-      expect(source).toMatch(
-        /sortOpenProvidersByOrder\(\s*sections\.open,\s*providerOrder,\s*PROVIDERS\.map\(p => p\.id\)/,
-      )
-      /**
-       * 已关闭组走 `closedProviderGroupRows`（纯函数门控）：
-       * - 第 3 个实参仍是**声明顺序**（补位同上）；
-       * - 第 4 个实参必须是**开关值** `closedFollowsOrder` —— 漏传即静默退化成
-       *   「恒按声明顺序沉底」，正是 2026-10-06 的旧行为。
-       */
-      expect(source).toMatch(
-        /closedProviderGroupRows\(\s*sections\.closed,\s*providerOrder,\s*PROVIDERS\.map\(p => p\.id\),\s*closedFollowsOrder\b/,
-      )
+  describe('侧栏只按显示名排序', () => {
+    it('已打开和已关闭组直接使用侧栏分组结果，弹窗拖动不影响侧栏', () => {
+      const rail = source.slice(source.indexOf('const renderRail = () =>'), source.indexOf('const providerSummary = providerToggleSummary'))
+      expect(rail).toContain("sections.open, 'open')")
+      expect(rail).toContain("sections.closed, 'closed')")
+      expect(rail).not.toContain('providerOrder')
+      expect(source).not.toContain('provider.setAlphabeticalOrder')
     })
 
-    it('默认选中卡片 = 自定义序第一位（providerTouchedRef 一次性纠偏）', () => {
-      // 三处关键代码齐全：ref 声明 + 纠偏 effect + selectProvider 置 touched。
+    it('默认选中排序后的首个已打开渠道，用户点击后不再接管', () => {
+      expect(source).toContain('React.useState(railSections.channels[0]?.id ?? railSections.pinned[0]?.id)')
       expect(source).toContain('const providerTouchedRef = React.useRef(false);')
       expect(source).toContain('providerTouchedRef.current = true;')
       // 纠偏 effect 必须先查 touched，用户点过就不再接管。
       expect(source).toMatch(/if \(providerTouchedRef\.current\) return;/)
-      // 「已打开」过滤：首位已关闭时跳到下一个 open（否则渲染出空面板）。
-      expect(source).toMatch(
-        /providerOrder\.find\(id => providerStatuses === null \|\| providerStatuses\?\.\[id\]\?\.closed !== true\)/,
-      )
+      expect(source).toContain('const firstUsable = railSections.open[0] ?? railSections.channels[0];')
+      expect(source).toContain('setSelected(firstUsable.id);')
     })
   })
 })

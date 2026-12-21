@@ -19,7 +19,7 @@ import {
 import { orderAfterDrop, dropPositionFromPointer } from './account-order.js';
 import { checkinCommitPlan, formatNextRunAt, needsHostRestartNotice } from './checkin-panel-logic.js';
 import { accountLimitActionState, policyBlockedHint, policyBlockedInfo } from './account-status.js';
-import { closedProviderGroupRows, providerSwitchState } from './provider-toggle.js';
+import { providerSwitchState } from './provider-toggle.js';
 // ⚠️ 冲突解法（PR !144 × origin/master × 本 fork 的 qoder 代理）：
 //    - HEAD（PR !144）：删掉了旧侧栏入口 store（那个 `sidebar-entry` 前缀的
 //      老 store 模块，上游已整块删除）的四个符号 —— 侧栏入口改由
@@ -173,14 +173,10 @@ import {
 } from './aggregate-panel-logic.js';
 import {
   buildRailSections,
-  groupProviders,
   isPinnedProvider,
-  splitPinnedProviders,
-  nextProviderOrderAfterDrop,
   nextProviderOrderAfterGroupDrop,
   providerSwitchRows,
   providerToggleSummary,
-  sortOpenProvidersByOrder,
   summarizeProviderToggle,
 } from './provider-toggle.js';
 import {
@@ -10567,9 +10563,7 @@ function providerRowSummary(row) {
  *   ⚠️ 2026-10-06 曾规定「关闭组恒按声明顺序沉底」，该口径已于 2026-10-26
  *   （`47f2dfc7`）被「已关闭的供应商也应该支持调整顺序」覆盖 —— 弹窗两组都按
  *   `order` 排，`order` 为空时才回落到声明顺序；
- *   ⚠️ 左侧 rail 的已关闭组**默认仍是声明序**：那边受 opt-in 开关
- *   `closedProviderFollowsOrder`（缺省 false，2026-12-09）控制，打开后才与
- *   本弹窗同口径（见 `closedProviderGroupRows`）；
+ *   弹窗拖动只改变弹窗内的顺序。侧栏始终按显示名排列。
  * - ESC 与点遮罩关闭。
  *
  * ⚠️ 行容器是 `<label>` 且**内部只能有这 1 个 checkbox** —— 与 `ModelToggle` 同一条
@@ -10737,7 +10731,7 @@ function ProviderSwitchPanel({ providers, statuses, statusFailed, busyIds, onTog
     : React.createElement('p', { className: 'dim-jh-modalHint' },
         '关闭一个供应商 = 关闭它的全部模型（从对话框的模型选择里移除）并停用它的全部账号；'
         + '打开则恢复。关闭前会再确认一次。没有可关闭模型的供应商会被禁用（服务端也会拒绝）。'
-        + '拖动可自定义组内顺序。在「设置 → 供应商排序」中关闭 A–Z 后，侧栏会使用手动顺序。'),
+        + '拖动可调整此弹窗内的顺序。侧栏始终按名称 A–Z 排列。'),
   // ⚠️ 供应商相关的提示必须在**这里**（弹窗内）显示，不能只挂在页面层：
   // 拖拽与开关切换都发生在弹窗打开期间，而弹窗遮罩是 fixed + z-index 3000，
   // 页面层的 notice 会被它整个盖住 —— 用户只会看到「操作没生效，却什么提示都没有」。
@@ -13081,7 +13075,15 @@ export const __creditBalanceRowForTest = CreditBalanceRow;
 export const __tokenLedgerPanelForTest = TokenLedgerPanel;
 
 export function JetHubPage({ rpcCall }) {
-  const [selected, setSelected] = React.useState(PROVIDERS[0].id);
+  /**
+   * 供应商级状态（provider id → ProviderStatus），用于侧栏分组与页头弹窗里的开关。
+   *
+   * `null` = 尚未读取成功（分组退化为不分组平铺，弹窗里的开关全部禁用）——
+   * 与「读取到空对象」区分：后者说明服务端确实什么都没返回，也按未读取处理。
+   */
+  const [providerStatuses, setProviderStatuses] = React.useState(null);
+  const railSections = React.useMemo(() => buildRailSections(PROVIDERS, providerStatuses), [providerStatuses]);
+  const [selected, setSelected] = React.useState(railSections.channels[0]?.id ?? railSections.pinned[0]?.id);
   // 每次切换 provider 时递增版号，强制重新挂载 ProviderPanel 触发 loadAccounts
   const [version, setVersion] = React.useState(0);
   const [networkState, setNetworkState] = React.useState(null);
@@ -13259,13 +13261,6 @@ export function JetHubPage({ rpcCall }) {
    */
   const checkinPendingCloseRef = React.useRef(null);
   /**
-   * 供应商级状态（provider id → ProviderStatus），driving 左侧分组与页头弹窗里的开关。
-   *
-   * `null` = 尚未读取成功（分组退化为不分组平铺，弹窗里的开关全部禁用）——
-   * 与「读取到空对象」区分：后者说明服务端确实什么都没返回，也按未读取处理。
-   */
-  const [providerStatuses, setProviderStatuses] = React.useState(null);
-  /**
    * `loadProviderStatuses` 的**请求序号**，用来丢弃过期响应（2026-11-07 十一审 P3）。
    *
    * 现在有两类触发源：挂载时一次、以及每次 `model.setDisabled` / `setAllDisabled`
@@ -13329,20 +13324,6 @@ export function JetHubPage({ rpcCall }) {
    * 那个失败会显式提示）。
    */
   const [providerOrder, setProviderOrder] = React.useState(null);
-  /**
-   * 「已关闭供应商跟随手动排序」开关（opt-in，缺省关闭；2026-12-09）。
-   *
-   * 与 `providerOrder` 同一次 `provider.getOrder` 读回。缺省 `false` = 与升级前
-   * 逐字节一致（已关闭组仍按声明序沉底）—— **不能默认打开**：那等于替所有
-   * 老用户改掉他们没要求过的展示顺序。
-   *
-   * ⚠️ 只管左侧 rail；「供应商开关」弹窗自 2026-10-26 起**无条件**跟随
-   * `providerOrder`，不受本开关影响（见 `providerSwitchRows`）。
-   */
-  const [closedFollowsOrder, setClosedFollowsOrder] = React.useState(false);
-  const [railAlphabetical, setRailAlphabetical] = React.useState(true);
-  const [canSetAlphabetical, setCanSetAlphabetical] = React.useState(false);
-  const [savingAlphabetical, setSavingAlphabetical] = React.useState(false);
   /**
    * 排序提交进行中（与账号面板的 `reordering` 同款）。
    *
@@ -13730,91 +13711,27 @@ export function JetHubPage({ rpcCall }) {
       const res = await rpcCall('provider.getOrder', {});
       if (!mounted.current) return;
       setProviderOrder(Array.isArray(res?.order) && res.order.length > 0 ? res.order : null);
-      // 同一往返带回的开关值；旧宿主没有该字段 ⇒ `undefined` ⇒ 按关闭处理
-      // （= 升级前行为，不渲染假开关、也不改顺序）。
-      setClosedFollowsOrder(res?.closedFollowsOrder === true);
-      // 旧宿主无法保存此偏好，继续使用旧顺序并隐藏新开关。
-      setCanSetAlphabetical(typeof res?.alphabetical === 'boolean');
-      setRailAlphabetical(res?.alphabetical === true);
     } catch (caught) {
       console.error('[jet-hub] load provider order failed:', caught);
       if (!mounted.current) return;
       setProviderOrder(null);
-      setClosedFollowsOrder(false);
     }
   }, [rpcCall]);
-
-  /**
-   * 切换「已关闭供应商跟随手动排序」。
-   *
-   * ⚠️ 与 `toggleNativeSearch` 同取向：**不做乐观更新** —— 以 RPC 回传的落盘值
-   * 为准。失败时回读一次，避免「界面显示已打开、宿主其实还是关的」这种分叉。
-   */
-  const toggleClosedFollowsOrder = React.useCallback(async (nextEnabled) => {
-    try {
-      const res = await rpcCall('provider.setClosedFollowsOrder', { enabled: nextEnabled });
-      if (!mounted.current) return;
-      setClosedFollowsOrder(res?.enabled === true);
-    } catch (caught) {
-      console.error('[jet-hub] toggle closed provider order failed:', caught);
-      if (!mounted.current) return;
-      await loadProviderOrder();
-    }
-  }, [rpcCall, loadProviderOrder]);
-
-  const toggleRailAlphabetical = async (enabled) => {
-    setSavingAlphabetical(true);
-    try {
-      const res = await rpcCall('provider.setAlphabeticalOrder', { enabled });
-      if (mounted.current) setRailAlphabetical(res.enabled);
-    } catch (caught) {
-      console.error('[jet-hub] 保存侧栏排序失败', caught);
-      if (mounted.current) await loadProviderOrder();
-    } finally {
-      if (mounted.current) setSavingAlphabetical(false);
-    }
-  };
 
   React.useEffect(() => {
     void loadProviderOrder();
   }, [loadProviderOrder]);
 
-  /**
-   * 打开 Jet Hub 时的默认选中卡片 = 自定义序第一位的供应商。
-   *
-   * 初值 `PROVIDERS[0].id` 是**声明序第一位**——providerOrder 是异步读的，
-   * useState 时刻它还是 null，没法一步到位。这里用「一次性纠偏」：
-   * providerOrder 首次到达后，若用户**尚未**手动点过任何卡片（touchedRef），
-   * 把 selected 切到自定义序的第一个**已打开**供应商；一旦用户点过，不再
-   * 接管（避免覆盖用户的选择）。
-   *
-   * ⚠️ 本 effect 的依赖（providerOrder / providerStatuses）**必须**声明在本
-   * effect 之后：`useEffect(fn, deps)` 的 deps 数组由 JS 引擎在进入调用前
-   * 就急切求值，若依赖的 `const` 还在 TDZ（声明之前），**首次渲染就会抛
-   * ReferenceError: Cannot access 'providerOrder' before initialization**，
-   * 整个 Jet Hub 页直接打不开。初版把它放在两个 useState 之前，症状是
-   * 「构建/单测全绿、点开 Jet Hub 白屏」—— 纯源码断言的用例测不到它。
-   *
-   * 「已打开」过滤的原因：自定义序首位若已被关闭，把它选进来会渲染一个
-   * 无账号可管理的空面板——此刻跳到下一个 open 的才是用户想要的。
-   * providerStatuses 未读时保守回退 providerOrder[0]（宁多勿少，与分组
-   * 判据同取向）。
-   */
+  // 状态加载后选中侧栏第一个已打开渠道。用户手动选过就保留其选择。
   const providerTouchedRef = React.useRef(false);
   React.useEffect(() => {
     if (providerTouchedRef.current) return;
-    if (!Array.isArray(providerOrder) || providerOrder.length === 0) return;
-    const firstUsable =
-      providerOrder.find(id => providerStatuses === null || providerStatuses?.[id]?.closed !== true)
-      ?? providerOrder[0];
-    if (typeof firstUsable === 'string' && firstUsable !== selected
-      && PROVIDERS.some(p => p.id === firstUsable)) {
-      setSelected(firstUsable);
+    const firstUsable = railSections.open[0] ?? railSections.channels[0];
+    if (firstUsable && firstUsable.id !== selected) {
+      setSelected(firstUsable.id);
       setVersion(v => v + 1);
     }
-    // providerStatuses 一并依赖：它到达后「首位已关闭 → 跳下一个 open」的纠偏
-    // 才能算准。touchedRef 不进依赖（ref 读取无时序问题）。
-  }, [providerOrder, providerStatuses, selected]);
+  }, [railSections, selected]);
 
   /**
    * 提交拖拽后的新顺序。
@@ -13858,7 +13775,7 @@ export function JetHubPage({ rpcCall }) {
   }, [rpcCall, loadProviderOrder]);
 
   const selectProvider = (id) => {
-    // 用户手动点过卡片 → 「打开 Jet Hub 默认选中自定义序首位」的纠偏不再生效。
+    // 用户选过渠道后，刷新状态时保留选择。
     providerTouchedRef.current = true;
     setSelected(id);
     setVersion(v => v + 1);
@@ -14563,20 +14480,7 @@ export function JetHubPage({ rpcCall }) {
    * 行上**没有开关**（已搬到页头的 `ProviderSwitchPanel`），故这里不再关心
    * 禁用态：那套判据（`models.total === 0` ⇒ 禁用并给出原因）现在只在弹窗里用。
    *
-   * 默认在分组前按显示名称排序。以下手动顺序规则仅在关闭 A–Z 后生效。
-   * 「已打开」组按 `providerOrder`（弹窗拖拽保存的自定义顺序）排序——与弹窗
-   * 共用同一份顺序（宿主端持久化在 state.json 的 providerOrder 字段）；
-   * `providerOrder === null`（未自定义/读取失败）时 `sortOpenProvidersByOrder`
-   * 返回原数组 = 声明序兜底。
-   *
-   * 「已关闭」组**默认仍按声明顺序沉底**（2026-10-06 用户口径，与升级前逐字节
-   * 一致）；只有用户显式打开 `closedProviderFollowsOrder`（缺省关闭，2026-12-09
-   * opt-in）时才同样跟随 `providerOrder`。判据收在纯函数
-   * `closedProviderGroupRows` 里 —— 开关关闭时它返回**同一个数组引用**。
-   *
-   * ⚠️ 「供应商开关」弹窗的已关闭组**不受本开关影响**：那边自 2026-10-26 起
-   * 就无条件跟随 `providerOrder`（见 `providerToggle` 的 `providerSwitchRows`），
-   * 本开关只决定左侧 rail 要不要跟上同一个顺序。
+   * 侧栏各组按名称排序，供应商开关弹窗的自定义顺序独立保存。
    */
   /**
    * 侧边栏底部操作行的图标（14×14 内联 SVG）。
@@ -14722,7 +14626,7 @@ export function JetHubPage({ rpcCall }) {
    * ② 定时签到（配置一次就不动）
    * ③ 备份与恢复
    * ④ 渠道原生搜索
-   * ⑤ 已关闭供应商排序（opt-in，缺省关闭；2026-12-09）
+   * ⑤ 思考强度
    *
    * ⚠️⚠️ **关闭必须走 `closeSettings()`** —— 它负责「关闭即保存」定时签到。
    *    裸写 `setShowSettings(false)` 会把用户改的时刻静默丢弃
@@ -14871,41 +14775,8 @@ export function JetHubPage({ rpcCall }) {
               }),
               React.createElement('span', { className: 'dim-jh-settingsToggleText' },
                 '为支持原生搜索的渠道（CodeBuddy / WorkBuddy）启用其自带搜索'))),
-          // ⑤ 侧栏默认按名称排序。下方的跟随开关只影响手动模式。
-          //
-          // ⚠️ 默认**关闭**：这是对既有展示顺序的扩大，默认打开会替所有老用户
-          //    改掉他们没要求过的顺序。文案必须把「开了是什么、关了是什么」
-          //    都写出来（与「思考强度」同一条理由）。
-          // ⚠️ 只管左侧 rail；「供应商开关」弹窗自 2026-10-26 起无条件跟随。
-          React.createElement('div', { className: 'dim-jh-settingsSection' },
-            React.createElement('div', { className: 'dim-jh-settingsSectionTitle' }, '供应商排序'),
-            canSetAlphabetical && React.createElement('label', { className: 'dim-jh-settingsToggleLine' },
-              React.createElement('input', {
-                type: 'checkbox',
-                className: 'dim-jh-switch',
-                checked: railAlphabetical,
-                disabled: savingAlphabetical,
-                onChange: (event) => void toggleRailAlphabetical(event.target.checked),
-              }),
-              React.createElement('span', { className: 'dim-jh-settingsToggleText' },
-                '侧栏分组内按名称 A–Z 排序（默认开启，中文按拼音首字母）。关闭后恢复原顺序。')),
-            React.createElement('label', {
-              className: 'dim-jh-settingsToggleLine',
-              title: '左侧「已关闭」分组是否跟随「供应商开关」弹窗里保存的自定义顺序。'
-                + '关闭（默认）时已关闭供应商仍按默认顺序显示在最下面，与旧版一致；'
-                + '打开后它们和「已打开」分组一样按你拖拽的顺序排列。',
-            },
-              React.createElement('input', {
-                type: 'checkbox',
-                className: 'dim-jh-switch',
-                checked: closedFollowsOrder,
-                disabled: railAlphabetical,
-                onChange: (event) => void toggleClosedFollowsOrder(event.target.checked),
-              }),
-              React.createElement('span', { className: 'dim-jh-settingsToggleText' },
-                '左侧「已关闭」分组也跟随自定义排序（关闭 A–Z 时生效）'))),
           /**
-           * ⑥ 思考强度（2026-11-11 用户要求「加一个开关，开了就是现在的效果，
+           * ⑤ 思考强度（2026-11-11 用户要求「加一个开关，开了就是现在的效果，
            * 关了就是原来的默认效果」）。
            *
            * ⚠️ **默认开**：本功能先于开关上线，默认开才与用户当时看到的、已经
@@ -14957,12 +14828,7 @@ export function JetHubPage({ rpcCall }) {
   }
 
   const renderRail = () => {
-    // ⚠️ 「聚合从渠道里被拆走」这件事由 `buildRailSections`（纯函数，已导出）保证，
-    // 行为级用例在 `tests/unit/rail-pinned-aggregate.spec.ts`。**不要**把拆分逻辑写回
-    // 这个闭包：闭包没有导出、只能靠源码正则验证，而实测有两种写法能同时满足那三条
-    // 源码断言（`const { pinned } = splitPinnedProviders(PROVIDERS); const channels = PROVIDERS;`
-    // 以及把 `groupProviders(channels, …)` 换成别名）—— 两句都绿、聚合却回到了渠道组里。
-    const sections = buildRailSections(PROVIDERS, providerStatuses, railAlphabetical);
+    const sections = railSections;
     const pinnedBlock = sections.pinned.length > 0
       ? React.createElement('div', { className: 'dim-jh-railPinned', key: 'pinned' },
           React.createElement('div', { className: 'dim-jh-railGroupTitle' }, '跨渠道'),
@@ -14976,29 +14842,8 @@ export function JetHubPage({ rpcCall }) {
       list.map(p => renderProviderRow(p)));
     return [
       pinnedBlock,
-      // ⚠️ 第三个实参 = **声明顺序**（注册表全量 id）。传它才能让
-      // `providerOrder` 里缺失的**新增** provider 落回它该在的位置，
-      // 而不是被缀到末尾（真实缺陷，2026-10-17 用户报障
-      // 「minimax 国际版的顺序应该在中国版下面」）。
-      group(
-        `已打开 (${sections.open.length})`,
-        railAlphabetical ? sections.open
-          : sortOpenProvidersByOrder(sections.open, providerOrder, PROVIDERS.map(p => p.id)),
-        'open',
-      ),
-      // 「已关闭」组默认**不参与**自定义排序（2026-10-06 口径，与升级前逐字节
-      // 一致）；只有用户显式打开 `closedProviderFollowsOrder` 才跟随
-      // `providerOrder`（2026-12-09 opt-in）。判据在纯函数里，缺省返回同一引用。
-      group(
-        `已关闭 (${sections.closed.length})`,
-        railAlphabetical ? sections.closed : closedProviderGroupRows(
-          sections.closed,
-          providerOrder,
-          PROVIDERS.map(p => p.id),
-          closedFollowsOrder,
-        ),
-        'closed',
-      ),
+      group(`已打开 (${sections.open.length})`, sections.open, 'open'),
+      group(`已关闭 (${sections.closed.length})`, sections.closed, 'closed'),
     ];
   };
 

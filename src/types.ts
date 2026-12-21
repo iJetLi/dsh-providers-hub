@@ -2122,8 +2122,6 @@ export interface RpcProviderSetEnabledResponse {
  */
 export interface RpcGetProviderOrderResponse {
   order: string[]
-  /** 侧栏各分组内按名称 A–Z 排序，默认开启，优先于手动顺序。 */
-  alphabetical: boolean
   /**
    * 左侧 rail 的「已关闭」组是否跟随 `order`（opt-in，缺省关闭）。
    *

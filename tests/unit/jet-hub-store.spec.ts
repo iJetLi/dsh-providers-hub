@@ -233,7 +233,6 @@ describe('老契约后端（SettingsStore）', () => {
       providerOrder: [],
       // 已关闭供应商跟随手动排序：缺省关闭（= 升级前行为：已关闭组按声明序）。
       closedProviderFollowsOrder: false,
-      providerAlphabeticalOrder: true,
       // 关闭意图缺省空表（没有任何供应商被关闭）：读回同值（Gitee IKP8OF）。
       providerClosed: {},
       // 请求间隔缺省空表（全部渠道关闭，本功能不预置任何默认值）：读回同值。
@@ -415,7 +414,6 @@ describe('文件后端（FileStore）', () => {
       providerOrder: [],
       // 已关闭供应商跟随手动排序：缺省关闭（= 升级前行为：已关闭组按声明序）。
       closedProviderFollowsOrder: false,
-      providerAlphabeticalOrder: true,
       // 关闭意图缺省空表（没有任何供应商被关闭）：读回同值（Gitee IKP8OF）。
       providerClosed: {},
       // 请求间隔缺省空表（全部渠道关闭，本功能不预置任何默认值）：读回同值。
@@ -533,14 +531,6 @@ describe('文件后端（FileStore）', () => {
     expect(createJetHubStore(makeCtx(undefined)).load()?.sessionBalanceEnabled).toBe(true)
   })
 
-  it('关闭 A–Z 后跨实例读回，手动顺序不丢失', async () => {
-    const writer = createJetHubStore(makeCtx(undefined))
-    await writer.save({ accounts: [], disabledModels: {}, providerAlphabeticalOrder: false, providerOrder: ['trae', 'buddy'] })
-    expect(createJetHubStore(makeCtx(undefined)).load()).toMatchObject({
-      providerAlphabeticalOrder: false, providerOrder: ['trae', 'buddy'],
-    })
-  })
-
   // ── 「已关闭供应商跟随手动排序」开关（与上面两组逐条同构，默认方向相反）──
   it('⚠️ 已关闭供应商跟随手动排序 true 可跨实例读回（开了就是开了，含老契约后端）', async () => {
     const writer = createJetHubStore(makeCtx(undefined))
@@ -558,7 +548,6 @@ describe('文件后端（FileStore）', () => {
       'utf-8',
     )
     expect(createJetHubStore(makeCtx(undefined)).load()?.closedProviderFollowsOrder).toBe(false)
-    expect(createJetHubStore(makeCtx(undefined)).load()?.providerAlphabeticalOrder).toBe(true)
   })
 
   it('该开关落盘时脏值被归一化为关闭（不能把 "on" 当成打开）', () => {
@@ -988,7 +977,6 @@ describe('文件后端（FileStore）', () => {
       providerOrder: [],
       // 已关闭供应商跟随手动排序：缺省关闭（= 升级前行为：已关闭组按声明序）。
       closedProviderFollowsOrder: false,
-      providerAlphabeticalOrder: true,
       // 关闭意图缺省空表（没有任何供应商被关闭）：读回同值（Gitee IKP8OF）。
       providerClosed: {},
       // 请求间隔缺省空表（全部渠道关闭，本功能不预置任何默认值）：读回同值。
