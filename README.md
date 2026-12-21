@@ -259,9 +259,24 @@ dsh plugin --profile <name> add "https://gitee.com/iJetLi/deepseek-harness-codea
 
 - AgnesCode 的 `subscription_required` 运行期记忆记在当前目录缓存里（`cached.restrictions`）；目录 TTL 到期重拉后会丢失这条记忆，需要等上游再次 403 才重新记录。它只影响提示与选号，不影响鉴权，也不写临时限流。
 
-**侧栏排序**　「聚合」固定置顶，「已打开」和「已关闭」组内始终按名称 A–Z 排列。
-中文按拼音首字母归组，新增渠道自动插入。打开面板时默认选中第一个已打开的普通渠道。
-「供应商开关」弹窗的拖动只调整弹窗内的顺序。侧栏排序不影响选号或聚合轮换。
+**侧栏排序**　「聚合」固定置顶，「已打开」和「已关闭」组内始终按名称 A–Z 排列；
+加载态（`provider.status` 尚未到达）是**已排序的平铺**列表，不分组。
+首键：中文按拼音首字母（内置首读音表 `plugin-src/client/rail-pinyin-table.js`，**不拿
+`Intl.Collator` 当边界**——ICU 对同音字还有次级顺序，用单个边界字会把 他/她/它 归到 s、
+西/夕/希/吸 归到 w、噢 归到 n），拉丁字母取首字符，数字开头取**整段前导数字**
+（所以 `2X` 排在 `10X` 前）。同一首字母内用
+`Intl.Collator('zh-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' })` 比较全名：
+忽略大小写；ICU zh 约定下中文在拉丁字母前。NFKC 归一后同名的站点相邻：括号括注与
+「国际站」后缀不参与比较，**中国版/国内版 先于 中性写法，中性写法 先于 国际版/国际站**；
+还相同才按 id 兜底（与注册表声明顺序无关）。新增渠道自动插入。
+⚠️ 运行时若缺少 zh 拼音排序数据（small-icu），该 `Intl.Collator` 会静默退化成码点序
+（实测 百智云→d、超级麦吉→o、豆包→o）：代码用 `resolvedOptions().collation === 'pinyin'`
+探测，不是 pinyin 就降级到默认 locale 的 Collator，并把 `railCollatorInfo().pinyin`
+标为 `false`（首字母分组仍由内置表驱动，只是同组内顺序退化）。⚠️ 多音字按数据源
+（mozillazg/pinyin-data）的**第一条读音**归组（长→z、弹→d 等），不按上下文选读音；
+表外字符（扩展 B 及以后等罕见字）回退到首字本身归组，均为已知限制。
+打开面板时默认选中第一个已打开的普通渠道。「供应商开关」弹窗的拖动只调整弹窗内的顺序
+（旧的 `providerOrder` 只影响弹窗，侧栏不读）。侧栏排序不影响选号或聚合轮换。
 
 ### 2.2 「面板入口」：两个入口二选一
 

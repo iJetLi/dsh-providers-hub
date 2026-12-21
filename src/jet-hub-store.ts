@@ -693,16 +693,15 @@ export interface JetHubState {
   /**
    * 「已关闭供应商跟随手动排序」开关（opt-in，缺省 `false`）。
    *
-   * 语义：**开** = 左侧 rail 的「已关闭」组也按 `providerOrder` 排序（与「供应商
-   * 开关」弹窗、2026-10-26 需求同口径）；**关** = 已关闭组恒按注册表声明顺序
-   * 沉底（= 2026-10-06 的既有行为，与升级前逐字节一致）。
+   * ⚠️ **自 PR #276 起仅作兼容保留**：当前客户端侧栏由 `buildRailSections` 按
+   * 显示名排序（「已打开」「已关闭」两组同口径），**不再消费本字段**；旧版客户端
+   * 仍会读它来排左侧「已关闭」组（旧语义：开 = 该组按 `providerOrder` 排，
+   * 关 = 按注册表声明序沉底）。宿主继续读写/落盘，是为了旧客户端不因升级丢设置；
+   * 对应 RPC `provider.setClosedFollowsOrder` 与 {@link closedProviderGroupRows} 同理。
    *
-   * ⚠️ **缺省必须是 `false`**：这是对既有展示顺序的**扩大**，默认打开会让所有
-   * 老用户下次打开面板时顺序凭空变化 —— 用户没有要求过就不该替他改。判据交给
-   * {@link sanitizeClosedProviderFollowsOrder}：只有显式 `true` 才算开。
-   *
-   * ⚠️ 与 `providerOrder` 同级、**可以**住在这里：老版本代码整体重写
-   * `state.json` 时丢掉本键，后果仅仅是**回到声明序**（可逆，再开一次即可）。
+   * ⚠️ **缺省必须是 `false`**：旧语义下这是对既有展示顺序的**扩大**，默认打开会
+   * 改掉老用户没要求过的顺序。判据交给 {@link sanitizeClosedProviderFollowsOrder}：
+   * 只有显式 `true` 才算开。
    */
   closedProviderFollowsOrder?: boolean
   /**
@@ -714,8 +713,9 @@ export interface JetHubState {
    * 独立文档）。缺键 / 空数组语义为「未自定义」。
    *
    * 数组含**全部**供应商 id：拖拽提交时 = 拖后的「已打开」序列 + 已关闭的
-   * 按声明序缀尾。展示侧（`plugin-src/client/provider-toggle.js` 的
-   * `sortOpenProvidersByOrder`）对数组中不认识 / 缺失的 id 都有稳定兜底，
+   * 按声明序缀尾。⚠️ **自 PR #276 起本字段只影响「供应商开关」弹窗的行顺序**
+   * （`providerSwitchRows` 一侧）；左侧侧栏按显示名 A–Z 排序，不读本字段。
+   * 弹窗侧（`sortOpenProvidersByOrder`）对数组中不认识 / 缺失的 id 都有稳定兜底，
    * 故插件跨版本增删 provider 时不需要任何迁移。
    */
   providerOrder?: string[]
@@ -908,7 +908,7 @@ export const jetHubSchema = Schema.object({
   //    缺键时由 `sanitizePanelEntry` 自己兜底成 `DEFAULT_PANEL_ENTRY`，不需要这里再给。
   panelEntry: Schema.string(),
   providerOrder: Schema.array(Schema.string()).default([]),
-  // 「已关闭供应商跟随手动排序」：**默认关闭**（= 升级前行为：已关闭组按声明序）。
+  // 「已关闭供应商跟随手动排序」：**默认关闭**（兼容旧客户端；当前侧栏不消费）。
   // 取值合法性由 `sanitizeClosedProviderFollowsOrder` 在**读写两侧**统一判。
   closedProviderFollowsOrder: Schema.boolean().default(false),
   // ⚠️ 用 `Schema.string()` 而不是自定义 IP 校验：schema 只负责类型，
@@ -1932,9 +1932,9 @@ class SettingsStore implements JetHubStore {
       preferredRotation: sanitizePreferredRotation(value.preferredRotation),
       // 老文档没新键 → 按老布尔迁移（只有明确 false 才是「仅设置页」）；两者都没有 → 仅侧栏。
       panelEntry: sanitizePanelEntry(value.panelEntry, value.sidebarEntryEnabled),
-      // 老文档没这个键 → 空数组（未自定义），展示侧按声明顺序渲染。
+      // 老文档没这个键 → 空数组（未自定义）；弹窗按声明顺序兜底，侧栏按名称排序。
       providerOrder: sanitizeProviderOrder(value.providerOrder),
-      // 老文档没这个键 → 关闭（= 升级前行为：已关闭组仍按声明序沉底）。
+      // 老文档没这个键 → false（兼容旧客户端的已关闭组排序偏好；当前侧栏不消费）。
       closedProviderFollowsOrder: sanitizeClosedProviderFollowsOrder(value.closedProviderFollowsOrder),
       // 老文档没这个键 ⇒ `undefined` ⇒ 不附 XFF（与修复前行为逐字节一致）。
       minimaxXff: sanitizeMinimaxXff(value.minimaxXff),
@@ -2008,9 +2008,9 @@ class SettingsStore implements JetHubStore {
       // 顺序丢失只会回到声明顺序（可逆，重拖一次即恢复），同理接受丢失。
       providerOrder: state.providerOrder ?? [],
       // ⚠️ **必须带上本键**（与 `nativeWebSearchEnabled` 同因，是同一个 `replace`
-      //    整体替换陷阱）：漏键会让用户打开的「已关闭供应商跟随手动排序」在
-      //    **任何**一次账号 / 黑名单 / 网关 / 顺序写入时被抹掉，重启后**静默
-      //    回到声明序**（用户只会以为「开关自己关了」）。缺键 / 脏值一律写 false。
+      //    整体替换陷阱）：当前侧栏虽不再消费，但旧客户端仍读它；漏键会在任何
+      //    一次账号 / 黑名单 / 网关 / 顺序写入时抹掉旧客户端的偏好。
+      //    缺键 / 脏值一律写 false。
       closedProviderFollowsOrder: state.closedProviderFollowsOrder === true,
       // ⚠️ **必须带上本键**：`replace` 是整体替换语义 ⇒ 漏键会让用户设置的
       //    XFF 在**任何**一次账号/黑名单/网关/顺序写入时被抹掉，
@@ -2458,9 +2458,9 @@ class FileStore implements JetHubStore {
         preferredRotation: sanitizePreferredRotation(value.preferredRotation),
         // 老文档没新键 → 按老布尔迁移（与 `SettingsStore` 同一判据）；两者都没有 → 仅侧栏。
         panelEntry: sanitizePanelEntry(value.panelEntry, value.sidebarEntryEnabled),
-        // 老文档没这个键 → 空数组（未自定义），展示侧按声明顺序渲染。
+        // 老文档没这个键 → 空数组（未自定义）；弹窗按声明顺序兜底，侧栏按名称排序。
         providerOrder: sanitizeProviderOrder(value.providerOrder),
-        // 老文档没这个键 → 关闭（= 升级前行为：已关闭组仍按声明序沉底）。
+        // 老文档没这个键 → false（兼容旧客户端的已关闭组排序偏好；当前侧栏不消费）。
         closedProviderFollowsOrder: sanitizeClosedProviderFollowsOrder(value.closedProviderFollowsOrder),
         // 老文档没这个键 ⇒ `undefined` ⇒ 不附 XFF（与修复前行为逐字节一致）。
         minimaxXff: sanitizeMinimaxXff(value.minimaxXff),

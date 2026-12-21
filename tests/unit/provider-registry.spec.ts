@@ -84,34 +84,35 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
   })
 
   /**
-   * ⚠️⚠️ **声明序 = 设置页左栏的默认渲染序**（2026-10-17，用户报障）。
+   * ⚠️ **声明序 = 注册表的登记顺序**（PR #276 起不再决定设置页左栏顺序）。
    *
-   * 未自定义 `providerOrder` 时，左栏完全按 `PROVIDER_REGISTRY` 的**声明序**
-   * 渲染（`sortOpenProvidersByOrder` 对空序是恒等函数）；而已关闭组**恒按声明序
-   * 沉底**、永不被自定义序覆盖。
+   * 左侧 rail 现在由 `buildRailSections` 按显示名排序（见 PR #276），**不再**消费
+   * `PROVIDER_REGISTRY` 的声明序，也不消费弹窗的 `providerOrder`；声明序只作为
+   * 注册表的登记顺序（弹窗兜底顺序）保留。下面几条仍守相对位置约定（新增
+   * provider 插在 aggregate 之前等），但**不要**再把它们读成「左栏渲染序」。
    *
    * ⚠️ 本条守的是**相对位置**而非绝对下标：新增 provider 时下标必然漂移，
    * 钉死数字会变成「必然过期」的快照（仓库对这类魔数断言有明确教训）。
    *
    * 需求：ModelScope 的设置标签应排在**聚合之上**。
    */
-  it('★ modelscope 的声明序在 aggregate 之前（设置页左栏的默认渲染序）', () => {
+  it('★ modelscope 的声明序在 aggregate 之前（注册表登记顺序约定；左栏已按名称排序）', () => {
     const ids = PROVIDER_REGISTRY.map((d) => d.id)
     const im = ids.indexOf('modelscope')
     const ia = ids.indexOf('aggregate')
     expect(im, 'registry 里找不到 modelscope').toBeGreaterThan(-1)
     expect(ia, 'registry 里找不到 aggregate').toBeGreaterThan(-1)
-    expect(im, 'ModelScope 必须排在聚合之上，否则它在左栏会被排到聚合下面')
+    expect(im, 'ModelScope 的登记位置必须在 aggregate 之前')
       .toBeLessThan(ia)
   })
 
   /**
    * ⚠️ 需求：magicrew 的设置标签应排在**聚合之上**（= 倒数第二）。
    *
-   * 与 modelscope 那条同因同形（未自定义 `providerOrder` 时，左栏完全按
-   * `PROVIDER_REGISTRY` 的**声明序**渲染）。守相对位置而非绝对下标。
+   * 与 modelscope 那条同因同形（登记位置约定；左栏自 PR #276 起按显示名排序，
+   * 与声明序无关）。守相对位置而非绝对下标。
    */
-  it('★ magicrew / magicrewintl 的声明序在 aggregate 之前（= 倒数第二、倒数第三）', () => {
+  it('★ magicrew / magicrewintl 的声明序在 aggregate 之前（注册表登记顺序约定）', () => {
     const ids = PROVIDER_REGISTRY.map((d) => d.id)
     const im = ids.indexOf('magicrew')
     const ii = ids.indexOf('magicrewintl')
@@ -119,9 +120,9 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
     expect(im, 'registry 里找不到 magicrew').toBeGreaterThan(-1)
     expect(ii, 'registry 里找不到 magicrewintl').toBeGreaterThan(-1)
     expect(ia, 'registry 里找不到 aggregate').toBeGreaterThan(-1)
-    expect(im, 'Magicrew 必须排在聚合之上，否则它在左栏会被排到聚合下面').toBeLessThan(ia)
-    // ⚠️ 2026-11-01 加国际版后，两站都必须排在聚合之上（左栏按声明序渲染）。
-    expect(ii, 'MagiCrew 国际版必须排在聚合之上').toBeLessThan(ia)
+    expect(im, 'Magicrew 的登记位置必须在 aggregate 之前').toBeLessThan(ia)
+    // ⚠️ 2026-11-01 加国际版后，两站都必须排在聚合之前（登记位置约定）。
+    expect(ii, 'MagiCrew 国际版的登记位置必须在 aggregate 之前').toBeLessThan(ia)
     // 反面：两站必须**紧邻**地贴在 aggregate 之前（不是「排在前面某处」）——
     // 国际版紧邻 aggregate（倒数第二），国内版紧邻国际版（两站成组）。
     // ⚠️ 守的是**相对位置**而非绝对下标：新增 provider 时下标必然漂移。
@@ -129,31 +130,31 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
     expect(ii - im, '国际版必须紧邻国内版之后（两站成组）').toBe(1)
   })
 
-  it('★ marvis 的声明序在 aggregate 之前（设置页左栏的默认渲染序）', () => {
-    // 未自定义 `providerOrder` 时左栏完全按声明序渲染（`sortOpenProvidersByOrder`
-    // 对空序是恒等函数）⇒ 插在 `aggregate` 之后会让它在左栏落到聚合下面。
+  it('★ marvis 的声明序在 aggregate 之前（注册表登记顺序约定）', () => {
+    // 登记位置约定（不再决定左栏顺序；左栏自 PR #276 起按显示名排序）。
     const ids = PROVIDER_REGISTRY.map((d) => d.id)
     const im = ids.indexOf('marvis')
     const ia = ids.indexOf('aggregate')
     expect(im, 'registry 里找不到 marvis').toBeGreaterThan(-1)
     expect(ia, 'registry 里找不到 aggregate').toBeGreaterThan(-1)
-    expect(im, 'Marvis 必须排在聚合之上').toBeLessThan(ia)
+    expect(im, 'Marvis 的登记位置必须在 aggregate 之前').toBeLessThan(ia)
     // ⚠️ 守的是**相对位置**而非绝对下标：新增 provider 时下标必然漂移。
     //    插在 magicrew 之前（两站成组紧贴 aggregate，见上一条用例）。
     expect(ids.indexOf('magicrew') - im, 'Marvis 必须紧邻 magicrew 之前').toBe(1)
   })
 
-  it('★ 真实排出的左栏顺序与声明序一致（复刻客户端排序口径，非源码断言）', async () => {
-    // ⚠️ 真跑客户端的排序纯函数：只测 registry 的相对位置不足以覆盖
-    //    「用户已自定义过 providerOrder」这条路径（未出现在序里的项按声明序补后）。
-    const { sortOpenProvidersByOrder } = await import('../../plugin-src/client/provider-toggle.js')
-    const ids = PROVIDER_REGISTRY.map((d) => ({ id: d.id }))
-    // 复刻本机实测的 providerOrder：自定义但**不含** aggregate / modelscope
-    const order = ['codearts', 'buddy', 'workbuddy', 'lobsterai', 'trae', 'cline',
-      'loomy', 'raccoon', 'minimax', 'zcode', 'opencode', 'gemini', 'qoder', 'qodercn']
-    const sorted = sortOpenProvidersByOrder(ids, order).map((p) => p.id)
-    expect(sorted.indexOf('modelscope'),
-      `实际左栏顺序：${sorted.join(' → ')}`).toBeLessThan(sorted.indexOf('aggregate'))
+  it('★ 真实排出的左栏顺序按显示名排序，与注册表声明序无关（复刻客户端排序口径，非源码断言）', async () => {
+    // PR #276：左侧 rail 由 buildRailSections → compareRailNames 排序，不再消费
+    // 声明序或 providerOrder（弹窗拖拽只影响弹窗）。真跑客户端的排序纯函数。
+    const { buildRailSections } = await import('../../plugin-src/client/provider-toggle.js')
+    const view = buildRailSections(PROVIDER_REGISTRY, {})
+    expect(view.pinned.map((p: { id: string }) => p.id)).toEqual(['aggregate'])
+    const sorted = view.channels.map((p: { id: string }) => p.id)
+    const declared = PROVIDER_REGISTRY.filter((d) => d.id !== 'aggregate').map((d) => d.id)
+    expect(sorted, `实际左栏顺序：${sorted.join(' → ')}`).not.toEqual(declared)
+    expect(sorted).toHaveLength(declared.length)
+    // Qoder 中国版必须排在 Qoder 之前（真实注册表的同名站点回归，F1）。
+    expect(sorted.indexOf('qodercn')).toBeLessThan(sorted.indexOf('qoder'))
   })
 
   it('descriptorOf 按 id 取；未知返回 undefined', () => {

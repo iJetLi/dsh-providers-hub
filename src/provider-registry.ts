@@ -1308,7 +1308,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
      * - `permanentLock` / `usesExpiryWindow` 省略：上游只给聚合标量、
      *   没有逐包到期时间，两档都以「包带到期时间」为前提。
      *
-     * ⚠️ **声明序必须在 marvis 之前**：`provider-registry.spec.ts` 锁了
+     * ⚠️ **声明序必须在 marvis 之前**（登记位置约定；左栏自 PR #276 起按显示名
+     *    排序、不再消费声明序）：`provider-registry.spec.ts` 锁了
      *    「marvis / magicrew / magicrewintl 紧邻 aggregate 之前」的声明序。
      */
     id: 'qurwork',
@@ -1350,7 +1351,7 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
      *   只有当年那份硬清单里的家才登记；`provider-registry.spec.ts` 对这份清单
      *   有硬断言（恰好 20 个 id），多写一个就红。新渠道一律不登记（qurwork 同款）。
      *
-     * ⚠️ **声明序必须在 marvis 之前**：`provider-registry.spec.ts` 锁了
+     * ⚠️ **声明序必须在 marvis 之前**（同上，登记位置约定）：`provider-registry.spec.ts` 锁了
      *    「marvis 紧邻 magicrew 之前、magicrew 紧邻 magicrewintl 之前、
      *    magicrewintl 紧邻 aggregate 之前」的声明序；新条目一律插在
      *    最后一个「紧邻 aggregate」的条目之前（此处即 qurwork 与 marvis 之间）。
@@ -1402,10 +1403,10 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
   },
   {
     // Magicrew（超级麦吉国内站，2026-10-29 接入）。
-    // ⚠️ 位置要求（用户明确）：**排在 aggregate 之前 = 倒数第二**。
-    //    守因为未自定义 `providerOrder` 时，左栏完全按本表的**声明序**渲染
-    //    （`sortOpenProvidersByOrder` 对空序是恒等函数），排在 aggregate 之后
-    //    会让它在左栏落到聚合下面。守卫见 `provider-registry.spec.ts` 的
+    // ⚠️ 登记位置约定（用户明确）：**排在 aggregate 之前 = 倒数第二**。
+    //    左栏自 PR #276 起由 `buildRailSections` 按显示名排序、不再消费声明序
+    //    （旧口径「未自定义 providerOrder 时左栏按声明序渲染」已作废）；这里保留
+    //    相对位置约定与守卫。守卫见 `provider-registry.spec.ts` 的
     //    「★ magicrew 的声明序在 aggregate 之前（= 倒数第二）」那条（还锁了 `ia - im === 1`）。
     id: 'magicrew',
     label: '超级麦吉',

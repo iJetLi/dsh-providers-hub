@@ -13086,7 +13086,8 @@ function registerJetHubEndpoints(
         // 与 provider.status 同级的轻量读取：池内进程内存副本，无任何 IO。
         const value: RpcGetProviderOrderResponse = {
           order: pool.providerOrder(),
-          // 与顺序一起回传：客户端只需一次往返就能决定 rail 已关闭组怎么排。
+          // 与顺序一起回传（兼容字段）：旧客户端一次往返即可决定 rail 已关闭组怎么排；
+          // 当前客户端侧栏按显示名排序、不消费它（PR #276），仅弹窗用 order。
           closedFollowsOrder: pool.closedProviderFollowsOrder(),
         }
         return { ok: true, value }
@@ -13115,8 +13116,9 @@ function registerJetHubEndpoints(
             error: { code: 'bad-request', message: 'enabled 必须是布尔值' },
           }
         }
-        // 只改 rail 已关闭组的展示顺序；分组判据、开关状态与持久化的
-        // providerOrder 本身都不受影响（弹窗侧自 2026-10-26 起无条件跟随）。
+        // 兼容旧客户端：只改旧版 rail 已关闭组的展示顺序；当前侧栏不消费本偏好
+        // （PR #276 起按显示名排序）。分组判据、开关状态与持久化的 providerOrder
+        // 本身都不受影响。
         await pool.setClosedProviderFollowsOrder(req.enabled)
         ctx.logger.info(
           `[jet-hub] ${req.enabled ? '打开' : '关闭'}「已关闭供应商跟随手动排序」`,
@@ -15081,4 +15083,3 @@ function reply(rpcId: string, result: unknown): Response {
   }
   return Response.json({ type: 'server-response', rpcId, result: value })
 }
-

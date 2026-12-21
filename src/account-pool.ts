@@ -587,11 +587,11 @@ export class AccountPool {
    */
   private providerOrderCache: string[] = []
   /**
-   * 「已关闭供应商跟随手动排序」开关的进程内副本（缺省 `false` = 声明序）。
+   * 「已关闭供应商跟随手动排序」开关的进程内副本（缺省 `false`）。
    *
-   * 纯展示偏好：丢失只会回到声明序（可逆，重开一次开关即恢复），与
-   * {@link providerOrderCache} 同级。缺键语义为**关闭** —— 打开它是对既有
-   * 展示顺序的扩大，不能替老用户默认做主。
+   * ⚠️ 自 PR #276 起仅作兼容保留（旧客户端仍读它；当前侧栏按显示名排序、不消费）。
+   * 纯展示偏好：丢失只影响旧客户端已关闭组的顺序（可逆），与
+   * {@link providerOrderCache} 同级。缺键语义为**关闭**。
    */
   private closedProviderFollowsOrderCache = false
   /**
@@ -903,9 +903,9 @@ export class AccountPool {
         panelEntry: this.panelEntryCache,
         providerOrder: this.providerOrderCache,
         // ⚠️ **必须带上本键**（与 `nativeWebSearchEnabled` 同因，是同一个
-        //    `replace` 整体替换陷阱）：`replace` 是整体替换语义 ⇒ 漏键会让用户
-        //    打开的「已关闭供应商跟随手动排序」在**任何**一次账号 / 黑名单 /
-        //    网关 / 顺序写入时被抹掉，重启后**静默回到声明序**。
+        //    `replace` 整体替换陷阱）：`replace` 是整体替换语义 ⇒ 漏键会让旧客户端
+        //    的「已关闭供应商跟随手动排序」偏好在**任何**一次账号 / 黑名单 /
+        //    网关 / 顺序写入时被抹掉（当前侧栏不消费，PR #276）。
         closedProviderFollowsOrder: this.closedProviderFollowsOrderCache,
         // ⚠️ **必须带上本键**（同 `nativeWebSearchEnabled` 的坑）：
         //    `write` 是整体替换语义 ⇒ 漏键会让用户设的 XFF 在**任何**一次
@@ -2273,10 +2273,11 @@ export class AccountPool {
   }
 
   /**
-   * 「已关闭供应商跟随手动排序」当前是否打开（缺省 `false` = 声明序）。
+   * 「已关闭供应商跟随手动排序」当前是否打开（缺省 `false`）。
    *
-   * 只影响左侧 rail 的「已关闭」组；「供应商开关」弹窗自 2026-10-26 起
-   * **无条件**按 `providerOrder` 排列，不受本开关影响（见 `providerSwitchRows`）。
+   * ⚠️ 自 PR #276 起仅作兼容保留：旧客户端左侧 rail 的「已关闭」组仍读它；
+   * 当前客户端侧栏按显示名排序，不消费本开关。「供应商开关」弹窗不受本开关影响
+   * （无条件按 `providerOrder` 排列，见 `providerSwitchRows`）。
    */
   closedProviderFollowsOrder(): boolean {
     this.ensureLoaded()
