@@ -697,22 +697,101 @@ describe('deepseek 的日期快照后缀（-1017 / -0813）：归到对应无后
     expect(workbuddySg?.key).not.toBe('deepseek-v4-1-flash')
   })
 
-  it('当前可产出的 DeepSeek 规范键均有可读展示名', () => {
-    const keys = [
+  // 已登记的 9 个 DeepSeek 规范键的展示名**精确值**回归锁（PR #281 双审补齐）。
+  // ⚠️ 这不是「全部可产出键」的枚举守卫：PR #281 文档实测的 28 个真实 id 里，
+  //    另有 5 个规范键尚未登记展示名（display === key，见下一条用例）。是否命名
+  //    需要产品决策，别顺手往 CANONICAL_NAMES 加条目；全量枚举守卫见 follow-up。
+  it('已登记的 9 个 DeepSeek 规范键展示名精确（非裸键）', () => {
+    const expected: ReadonlyArray<readonly [key: string, display: string]> = [
+      ['deepseek-v4-1-flash', 'DeepSeek V4.1 Flash'],
+      ['deepseek-v4-1-flash-1214', 'DeepSeek V4.1 Flash 1214'],
+      ['deepseek-v4-1-flash-sg', 'DeepSeek V4.1 Flash SG'],
+      ['deepseek-v4-flash', 'DeepSeek V4 Flash'],
+      ['deepseek-v4-flash-0731', 'DeepSeek V4 Flash 0731'],
+      ['deepseek-v4-flash-official', 'DeepSeek V4 Flash Official'],
+      ['deepseek-v4-pro', 'DeepSeek V4 Pro'],
+      ['deepseek-v4-pro-official', 'DeepSeek V4 Pro Official'],
+      ['deepseek-flash', 'DeepSeek Flash'],
+    ]
+    expect(expected).toHaveLength(9)
+    for (const [key, display] of expected) {
+      // 逐字相等（不是 startsWith / not.toBe key）：展示名漂移一个字即红。
+      expect(canonicalDisplayName(key), key).toBe(display)
+      // 自检：回归表里不允许出现「期望值就是裸键」的恒真行。
+      expect(display).not.toBe(key)
+    }
+  })
+
+  // 已知裸键集合的回归锁（PR #281 双审补齐，对应上一条的「不是全量」）。
+  // 数据源：docs/agent-notes/deepseek-model-fingerprints.md 实测的 28 个非聚合
+  // DeepSeek 真实 id（22 在库已采样〔含 2 个部分样本〕+ 3 库外排除 + 3 账号受限
+  // 未完成）。这 28 个 id 经
+  // canonicalKeyFor 收敛为 11 个规范键：6 个已登记展示名、5 个未命名（display === key）。
+  // ⚠️ 这是**文档快照**枚举：各渠道远端目录以后新增的模型不在这 28 条里，全量
+  //    枚举守卫见 follow-up。5 个裸键是否命名需要产品决策 —— 本用例只把「当前已知
+  //    的裸键恰是这 5 个」钉死：任一个裸键被命名（或已登记键丢了名字），
+  //    以及让这 11 个键集合发生变化的归组漂移，都会红。
+  it('PR #281 文档实测的 28 个 DeepSeek 真实 id：未登记裸键恰为已知 5 个', () => {
+    const ids: ReadonlyArray<readonly [provider: string, realId: string]> = [
+      // 一、在样本库内、已采样（22）
+      ['buddy', 'deepseek-v3-2-volc'],
+      ['buddy', 'deepseek-v4-flash'],
+      ['buddy', 'deepseek-v4-pro'],
+      ['buddy', 'deepseek-v4.1-flash'],
+      ['codearts', 'deepseek-v4.1-flash-1017'],
+      ['doubao', 'person-deepseek-v4-1-flash-261017'],
+      ['doubao', 'person-deepseek-v4-pro-ga-260813'],
+      ['lobsterai', 'deepseek-flash'],
+      ['lobsterai', 'deepseek-v4-flash'],
+      ['lobsterai', 'deepseek-v4-pro'],
+      ['modelscope', 'deepseek-ai/DeepSeek-V4-Pro-0813'],
+      ['modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1017'],
+      ['modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1214'],
+      ['today', 'deepseek-v4.1-flash'],
+      ['todayintl', 'deepseek-v4.1-flash'],
+      ['trae', 'DeepSeek-V4-Flash'],
+      ['trae', 'DeepSeek-V4-Pro'],
+      ['trae', 'DeepSeek-V4-Pro-Official'],
+      ['trae', 'deepseek-v4.1-flash'],
+      ['trae', 'deepseek-v4.1-flash-1214'],
+      ['workbuddy', 'deepseek-v4.1-flash'],
+      ['workbuddy', 'deepseek-v4.1-flash-sg'],
+      // 二、不在参考库内（3）
+      ['trae', 'deepseek-V3'],
+      ['trae', 'deepseek-V3.1'],
+      ['lobsterai', 'deepseek-v4-flash-vision-exp'],
+      // 三、未完成采样（3，账号受限）
+      ['opencode', 'deepseek-v4.1-flash-free'],
+      ['opencode', 'deepseek-v4.1-flash'],
+      ['opencode', 'deepseek-v4-pro'],
+    ]
+    expect(ids).toHaveLength(28)
+    const keys = new Set<string>()
+    for (const [provider, realId] of ids) {
+      const got = canonicalKeyFor(provider, realId, realId)
+      expect(got, `${provider}/${realId} 应产出规范键`).toBeDefined()
+      keys.add(got!.key)
+    }
+    expect(keys.size).toBe(11)
+    const unnamed = [...keys].filter((key) => canonicalDisplayName(key) === key).sort()
+    expect(unnamed).toEqual([
+      'deepseek-v3',
+      'deepseek-v3-1',
+      'deepseek-v3-2-volc',
+      'deepseek-v4-1-flash-free',
+      'deepseek-v4-flash-vision-exp',
+    ])
+    // 其余 6 个键在上一条用例里已有精确值；这里锁住的是「这 28 个 id 落到的
+    // 已登记键集合恰好是这 6 个」（只钉集合，不钉逐 id 归组 —— 例如仅把 trae 的
+    // 1214 并进父键不会改变集合，那条由 PR 自带的 `补齐的 3 个…` 用例锁住）。
+    const named = [...keys].filter((key) => !unnamed.includes(key)).sort()
+    expect(named).toEqual([
       'deepseek-v4-1-flash',
       'deepseek-v4-1-flash-1214',
       'deepseek-v4-1-flash-sg',
       'deepseek-v4-flash',
-      'deepseek-v4-flash-0731',
-      'deepseek-v4-flash-official',
       'deepseek-v4-pro',
       'deepseek-v4-pro-official',
-      'deepseek-flash',
-    ]
-    for (const key of keys) {
-      const display = canonicalDisplayName(key)
-      expect(display).not.toBe(key)
-      expect(display.startsWith('DeepSeek ')).toBe(true)
-    }
+    ])
   })
 })
