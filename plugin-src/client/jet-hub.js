@@ -170,6 +170,7 @@ import {
   sortModelsForPanel,
   startExpiryReprobe,
   toggleRejection,
+  useCopyFeedback,
 } from './aggregate-panel-logic.js';
 import {
   buildRailSections,
@@ -12321,47 +12322,10 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
   /** 拖动中的源键（跨 dragover 传递；只在组件内用，不进 state）。 */
   const sortedModels = React.useMemo(() => sortModelsForPanel(models ?? []), [models]);
   const [dropTarget, setDropTarget] = React.useState(null);
-  const [copiedId, setCopiedId] = React.useState(null);
-  const copyTimerRef = React.useRef(null);
-  React.useEffect(() => () => {
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-  }, []);
-  const copyModelId = React.useCallback(async (id) => {
-    const fullId = 'aggregate/' + id;
-    let copied = false;
-    try {
-      if (navigator?.clipboard?.writeText) {
-        await navigator.clipboard.writeText(fullId);
-        copied = true;
-      }
-    } catch {
-      copied = false;
-    }
-    if (!copied) {
-      try {
-        const input = document.createElement('textarea');
-        input.value = fullId;
-        input.setAttribute('readonly', '');
-        input.style.position = 'fixed';
-        input.style.opacity = '0';
-        document.body.appendChild(input);
-        input.select();
-        copied = Boolean(document.execCommand?.('copy'));
-        document.body.removeChild(input);
-      } catch {
-        copied = false;
-      }
-    }
-    if (copied) {
-      setCopiedId(id);
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => {
-        setCopiedId((prev) => (prev === id ? null : prev));
-      }, 1500);
-    } else {
-      setNotice(`复制失败，请手动复制调用 ID：${fullId}`);
-    }
-  }, []);
+  // 复制反馈（1500ms 复位 / 连点清旧 timer / 卸载清理 / 失败清状态 / 竞态）抽在
+  // `aggregate-panel-logic.js`，这里只做接线；复用 `copyToClipboard` 的三层降级
+  // （clipboard → legacyCopy → 全屏手动复制面板），**不传 silent** —— 要第三层。
+  const { copiedId, copy: copyModelId } = useCopyFeedback(React, { copy: copyToClipboard, setNotice });
   const cards = React.useRef(new Map());
   const locate = id => {
     setSearchQuery('');
@@ -12661,7 +12625,8 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
         type: 'button',
         className: 'dim-jh-btn dim-jh-aliasLink',
         title: '复制 aggregate/' + id,
-        'aria-label': '复制 aggregate/' + id,
+        'aria-label': (copiedId === id ? '已复制 ' : '复制 ') + 'aggregate/' + id,
+        'aria-live': 'polite',
         onClick: (e) => { e.stopPropagation(); void copyModelId(id); },
       }, copiedId === id ? '已复制' : '复制 ID'),
       aliasConfig && rename(model),

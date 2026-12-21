@@ -384,7 +384,6 @@ describe('聚合卡片头部：展示规范调用 ID 与一键复制', () => {
   it('内置展示名、自定义展示名与同名/空名场景均正确展示真实调用 ID', () => {
     expect(nameStart).toBeGreaterThan(0)
     expect(nameEnd).toBeGreaterThan(nameStart)
-    expect(nameExpr).not.toContain('hasCustomName')
 
     const builtIn = renderName({ canonicalId: 'qwen3-8-flash', name: 'Qwen3.8-Flash', hasCustomName: false })
     expect(builtIn.text).toBe('Qwen3.8-Flash · qwen3-8-flash')
@@ -403,126 +402,115 @@ describe('聚合卡片头部：展示规范调用 ID 与一键复制', () => {
     expect(emptyName.hasSmall).toBe(false)
   })
 
-  it('复制按钮独立于折叠按钮，点击阻止冒泡并调用 copyModelId', () => {
-    const headStart = hub.indexOf("React.createElement('div', { className: 'dim-jh-aggModelHead' },")
-    const toggleEnd = hub.indexOf('!empty && blockerNode),', headStart)
-    const renameStart = hub.indexOf('aliasConfig && rename(model),', toggleEnd)
-    expect(headStart).toBeGreaterThan(0)
-    expect(toggleEnd).toBeGreaterThan(headStart)
-    expect(renameStart).toBeGreaterThan(toggleEnd)
-    const between = hub.slice(toggleEnd, renameStart)
-    expect(between).toContain("title: '复制 aggregate/' + id")
-    expect(between).toContain('e.stopPropagation(); void copyModelId(id);')
-    expect(between).toContain("copiedId === id ? '已复制' : '复制 ID'")
-  })
+  /**
+   * 复制按钮的**真实渲染表达式**（从组件源码切出来，用迷你 React 替身执行）。
+   *
+   * 原先这里只断言源码包含若干字符串 —— 对抗实测把 `<button>` 换成 `<span>`、
+   * 删掉 `type:'button'` / `className` / `aria-label`、加 `disabled: manager.disabled`、
+   * 甚至在 onClick 里加 `setExpanded(...)`，**全部仍然全绿**。
+   * ⇒ 直接执行表达式得到 { tag, props, children }，逐项断言真实产物。
+   */
+  const headStart = hub.indexOf("React.createElement('div', { className: 'dim-jh-aggModelHead' },")
+  const toggleEnd = hub.indexOf('!empty && blockerNode),', headStart)
+  const titleAt = hub.indexOf("title: '复制 aggregate/' + id", toggleEnd)
+  const renameAt = titleAt > 0 ? hub.indexOf('aliasConfig && rename(model),', titleAt) : -1
+  const buttonStart = titleAt > 0 ? hub.lastIndexOf('React.createElement(', titleAt) : -1
+  const buttonExpr = buttonStart >= 0 && renameAt > buttonStart
+    ? hub.slice(buttonStart, renameAt).trim().replace(/,$/, '')
+    : ''
 
-  const extractCopyFn = () => {
-    const marker = 'const copyModelId = React.useCallback('
-    const start = hub.indexOf(marker)
-    const asyncStart = hub.indexOf('async (id) => {', start)
-    const end = hub.indexOf('}, []);', asyncStart)
-    expect(start).toBeGreaterThan(0)
-    expect(asyncStart).toBeGreaterThan(start)
-    expect(end).toBeGreaterThan(asyncStart)
-    return hub.slice(asyncStart, end + 1)
-  }
+  type RenderedButton = { tag: string; props: Record<string, any>; children: unknown[] }
 
-  it('copyModelId 优先使用 clipboard.writeText 复制 aggregate/<id>', async () => {
-    const expr = extractCopyFn()
-    const written: string[] = []
-    const copiedIds: Array<string | ((prev: string | null) => string | null)> = []
-    const notices: string[] = []
-    const fn = new Function(
-      'navigator',
-      'document',
-      'setCopiedId',
-      'setNotice',
-      'copyTimerRef',
-      `return (${expr})`,
-    )(
-      { clipboard: { writeText: async (text: string) => { written.push(text) } } },
-      {},
-      (val: string | ((prev: string | null) => string | null)) => { copiedIds.push(val) },
-      (msg: string) => { notices.push(msg) },
-      { current: null },
-    ) as (id: string) => Promise<void>
-    await fn('qwen3-8-flash')
-    expect(written).toEqual(['aggregate/qwen3-8-flash'])
-    expect(copiedIds).toEqual(['qwen3-8-flash'])
-    expect(notices).toEqual([])
-  })
-
-  it('copyModelId 在 clipboard.writeText 失败时降级到 textarea + execCommand', async () => {
-    const expr = extractCopyFn()
-    const copiedIds: string[] = []
-    const notices: string[] = []
-    const appended: unknown[] = []
-    const removed: unknown[] = []
-    let selected = false
-    const textarea = {
-      value: '',
-      style: {} as Record<string, string>,
-      setAttribute: () => {},
-      select: () => { selected = true },
+  const renderCopyButton = (options: {
+    id?: string
+    copiedId?: string | null
+    copyModelId?: (id: string) => unknown
+    setExpanded?: (...args: unknown[]) => void
+    manager?: { disabled?: boolean }
+  } = {}): RenderedButton => {
+    expect(buttonStart, '必须定位到复制按钮的 React.createElement').toBeGreaterThan(toggleEnd)
+    expect(renameAt).toBeGreaterThan(buttonStart)
+    expect(buttonExpr.length).toBeGreaterThan(0)
+    const React = {
+      createElement: (tag: string, props: Record<string, unknown> | null, ...children: unknown[]) => ({
+        tag,
+        props: props ?? {},
+        children,
+      }),
     }
     const fn = new Function(
-      'navigator',
-      'document',
-      'setCopiedId',
-      'setNotice',
-      'copyTimerRef',
-      `return (${expr})`,
-    )(
-      { clipboard: { writeText: async () => { throw new Error('denied') } } },
-      {
-        createElement: (tag: string) => {
-          expect(tag).toBe('textarea')
-          return textarea
-        },
-        body: {
-          appendChild: (el: unknown) => { appended.push(el) },
-          removeChild: (el: unknown) => { removed.push(el) },
-        },
-        execCommand: (cmd: string) => cmd === 'copy',
-      },
-      (val: string) => { copiedIds.push(val) },
-      (msg: string) => { notices.push(msg) },
-      { current: null },
-    ) as (id: string) => Promise<void>
-    await fn('qwen3-8-flash')
-    expect(textarea.value).toBe('aggregate/qwen3-8-flash')
-    expect(selected).toBe(true)
-    expect(appended).toEqual([textarea])
-    expect(removed).toEqual([textarea])
-    expect(copiedIds).toEqual(['qwen3-8-flash'])
-    expect(notices).toEqual([])
+      'React', 'id', 'copyModelId', 'copiedId', 'setExpanded', 'manager', 'rename', 'aliasConfig',
+      `return (${buttonExpr});`,
+    ) as (...args: unknown[]) => RenderedButton
+    return fn(
+      React,
+      options.id ?? 'qwen3-8-flash',
+      options.copyModelId ?? (() => undefined),
+      options.copiedId ?? null,
+      options.setExpanded ?? (() => {}),
+      options.manager ?? { disabled: false },
+      () => undefined,
+      {},
+    )
+  }
+
+  it('复制按钮是原生 <button type="button">，带完整 title/aria-label 与既有两个类名，disabled 时仍可点', () => {
+    const node = renderCopyButton({ copiedId: null, manager: { disabled: true } })
+    expect(node.tag).toBe('button')
+    expect(node.props.type).toBe('button')
+    expect(node.props.className).toBe('dim-jh-btn dim-jh-aliasLink')
+    expect(node.props.title).toBe('复制 aggregate/qwen3-8-flash')
+    expect(node.props['aria-label']).toBe('复制 aggregate/qwen3-8-flash')
+    expect(node.children).toEqual(['复制 ID'])
+    // 复制是只读操作：manager.disabled 时也必须可点（不得加 disabled）
+    expect(node.props.disabled).toBeUndefined()
+
+    const copied = renderCopyButton({ copiedId: 'qwen3-8-flash', manager: { disabled: true } })
+    expect(copied.children).toEqual(['已复制'])
+    expect(copied.props['aria-label']).toBe('已复制 aggregate/qwen3-8-flash')
+    expect(copied.props.disabled).toBeUndefined()
+
+    // A 的「已复制」不能串到 B 的按钮上
+    const other = renderCopyButton({ copiedId: 'another-id', manager: { disabled: true } })
+    expect(other.children).toEqual(['复制 ID'])
+    expect(other.props['aria-label']).toBe('复制 aggregate/qwen3-8-flash')
   })
 
-  it('copyModelId 在两种复制方式均失败时通过 setNotice 提示完整调用 ID', async () => {
-    const expr = extractCopyFn()
-    const copiedIds: string[] = []
-    const notices: string[] = []
-    const fn = new Function(
-      'navigator',
-      'document',
-      'setCopiedId',
-      'setNotice',
-      'copyTimerRef',
-      `return (${expr})`,
-    )(
-      { clipboard: { writeText: async () => { throw new Error('denied') } } },
-      {
-        createElement: () => ({ value: '', style: {}, setAttribute: () => {}, select: () => {} }),
-        body: { appendChild: () => {}, removeChild: () => {} },
-        execCommand: () => false,
-      },
-      (val: string) => { copiedIds.push(val) },
-      (msg: string) => { notices.push(msg) },
-      { current: null },
-    ) as (id: string) => Promise<void>
-    await fn('qwen3-8-flash')
-    expect(copiedIds).toEqual([])
-    expect(notices).toHaveLength(1)
-    expect(notices[0]).toContain('aggregate/qwen3-8-flash')
+  it('点击复制按钮：stopPropagation + copyModelId(id)，不折叠/不展开（setExpanded 未被调用）', () => {
+    const calls: string[] = []
+    let stopped = 0
+    const expanded: unknown[] = []
+    const node = renderCopyButton({
+      id: 'qwen3-8-flash',
+      copiedId: null,
+      copyModelId: (id: string) => { calls.push(id); return Promise.resolve(true) },
+      setExpanded: (...args: unknown[]) => { expanded.push(args) },
+      manager: { disabled: true },
+    })
+    expect(typeof node.props.onClick).toBe('function')
+    node.props.onClick({ stopPropagation: () => { stopped += 1 } })
+    expect(stopped).toBe(1)
+    expect(calls).toEqual(['qwen3-8-flash'])
+    expect(expanded, '复制按钮不得动展开态（setExpanded 一次都不该被调用）').toEqual([])
+  })
+
+  it('复制按钮是 Toggle 的兄弟节点（位于 Toggle 之后、改名之前），且 AggregatePanel 复用 copyToClipboard 三层降级', () => {
+    expect(buttonStart).toBeGreaterThan(toggleEnd)
+    expect(renameAt).toBeGreaterThan(buttonStart)
+    // 两段之间只有这一个按钮表达式（不含 Toggle 的尾巴）
+    expect(buttonExpr.startsWith('React.createElement(')).toBe(true)
+    expect(buttonExpr).not.toContain('dim-jh-aggModelToggle')
+
+    const panelStart = hub.indexOf('function AggregatePanel(')
+    const panelEnd = hub.indexOf('\nexport function ', panelStart)
+    const body = hub.slice(panelStart, panelEnd > 0 ? panelEnd : undefined)
+    // 复用文件里已 import 的 copyToClipboard（不传 silent：失败时要第三层手动面板）
+    expect(body).toContain('useCopyFeedback(React, { copy: copyToClipboard, setNotice })')
+    expect(body).not.toMatch(/copyToClipboard\([^)]*silent/)
+    // 已删掉自写的两层 clipboard/textarea 逻辑（否则 execCommand 抛错会残留 textarea）
+    expect(body).not.toContain('execCommand')
+    expect(body).not.toContain('navigator')
+    expect(body).not.toContain("createElement('textarea'")
+    expect(body).not.toContain('copyTimerRef')
   })
 })

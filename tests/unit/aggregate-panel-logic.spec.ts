@@ -8,6 +8,7 @@ import {
   candidateRowParts,
   candidateStateOf,
   candidateToggleAction,
+  createCopyFeedback,
   describeCandidateState,
   expiryLabel,
   filterModelsForPanel,
@@ -27,6 +28,7 @@ import {
   sortModelsForPanel,
   startExpiryReprobe,
   toggleRejection,
+  useCopyFeedback,
 } from '../../plugin-src/client/aggregate-panel-logic.js'
 // ⚠️ **值导入**宿主常量（测试里读宿主模块是本仓库既有做法，见 `expiry-runtime-parity.spec.ts`）：
 //    它是「哪些渠道已接入临期折算」的**唯一权威** —— 空态文案那份名单必须与它一致。
@@ -1719,6 +1721,320 @@ describe('聚合说明卡片重设计与搜索框接线守卫', () => {
       '.dim-jh-aggSearchEmpty',
     ]) {
       expect(styles, `缺少样式规则 ${cls}`).toContain(cls)
+    }
+  })
+})
+
+/**
+ * 「复制调用 ID」的反馈状态机。
+ *
+ * 修前这段逻辑内联在聚合组件里（单测环境没有 react ⇒ 看不到），对抗实测：
+ * `1500 → 999999`、删掉卸载 cleanup、永不复位「已复制」、失败不清 timer，
+ * 212 条测试全部仍然通过。⇒ 抽到 `createCopyFeedback` / `useCopyFeedback`
+ * 并用假定时器真跑每条状态转移。
+ */
+describe('★★ 复制调用 ID 的反馈状态机（假定时器真跑）', () => {
+  const deferred = () => {
+    let settle!: (value: boolean) => void
+    const promise = new Promise<boolean>((resolve) => { settle = resolve })
+    return { promise, resolve: settle }
+  }
+
+  /** 建立替身 state：`setCopiedId` 同时接受值 / 函数式更新，并记录每次落到的值。 */
+  const setup = (overrides: Record<string, unknown> = {}) => {
+    let copiedId: string | null = null
+    const states: Array<string | null> = []
+    const notices: Array<string | null> = []
+    const calls: unknown[][] = []
+    const feedback = createCopyFeedback({
+      copy: async (fullId: string) => { calls.push([fullId]); return true },
+      setCopiedId: (value: string | null | ((prev: string | null) => string | null)) => {
+        copiedId = typeof value === 'function' ? value(copiedId) : value
+        states.push(copiedId)
+      },
+      setNotice: (msg: string | null) => { notices.push(msg) },
+      ...overrides,
+    } as never)
+    return { feedback, getCopiedId: () => copiedId, states, notices, calls }
+  }
+
+  it('成功：立刻显示已复制，恰好 1500ms 后复位（未到点不得提前复位）；复制值是 aggregate/<id> 且不传选项', async () => {
+    vi.useFakeTimers()
+    try {
+      const { feedback, getCopiedId, notices, calls } = setup()
+      await feedback.copy('qwen3-8-flash')
+      expect(calls).toEqual([['aggregate/qwen3-8-flash']])
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      expect(notices).toEqual([])
+      vi.advanceTimersByTime(1499)
+      expect(getCopiedId(), '未到 1500ms 不得复位').toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(1)
+      expect(getCopiedId(), '★ 到点必须恰好复位（1500 被改成 999999 会在这里红）').toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ 连点同一 id：第 2 次尚未返回前就清掉旧 timer ⇒ 不在第 1 次的到点时刻提前复位', async () => {
+    vi.useFakeTimers()
+    try {
+      const second = deferred()
+      let round = 0
+      const { feedback, getCopiedId } = setup({
+        copy: () => { round += 1; return round === 1 ? Promise.resolve(true) : second.promise },
+      })
+      await feedback.copy('qwen3-8-flash')
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(1000) // 第 1 次的 timer 还剩 500ms
+      const pending = feedback.copy('qwen3-8-flash') // 第 2 次还悬着
+      vi.advanceTimersByTime(500) // 第 1 次的到点时刻
+      expect(getCopiedId(), '★ 成功前必须已清旧 timer：旧回调不得提前复位').toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(100) // 第 2 次仍未返回
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      second.resolve(true)
+      expect(await pending).toBe(true)
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(1499)
+      expect(getCopiedId(), '新 timer 从第 2 次成功起算 1500ms').toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(1)
+      expect(getCopiedId()).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ 连点两次都成功：第二次重新起算 1500ms，不在第一次的到点时刻复位', async () => {
+    vi.useFakeTimers()
+    try {
+      const { feedback, getCopiedId } = setup()
+      await feedback.copy('qwen3-8-flash')
+      vi.advanceTimersByTime(1000)
+      await feedback.copy('qwen3-8-flash')
+      vi.advanceTimersByTime(500) // 第一次的到点时刻
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(999)
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(1)
+      expect(getCopiedId()).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ dispose：清掉 timer，之后推进时间不再 setState（幂等）', async () => {
+    vi.useFakeTimers()
+    try {
+      const { feedback, getCopiedId, states } = setup()
+      await feedback.copy('qwen3-8-flash')
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      const before = states.length
+      feedback.dispose()
+      expect(() => feedback.dispose()).not.toThrow()
+      vi.advanceTimersByTime(10_000)
+      expect(states.length, 'dispose 后超时回调不得再 setState').toBe(before)
+      expect(getCopiedId()).toBe('qwen3-8-flash')
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ 卸载竞态：等 copyToClipboard 期间 dispose ⇒ resolve 后不 setState、不建 timer', async () => {
+    vi.useFakeTimers()
+    try {
+      const pendingCopy = deferred()
+      const { feedback, states } = setup({ copy: () => pendingCopy.promise })
+      const pending = feedback.copy('qwen3-8-flash')
+      feedback.dispose()
+      pendingCopy.resolve(true)
+      expect(await pending).toBe(false)
+      expect(states).toEqual([])
+      expect(vi.getTimerCount()).toBe(0)
+      vi.advanceTimersByTime(10_000)
+      expect(states).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ 被新一次复制取代：A 的迟到结果不得覆盖 B 的「已复制」/ 不得建 timer', async () => {
+    vi.useFakeTimers()
+    try {
+      const first = deferred()
+      const second = deferred()
+      const { feedback, getCopiedId, states } = setup({
+        copy: (fullId: string) => (fullId === 'aggregate/a' ? first.promise : second.promise),
+      })
+      const pa = feedback.copy('a')
+      const pb = feedback.copy('b')
+      first.resolve(true)
+      expect(await pa).toBe(false)
+      expect(states, 'A 已被取代 ⇒ 它的成功结果被丢弃').toEqual([])
+      expect(getCopiedId()).toBeNull()
+      second.resolve(true)
+      expect(await pb).toBe(true)
+      expect(getCopiedId()).toBe('b')
+      vi.advanceTimersByTime(1500)
+      expect(getCopiedId()).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ 失败：清 copiedId + 清旧 timer + 提示完整 aggregate/<id>（先前成功过也一样）', async () => {
+    vi.useFakeTimers()
+    try {
+      let round = 0
+      const { feedback, getCopiedId, states, notices } = setup({
+        copy: async () => { round += 1; return round !== 2 },
+      })
+      await feedback.copy('a')
+      expect(getCopiedId()).toBe('a')
+      expect(vi.getTimerCount()).toBe(1)
+      await feedback.copy('b') // 失败
+      expect(getCopiedId(), '★ 失败必须清 copiedId（不能已复制 + 失败提示并存）').toBeNull()
+      expect(vi.getTimerCount(), '★ 失败必须清掉旧 timer').toBe(0)
+      expect(notices).toHaveLength(1)
+      expect(notices[0]).toContain('aggregate/b')
+      const afterFail = states.length
+      vi.advanceTimersByTime(10_000)
+      expect(states.length, '旧 timer 已清 ⇒ 之后不得再 setState').toBe(afterFail)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ copy 抛出异常按失败处理（清旧状态 + 提示完整 ID），不把 reject 漏给点击方', async () => {
+    vi.useFakeTimers()
+    try {
+      let round = 0
+      const { feedback, getCopiedId, notices } = setup({
+        copy: async () => { round += 1; if (round === 2) throw new Error('denied'); return true },
+      })
+      await feedback.copy('a')
+      expect(await feedback.copy('b')).toBe(false)
+      expect(getCopiedId()).toBeNull()
+      expect(notices[0]).toContain('aggregate/b')
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('★ 超时回调只清自己那一条：A 的旧回调迟到时不得抹掉 B 的「已复制」', async () => {
+    const callbacks: Array<() => void> = []
+    const { feedback, getCopiedId } = setup({
+      schedule: (fn: () => void) => { callbacks.push(fn); return callbacks.length },
+      cancel: () => {},
+    })
+    await feedback.copy('a')
+    await feedback.copy('b')
+    expect(getCopiedId()).toBe('b')
+    expect(callbacks).toHaveLength(2)
+    callbacks[0]() // 模拟 A 的旧回调迟到（取消之外的兜底）
+    expect(getCopiedId(), '★ 旧回调 A 不得清掉 B 的已复制').toBe('b')
+    callbacks[1]()
+    expect(getCopiedId()).toBeNull()
+  })
+})
+
+describe('★★ useCopyFeedback 的 React 接线（真跑 effect cleanup）', () => {
+  const deferred = () => {
+    let settle!: (value: boolean) => void
+    const promise = new Promise<boolean>((resolve) => { settle = resolve })
+    return { promise, resolve: settle }
+  }
+
+  const mount = (options: { copy: (fullId: string) => Promise<boolean>; setNotice?: (msg: string | null) => void }) => {
+    const hookState: unknown[] = []
+    const refs: Array<{ current: unknown }> = []
+    const effects: Array<() => void | (() => void)> = []
+    const updates: unknown[] = []
+    const React = {
+      useState(initial: unknown) {
+        const i = hookState.length
+        if (hookState[i] === undefined) hookState[i] = initial
+        const set = (value: unknown) => {
+          const next = typeof value === 'function'
+            ? (value as (prev: unknown) => unknown)(hookState[i])
+            : value
+          hookState[i] = next
+          updates.push(next)
+        }
+        return [hookState[i], set]
+      },
+      useRef(initial: unknown) {
+        const i = refs.length
+        if (refs[i] === undefined) refs[i] = { current: initial }
+        return refs[i]
+      },
+      useEffect(fn: () => void | (() => void)) { effects.push(fn) },
+    }
+    const cleanups: Array<() => void> = []
+    const runEffects = () => {
+      for (const effect of effects) {
+        const cleanup = effect()
+        if (typeof cleanup === 'function') cleanups.push(cleanup)
+      }
+    }
+    const rendered = useCopyFeedback(React as never, options)
+    runEffects()
+    return {
+      rendered,
+      getCopiedId: () => hookState[0],
+      updates,
+      cleanups,
+      unmount: () => { for (const cleanup of cleanups) cleanup() },
+      rerunEffects: runEffects,
+    }
+  }
+
+  it('★ 卸载 cleanup 真的停掉 timer：删掉 useEffect 的 dispose 会在这里红', async () => {
+    vi.useFakeTimers()
+    try {
+      const harness = mount({ copy: async () => true })
+      await harness.rendered.copy('qwen3-8-flash')
+      expect(harness.getCopiedId()).toBe('qwen3-8-flash')
+      expect(harness.cleanups.length, 'effect 必须返回 cleanup').toBe(1)
+      const before = harness.updates.length
+      harness.unmount()
+      vi.advanceTimersByTime(10_000)
+      expect(harness.updates.length, '★ 卸载后超时回调不得再 setState（cleanup 必须 dispose）').toBe(before)
+      expect(harness.getCopiedId()).toBe('qwen3-8-flash')
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('卸载时复制仍在等待：resolve 后不 setState、不建 timer', async () => {
+    vi.useFakeTimers()
+    try {
+      const pendingCopy = deferred()
+      const harness = mount({ copy: () => pendingCopy.promise })
+      const pending = harness.rendered.copy('qwen3-8-flash')
+      harness.unmount()
+      pendingCopy.resolve(true)
+      expect(await pending).toBe(false)
+      expect(harness.updates).toEqual([])
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('严格模式 mount→cleanup→mount：activate 重新武装后复制仍然生效', async () => {
+    vi.useFakeTimers()
+    try {
+      const harness = mount({ copy: async () => true })
+      harness.unmount() // 模拟 StrictMode 的第一次 cleanup
+      harness.rerunEffects() // StrictMode 的第二次 setup：activate 重新武装
+      expect(await harness.rendered.copy('qwen3-8-flash')).toBe(true)
+      expect(harness.getCopiedId()).toBe('qwen3-8-flash')
+      vi.advanceTimersByTime(1500)
+      expect(harness.getCopiedId()).toBeNull()
+    } finally {
+      vi.useRealTimers()
     }
   })
 })

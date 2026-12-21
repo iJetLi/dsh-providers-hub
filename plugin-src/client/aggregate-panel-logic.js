@@ -810,6 +810,131 @@ export function startExpiryReprobe(options) {
   }
 }
 
+/** 复制按钮「已复制」反馈的停留时长（毫秒）。 */
+export const COPY_FEEDBACK_MS = 1500
+
+/**
+ * 聚合模型卡片的「复制调用 ID」反馈状态机。
+ *
+ * ## 为什么必须独立成可注入定时器的纯逻辑
+ *
+ * 组件（`jet-hub.js` 的 `AggregatePanel`）里原先内联了 `setTimeout(1500)` +
+ * `useEffect` cleanup：单测环境没有 react，那些行**没有任何用例看得见** ——
+ * 对抗实测把 `1500` 改成 `999999`、删掉失败时的清理、永不复位「已复制」，
+ * 整套测试仍然全绿。⇒ 抽出本工厂，用假定时器真跑每一条状态转移。
+ *
+ * ## 不变量（每条都有用例）
+ *
+ * - 成功后立刻 `setCopiedId(id)`；`durationMs` 后只清**自己这一条**
+ *  （`prev === id ? null : prev`）。
+ * - 每次点击**先清旧 timer 再等复制结果**：第 2 次复制较慢或失败时，
+ *  第 1 次的 1500ms 回调也不能在途中提前复位 / 或迟到抹掉新状态。
+ * - 失败（含抛出）：清 timer + `setCopiedId(null)`，并提示完整调用 ID。
+ * - 卸载（`dispose`）后不再 setState、不再建 timer；等待期间被新一次复制
+ *   取代也同理（`generation` 序号 + `active` 闸门）。
+ * - `activate` 重新武装：React 严格模式会 mount → cleanup → mount，
+ *  `dispose` 不能把之后的重挂载永久禁用。
+ *
+ * ⚠️ 生产环境必须走真的 `setTimeout` / `clearTimeout`（默认值即是）；
+ * 参数化只为单测注入假定时器。
+ *
+ * @param {{
+ *   copy: (fullId: string) => Promise<boolean> | boolean,
+ *   setCopiedId: (value: any) => void,
+ *   setNotice?: (message: string | null) => void,
+ *   durationMs?: number,
+ *   schedule?: (fn: () => void, ms: number) => any,
+ *   cancel?: (handle: any) => void,
+ * }} options
+ * @returns {{ copy: (id: string) => Promise<boolean>, activate: () => void, dispose: () => void }}
+ */
+export function createCopyFeedback(options) {
+  const {
+    copy,
+    setCopiedId,
+    setNotice,
+    durationMs = COPY_FEEDBACK_MS,
+    schedule = (fn, ms) => setTimeout(fn, ms),
+    cancel = (handle) => clearTimeout(handle),
+  } = options ?? {}
+  let timer = null
+  let generation = 0
+  let active = true
+
+  const clearTimer = () => {
+    if (timer === null) return
+    const handle = timer
+    timer = null
+    cancel(handle)
+  }
+
+  const copyId = async (id) => {
+    if (!active || typeof copy !== 'function') return false
+    // 新一次点击先让旧定时器作废：即使这次复制较慢（或最终失败），上一次的
+    // 1500ms 回调也不能在途中把「已复制」提前复位。
+    clearTimer()
+    const token = ++generation
+    const fullId = 'aggregate/' + id
+    let ok = false
+    try {
+      ok = (await copy(fullId)) === true
+    } catch {
+      ok = false
+    }
+    // 等待期间已卸载 / 已被更新的一次复制取代 ⇒ 不再写任何状态、不再建定时器。
+    if (!active || token !== generation) return false
+    if (ok) {
+      setCopiedId(id)
+      const handle = schedule(() => {
+        if (timer === handle) timer = null
+        // 只清自己那一条：旧回调即使迟到，也不能抹掉另一个 id 的「已复制」。
+        setCopiedId((prev) => (prev === id ? null : prev))
+      }, durationMs)
+      timer = handle
+      return true
+    }
+    clearTimer()
+    setCopiedId(null)
+    if (typeof setNotice === 'function') setNotice(`复制失败，请手动复制调用 ID：${fullId}`)
+    return false
+  }
+
+  return {
+    copy: copyId,
+    activate() { active = true },
+    dispose() {
+      active = false
+      generation += 1
+      clearTimer()
+    },
+  }
+}
+
+/**
+ * `createCopyFeedback` 的 React 接线（state + 卸载清理）。
+ *
+ * React 由调用方传入（单测环境没有 react）—— 单测用最小 hooks 替身驱动：
+ * 真跑 effect 的 cleanup，删掉 `return () => dispose()` 会立刻变红。
+ *
+ * @param {{ useState: Function, useRef: Function, useEffect: Function }} React
+ * @param {{ copy: (fullId: string) => Promise<boolean> | boolean, setNotice?: (message: string | null) => void }} options
+ * @returns {{ copiedId: any, copy: (id: string) => Promise<boolean> }}
+ */
+export function useCopyFeedback(React, options) {
+  const { copy, setNotice, durationMs = COPY_FEEDBACK_MS } = options ?? {}
+  const [copiedId, setCopiedId] = React.useState(null)
+  const feedbackRef = React.useRef(null)
+  if (feedbackRef.current === null) {
+    feedbackRef.current = createCopyFeedback({ copy, setCopiedId, setNotice, durationMs })
+  }
+  React.useEffect(() => {
+    const feedback = feedbackRef.current
+    feedback.activate()
+    return () => feedback.dispose()
+  }, [])
+  return { copiedId, copy: feedbackRef.current.copy }
+}
+
 /**
  * 归一化聚合模型检索词：转小写并把空白 / 点号 / 下划线 / 斜杠统一收口为连字符。
  *
