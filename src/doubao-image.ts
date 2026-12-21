@@ -1,11 +1,15 @@
 /**
- * 豆包图片输入：附件块构造与官方页面上传。
+ * 豆包图片输入：附件块构造与 ImageX/TOS 纯 Node HTTP 上传。
  *
- * 豆包 `/chat/completion` 不接受 base64 图片字段。图片必须先经官方页面的
- * 上传器写入对象存储，再以 `block_type: 10052` 引用返回的资源 URI。
- * 本模块用一次性 ChromiumSession 驱动官方页面，上传批次结束后立即释放；
- * 不启动常驻 relay，也不主动把 Cookie 写入日志或独立临时文件；浏览器自己的
- * 一次性 profile 由 `dispose()` 清理。
+ * 豆包 `/chat/completion` 不接受 base64 图片字段。图片必须先经官方 ImageX
+ * 四步协议写入对象存储，再以 `block_type: 10052` 引用返回的资源 URI：
+ * `prepare_upload`（取 STS 与时钟）→ `ApplyImageUpload`（GET 申请地址）→
+ * TOS 直传（POST 原始字节）→ `CommitImageUpload`（POST SessionKey 提交）。
+ *
+ * PR #277 起不再启动 Chromium 与官方页面：全程 Node `fetch`，无一次性 profile、
+ * 无 CDP、无本地临时图片。`DOUBAO_CHROMIUM_VERSION` 只剩 UA 指纹用途。
+ * 浏览器 Cookie 只进 doubao 同源请求头，不进 ImageX/TOS 请求；TOS 主机与
+ * StoreUri 都来自 Apply 响应，属于不可信输入（做了 https + 域名后缀 + 分段编码校验）。
  *
  * 协议依据：dsh-connect-doubao-plus 2026-12-06 抓包及其真机图片通路。
  *
@@ -28,7 +32,7 @@ import {
  *
  * ⚠️ 这是**产品决策**（主理人 2026-12-18 定），不是能力探测结果 —— 理由与登记见
  * `tests/unit/model-catalog-parity.spec.ts` 的 `DECLARE_IMAGE_FOR_UNKNOWN`：
- * 豆包是聚合网关，图片经官方页面上传后以 `block_type:10052` 附件块下发，
+ * 豆包是聚合网关，图片经 ImageX 上传后以 `block_type:10052` 附件块下发，
  * 客户端**无法**按模型判定是否收图。宁可放行（失败由上游/用户可见告警暴露）。
  *
  * ⚠️ **客户端准入只有「模态声明」这一层**：原先那个恒为 true 的准入函数与它
@@ -158,8 +162,88 @@ const DOUBAO_IMAGEX_PATHNAME = '/top/v1'
 const DOUBAO_IMAGEX_REGION = 'cn-north-1'
 const DOUBAO_IMAGEX_SERVICE = 'imagex'
 const DOUBAO_IMAGEX_VERSION = '2018-08-01'
-const DOUBAO_IMAGE_UPLOAD_TIMEOUT_MS = 60_000
+/**
+ * 整批上传共用的默认超时（毫秒）—— prepare + 每张图 3 个请求共享同一个
+ * `AbortSignal.timeout`。PR #277 初版把它降成 60_000 是回退（旧实现为 120_000），
+ * 已恢复；测试用 spy `AbortSignal.timeout` 锁住该值。
+ */
+export const DOUBAO_IMAGE_UPLOAD_TIMEOUT_MS = 120_000
 const DOUBAO_CLOCK_SKEW_THRESHOLD_MS = 60_000
+
+/**
+ * Apply 响应 `UploadHosts[]` 允许的域名后缀（SSRF 收敛）。
+ *
+ * UploadHosts 来自上游响应、不可信；仅允许 https + 443 + 根路径 + 字节/火山
+ * 对象存储同族域名。真机/抓包出现的是 `*.snssdk.com`（如 `tos-lf-x.snssdk.com`），
+ * 其余是保守兜底。**不知道全集，所以只按后缀收口，不锁精确主机名**；真机若出现
+ * 新的合法域，只在此处补后缀。未知域（如 `evil.example`）一律拒绝。
+ */
+export const DOUBAO_IMAGE_UPLOAD_HOST_SUFFIXES: readonly string[] = [
+  '.snssdk.com',
+  '.bytedance.com',
+  '.bytedance.net',
+  '.bytedanceapi.com',
+  '.byteimg.com',
+  '.volces.com',
+  '.volcengineapi.com',
+  '.doubao.com',
+]
+
+/**
+ * 校验并归一 Apply 返回的上传主机名；不合法返回 undefined。
+ *
+ * 只接受 `host` / `host:443` / `https://host` 形态的纯主机：协议必须 https，
+ * 不得带 userinfo、路径、query、hash，端口只允许空或 443，主机名不得是 IP
+ * 字面量（含 IPv6 方括号）或 localhost，且必须命中后缀白名单。
+ */
+export function normalizeDoubaoImageUploadHost(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || /[\s\\]/.test(trimmed)) return undefined
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+  let parsed: URL
+  try {
+    parsed = new URL(withScheme)
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'https:') return undefined
+  if (parsed.username !== '' || parsed.password !== '') return undefined
+  if (parsed.pathname !== '/') return undefined
+  if (parsed.search !== '' || parsed.hash !== '') return undefined
+  if (parsed.port !== '' && parsed.port !== '443') return undefined
+  const hostname = parsed.hostname.toLowerCase()
+  if (hostname.length === 0) return undefined
+  if (hostname === 'localhost' || hostname.endsWith('.localhost')) return undefined
+  if (hostname.startsWith('[') || hostname.includes(':') || /^[0-9.]+$/.test(hostname)) return undefined
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(hostname)) return undefined
+  if (!DOUBAO_IMAGE_UPLOAD_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix))) return undefined
+  return hostname
+}
+
+/**
+ * 校验并编码 Apply 返回的 `StoreUri`：按 `/` 分段 `encodeURIComponent`。
+ *
+ * 拒绝：空、控制字符（含换行）、`?` / `#` / `\\`、任意空段、`.` / `..` 段。
+ * 保证编码后的路径不会逃出 `/upload/v1/` 前缀、也不会注入 query/hash。
+ */
+export function encodeDoubaoImageStoreUri(raw: string): string | undefined {
+  if (raw.length === 0 || /[\u0000-\u001f\u007f?#\\]/.test(raw)) return undefined
+  const segments = raw.split('/')
+  if (segments.some((segment) => segment.length === 0 || segment === '.' || segment === '..')) return undefined
+  return segments.map((segment) => encodeURIComponent(segment)).join('/')
+}
+
+/**
+ * TOS 上传响应体解析：严格 JSON 对象，`code` 接受 number 或纯数字字符串。
+ * 返回 undefined 表示「不是合法 JSON 对象 / 没有有效 code」（调用方必须抛错）。
+ */
+function parseTosUploadCode(payload: unknown): number | undefined {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return undefined
+  const raw = (payload as { code?: unknown }).code
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return Number(raw.trim())
+  return undefined
+}
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256)
@@ -319,7 +403,8 @@ export async function uploadDoubaoImages(
     }
     const prepareEnvelope = parseDoubaoEnvelope(prepareText)
     if (prepareEnvelope === undefined || prepareEnvelope.code !== 0) {
-      const detail = doubaoErrorText(prepareEnvelope)
+      // 只取 message/msg 的人话原因，截断 200；绝不拼整段响应原文或 Cookie。
+      const detail = doubaoErrorText(prepareEnvelope).slice(0, 200)
       throw new Error(`豆包图片上传：准备上传凭据失败${detail.length > 0 ? `（${detail}）` : ''}`)
     }
     const prepareData = prepareEnvelope.data as {
@@ -406,9 +491,16 @@ export async function uploadDoubaoImages(
       }
 
       stage = `上传${label}到对象存储`
-      const normalizedHost = uploadHost.replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+      const normalizedHost = normalizeDoubaoImageUploadHost(uploadHost)
+      if (normalizedHost === undefined) {
+        throw new Error(`豆包图片上传：${label}申请上传地址返回的上传域名不受信任`)
+      }
+      const safeStoreUri = encodeDoubaoImageStoreUri(storeUri)
+      if (safeStoreUri === undefined) {
+        throw new Error(`豆包图片上传：${label}申请上传地址返回的资源路径不合法`)
+      }
       const bodyBytes = Buffer.from(image.data.buffer, image.data.byteOffset, image.data.byteLength)
-      const tosRes = await fetchImpl(`https://${normalizedHost}/upload/v1/${storeUri}`, {
+      const tosRes = await fetchImpl(`https://${normalizedHost}/upload/v1/${safeStoreUri}`, {
         method: 'POST',
         headers: {
           Authorization: auth,
@@ -417,18 +509,23 @@ export async function uploadDoubaoImages(
         },
         body: bodyBytes,
         signal,
+        redirect: 'error',
       })
       const tosText = await tosRes.text()
       if (!tosRes.ok) {
         throw new Error(`豆包图片上传：${label}对象存储返回 HTTP ${tosRes.status}`)
       }
-      if (tosText.length > 0) {
-        let tosJson: { code?: unknown; message?: unknown } | undefined
-        try { tosJson = JSON.parse(tosText) as { code?: unknown; message?: unknown } } catch { tosJson = undefined }
-        if (typeof tosJson?.code === 'number' && tosJson.code !== 2000 && tosJson.code !== 0) {
-          const message = nonEmptyString(tosJson.message)?.slice(0, 200)
-          throw new Error(`豆包图片上传：${label}对象存储上传失败（code ${tosJson.code}${message !== undefined ? `：${message}` : ''}）`)
-        }
+      let tosJson: unknown
+      try { tosJson = JSON.parse(tosText) } catch { tosJson = undefined }
+      const tosCode = parseTosUploadCode(tosJson)
+      if (tosCode === undefined) {
+        // 空 body / 非 JSON / 没有数字码（或纯数字字符串）一律不是成功回执。
+        throw new Error(`豆包图片上传：${label}对象存储上传失败（响应缺少有效 code）`)
+      }
+      if (tosCode !== 2000 && tosCode !== 0) {
+        const rawMessage = (tosJson as { message?: unknown }).message
+        const message = nonEmptyString(rawMessage)?.slice(0, 200)
+        throw new Error(`豆包图片上传：${label}对象存储上传失败（code ${tosCode}${message !== undefined ? `：${message}` : ''}）`)
       }
 
       stage = `提交${label}上传结果`

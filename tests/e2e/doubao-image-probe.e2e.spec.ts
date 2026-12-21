@@ -2,7 +2,8 @@
  * 豆包图片真机探针（默认跳过）。
  *
  * 开启条件：DSH_DOUBAO_IMAGE_E2E=1 且 DSH_DOUBAO_IMAGE_E2E_CONFIRM=yes。
- * 会启动一次性 Chromium、上传图片并消耗真实模型额度。判据不是 HTTP 200，
+ * 走生产上传器 `uploadDoubaoImages` 的纯 Node HTTP 四步协议（ImageX/TOS；
+ * 不启动 Chromium），会真实上传图片并消耗真实模型额度。判据不是 HTTP 200，
  * 而是生产适配器确实读图 / 上传，并且模型把四象限的红绿蓝白全部答对。
  */
 import { deflateSync } from 'node:zlib'
@@ -77,7 +78,7 @@ function visibleText(chunks: readonly StreamChunk[]): string {
 }
 
 suite('豆包生产图片通路（真实上传 + 真实识图）', () => {
-  it.each(['0', '3', '9', 'seed-lite-7b', 'person-minimax-m4'])('模型 %s 当前生产路由四色全对；上传后可释放一次性浏览器', async (model) => {
+  it.each(['0', '3', '9', 'seed-lite-7b', 'person-minimax-m4'])('模型 %s 当前生产路由四色全对（纯 HTTP 上传）', async (model) => {
     const parsed = credentialFor(enabledAccountRef('doubao')) as unknown as DoubaoCredential
     // 16×16 在 Lite / Auto 上都实测过颜色误读；统一用 256×256 验证“能否读图”，
     // 避免把极小图的分辨率波动误判为图片通路或模型能力不存在。
@@ -91,9 +92,11 @@ suite('豆包生产图片通路（真实上传 + 真实识图）', () => {
       readImageRequest: async () => undefined,
       uploadImages: async (credential, images, options) => {
         uploadBatches += 1
+        // 不覆盖默认超时（120s），让探针也走生产默认值；只有显式设了环境变量才覆盖。
+        const probeTimeout = process.env.DSH_DOUBAO_IMAGE_PROBE_UPLOAD_TIMEOUT_MS
         return await uploadDoubaoImages(credential, images, {
           ...options,
-          timeoutMs: Number(process.env.DSH_DOUBAO_IMAGE_PROBE_UPLOAD_TIMEOUT_MS ?? 120_000),
+          ...(probeTimeout === undefined || probeTimeout === '' ? {} : { timeoutMs: Number(probeTimeout) }),
         })
       },
       warn: (message) => console.log(message),

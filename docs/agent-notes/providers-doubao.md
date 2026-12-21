@@ -586,9 +586,58 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
   `api-normal.doubao.com/service/2/desktop/device_register/`——若重启 B 方案（DSH 冒充
   本地运行时），这些是逆向参照。
 
-## 6. 图片输入：官方页面上传 + `10052` 附件块（2026-12-17 实测接通）
+## 6. 图片输入：ImageX 纯 HTTP 上传 + `10052` 附件块（PR #277 起）
 
-### 6.1 协议与实现
+> **现状（2026-12-21，PR #277 起）**：图片上传已从「官方页面 + Chromium」换成
+> **纯 Node HTTP 四步协议**。下面 6.1 / 6.2 / 6.3 中关于 ChromiumSession / CDP /
+> 官方页面拖放 / 一次性 profile 的记述是 **旧 Chromium 路径的历史真机记录**，
+> 保留作协议取证，**不再对应当前实现**。
+
+### 6.0 现行实现：纯 Node HTTP 四步（PR #277）
+
+`uploadDoubaoImages(credential, images, { signal?, timeoutMs?, fetchImpl?, now? })`，
+默认 `fetch`，零新增依赖（只 `node:crypto`）：
+
+1. `POST https://www.doubao.com/alice/resource/prepare_upload`（`doubaoHeaders`：Cookie 只在这里）
+   → `data.service_id` + `data.upload_auth_token.{access_key,secret_key,session_token,current_time}`。
+   整批只调一次；`current_time` 与本地偏差 **严格 `> 60_000ms`** 才校正（双向：可拨快也可拨慢；
+   正好 60_000 按现语义**不校正**）。`current_time` 可为 ISO 串、数字秒或数字毫秒。
+2. `GET https://www.doubao.com/top/v1?Action=ApplyImageUpload&Version=2018-08-01&ServiceId=…&FileSize=…&FileExtension=…`，
+   `AWS4-HMAC-SHA256`（scope `…/cn-north-1/imagex/aws4_request`），签名头
+   `x-amz-date;x-amz-security-token`；带 Cookie / Referer / UA。响应给出
+   `UploadAddress.{SessionKey,UploadHosts[0],StoreInfos[0].{StoreUri,Auth}}`。
+3. `POST https://<UploadHost>/upload/v1/<StoreUri>`：`Authorization: <StoreInfo.Auth>`、
+   `Content-CRC32`、`Content-Type: application/octet-stream`、body 为源图原始字节；
+   **不带 Cookie、不带任何 `x-amz-*` 头**；`redirect: 'error'`。HTTP 200 且 JSON 对象
+   `code` 为数字（或纯数字字符串）`2000` / `0` 才算成功；字符串 `"4001"`、非 JSON、
+   空 body、其他 code 一律抛错且不 Commit。
+4. `POST https://www.doubao.com/top/v1?Action=CommitImageUpload&Version=2018-08-01&ServiceId=…`，
+   body `{"SessionKey":"…"}`（每张图各自的 SessionKey），签名头含
+   `x-amz-content-sha256`（= sha256(body)），带 Cookie / Referer / UA；返回
+   `Result.PluginResult[0].{ImageUri,ImageWidth,ImageHeight,ImageFormat}`，缺 ImageUri
+   回退 StoreUri。
+
+安全 / 健壮性约束（PR #277 补齐）：
+
+- 默认超时 `DOUBAO_IMAGE_UPLOAD_TIMEOUT_MS = 120_000`（恢复 PR 之前的旧值，PR 初版误降到
+  60_000 已回退），**整批共享一个** `AbortSignal.timeout`；外部 `options.signal` 经
+  `AbortSignal.any` 合并。内部超时包装为带阶段名（准备凭据 / 申请第 N 张 / 上传第 N 张 /
+  提交第 N 张）的 `TimeoutError`；外部取消原样抛出。e2e 探针不再默认覆盖 `timeoutMs`。
+- Apply 响应的 `UploadHosts[0]` 是不可信输入：只接受 https、无 userinfo、根路径、
+  无 query/hash、端口空或 443、非 IP 字面量、非 localhost，且后缀属于
+  `DOUBAO_IMAGE_UPLOAD_HOST_SUFFIXES`（`.snssdk.com` 等字节/火山同族域，真机抓包值为
+  `tos-lf-x.snssdk.com`）；未知域（如 `evil.example`）拒绝且不发 TOS 请求。
+  `StoreUri` 按 `/` 分段 `encodeURIComponent`，拒绝 `..` / `.` / 空段 / 控制字符 / `?` / `#` / `\`。
+  TOS fetch `redirect: 'error'`。
+- 错误文案只取 `msg` / `message` / ImageX `Message` 字段并截断 200，不拼响应原文、不带 Cookie。
+- 未改项（后续真机确认）：AWS4 签名口径保持原样（`host` / `content-type` 未签，作者真机 200
+  已接受）；`DOUBAO_CHROMIUM_VERSION` 保留 —— 只作 UA 指纹与 query 的
+  `chromium_version`，与启动浏览器无关；`tsconfig.tests.json` 白名单不含 doubao spec 属既有约定。
+- 守卫：`tests/unit/doubao-image.spec.ts` 固定签名向量（Apply GET / Commit POST）、TOS 安全属性、
+  多图隔离、时钟边界、超时阶段、SSRF 拒绝用例；14 个变异已逐一确认会变红。旧 Chromium 用例已
+  随实现删除，不再存在假 CDP 回归。
+
+### 6.1 协议与实现（旧 Chromium 路径 · 历史记录，2026-12-17）
 
 - 协议参照 [dsh-connect-doubao-plus](https://github.com/Chsw-CC/dsh-connect-doubao-plus)
   的 2026-12-06 抓包与 [dsh-doubao-client](https://github.com/sanmumu-325/dsh-doubao-client)
@@ -617,6 +666,8 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
 
 ### 6.2 turn 与账号语义
 
+> 说明：本节多为现行 turn / 账号语义；其中「启动浏览器」等字句属于**旧 Chromium 路径**的历史描述。
+
 - prompt 和图片收集共用 `doubaoTurnPlan`：会话命中只收 delta 的活图；缓存失效 /
   条数不一致导致全量重放时，历史活图也重传。`collectImages` 递归工具结果并跳过
   `offloaded:true`，后者只留共享占位，不读已清理字节。
@@ -629,6 +680,9 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
   同一 `sentMessageCount` 重发全量。图片后的纯文本续聊仍复用原 conversation。
 
 ### 6.3 真机记录与全量开放决定
+
+> 说明：下表是 **旧 Chromium 路径（2026-12-17）** 的真机识图记录（模型路由 / 四色判据仍有参考价值）；
+> 上传实现已被 PR #277 的纯 Node HTTP 路径取代。
 
 探针：`tests/e2e/doubao-image-probe.e2e.spec.ts`，256×256 四象限图
 （左上红 / 右上绿 / 左下蓝 / 右下白），直接驱动生产 `DoubaoAdapter`。
@@ -650,7 +704,9 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
 
 离线回归：`tests/unit/doubao-image.spec.ts` 覆盖附件全字段、纯图片、多图 id、
 增量 / 全量回退、两种工具结果形状、offloaded、超限、上传失败不 chat、A→B 换号重传、
-同 session 并发，以及假 CDP 的 Cookie 顺序 / sessionId / 拖放 / 完成事件 / 清理。
+同 session 并发；**现行上传器**的签名字面向量 / TOS 安全属性 / 多图隔离 / 时钟边界 /
+超时阶段 / SSRF 拒绝用例见 §6.0。旧 Chromium 路径的假 CDP 的 Cookie 顺序 / sessionId /
+拖放 / 完成事件 / 清理用例已随实现删除（历史记录，仅存于本节上文）。
 
 ### 6.4 「客户端选任何豆包模型都不支持图片」的运行时取证
 

@@ -20,7 +20,7 @@
  * ## 图片输入
  *
  * 按用户明确要求，豆包目录模型与手填模型统一声明 `['text','image']`，不做白名单
- * 客户端准入；请求通过 `src/doubao-image.ts` 先经官方页面上传，再把资源 URI 放进
+ * 客户端准入；请求通过 `src/doubao-image.ts` 先经 ImageX/TOS 纯 HTTP 四步上传，再把资源 URI 放进
  * `block_type: 10052` 附件块。
  *
  * 工具调用（2026-12-17）：豆包没有 OpenAI function-calling 通道，故统一走
@@ -166,7 +166,7 @@ export interface DoubaoAdapterOptions {
     attachment: unknown,
     target: ImageRequestTarget,
   ) => Promise<{ data: Uint8Array; mediaType: string } | undefined>
-  /** 缺省走一次性官方页面上传；单测可注入内存实现。 */
+  /** 缺省走 `uploadDoubaoImages`（纯 Node HTTP 的 ImageX/TOS 四步上传）；单测可注入内存实现。 */
   readonly uploadImages?: DoubaoImageUploader
   /** 仅单测注入。 */
   readonly fetchImpl?: typeof fetch
