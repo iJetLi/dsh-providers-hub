@@ -1743,6 +1743,25 @@ describe('model.list / model.setDisabled 端点', () => {
     { id: 'hy3', name: 'Hy3' },
   ]
 
+  describe('供应商侧栏排序', () => {
+    it('侧栏默认按名称排序，切换只改变展示偏好，拒绝非布尔值', async () => {
+      const { call } = registerEndpoints({ models: [] })
+      expect((await call('provider.getOrder', {})).value.alphabetical).toBe(true)
+      const order = ['trae', 'buddy']
+      await call('provider.setOrder', { order })
+      await call('provider.setClosedFollowsOrder', { enabled: true })
+      for (const enabled of [false, true]) {
+        expect(await call('provider.setAlphabeticalOrder', { enabled })).toMatchObject({ ok: true, value: { enabled } })
+        expect(await call('provider.setAlphabeticalOrder', { enabled: 'false' })).toMatchObject({
+          ok: false, error: { code: 'bad-request' },
+        })
+        expect((await call('provider.getOrder', {})).value).toMatchObject({
+          alphabetical: enabled, order, closedFollowsOrder: true,
+        })
+      }
+    })
+  })
+
   /**
    * 「面板入口」端点（`plugin-src/client/settings-card.js` 的唯一数据来源）。
    *

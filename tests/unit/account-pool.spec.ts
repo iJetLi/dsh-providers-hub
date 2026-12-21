@@ -3402,6 +3402,22 @@ describe('AccountPool · setAccountsEnabled（供应商级批量启停）', () =
    * 写顺序不得抹掉同一文档里的账号与黑名单（整体写入语义）。
    */
   describe('供应商自定义显示顺序', () => {
+    it('侧栏 A–Z 默认开启，关闭后跨实例保留，后续拖动不重置偏好', async () => {
+      const ctx = createMockContext([makeMockAccount()])
+      const writer = new AccountPool(ctx as never)
+      expect(writer.providerAlphabeticalOrder()).toBe(true)
+      await writer.setProviderAlphabeticalOrder(false)
+      await writer.setProviderOrder(['trae', 'buddy'])
+      await writer.setClosedProviderFollowsOrder(true)
+      const reader = new AccountPool(ctx as never)
+      expect(reader.providerAlphabeticalOrder()).toBe(false)
+      await reader.setProviderAlphabeticalOrder(true)
+      const reopened = new AccountPool(ctx as never)
+      expect(reopened.providerAlphabeticalOrder()).toBe(true)
+      expect(reopened.providerOrder()).toEqual(['trae', 'buddy'])
+      expect(reopened.closedProviderFollowsOrder()).toBe(true)
+    })
+
     it('默认空数组（未自定义 = 按声明顺序渲染）', () => {
       expect(new AccountPool(createMockContext() as never).providerOrder()).toEqual([])
     })

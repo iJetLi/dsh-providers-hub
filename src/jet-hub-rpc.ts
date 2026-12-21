@@ -13086,6 +13086,7 @@ function registerJetHubEndpoints(
         // 与 provider.status 同级的轻量读取：池内进程内存副本，无任何 IO。
         const value: RpcGetProviderOrderResponse = {
           order: pool.providerOrder(),
+          alphabetical: pool.providerAlphabeticalOrder(),
           // 与顺序一起回传：客户端只需一次往返就能决定 rail 已关闭组怎么排。
           closedFollowsOrder: pool.closedProviderFollowsOrder(),
         }
@@ -13106,6 +13107,14 @@ function registerJetHubEndpoints(
         await pool.setProviderOrder(req.order)
         ctx.logger.info(`[jet-hub] 已更新供应商自定义显示顺序（${req.order.length} 项）`)
         return { ok: true, value: undefined }
+      }
+      case 'provider.setAlphabeticalOrder': {
+        const enabled = (payload as { enabled?: unknown } | undefined)?.enabled
+        if (typeof enabled !== 'boolean') {
+          return { ok: false, error: { code: 'bad-request', message: 'enabled 必须是布尔值' } }
+        }
+        await pool.setProviderAlphabeticalOrder(enabled)
+        return { ok: true, value: { enabled: pool.providerAlphabeticalOrder() } }
       }
       case 'provider.setClosedFollowsOrder': {
         const req = payload as RpcSetClosedProviderFollowsOrderRequest

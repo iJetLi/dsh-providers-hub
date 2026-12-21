@@ -705,6 +705,8 @@ export interface JetHubState {
    * `state.json` 时丢掉本键，后果仅仅是**回到声明序**（可逆，再开一次即可）。
    */
   closedProviderFollowsOrder?: boolean
+  /** 仅对侧栏的普通渠道按名称排序。新装和旧配置均默认开启。 */
+  providerAlphabeticalOrder?: boolean
   /**
    * 供应商自定义显示顺序（「供应商开关」弹窗的拖拽排序，2026-10-06）。
    *
@@ -911,6 +913,7 @@ export const jetHubSchema = Schema.object({
   // 「已关闭供应商跟随手动排序」：**默认关闭**（= 升级前行为：已关闭组按声明序）。
   // 取值合法性由 `sanitizeClosedProviderFollowsOrder` 在**读写两侧**统一判。
   closedProviderFollowsOrder: Schema.boolean().default(false),
+  providerAlphabeticalOrder: Schema.boolean().default(true),
   // ⚠️ 用 `Schema.string()` 而不是自定义 IP 校验：schema 只负责类型，
   // 取值合法性由 `sanitizeMinimaxXff` 在**读写两侧**统一判（老契约后端不经过
   // schema，只靠那个函数；两处用同一份判据才不会漂移）。
@@ -1897,6 +1900,7 @@ class SettingsStore implements JetHubStore {
         panelEntry?: unknown
         providerOrder?: unknown
         closedProviderFollowsOrder?: unknown
+        providerAlphabeticalOrder?: unknown
         minimaxXff?: unknown
         providerClosed?: unknown
         requestIntervals?: unknown
@@ -1936,6 +1940,7 @@ class SettingsStore implements JetHubStore {
       providerOrder: sanitizeProviderOrder(value.providerOrder),
       // 老文档没这个键 → 关闭（= 升级前行为：已关闭组仍按声明序沉底）。
       closedProviderFollowsOrder: sanitizeClosedProviderFollowsOrder(value.closedProviderFollowsOrder),
+      providerAlphabeticalOrder: value.providerAlphabeticalOrder !== false,
       // 老文档没这个键 ⇒ `undefined` ⇒ 不附 XFF（与修复前行为逐字节一致）。
       minimaxXff: sanitizeMinimaxXff(value.minimaxXff),
       // 老文档没这个键 → 空表（没有任何供应商被关闭），与升级前行为一致。
@@ -2012,6 +2017,7 @@ class SettingsStore implements JetHubStore {
       //    **任何**一次账号 / 黑名单 / 网关 / 顺序写入时被抹掉，重启后**静默
       //    回到声明序**（用户只会以为「开关自己关了」）。缺键 / 脏值一律写 false。
       closedProviderFollowsOrder: state.closedProviderFollowsOrder === true,
+      providerAlphabeticalOrder: state.providerAlphabeticalOrder !== false,
       // ⚠️ **必须带上本键**：`replace` 是整体替换语义 ⇒ 漏键会让用户设置的
       //    XFF 在**任何**一次账号/黑名单/网关/顺序写入时被抹掉，
       //    进而「国际站明明能用却突然又开始 307」—— 症状极难对应到本键。
@@ -2415,6 +2421,7 @@ class FileStore implements JetHubStore {
         panelEntry?: unknown
         providerOrder?: unknown
         closedProviderFollowsOrder?: unknown
+        providerAlphabeticalOrder?: unknown
         minimaxXff?: unknown
         providerClosed?: unknown
         requestIntervals?: unknown
@@ -2462,6 +2469,7 @@ class FileStore implements JetHubStore {
         providerOrder: sanitizeProviderOrder(value.providerOrder),
         // 老文档没这个键 → 关闭（= 升级前行为：已关闭组仍按声明序沉底）。
         closedProviderFollowsOrder: sanitizeClosedProviderFollowsOrder(value.closedProviderFollowsOrder),
+        providerAlphabeticalOrder: value.providerAlphabeticalOrder !== false,
         // 老文档没这个键 ⇒ `undefined` ⇒ 不附 XFF（与修复前行为逐字节一致）。
         minimaxXff: sanitizeMinimaxXff(value.minimaxXff),
         // 老文档没这个键 → 空表（没有任何供应商被关闭），与升级前行为一致。
@@ -2579,6 +2587,7 @@ class FileStore implements JetHubStore {
         providerOrder: [],
         // 凭据文件里也没有该开关信息 → 关闭（与全新安装一致）。
         closedProviderFollowsOrder: false,
+        providerAlphabeticalOrder: true,
         // 凭据文件里没有 XFF 设置 → 不附头（与全新安装一致）。
         minimaxXff: undefined,
         // 凭据文件里也没有关闭意图 → 空表（与全新安装一致）。

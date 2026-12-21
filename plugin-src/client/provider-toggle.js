@@ -60,17 +60,53 @@ export function splitPinnedProviders(providers) {
  * ⇒ 把「拆分 + 分组」抽成这个**纯函数**，由 `tests/unit/rail-pinned-aggregate.spec.ts`
  * 行为级断言（传真的 `PROVIDERS` 进来，看 `open`/`closed` 里到底有没有聚合）。
  *
- * @param {readonly {id?: string}[]} providers 全量供应商（`PROVIDERS`）
+ * @param {readonly {id?: string, label?: string}[]} providers 全量供应商（`PROVIDERS`）
  * @param {Record<string, {closed?: boolean}> | null} statuses 供应商状态；`null` = 还没读到
+ * @param {boolean} [alphabetical] 仅对普通渠道按显示名排序，分组时保留这个顺序
  * @returns {{ pinned: {id?: string}[], channels: {id?: string}[], open: {id?: string}[], closed: {id?: string}[] }}
  *   `pinned` 是置顶渠道（不进任何一组）、`channels` 是拆掉置顶后的普通渠道、
  *   `open`/`closed` 只在 `statuses !== null` 时有内容（`null` 时都是 `[]`）。
  */
-export function buildRailSections(providers, statuses) {
+export function buildRailSections(providers, statuses, alphabetical = false) {
   const { pinned, channels } = splitPinnedProviders(providers);
+  // splitPinnedProviders 创建了新数组，排序不会改注册表、弹窗拖拽顺序或聚合候选。
+  if (alphabetical) channels.sort(compareRailNames);
   if (statuses === null) return { pinned, channels, open: [], closed: [] };
   const { open, closed } = groupProviders(channels, statuses);
   return { pinned, channels, open, closed };
+}
+
+const railCollator = new Intl.Collator('zh-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' });
+// 中文和拉丁字母默认分段排列。用各拼音首字母的起始字把中文名归到对应字母下，
+// 同一字母内再由 Collator 比较完整名称。无需为每个新增的中文渠道维护英文别名。
+const pinyinStarts = [
+  ['八', 'b'], ['擦', 'c'], ['搭', 'd'], ['蛾', 'e'], ['发', 'f'], ['噶', 'g'],
+  ['哈', 'h'], ['击', 'j'], ['喀', 'k'], ['垃', 'l'], ['妈', 'm'], ['拿', 'n'],
+  ['哦', 'o'], ['趴', 'p'], ['七', 'q'], ['然', 'r'], ['撒', 's'], ['塌', 't'],
+  ['挖', 'w'], ['昔', 'x'], ['压', 'y'], ['匝', 'z'],
+];
+
+function railInitial(name) {
+  const first = Array.from(name)[0] || '';
+  if (!/\p{Script=Han}/u.test(first)) return first;
+  let initial = 'a';
+  for (const [start, letter] of pinyinStarts) {
+    if (railCollator.compare(first, start) < 0) break;
+    initial = letter;
+  }
+  return initial;
+}
+
+function railName(provider) {
+  // 去掉厂商和站点后缀，同名的国内版、国际版用稳定排序保留注册先后。
+  return (provider.label || provider.id || '').normalize('NFKC').trim()
+    .replace(/\s*\([^()]*\)$/, '').replace(/\s+国际站$/, '');
+}
+
+function compareRailNames(a, b) {
+  const left = railName(a);
+  const right = railName(b);
+  return railCollator.compare(railInitial(left), railInitial(right)) || railCollator.compare(left, right);
 }
 
 /**

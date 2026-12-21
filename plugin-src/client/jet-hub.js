@@ -10737,7 +10737,7 @@ function ProviderSwitchPanel({ providers, statuses, statusFailed, busyIds, onTog
     : React.createElement('p', { className: 'dim-jh-modalHint' },
         '关闭一个供应商 = 关闭它的全部模型（从对话框的模型选择里移除）并停用它的全部账号；'
         + '打开则恢复。关闭前会再确认一次。没有可关闭模型的供应商会被禁用（服务端也会拒绝）。'
-        + '拖动可自定义顺序（顺序只保存在本机）；已打开与已关闭各自排序，组间先后不变。'),
+        + '拖动可自定义组内顺序。在「设置 → 供应商排序」中关闭 A–Z 后，侧栏会使用手动顺序。'),
   // ⚠️ 供应商相关的提示必须在**这里**（弹窗内）显示，不能只挂在页面层：
   // 拖拽与开关切换都发生在弹窗打开期间，而弹窗遮罩是 fixed + z-index 3000，
   // 页面层的 notice 会被它整个盖住 —— 用户只会看到「操作没生效，却什么提示都没有」。
@@ -13340,6 +13340,9 @@ export function JetHubPage({ rpcCall }) {
    * `providerOrder`，不受本开关影响（见 `providerSwitchRows`）。
    */
   const [closedFollowsOrder, setClosedFollowsOrder] = React.useState(false);
+  const [railAlphabetical, setRailAlphabetical] = React.useState(true);
+  const [canSetAlphabetical, setCanSetAlphabetical] = React.useState(false);
+  const [savingAlphabetical, setSavingAlphabetical] = React.useState(false);
   /**
    * 排序提交进行中（与账号面板的 `reordering` 同款）。
    *
@@ -13730,6 +13733,9 @@ export function JetHubPage({ rpcCall }) {
       // 同一往返带回的开关值；旧宿主没有该字段 ⇒ `undefined` ⇒ 按关闭处理
       // （= 升级前行为，不渲染假开关、也不改顺序）。
       setClosedFollowsOrder(res?.closedFollowsOrder === true);
+      // 旧宿主无法保存此偏好，继续使用旧顺序并隐藏新开关。
+      setCanSetAlphabetical(typeof res?.alphabetical === 'boolean');
+      setRailAlphabetical(res?.alphabetical === true);
     } catch (caught) {
       console.error('[jet-hub] load provider order failed:', caught);
       if (!mounted.current) return;
@@ -13755,6 +13761,19 @@ export function JetHubPage({ rpcCall }) {
       await loadProviderOrder();
     }
   }, [rpcCall, loadProviderOrder]);
+
+  const toggleRailAlphabetical = async (enabled) => {
+    setSavingAlphabetical(true);
+    try {
+      const res = await rpcCall('provider.setAlphabeticalOrder', { enabled });
+      if (mounted.current) setRailAlphabetical(res.enabled);
+    } catch (caught) {
+      console.error('[jet-hub] 保存侧栏排序失败', caught);
+      if (mounted.current) await loadProviderOrder();
+    } finally {
+      if (mounted.current) setSavingAlphabetical(false);
+    }
+  };
 
   React.useEffect(() => {
     void loadProviderOrder();
@@ -14544,6 +14563,7 @@ export function JetHubPage({ rpcCall }) {
    * 行上**没有开关**（已搬到页头的 `ProviderSwitchPanel`），故这里不再关心
    * 禁用态：那套判据（`models.total === 0` ⇒ 禁用并给出原因）现在只在弹窗里用。
    *
+   * 默认在分组前按显示名称排序。以下手动顺序规则仅在关闭 A–Z 后生效。
    * 「已打开」组按 `providerOrder`（弹窗拖拽保存的自定义顺序）排序——与弹窗
    * 共用同一份顺序（宿主端持久化在 state.json 的 providerOrder 字段）；
    * `providerOrder === null`（未自定义/读取失败）时 `sortOpenProvidersByOrder`
@@ -14851,7 +14871,7 @@ export function JetHubPage({ rpcCall }) {
               }),
               React.createElement('span', { className: 'dim-jh-settingsToggleText' },
                 '为支持原生搜索的渠道（CodeBuddy / WorkBuddy）启用其自带搜索'))),
-          // ⑤ 已关闭供应商排序（opt-in，2026-12-09）
+          // ⑤ 侧栏默认按名称排序。下方的跟随开关只影响手动模式。
           //
           // ⚠️ 默认**关闭**：这是对既有展示顺序的扩大，默认打开会替所有老用户
           //    改掉他们没要求过的顺序。文案必须把「开了是什么、关了是什么」
@@ -14859,6 +14879,16 @@ export function JetHubPage({ rpcCall }) {
           // ⚠️ 只管左侧 rail；「供应商开关」弹窗自 2026-10-26 起无条件跟随。
           React.createElement('div', { className: 'dim-jh-settingsSection' },
             React.createElement('div', { className: 'dim-jh-settingsSectionTitle' }, '供应商排序'),
+            canSetAlphabetical && React.createElement('label', { className: 'dim-jh-settingsToggleLine' },
+              React.createElement('input', {
+                type: 'checkbox',
+                className: 'dim-jh-switch',
+                checked: railAlphabetical,
+                disabled: savingAlphabetical,
+                onChange: (event) => void toggleRailAlphabetical(event.target.checked),
+              }),
+              React.createElement('span', { className: 'dim-jh-settingsToggleText' },
+                '侧栏分组内按名称 A–Z 排序（默认开启，中文按拼音首字母）。关闭后恢复原顺序。')),
             React.createElement('label', {
               className: 'dim-jh-settingsToggleLine',
               title: '左侧「已关闭」分组是否跟随「供应商开关」弹窗里保存的自定义顺序。'
@@ -14869,10 +14899,11 @@ export function JetHubPage({ rpcCall }) {
                 type: 'checkbox',
                 className: 'dim-jh-switch',
                 checked: closedFollowsOrder,
+                disabled: railAlphabetical,
                 onChange: (event) => void toggleClosedFollowsOrder(event.target.checked),
               }),
               React.createElement('span', { className: 'dim-jh-settingsToggleText' },
-                '左侧「已关闭」分组也跟随自定义排序（默认关闭：仍按默认顺序沉底）'))),
+                '左侧「已关闭」分组也跟随自定义排序（关闭 A–Z 时生效）'))),
           /**
            * ⑥ 思考强度（2026-11-11 用户要求「加一个开关，开了就是现在的效果，
            * 关了就是原来的默认效果」）。
@@ -14931,7 +14962,7 @@ export function JetHubPage({ rpcCall }) {
     // 这个闭包：闭包没有导出、只能靠源码正则验证，而实测有两种写法能同时满足那三条
     // 源码断言（`const { pinned } = splitPinnedProviders(PROVIDERS); const channels = PROVIDERS;`
     // 以及把 `groupProviders(channels, …)` 换成别名）—— 两句都绿、聚合却回到了渠道组里。
-    const sections = buildRailSections(PROVIDERS, providerStatuses);
+    const sections = buildRailSections(PROVIDERS, providerStatuses, railAlphabetical);
     const pinnedBlock = sections.pinned.length > 0
       ? React.createElement('div', { className: 'dim-jh-railPinned', key: 'pinned' },
           React.createElement('div', { className: 'dim-jh-railGroupTitle' }, '跨渠道'),
@@ -14951,7 +14982,8 @@ export function JetHubPage({ rpcCall }) {
       // 「minimax 国际版的顺序应该在中国版下面」）。
       group(
         `已打开 (${sections.open.length})`,
-        sortOpenProvidersByOrder(sections.open, providerOrder, PROVIDERS.map(p => p.id)),
+        railAlphabetical ? sections.open
+          : sortOpenProvidersByOrder(sections.open, providerOrder, PROVIDERS.map(p => p.id)),
         'open',
       ),
       // 「已关闭」组默认**不参与**自定义排序（2026-10-06 口径，与升级前逐字节
@@ -14959,7 +14991,7 @@ export function JetHubPage({ rpcCall }) {
       // `providerOrder`（2026-12-09 opt-in）。判据在纯函数里，缺省返回同一引用。
       group(
         `已关闭 (${sections.closed.length})`,
-        closedProviderGroupRows(
+        railAlphabetical ? sections.closed : closedProviderGroupRows(
           sections.closed,
           providerOrder,
           PROVIDERS.map(p => p.id),
