@@ -341,3 +341,188 @@ describe('模型映射计数：空组与自定义名指向同一 ID 时只算一
     expect(aliasConfigCount({ aliases: [], names: {} }, [null, {}, { customGroup: true }])).toBe(0)
   })
 })
+
+describe('聚合卡片头部：展示规范调用 ID 与一键复制', () => {
+  const hub = read('plugin-src/client/jet-hub.js')
+  const nameStart = hub.indexOf("React.createElement('span', { className: 'dim-jh-aggModelName' },")
+  const nameEnd = hub.indexOf('badge && React.createElement(', nameStart)
+  const nameExpr = hub.slice(nameStart, nameEnd).trim().replace(/,$/, '')
+
+  const renderName = (model: { canonicalId: string; name?: string; hasCustomName?: boolean }) => {
+    const React = {
+      createElement: (tag: string, props: Record<string, unknown> | null, ...children: unknown[]) => ({
+        tag,
+        props,
+        children,
+      }),
+    }
+    const id = model.canonicalId
+    const fn = new Function('React', 'model', 'id', `return (${nameExpr})`) as (
+      r: typeof React,
+      m: typeof model,
+      i: string,
+    ) => { tag: string; props: Record<string, unknown> | null; children: unknown[] }
+    const tree = fn(React, model, id)
+    const textOf = (node: unknown): string => {
+      if (node === null || node === undefined || node === false || node === true) return ''
+      if (typeof node === 'string' || typeof node === 'number') return String(node)
+      if (Array.isArray(node)) return node.map(textOf).join('')
+      if (typeof node === 'object' && 'children' in node) {
+        return textOf((node as { children: unknown[] }).children)
+      }
+      return ''
+    }
+    const hasSmall = (node: unknown): boolean => {
+      if (!node || typeof node !== 'object') return false
+      if (Array.isArray(node)) return node.some(hasSmall)
+      if ((node as { tag?: string }).tag === 'small') return true
+      return hasSmall((node as { children?: unknown[] }).children)
+    }
+    return { text: textOf(tree), hasSmall: hasSmall(tree) }
+  }
+
+  it('内置展示名、自定义展示名与同名/空名场景均正确展示真实调用 ID', () => {
+    expect(nameStart).toBeGreaterThan(0)
+    expect(nameEnd).toBeGreaterThan(nameStart)
+    expect(nameExpr).not.toContain('hasCustomName')
+
+    const builtIn = renderName({ canonicalId: 'qwen3-8-flash', name: 'Qwen3.8-Flash', hasCustomName: false })
+    expect(builtIn.text).toBe('Qwen3.8-Flash · qwen3-8-flash')
+    expect(builtIn.hasSmall).toBe(true)
+
+    const custom = renderName({ canonicalId: 'deepseek-v4-1-flash-1214', name: 'DeepSeek V4.1 Flash 1214', hasCustomName: true })
+    expect(custom.text).toBe('DeepSeek V4.1 Flash 1214 · deepseek-v4-1-flash-1214')
+    expect(custom.hasSmall).toBe(true)
+
+    const same = renderName({ canonicalId: 'qwen-3-5', name: 'qwen-3-5', hasCustomName: false })
+    expect(same.text).toBe('qwen-3-5')
+    expect(same.hasSmall).toBe(false)
+
+    const emptyName = renderName({ canonicalId: 'qwen-3-5', name: '', hasCustomName: false })
+    expect(emptyName.text).toBe('qwen-3-5')
+    expect(emptyName.hasSmall).toBe(false)
+  })
+
+  it('复制按钮独立于折叠按钮，点击阻止冒泡并调用 copyModelId', () => {
+    const headStart = hub.indexOf("React.createElement('div', { className: 'dim-jh-aggModelHead' },")
+    const toggleEnd = hub.indexOf('!empty && blockerNode),', headStart)
+    const renameStart = hub.indexOf('aliasConfig && rename(model),', toggleEnd)
+    expect(headStart).toBeGreaterThan(0)
+    expect(toggleEnd).toBeGreaterThan(headStart)
+    expect(renameStart).toBeGreaterThan(toggleEnd)
+    const between = hub.slice(toggleEnd, renameStart)
+    expect(between).toContain("title: '复制 aggregate/' + id")
+    expect(between).toContain('e.stopPropagation(); void copyModelId(id);')
+    expect(between).toContain("copiedId === id ? '已复制' : '复制 ID'")
+  })
+
+  const extractCopyFn = () => {
+    const marker = 'const copyModelId = React.useCallback('
+    const start = hub.indexOf(marker)
+    const asyncStart = hub.indexOf('async (id) => {', start)
+    const end = hub.indexOf('}, []);', asyncStart)
+    expect(start).toBeGreaterThan(0)
+    expect(asyncStart).toBeGreaterThan(start)
+    expect(end).toBeGreaterThan(asyncStart)
+    return hub.slice(asyncStart, end + 1)
+  }
+
+  it('copyModelId 优先使用 clipboard.writeText 复制 aggregate/<id>', async () => {
+    const expr = extractCopyFn()
+    const written: string[] = []
+    const copiedIds: Array<string | ((prev: string | null) => string | null)> = []
+    const notices: string[] = []
+    const fn = new Function(
+      'navigator',
+      'document',
+      'setCopiedId',
+      'setNotice',
+      'copyTimerRef',
+      `return (${expr})`,
+    )(
+      { clipboard: { writeText: async (text: string) => { written.push(text) } } },
+      {},
+      (val: string | ((prev: string | null) => string | null)) => { copiedIds.push(val) },
+      (msg: string) => { notices.push(msg) },
+      { current: null },
+    ) as (id: string) => Promise<void>
+    await fn('qwen3-8-flash')
+    expect(written).toEqual(['aggregate/qwen3-8-flash'])
+    expect(copiedIds).toEqual(['qwen3-8-flash'])
+    expect(notices).toEqual([])
+  })
+
+  it('copyModelId 在 clipboard.writeText 失败时降级到 textarea + execCommand', async () => {
+    const expr = extractCopyFn()
+    const copiedIds: string[] = []
+    const notices: string[] = []
+    const appended: unknown[] = []
+    const removed: unknown[] = []
+    let selected = false
+    const textarea = {
+      value: '',
+      style: {} as Record<string, string>,
+      setAttribute: () => {},
+      select: () => { selected = true },
+    }
+    const fn = new Function(
+      'navigator',
+      'document',
+      'setCopiedId',
+      'setNotice',
+      'copyTimerRef',
+      `return (${expr})`,
+    )(
+      { clipboard: { writeText: async () => { throw new Error('denied') } } },
+      {
+        createElement: (tag: string) => {
+          expect(tag).toBe('textarea')
+          return textarea
+        },
+        body: {
+          appendChild: (el: unknown) => { appended.push(el) },
+          removeChild: (el: unknown) => { removed.push(el) },
+        },
+        execCommand: (cmd: string) => cmd === 'copy',
+      },
+      (val: string) => { copiedIds.push(val) },
+      (msg: string) => { notices.push(msg) },
+      { current: null },
+    ) as (id: string) => Promise<void>
+    await fn('qwen3-8-flash')
+    expect(textarea.value).toBe('aggregate/qwen3-8-flash')
+    expect(selected).toBe(true)
+    expect(appended).toEqual([textarea])
+    expect(removed).toEqual([textarea])
+    expect(copiedIds).toEqual(['qwen3-8-flash'])
+    expect(notices).toEqual([])
+  })
+
+  it('copyModelId 在两种复制方式均失败时通过 setNotice 提示完整调用 ID', async () => {
+    const expr = extractCopyFn()
+    const copiedIds: string[] = []
+    const notices: string[] = []
+    const fn = new Function(
+      'navigator',
+      'document',
+      'setCopiedId',
+      'setNotice',
+      'copyTimerRef',
+      `return (${expr})`,
+    )(
+      { clipboard: { writeText: async () => { throw new Error('denied') } } },
+      {
+        createElement: () => ({ value: '', style: {}, setAttribute: () => {}, select: () => {} }),
+        body: { appendChild: () => {}, removeChild: () => {} },
+        execCommand: () => false,
+      },
+      (val: string) => { copiedIds.push(val) },
+      (msg: string) => { notices.push(msg) },
+      { current: null },
+    ) as (id: string) => Promise<void>
+    await fn('qwen3-8-flash')
+    expect(copiedIds).toEqual([])
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toContain('aggregate/qwen3-8-flash')
+  })
+})

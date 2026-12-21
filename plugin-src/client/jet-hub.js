@@ -12321,6 +12321,47 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
   /** 拖动中的源键（跨 dragover 传递；只在组件内用，不进 state）。 */
   const sortedModels = React.useMemo(() => sortModelsForPanel(models ?? []), [models]);
   const [dropTarget, setDropTarget] = React.useState(null);
+  const [copiedId, setCopiedId] = React.useState(null);
+  const copyTimerRef = React.useRef(null);
+  React.useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
+  const copyModelId = React.useCallback(async (id) => {
+    const fullId = 'aggregate/' + id;
+    let copied = false;
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(fullId);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        const input = document.createElement('textarea');
+        input.value = fullId;
+        input.setAttribute('readonly', '');
+        input.style.position = 'fixed';
+        input.style.opacity = '0';
+        document.body.appendChild(input);
+        input.select();
+        copied = Boolean(document.execCommand?.('copy'));
+        document.body.removeChild(input);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setCopiedId(id);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        setCopiedId((prev) => (prev === id ? null : prev));
+      }, 1500);
+    } else {
+      setNotice(`复制失败，请手动复制调用 ID：${fullId}`);
+    }
+  }, []);
   const cards = React.useRef(new Map());
   const locate = id => {
     setSearchQuery('');
@@ -12610,12 +12651,19 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
         onClick: () => setExpanded(prev => ({ ...prev, [id]: !open })),
       },
       React.createElement('span', { className: 'dim-jh-aggModelName' },
-        model.name || id, model.hasCustomName && model.name !== id && React.createElement('small', null, ' · ' + id)),
+        model.name || id, model.name && model.name !== id && React.createElement('small', null, ' · ' + id)),
       badge && React.createElement('span', {
         className: 'dim-jh-aliasPill', title: empty
           ? '尚未添加渠道候选，暂不对外暴露；拖入或添加候选后自动生效' : 'aggregate/' + id,
       }, badge),
       !empty && blockerNode),
+      React.createElement('button', {
+        type: 'button',
+        className: 'dim-jh-btn dim-jh-aliasLink',
+        title: '复制 aggregate/' + id,
+        'aria-label': '复制 aggregate/' + id,
+        onClick: (e) => { e.stopPropagation(); void copyModelId(id); },
+      }, copiedId === id ? '已复制' : '复制 ID'),
       aliasConfig && rename(model),
       React.createElement('span', { className: 'dim-jh-aggChevron', 'aria-hidden': 'true',
         onClick: () => setExpanded(prev => ({ ...prev, [id]: !open })),
