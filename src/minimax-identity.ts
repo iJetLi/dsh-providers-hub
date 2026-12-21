@@ -31,8 +31,10 @@
  * | 缺 `device_platform=web` | 400、`code=2` | 400、`code=2` |
  *
  * ⇒ 只看 `statusInfo.code === 0` 时，**国际站缺 `biz_id` 会被判成功**，
- *   而它给出的是空名字 —— 显示空白比显示内部 id 更糟。
- * ⇒ 故判据是 **`userInfo.name` 非空**（且 `statusInfo` 无错码，作为国内站那道）。
+ *   而它给出的是空名字 + `realUserID="0"` —— 显示空白比显示内部 id 更糟。
+ * ⇒ 故判据拆成两条（且 `statusInfo` 无错码，作为国内站那道）：
+ *   `userInfo.name` 非空（展示名可用），**或** `userInfo.realUserID` 非空且非哨兵 `"0"`
+ *   （合法账号上游偶发返回空昵称，但身份仍可采信，issue #275）。
  *
  * ## ⚠️⚠️ 国际站必须带 `X-Forwarded-For`
  *
@@ -79,8 +81,11 @@ const MINIMAX_USERINFO_TIMEOUT_MS = 8_000
 
 /** 读到的账号身份。 */
 export interface MinimaxUserIdentity {
-  /** 展示用账号名（**保证非空** —— 空名一律判为「没读到」）。 */
-  name: string
+  /**
+   * 展示用账号名（可能缺失：合法账号上游偶发返回空昵称，此时靠可采信的
+   * `realUserId` 放行身份；为空时省略该键，调用方应保留原昵称或走回退）。
+   */
+  name?: string
   /** 上游 `userID`（排障用；不用于展示，因为它同样不可读作人话）。 */
   userId?: string
   /**
@@ -135,17 +140,20 @@ export function parseMinimaxUserIdentity(payload: unknown): MinimaxUserIdentity 
   const userInfo = recordOf(data?.userInfo) ?? recordOf(root.userInfo)
   if (userInfo === undefined) return undefined
 
-  // ③ 判据核心：**name 非空**。国际站缺 `biz_id` 时 code 是 0 但 name 为空，
-  //    这一条是唯一能拦住它的判据（见模块头矩阵）。
+  // ③ 判据拆成两条（issue #275，同时保住 IKP8UA）：
+  //    - `name` 非空 ⇒ 展示名可用；
+  //    - `realUserID` 非空且非哨兵 `"0"` ⇒ 身份可采信（即使上游昵称为空）。
+  //    国际站缺 `biz_id=3` 的坏数据为 `name=""` 且 `realUserID="0"` ⇒ 两条都不满足，仍被拒绝。
   const name = nonEmptyString(userInfo.name)
-  if (name === undefined) return undefined
-
   const userId = nonEmptyString(userInfo.userID)
   const realUserId = nonEmptyString(userInfo.realUserID)
+  const trustedRealUserId = realUserId !== undefined && realUserId !== '0'
+  if (name === undefined && !trustedRealUserId) return undefined
+
   return {
-    name,
+    ...name === undefined ? {} : { name },
     ...userId === undefined ? {} : { userId },
-    ...realUserId === undefined ? {} : { realUserId },
+    ...trustedRealUserId ? { realUserId } : {},
   }
 }
 

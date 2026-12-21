@@ -92,6 +92,12 @@ const CN_MISSING_BIZ = {
   statusInfo: { code: 1200019, httpCode: 0, message: '服务端开小差了，请稍后再试' },
 }
 
+/** 合法账号但上游昵称为空串（issue #275 真机脱敏形态）：`realUserID` 有效且非哨兵 `"0"`。 */
+const CN_EMPTY_NAME_VALID_REAL_UID = {
+  statusInfo: { code: 0, httpCode: 0, message: '成功' },
+  data: { userInfo: { name: '', userID: 'J4bavD7K7PMP', realUserID: '470712112016195588' } },
+}
+
 describe('★★ MiniMax 账号身份读取（issue IKP8UA）', () => {
   it('★★ 国内站：取到 name（真机形态）', async () => {
     const fetcher = vi.fn(async () => jsonResponse(CN_OK))
@@ -216,6 +222,50 @@ describe('★★ MiniMax 账号身份读取（issue IKP8UA）', () => {
     expect(identity?.realUserId).toBeUndefined()
     expect('realUserId' in (identity ?? {})).toBe(false)
   })
+
+  it('★★ 上游昵称为空但 realUserID 有效（issue #275）⇒ 仍采信身份且不编造 name 字段', async () => {
+    const fetcher = vi.fn(async () => jsonResponse(CN_EMPTY_NAME_VALID_REAL_UID))
+    const identity = await fetchMinimaxUserIdentity(CRED, fetcher as never, MINIMAX)
+    expect(identity, '合法账号仅昵称为空时不得整块丢弃 userID/realUserID').toBeDefined()
+    expect(identity?.name).toBeUndefined()
+    expect('name' in (identity ?? {})).toBe(false)
+    expect(identity?.userId).toBe('J4bavD7K7PMP')
+    expect(identity?.realUserId).toBe('470712112016195588')
+  })
+
+  it('★★ 上游昵称为空且 realUserID 为哨兵 "0"（带空白）或缺失 ⇒ 仍判取不到（保住 IKP8UA）', async () => {
+    const sentinel = vi.fn(async () => jsonResponse({
+      statusInfo: { code: 0 },
+      data: { userInfo: { name: '', userID: 'KkrRQ1Jw', realUserID: ' 0 ' } },
+    }))
+    await expect(fetchMinimaxUserIdentity(CRED, sentinel as never, MINIMAX_INTL)).resolves.toBeUndefined()
+
+    const missing = vi.fn(async () => jsonResponse({
+      statusInfo: { code: 0 },
+      data: { userInfo: { name: '', userID: 'J4bavD7K7PMP' } },
+    }))
+    await expect(fetchMinimaxUserIdentity(CRED, missing as never, MINIMAX)).resolves.toBeUndefined()
+  })
+
+  it('★ name 非空但 realUserID 为哨兵 "0" ⇒ 保留 name/userId，不落入哨兵 realUserId', async () => {
+    const fetcher = vi.fn(async () => jsonResponse({
+      statusInfo: { code: 0 },
+      data: { userInfo: { name: 'N', userID: 'UID', realUserID: '0' } },
+    }))
+    const identity = await fetchMinimaxUserIdentity(CRED, fetcher as never, MINIMAX)
+    expect(identity?.name).toBe('N')
+    expect(identity?.userId).toBe('UID')
+    expect(identity?.realUserId).toBeUndefined()
+    expect('realUserId' in (identity ?? {})).toBe(false)
+  })
+
+  it('★ 非零业务码即使附带 userInfo 与有效 realUserID ⇒ 仍判取不到', async () => {
+    const fetcher = vi.fn(async () => jsonResponse({
+      statusInfo: { code: 1200019, httpCode: 0, message: '服务端开小差了，请稍后再试' },
+      data: { userInfo: { name: '', userID: 'J4bavD7K7PMP', realUserID: '470712112016195588' } },
+    }))
+    await expect(fetchMinimaxUserIdentity(CRED, fetcher as never, MINIMAX)).resolves.toBeUndefined()
+  })
 })
 /**
  * ★★ **登录回填**：`persistLogin` 必须把读到的身份写进凭据与昵称（issue 修法 ②）。
@@ -295,6 +345,22 @@ describe('★★ MinimaxAuth.persistLogin 回填身份（登录路径）', () =>
     const result = await auth.persistLogin(CRED, { refName: 'MINIMAX_ACCOUNT_X' })
     expect(result.nickname).toBeUndefined()
     expect(written.length, '★ 身份查询抛错不得让登录失败').toBe(1)
+  })
+
+  it('★★ 查到有效 realUserID 但昵称为空（issue #275）⇒ 仍落盘 user_id/real_user_id 且不写空 nickname', async () => {
+    const { auth, written } = await makeAuth({ identityResponse: CN_EMPTY_NAME_VALID_REAL_UID })
+    const result = await auth.persistLogin(CRED, { refName: 'MINIMAX_ACCOUNT_EMPTY_NAME' }) as {
+      nickname?: string; userId?: string; realUserId?: string
+    }
+    expect(result.nickname).toBeUndefined()
+    expect('nickname' in result).toBe(false)
+    expect(result.userId).toBe('J4bavD7K7PMP')
+    expect(result.realUserId).toBe('470712112016195588')
+    const payload = JSON.parse(written[0]!.value) as { nickname?: string; user_id?: string; real_user_id?: string }
+    expect(payload.nickname).toBeUndefined()
+    expect('nickname' in payload).toBe(false)
+    expect(payload.user_id).toBe('J4bavD7K7PMP')
+    expect(payload.real_user_id).toBe('470712112016195588')
   })
 
   it('★ 调用方显式给 nickname 时以调用方为准（不覆盖）', async () => {
@@ -514,5 +580,67 @@ describe('★★ MinimaxAuth.repairAccountNicknames（存量自愈）', () => {
     expect(after.nickname).toBe('MiniMax000001')
     expect(after.access_token, '★★ 他处刚轮换的新令牌必须保住（不能被旧快照覆盖）').toBe('rotated-new-at')
     expect(after.refresh_token, '★★ 他处刚轮换的新 refresh_token 必须保住').toBe('rotated-new-rt')
+  })
+
+  it('★★ 上游昵称为空但 realUserID 有效（issue #275）⇒ 补写 user_id/real_user_id 且保留原昵称不改写账号池', async () => {
+    const { Context } = await import('@deepseek-ai/cordis')
+    const { MinimaxAuth } = await import('../../src/minimax-auth.js')
+    const store = new Map<string, string>()
+    store.set('MINIMAX_ACCOUNT_EMPTY_NAME', JSON.stringify({
+      access_token: 'old-at',
+      refresh_token: 'old-rt',
+      token_type: 'Bearer',
+      nickname: 'ExistingLabel',
+    }))
+    let writes = 0
+    const updates: Array<{ id: string; patch: Record<string, unknown> }> = []
+    const ctx = new Context() as never as { provide: (n: string, v: unknown) => void }
+    ctx.provide('credentials', {
+      resolve: async (ref: unknown) => {
+        const name = typeof ref === 'string' ? ref : String((ref as { name?: unknown })?.name ?? '')
+        const value = store.get(name)
+        return value === undefined ? undefined : { value }
+      },
+      set: async (ref: unknown, value: string) => {
+        writes += 1
+        const name = typeof ref === 'string' ? ref : String((ref as { name?: unknown })?.name ?? '')
+        store.set(name, value)
+      },
+    })
+    ctx.provide('logger', { warn: () => {}, info: () => {}, debug: () => {} })
+    const auth = new (MinimaxAuth as never as new (c: unknown, o: unknown) => {
+      repairAccountNicknames: (p: unknown) => Promise<string[]>
+    })(ctx, {
+      fetchImpl: async () => jsonResponse(CN_EMPTY_NAME_VALID_REAL_UID),
+    })
+    const repaired = await auth.repairAccountNicknames({
+      listAccounts: async () => [{ id: 'minimax-empty', credentialRef: 'MINIMAX_ACCOUNT_EMPTY_NAME', nickname: 'ExistingLabel' }],
+      updateAccount: async (id: string, patch: Record<string, unknown>) => { updates.push({ id, patch }) },
+    })
+    expect(repaired, '未改动昵称，不得报已修复昵称').toEqual([])
+    expect(updates.length, '上游昵称为空时不得把账号池原昵称改成 undefined/空串').toBe(0)
+    expect(writes, '缺少 user_id/real_user_id 时仍必须补写一次凭据').toBe(1)
+    const after = JSON.parse(store.get('MINIMAX_ACCOUNT_EMPTY_NAME') as string) as {
+      user_id?: string; real_user_id?: string; nickname?: string
+    }
+    expect(after.user_id).toBe('J4bavD7K7PMP')
+    expect(after.real_user_id).toBe('470712112016195588')
+    expect(after.nickname, '凭据里的原昵称不得被清空').toBe('ExistingLabel')
+
+    // 幂等守卫：二次运行且无 nickname 字段时也不应因 name=undefined 重复落盘
+    store.set('MINIMAX_ACCOUNT_EMPTY_NAME', JSON.stringify({
+      access_token: 'old-at',
+      refresh_token: 'old-rt',
+      token_type: 'Bearer',
+      user_id: 'J4bavD7K7PMP',
+      real_user_id: '470712112016195588',
+    }))
+    writes = 0
+    await auth.repairAccountNicknames({
+      listAccounts: async () => [{ id: 'minimax-empty', credentialRef: 'MINIMAX_ACCOUNT_EMPTY_NAME', nickname: 'minimax-empty' }],
+      updateAccount: async (id: string, patch: Record<string, unknown>) => { updates.push({ id, patch }) },
+    })
+    expect(writes, 'user_id/real_user_id 已齐且上游昵称为空时不得重复写盘').toBe(0)
+    expect(updates.length, '第二次运行也不得改动账号池昵称').toBe(0)
   })
 })

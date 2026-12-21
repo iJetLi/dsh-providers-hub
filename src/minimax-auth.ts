@@ -483,7 +483,7 @@ export class MinimaxAuth extends Service {
     //    只实现部分方法的池替身，直接 `.minimaxXff()` 会抛 TypeError）。
     const pool = ownAccountPool<AccountPool>(this.ctx)
     const xff = typeof pool?.minimaxXff === 'function' ? pool.minimaxXff() : undefined
-    // ⚠️ 查不到（含抛错、401、非 JSON、空 name）一律 `undefined`，不阻塞登录。
+    // ⚠️ 查不到（含抛错、401、非 JSON、空 name 且无有效 realUserID）一律 `undefined`，不阻塞登录。
     const identity = options.nickname === undefined
       ? await fetchMinimaxUserIdentity(
           credential,
@@ -1570,8 +1570,9 @@ export class MinimaxAuth extends Service {
           continue
         }
 
-        // ⚠️ 只在**确实变化**时写：`updateAccount` 是整体 replace。
-        if (identity.name !== entry.nickname) {
+        // ⚠️ 只在 `name` 非空且**确实变化**时写：`updateAccount` 是整体 replace，
+        //    上游昵称为空（但 `realUserID` 有效）时保留账号池原昵称。
+        if (identity.name !== undefined && identity.name !== entry.nickname) {
           await pool.updateAccount(entry.id, { nickname: identity.name })
           repaired.push(entry.id)
         }
@@ -1588,7 +1589,8 @@ export class MinimaxAuth extends Service {
          * `inheritMinimaxIdentity` 只能继承「已有的」，救不了「从来没有的」。
          * 本机三份 `MINIMAX_ACCOUNT_*` 凭据实测**零份**带 `user_id` ⇒ 不是边角情况。
          */
-        const needsNicknameBackfill = (credential as { nickname?: string }).nickname !== identity.name
+        const needsNicknameBackfill = identity.name !== undefined
+          && (credential as { nickname?: string }).nickname !== identity.name
         const needsUserIdBackfill = identity.userId !== undefined
           && (credential as { user_id?: string }).user_id !== identity.userId
         const needsRealUserIdBackfill = identity.realUserId !== undefined
@@ -1655,7 +1657,7 @@ export class MinimaxAuth extends Service {
               ref,
               JSON.stringify({
                 ...latestCredential,
-                nickname: identity.name,
+                ...identity.name === undefined ? {} : { nickname: identity.name },
                 ...identity.userId === undefined ? {} : { user_id: identity.userId },
                 ...identity.realUserId === undefined ? {} : { real_user_id: identity.realUserId },
               }),
