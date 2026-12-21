@@ -57,7 +57,6 @@ import { createModelCatalog, type CatalogEntry, type ModelCatalog } from './mode
 import type { AccountPool } from './account-pool.js'
 import { RemoteCatalogGate } from './remote-catalog-gate.js'
 import { collectImages, contentToText } from './openai-compat.js'
-import { BrowserDeploymentError } from './chromium-session.js'
 import { projectRequestImage, type ImageRequestTarget } from './image-budget.js'
 import {
   buildDoubaoImageAttachmentBlock,
@@ -68,7 +67,7 @@ import {
   DOUBAO_IMAGE_VERIFIED_MODELS,
   doubaoImageFormat,
   doubaoInputModalities,
-  uploadDoubaoImagesViaBrowser,
+  uploadDoubaoImages,
   type DoubaoImageAttachment,
   type DoubaoImageSource,
   type DoubaoImageUploader,
@@ -1054,10 +1053,13 @@ export class DoubaoAdapter extends LlmAdapter {
       let uploadedImages: readonly DoubaoImageAttachment[] = []
       if (sourceImages.length > 0) {
         try {
-          uploadedImages = await (this.options.uploadImages ?? uploadDoubaoImagesViaBrowser)(
+          uploadedImages = await (this.options.uploadImages ?? uploadDoubaoImages)(
             slot.credential,
             sourceImages,
-            { signal: options.signal },
+            {
+              signal: options.signal,
+              ...(this.options.fetchImpl === undefined ? {} : { fetchImpl: this.options.fetchImpl }),
+            },
           )
           if (uploadedImages.length !== sourceImages.length
             || uploadedImages.some((image) => typeof image.uri !== 'string' || image.uri.length === 0)) {
@@ -1073,15 +1075,10 @@ export class DoubaoAdapter extends LlmAdapter {
         } catch (error) {
           options.signal?.throwIfAborted()
           if (error instanceof Error && error.name === 'TimeoutError') {
-            const reason = error.message.length > 0 ? error.message : '官方页面图片上传超时'
+            const reason = error.message.length > 0 ? error.message : '图片上传超时'
             throw new LlmError(`豆包：${reason}，请重试。`, 'TIMEOUT', { cause: error })
           }
           const reason = error instanceof Error ? error.message : String(error)
-          if (error instanceof BrowserDeploymentError) {
-            throw new LlmError(`豆包：${reason}`, 'UNSUPPORTED_CONTENT', { cause: error })
-          }
-          // 上传发生在本机浏览器 / 官方页面，失败通常不是换一份 Cookie 就能修好；
-          // 不逐账号再启动 N 个浏览器。账号轮换只留给随后 chat 的明确账号失败。
           throw new LlmError(`豆包：图片上传失败：${reason}`, 'SERVER', { cause: error as Error })
         }
       }

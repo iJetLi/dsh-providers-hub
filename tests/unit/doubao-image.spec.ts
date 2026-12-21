@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import {
@@ -9,15 +8,12 @@ import {
 import { resetDoubaoConversationCacheForTest } from '../../src/doubao-conversation.js'
 import { OFFLOADED_IMAGE_TEXT } from '../../src/openai-compat.js'
 import {
-  buildDoubaoImageAttachmentBlock,
-  doubaoCookieParams,
+  doubaoCrc32Hex,
   doubaoInputModalities,
-  doubaoUploadUriOf,
-  uploadDoubaoImagesViaBrowser,
+  signDoubaoImageXRequest,
+  uploadDoubaoImages,
   type DoubaoImageSource,
-  type DoubaoImageUploadSession,
 } from '../../src/doubao-image.js'
-import type { CdpEvent } from '../../src/chromium-session.js'
 
 const PNG_BYTES = new Uint8Array([1, 2, 3, 4])
 
@@ -417,140 +413,389 @@ describe('豆包适配器图片通路', () => {
     expect(attachmentOf(chatBodies[0]!).image.uri).toContain('account-a')
     expect(attachmentOf(chatBodies[1]!).image.uri).toContain('account-b')
   })
+
+  it('默认上传器通过 fetchImpl 完成四步 HTTP 上传并回填真实尺寸与格式', async () => {
+    const chatBodies: Array<Record<string, any>> = []
+    const steps: string[] = []
+    const fetchImpl = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/alice/slot/action_bar_v3/brief_list') return Response.json({ code: 0, data: {} })
+      if (url.pathname === '/alice/resource/prepare_upload') {
+        steps.push('prepare')
+        return Response.json({
+          code: 0,
+          data: {
+            service_id: 'svc-123456',
+            upload_auth_token: {
+              access_key: 'ak-test',
+              secret_key: 'sk-test',
+              session_token: 'st-test',
+              current_time: new Date().toISOString(),
+            },
+          },
+        })
+      }
+      if (url.pathname === '/top/v1' && url.searchParams.get('Action') === 'ApplyImageUpload') {
+        steps.push('apply')
+        return Response.json({
+          Result: {
+            UploadAddress: {
+              SessionKey: 'sess-key-1',
+              UploadHosts: ['tos.example.com'],
+              StoreInfos: [{ StoreUri: 'tos-cn-i-test/raw-uri', Auth: 'tos-auth-1' }],
+            },
+          },
+        })
+      }
+      if (url.hostname === 'tos.example.com' && url.pathname === '/upload/v1/tos-cn-i-test/raw-uri') {
+        steps.push('tos')
+        return Response.json({ code: 2000, message: 'Success' })
+      }
+      if (url.pathname === '/top/v1' && url.searchParams.get('Action') === 'CommitImageUpload') {
+        steps.push('commit')
+        return Response.json({
+          Result: {
+            PluginResult: [{
+              ImageUri: 'tos-cn-i-test/committed-uri',
+              ImageWidth: 64,
+              ImageHeight: 48,
+              ImageFormat: 'png',
+            }],
+          },
+        })
+      }
+      if (url.pathname === '/chat/completion') {
+        steps.push('chat')
+        chatBodies.push(JSON.parse(String(init?.body ?? '{}')))
+        return sseText('红色')
+      }
+      throw new Error(`unexpected url ${url.toString()}`)
+    })
+    const { adapter } = setup({ fetchImpl, uploadImages: undefined })
+    await collect(adapter, options('0', [{ role: 'user', content: [{ type: 'text', text: '什么颜色' }, imageBlock('img-1')] }]))
+    expect(steps).toEqual(['prepare', 'apply', 'tos', 'commit', 'chat'])
+    const attachment = chatBodies[0]!.messages[0].content_block[1].content.attachment_block.attachments[0]
+    expect(attachment.image).toMatchObject({
+      uri: 'tos-cn-i-test/committed-uri',
+      image_ori: { width: 64, height: 48, format: 'png' },
+    })
+  })
 })
 
-describe('豆包官方页面上传器', () => {
-  it('Cookie 域与 secure 映射沿用历史实测', () => {
-    expect(doubaoCookieParams('sessionid=a=b; msToken=m; ttwid=t; odd')).toEqual([
-      { name: 'sessionid', value: 'a=b', domain: '.doubao.com', path: '/', secure: false, httpOnly: false },
-      { name: 'msToken', value: 'm', domain: '.bytedance.com', path: '/', secure: false, httpOnly: false },
-      { name: 'ttwid', value: 't', domain: '.doubao.com', path: '/', secure: true, httpOnly: false },
-    ])
-  })
-
-  it('只从 /upload/v1/ URL 提取带斜杠的资源 URI', () => {
-    expect(doubaoUploadUriOf('https://tos.example/upload/v1/tos-cn-i-a9rns2rl98/a.png?x=1'))
-      .toBe('tos-cn-i-a9rns2rl98/a.png')
-    expect(doubaoUploadUriOf('https://tos.example/other/a.png')).toBeUndefined()
-    expect(doubaoUploadUriOf('https://tos.example/upload/v1/a.png')).toBeUndefined()
-  })
-
-  function fakeSession(behavior: {
-    status?: number
-    finish?: boolean
-    emit?: boolean
-    respond?: boolean
-    skipDrops?: number
-  } = {}) {
-    const listeners = new Set<(event: CdpEvent) => void>()
-    const calls: Array<{ method: string; params: Record<string, unknown>; sessionId?: string }> = []
-    const files: string[] = []
-    let dropCount = 0
-    const session = {
-      cdp: undefined as unknown,
-      disposed: 0,
-      async start() {},
-      dispose() { session.disposed += 1 },
-    }
-    const emit = (method: string, params: Record<string, unknown>) => {
-      for (const listener of [...listeners]) listener({ method, params, sessionId: 'page-session' })
-    }
-    const cdp = {
-      async send(method: string, params: Record<string, unknown> = {}, _timeout?: number, sessionId?: string) {
-        calls.push({ method, params, ...(sessionId === undefined ? {} : { sessionId }) })
-        if (method === 'Target.createTarget') return { targetId: 'page-target' }
-        if (method === 'Target.attachToTarget') return { sessionId: 'page-session' }
-        if (method === 'Runtime.evaluate') return { result: { value: { x: 20, y: 30 } } }
-        if (method === 'Input.dispatchDragEvent') {
-          if (params.type === 'drop') {
-            dropCount += 1
-            const file = ((params.data as { files: string[] }).files)[0]!
-            files.push(file)
-            expect(existsSync(file)).toBe(true)
-            if (behavior.emit !== false && dropCount > (behavior.skipDrops ?? 0)) queueMicrotask(() => {
-              emit('Network.requestWillBeSent', {
-                requestId: 'upload-1',
-                request: { method: 'POST', url: 'https://tos.example/upload/v1/tos-cn-i-a9rns2rl98/abc.png?x=1' },
-              })
-              if (behavior.respond !== false) {
-                emit('Network.responseReceived', {
-                  requestId: 'upload-1', response: { status: behavior.status ?? 200 },
-                })
-                if (behavior.finish !== false) emit('Network.loadingFinished', { requestId: 'upload-1' })
-              }
-            })
-          }
-        }
-        return {}
-      },
-      subscribe(listener: (event: CdpEvent) => void) {
-        listeners.add(listener)
-        return () => { listeners.delete(listener) }
-      },
-    }
-    session.cdp = cdp
-    return { session: session as unknown as DoubaoImageUploadSession, calls, files, listeners }
-  }
-
+describe('豆包纯 HTTP 图片上传器', () => {
   const source: DoubaoImageSource = {
-    sourceId: 'img-1', data: PNG_BYTES, mediaType: 'image/png', format: 'png', name: 'a.png',
+    sourceId: 'img-1',
+    data: new TextEncoder().encode('123456789'),
+    mediaType: 'image/png',
+    format: 'png',
+    name: 'a.png',
   }
 
-  it('先注入 Cookie 再开页面；拖放后等成功响应和 loadingFinished 才返回并清理', async () => {
-    const fake = fakeSession()
-    const uploaded = await uploadDoubaoImagesViaBrowser(
+  function prepareResponse(currentTime = '2026-12-21T12:00:00.000Z') {
+    return Response.json({
+      code: 0,
+      data: {
+        service_id: 'svc-001',
+        upload_host: 'imagex.bytedanceapi.com',
+        upload_auth_token: {
+          access_key: 'AKTEST',
+          secret_key: 'SKTEST',
+          session_token: 'STTEST',
+          current_time: currentTime,
+        },
+      },
+    })
+  }
+
+  function applyResponse(storeUri = 'tos-cn-i-abc/img1', sessionKey = 'sess-1') {
+    return Response.json({
+      Result: {
+        UploadAddress: {
+          SessionKey: sessionKey,
+          UploadHosts: ['tos-lf-x.snssdk.com'],
+          StoreInfos: [{ StoreUri: storeUri, Auth: 'TOS-AUTH-TOKEN' }],
+        },
+      },
+    })
+  }
+
+  function commitResponse(plugin?: Record<string, unknown>) {
+    return Response.json({
+      Result: {
+        PluginResult: plugin === undefined ? [] : [plugin],
+      },
+    })
+  }
+
+  it('doubaoCrc32Hex 匹配 IEEE 802.3 标准测试向量', () => {
+    expect(doubaoCrc32Hex(new Uint8Array())).toBe('00000000')
+    expect(doubaoCrc32Hex(new TextEncoder().encode('123456789'))).toBe('cbf43926')
+  })
+
+  it('signDoubaoImageXRequest 对 GET 和 POST 正确生成 AWS4 签名头与排序 query', () => {
+    const date = new Date('2026-12-21T12:34:56.789Z')
+    const getSigned = signDoubaoImageXRequest({
+      method: 'GET',
+      pathname: '/top/v1',
+      query: { Version: '2018-08-01', Action: 'ApplyImageUpload', ServiceId: 'svc-001' },
+      accessKey: 'AKTEST',
+      secretKey: 'SKTEST',
+      sessionToken: 'STTEST',
+      date,
+    })
+    expect(getSigned.queryString).toBe('Action=ApplyImageUpload&ServiceId=svc-001&Version=2018-08-01')
+    expect(getSigned.headers['X-Amz-Date']).toBe('20261221T123456Z')
+    expect(getSigned.headers['x-amz-security-token']).toBe('STTEST')
+    expect(getSigned.headers['X-Amz-Content-Sha256']).toBeUndefined()
+    expect(getSigned.headers.Authorization).toMatch(
+      /^AWS4-HMAC-SHA256 Credential=AKTEST\/20261221\/cn-north-1\/imagex\/aws4_request, SignedHeaders=x-amz-date;x-amz-security-token, Signature=[0-9a-f]{64}$/,
+    )
+
+    const postSigned = signDoubaoImageXRequest({
+      method: 'POST',
+      pathname: '/top/v1',
+      query: { Version: '2018-08-01', Action: 'CommitImageUpload', ServiceId: 'svc-001' },
+      body: '{"SessionKey":"sess-1"}',
+      accessKey: 'AKTEST',
+      secretKey: 'SKTEST',
+      sessionToken: 'STTEST',
+      date,
+    })
+    expect(postSigned.headers['X-Amz-Content-Sha256']).toMatch(/^[0-9a-f]{64}$/)
+    expect(postSigned.headers.Authorization).toMatch(
+      /^AWS4-HMAC-SHA256 Credential=AKTEST\/20261221\/cn-north-1\/imagex\/aws4_request, SignedHeaders=x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=[0-9a-f]{64}$/,
+    )
+  })
+
+  it('空图片数组直接返回空数组且不要求 Cookie 或发请求', async () => {
+    const fetchImpl = vi.fn()
+    await expect(uploadDoubaoImages({ cookie: '' }, [], { fetchImpl: fetchImpl as never })).resolves.toEqual([])
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('缺少 Cookie 时明确失败', async () => {
+    const fetchImpl = vi.fn()
+    await expect(uploadDoubaoImages({ cookie: '' }, [source], { fetchImpl: fetchImpl as never }))
+      .rejects.toThrow('豆包图片上传需要有效的账号 Cookie')
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('完整四步上传返回提交后的 URI、宽高与格式，并正确附带 CRC32 与鉴权头', async () => {
+    const calls: Array<{ url: URL; init?: RequestInit }> = []
+    const fetchImpl = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input))
+      calls.push({ url, init })
+      if (url.pathname === '/alice/resource/prepare_upload') {
+        expect(JSON.parse(String(init?.body))).toEqual({ tenant_id: '5', scene_id: '5', resource_type: 2 })
+        return prepareResponse()
+      }
+      if (url.pathname === '/top/v1' && url.searchParams.get('Action') === 'ApplyImageUpload') {
+        expect(url.searchParams.get('FileExtension')).toBe('.png')
+        expect(url.searchParams.get('FileSize')).toBe('9')
+        expect(url.searchParams.get('ServiceId')).toBe('svc-001')
+        const headers = new Headers(init?.headers)
+        expect(headers.get('cookie')).toBe('sessionid=test')
+        expect(headers.get('referer')).toBe('https://www.doubao.com/chat/')
+        expect(headers.get('authorization')).toContain('AWS4-HMAC-SHA256')
+        return applyResponse()
+      }
+      if (url.hostname === 'tos-lf-x.snssdk.com' && url.pathname === '/upload/v1/tos-cn-i-abc/img1') {
+        const headers = new Headers(init?.headers)
+        expect(headers.get('authorization')).toBe('TOS-AUTH-TOKEN')
+        expect(headers.get('content-crc32')).toBe('cbf43926')
+        expect(headers.get('content-type')).toBe('application/octet-stream')
+        return Response.json({ code: 2000, message: 'Success' })
+      }
+      if (url.pathname === '/top/v1' && url.searchParams.get('Action') === 'CommitImageUpload') {
+        expect(JSON.parse(String(init?.body))).toEqual({ SessionKey: 'sess-1' })
+        const headers = new Headers(init?.headers)
+        expect(headers.get('content-type')).toBe('application/json')
+        expect(headers.get('x-amz-content-sha256')).toMatch(/^[0-9a-f]{64}$/)
+        return commitResponse({
+          ImageUri: 'tos-cn-i-abc/final-img1',
+          ImageWidth: 64,
+          ImageHeight: 32,
+          ImageFormat: 'webp',
+        })
+      }
+      throw new Error(`unexpected ${url.toString()}`)
+    })
+    const uploaded = await uploadDoubaoImages(
       { cookie: 'sessionid=test' },
       [source],
-      { sessionFactory: () => fake.session },
+      { fetchImpl: fetchImpl as never, now: () => Date.parse('2026-12-21T12:00:00.000Z') },
     )
     expect(uploaded).toEqual([{
-      sourceId: 'img-1', uri: 'tos-cn-i-a9rns2rl98/abc.png', name: 'a.png', format: 'png',
+      sourceId: 'img-1',
+      uri: 'tos-cn-i-abc/final-img1',
+      name: 'a.png',
+      format: 'webp',
+      width: 64,
+      height: 32,
     }])
-    const methods = fake.calls.map((call) => call.method)
-    expect(methods.indexOf('Storage.setCookies')).toBeLessThan(methods.indexOf('Target.createTarget'))
-    expect(fake.calls.filter((call) => call.method === 'Input.dispatchDragEvent').map((call) => call.params.type))
-      .toEqual(['dragEnter', 'dragOver', 'drop'])
-    expect(fake.calls.filter((call) => ['Network.enable', 'Runtime.enable', 'Input.dispatchDragEvent'].includes(call.method))
-      .every((call) => call.sessionId === 'page-session')).toBe(true)
-    expect(fake.listeners.size).toBe(0)
-    expect(fake.files.every((file) => !existsSync(file))).toBe(true)
-    expect((fake.session as unknown as { disposed: number }).disposed).toBe(1)
+    expect(calls).toHaveLength(4)
   })
 
-  it('第一次拖放被忽略时，只在尚未见请求的前提下重试第二次', async () => {
-    const fake = fakeSession({ skipDrops: 1 })
-    const uploaded = await uploadDoubaoImagesViaBrowser(
+  it('多图批次只调用一次 prepare_upload 并复用 STS 凭据', async () => {
+    const actions: string[] = []
+    const fetchImpl = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/alice/resource/prepare_upload') {
+        actions.push('prepare')
+        return prepareResponse()
+      }
+      if (url.pathname === '/top/v1' && url.searchParams.get('Action') === 'ApplyImageUpload') {
+        const idx = actions.filter((a) => a === 'apply').length + 1
+        actions.push('apply')
+        return applyResponse(`tos-cn-i-abc/img${idx}`, `sess-${idx}`)
+      }
+      if (url.hostname === 'tos-lf-x.snssdk.com') {
+        actions.push('tos')
+        return Response.json({ code: 2000, message: 'Success' })
+      }
+      if (url.pathname === '/top/v1' && url.searchParams.get('Action') === 'CommitImageUpload') {
+        const idx = actions.filter((a) => a === 'commit').length + 1
+        actions.push('commit')
+        return commitResponse({ ImageUri: `tos-cn-i-abc/final-${idx}`, ImageWidth: 10, ImageHeight: 20, ImageFormat: 'png' })
+      }
+      throw new Error(`unexpected ${url.toString()}`)
+    })
+    const uploaded = await uploadDoubaoImages(
       { cookie: 'sessionid=test' },
-      [source],
-      { sessionFactory: () => fake.session, timeoutMs: 5_000 },
+      [source, { ...source, sourceId: 'img-2', name: 'b.png' }],
+      { fetchImpl: fetchImpl as never, now: () => Date.parse('2026-12-21T12:00:00.000Z') },
     )
-    expect(uploaded[0]?.uri).toBe('tos-cn-i-a9rns2rl98/abc.png')
-    expect(fake.calls.filter((call) => call.method === 'Input.dispatchDragEvent').map((call) => call.params.type))
-      .toEqual(['dragEnter', 'dragOver', 'drop', 'dragEnter', 'dragOver', 'drop'])
-    expect(fake.files.every((file) => !existsSync(file))).toBe(true)
-    expect((fake.session as unknown as { disposed: number }).disposed).toBe(1)
+    expect(actions).toEqual(['prepare', 'apply', 'tos', 'commit', 'apply', 'tos', 'commit'])
+    expect(uploaded.map((item) => item.uri)).toEqual(['tos-cn-i-abc/final-1', 'tos-cn-i-abc/final-2'])
   })
 
-  it('只有 requestWillBeSent 不算完成；超时也清理临时文件与浏览器', async () => {
-    const fake = fakeSession({ respond: false })
-    await expect(uploadDoubaoImagesViaBrowser(
+  it('服务端时钟与本地偏差超过 60s 时使用校正后的时间签发 ImageX 请求', async () => {
+    const amzDates: string[] = []
+    const fetchImpl = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/alice/resource/prepare_upload') {
+        return prepareResponse('2026-12-21T12:10:00.000Z')
+      }
+      if (url.pathname === '/top/v1') {
+        amzDates.push(new Headers(init?.headers).get('x-amz-date') ?? '')
+        if (url.searchParams.get('Action') === 'ApplyImageUpload') return applyResponse()
+        return commitResponse({ ImageUri: 'tos-cn-i-abc/img1' })
+      }
+      return Response.json({ code: 2000, message: 'Success' })
+    })
+    await uploadDoubaoImages(
       { cookie: 'sessionid=test' },
       [source],
-      { sessionFactory: () => fake.session, timeoutMs: 1_500 },
-    )).rejects.toMatchObject({ name: 'TimeoutError', message: expect.stringContaining('对象存储完成事件') })
-    expect(fake.files.every((file) => !existsSync(file))).toBe(true)
-    expect(fake.listeners.size).toBe(0)
-    expect((fake.session as unknown as { disposed: number }).disposed).toBe(1)
+      { fetchImpl: fetchImpl as never, now: () => Date.parse('2026-12-21T12:00:00.000Z') },
+    )
+    expect(amzDates).toEqual(['20261221T121000Z', '20261221T121000Z'])
   })
 
-  it('对象存储非 2xx 明确失败，不返回 URI', async () => {
-    const fake = fakeSession({ status: 403 })
-    await expect(uploadDoubaoImagesViaBrowser(
+  it('prepare_upload 返回非 0 业务码或 HTTP 错误时明确失败且不泄漏 Cookie', async () => {
+    const fetchBizErr = vi.fn(async () => Response.json({ code: 710010, msg: '登录态失效' }))
+    await expect(uploadDoubaoImages({ cookie: 'sessionid=super-secret-cookie' }, [source], { fetchImpl: fetchBizErr as never }))
+      .rejects.toSatisfy((error: unknown) => {
+        const msg = error instanceof Error ? error.message : String(error)
+        return msg.includes('登录态失效') && !msg.includes('super-secret-cookie')
+      })
+
+    const fetchHttpErr = vi.fn(async () => new Response('{"msg":"rate limited"}', { status: 429 }))
+    await expect(uploadDoubaoImages({ cookie: 'sessionid=super-secret-cookie' }, [source], { fetchImpl: fetchHttpErr as never }))
+      .rejects.toSatisfy((error: unknown) => {
+        const msg = error instanceof Error ? error.message : String(error)
+        return msg.includes('HTTP 429') && msg.includes('rate limited') && !msg.includes('super-secret-cookie')
+      })
+  })
+
+  it('ApplyImageUpload 返回 ResponseMetadata.Error 时明确失败', async () => {
+    const fetchImpl = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/alice/resource/prepare_upload') return prepareResponse()
+      return Response.json({ ResponseMetadata: { Error: { Code: 'AccessDenied', Message: 'token expired' } } })
+    })
+    await expect(uploadDoubaoImages({ cookie: 'sessionid=test' }, [source], { fetchImpl: fetchImpl as never }))
+      .rejects.toThrow(/AccessDenied: token expired/)
+  })
+
+  it('TOS 非 2xx 或非 2000 业务码时失败且不调用 CommitImageUpload', async () => {
+    let commitCalled = false
+    const fetchHttpErr = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/alice/resource/prepare_upload') return prepareResponse()
+      if (url.pathname === '/top/v1' && url.searchParams.get('Action') === 'ApplyImageUpload') return applyResponse()
+      if (url.hostname === 'tos-lf-x.snssdk.com') return new Response('forbidden', { status: 403 })
+      commitCalled = true
+      return commitResponse()
+    })
+    await expect(uploadDoubaoImages({ cookie: 'sessionid=test' }, [source], { fetchImpl: fetchHttpErr as never }))
+      .rejects.toThrow(/HTTP 403/)
+    expect(commitCalled).toBe(false)
+
+    const fetchCodeErr = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/alice/resource/prepare_upload') return prepareResponse()
+      if (url.pathname === '/top/v1' && url.searchParams.get('Action') === 'ApplyImageUpload') return applyResponse()
+      if (url.hostname === 'tos-lf-x.snssdk.com') return Response.json({ code: 4001, message: 'crc mismatch' })
+      commitCalled = true
+      return commitResponse()
+    })
+    await expect(uploadDoubaoImages({ cookie: 'sessionid=test' }, [source], { fetchImpl: fetchCodeErr as never }))
+      .rejects.toThrow(/code 4001.*crc mismatch/)
+    expect(commitCalled).toBe(false)
+  })
+
+  it('CommitImageUpload 报错时失败；未返回 ImageUri 时回退到 StoreUri', async () => {
+    const fetchCommitErr = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/alice/resource/prepare_upload') return prepareResponse()
+      if (url.pathname === '/top/v1' && url.searchParams.get('Action') === 'ApplyImageUpload') return applyResponse()
+      if (url.hostname === 'tos-lf-x.snssdk.com') return Response.json({ code: 2000, message: 'Success' })
+      return Response.json({ ResponseMetadata: { Error: { Code: 'CommitFailed', Message: 'bad session' } } })
+    })
+    await expect(uploadDoubaoImages({ cookie: 'sessionid=test' }, [source], { fetchImpl: fetchCommitErr as never }))
+      .rejects.toThrow(/CommitFailed: bad session/)
+
+    const fetchFallback = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/alice/resource/prepare_upload') return prepareResponse()
+      if (url.pathname === '/top/v1' && url.searchParams.get('Action') === 'ApplyImageUpload') return applyResponse('tos-cn-i-abc/fallback-uri')
+      if (url.hostname === 'tos-lf-x.snssdk.com') return Response.json({ code: 2000, message: 'Success' })
+      return commitResponse()
+    })
+    const uploaded = await uploadDoubaoImages({ cookie: 'sessionid=test' }, [source], { fetchImpl: fetchFallback as never })
+    expect(uploaded).toEqual([{
+      sourceId: 'img-1',
+      uri: 'tos-cn-i-abc/fallback-uri',
+      name: 'a.png',
+      format: 'png',
+    }])
+  })
+
+  it('内部超时包装为带阶段信息的 TimeoutError；外部 AbortSignal 原样抛出', async () => {
+    const fetchTimeout = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/alice/resource/prepare_upload') return prepareResponse()
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal!.reason))
+      })
+    })
+    await expect(uploadDoubaoImages(
       { cookie: 'sessionid=test' },
       [source],
-      { sessionFactory: () => fake.session },
-    )).rejects.toThrow(/403/)
-    expect(fake.files.every((file) => !existsSync(file))).toBe(true)
-    expect((fake.session as unknown as { disposed: number }).disposed).toBe(1)
+      { fetchImpl: fetchTimeout as never, timeoutMs: 30 },
+    )).rejects.toMatchObject({ name: 'TimeoutError', message: expect.stringContaining('申请第 1 张图片上传地址') })
+
+    const controller = new AbortController()
+    const callerAbort = new Error('caller cancelled')
+    const fetchAbort = vi.fn(async (_input: unknown, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal!.reason))
+    }))
+    const pending = uploadDoubaoImages(
+      { cookie: 'sessionid=test' },
+      [source],
+      { fetchImpl: fetchAbort as never, signal: controller.signal },
+    )
+    controller.abort(callerAbort)
+    await expect(pending).rejects.toBe(callerAbort)
   })
 })

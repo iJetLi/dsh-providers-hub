@@ -12,16 +12,16 @@
  * @module src/doubao-image.ts
  */
 
-import { randomUUID } from 'node:crypto'
-import { unlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { createHash, createHmac, randomUUID } from 'node:crypto'
 import type { DoubaoCredential } from './doubao.js'
 import {
-  ChromiumSession,
-  type CdpConnection,
-  type CdpEvent,
-} from './chromium-session.js'
+  DOUBAO_WEB_BASE_URL,
+  doubaoErrorText,
+  doubaoHeaders,
+  doubaoQuery,
+  doubaoUpstreamReasonOf,
+  parseDoubaoEnvelope,
+} from './doubao-upstream.js'
 
 /**
  * 按用户明确要求全量开放：目录模型与手填模型**一律**声明 `['text','image']`。
@@ -85,7 +85,7 @@ export interface DoubaoImageAttachment {
 export type DoubaoImageUploader = (
   credential: DoubaoCredential,
   images: readonly DoubaoImageSource[],
-  options?: { signal?: AbortSignal },
+  options?: { signal?: AbortSignal; fetchImpl?: typeof fetch },
 ) => Promise<readonly DoubaoImageAttachment[]>
 
 const FORMAT_OF_MEDIA_TYPE: Readonly<Record<string, string>> = {
@@ -145,130 +145,150 @@ export function buildDoubaoImageAttachmentBlock(
   }
 }
 
-interface DoubaoCookieParam {
-  name: string
-  value: string
-  domain: string
-  path: string
-  secure: boolean
-  httpOnly: boolean
-}
-
-/** 把凭据里的 Cookie 请求头转换成浏览器级 `Storage.setCookies` 参数。 */
-export function doubaoCookieParams(cookieHeader: string): DoubaoCookieParam[] {
-  const out: DoubaoCookieParam[] = []
-  for (const item of cookieHeader.split(';')) {
-    const trimmed = item.trim()
-    const equals = trimmed.indexOf('=')
-    if (equals <= 0) continue
-    const name = trimmed.slice(0, equals).trim()
-    const value = trimmed.slice(equals + 1).trim()
-    if (name.length === 0) continue
-    // 沿用本仓旧签到页面腿的真机注入映射：msToken 不在 doubao.com 域；
-    // 其余 Cookie 也不能一律写成 secure，否则与浏览器实际登录态不一致。
-    const domain = name === 'msToken' ? '.bytedance.com' : '.doubao.com'
-    const secure = name.endsWith('_ss')
-      || name === 'ttwid' || name === 'sid_ucp_v1' || name === 'ssid_ucp_v1'
-    out.push({ name, value, domain, path: '/', secure, httpOnly: false })
-  }
-  return out
-}
-
-const DOUBAO_UPLOAD_PATH = '/upload/v1/'
-
-/** 从对象存储上传 URL 提取聊天附件真正需要的资源 URI。 */
-export function doubaoUploadUriOf(url: string): string | undefined {
-  const at = url.indexOf(DOUBAO_UPLOAD_PATH)
-  if (at === -1) return undefined
-  const uri = url.slice(at + DOUBAO_UPLOAD_PATH.length).split('?')[0] ?? ''
-  return uri.includes('/') ? uri : undefined
-}
-
-/** 上传器依赖的最小 CDP / Chromium 接口，便于用真实事件序列做离线回归。 */
-export interface DoubaoImageUploadSession {
-  cdp: Pick<CdpConnection, 'send' | 'subscribe'> | undefined
-  start(): Promise<void>
-  dispose(): void
-}
-
 export interface DoubaoImageUploadOptions {
   signal?: AbortSignal
   timeoutMs?: number
-  /** 仅测试注入；生产缺省创建一次性隐藏 Chromium。 */
-  sessionFactory?: () => DoubaoImageUploadSession
+  fetchImpl?: typeof fetch
+  now?: () => number
 }
 
-const DOUBAO_CHAT_PAGE_URL = 'https://www.doubao.com/chat/'
-const DOUBAO_IMAGE_UPLOAD_TIMEOUT_MS = 120_000
-const CDP_CALL_TIMEOUT_MS = 15_000
+const DOUBAO_PREPARE_UPLOAD_PATH = '/alice/resource/prepare_upload'
+const DOUBAO_IMAGEX_ENDPOINT = 'https://www.doubao.com/top/v1'
+const DOUBAO_IMAGEX_PATHNAME = '/top/v1'
+const DOUBAO_IMAGEX_REGION = 'cn-north-1'
+const DOUBAO_IMAGEX_SERVICE = 'imagex'
+const DOUBAO_IMAGEX_VERSION = '2018-08-01'
+const DOUBAO_IMAGE_UPLOAD_TIMEOUT_MS = 60_000
+const DOUBAO_CLOCK_SKEW_THRESHOLD_MS = 60_000
 
-function abortReason(signal: AbortSignal): Error {
-  return signal.reason instanceof Error ? signal.reason : new Error('豆包图片上传已取消')
-}
-
-async function withAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (signal === undefined) return await operation
-  if (signal.aborted) throw abortReason(signal)
-  let onAbort: (() => void) | undefined
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => reject(abortReason(signal))
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
-  try {
-    return await Promise.race([operation, aborted])
-  } finally {
-    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
-  }
-}
-
-async function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  signal.throwIfAborted()
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    const onAbort = (): void => {
-      clearTimeout(timer)
-      reject(abortReason(signal))
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let i = 0; i < 256; i += 1) {
+    let c = i
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
     }
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
-}
-
-async function composerRect(
-  call: (method: string, params?: Record<string, unknown>, sessionId?: string) => Promise<unknown>,
-  pageSessionId: string,
-  signal: AbortSignal,
-): Promise<{ x: number; y: number }> {
-  for (;;) {
-    signal.throwIfAborted()
-    const probe = await call('Runtime.evaluate', {
-      expression: `(() => {
-        const el = document.querySelector('.ProseMirror') || document.querySelector('[contenteditable="true"]')
-        if (!el) return null
-        const r = el.getBoundingClientRect()
-        if (!r.width || !r.height) return null
-        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
-      })()`,
-      returnByValue: true,
-    }, pageSessionId) as { result?: { value?: { x?: unknown; y?: unknown } | null } }
-    const value = probe.result?.value
-    if (typeof value?.x === 'number' && typeof value.y === 'number') {
-      return { x: value.x, y: value.y }
-    }
-    await sleep(250, signal)
+    table[i] = c >>> 0
   }
+  return table
+})()
+
+export function doubaoCrc32Hex(data: Uint8Array): string {
+  let crc = 0xffffffff
+  for (let i = 0; i < data.length; i += 1) {
+    crc = CRC32_TABLE[(crc ^ data[i]!) & 0xff]! ^ (crc >>> 8)
+  }
+  return ((crc ^ 0xffffffff) >>> 0).toString(16).padStart(8, '0')
 }
 
-/**
- * 上传一批图片并返回资源 URI。
- *
- * 合成 ClipboardEvent 会被 `isTrusted` 检查拒绝，因此使用 CDP 的真实拖放。
- * 与参考实现相比，这里还多等 `responseReceived + loadingFinished`：一次性
- * 浏览器若在上传请求刚发出时就被销毁，可能把对象存储上传一并取消。
- */
-export async function uploadDoubaoImagesViaBrowser(
+function encodeRfc3986(value: string): string {
+  return encodeURIComponent(value).replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)
+}
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex')
+}
+
+function hmacSha256(key: string | Buffer, data: string): Buffer {
+  return createHmac('sha256', key).update(data, 'utf8').digest()
+}
+
+export function signDoubaoImageXRequest(params: {
+  method: 'GET' | 'POST'
+  pathname: string
+  query: Readonly<Record<string, string>>
+  body?: string
+  accessKey: string
+  secretKey: string
+  sessionToken: string
+  date: Date
+  region?: string
+  service?: string
+}): { queryString: string; headers: Record<string, string> } {
+  const region = params.region ?? DOUBAO_IMAGEX_REGION
+  const service = params.service ?? DOUBAO_IMAGEX_SERVICE
+  const amzDate = params.date.toISOString().replace(/[:-]|\.\d{3}/g, '')
+  const dateStamp = amzDate.slice(0, 8)
+  const payloadHash = sha256Hex(params.body ?? '')
+  const queryString = Object.entries(params.query)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([key, value]) => `${encodeRfc3986(key)}=${encodeRfc3986(value)}`)
+    .join('&')
+  const headersToSign: Array<[string, string]> = params.method === 'POST'
+    ? [
+        ['x-amz-content-sha256', payloadHash],
+        ['x-amz-date', amzDate],
+        ['x-amz-security-token', params.sessionToken],
+      ]
+    : [
+        ['x-amz-date', amzDate],
+        ['x-amz-security-token', params.sessionToken],
+      ]
+  const canonicalHeaders = headersToSign.map(([name, value]) => `${name}:${value}\n`).join('')
+  const signedHeaders = headersToSign.map(([name]) => name).join(';')
+  const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`
+  const canonicalRequest = [
+    params.method,
+    params.pathname,
+    queryString,
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join('\n')
+  const stringToSign = [
+    'AWS4-HMAC-SHA256',
+    amzDate,
+    credentialScope,
+    sha256Hex(canonicalRequest),
+  ].join('\n')
+  const kDate = hmacSha256(`AWS4${params.secretKey}`, dateStamp)
+  const kRegion = hmacSha256(kDate, region)
+  const kService = hmacSha256(kRegion, service)
+  const kSigning = hmacSha256(kService, 'aws4_request')
+  const signature = hmacSha256(kSigning, stringToSign).toString('hex')
+  const headers: Record<string, string> = {
+    'X-Amz-Date': amzDate,
+    'x-amz-security-token': params.sessionToken,
+    Authorization: `AWS4-HMAC-SHA256 Credential=${params.accessKey}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+  }
+  if (params.method === 'POST') {
+    headers['X-Amz-Content-Sha256'] = payloadHash
+  }
+  return { queryString, headers }
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function parseServerTimestampMs(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value > 1e12 ? value : value * 1000
+  }
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const trimmed = value.trim()
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const numeric = Number(trimmed)
+      if (Number.isFinite(numeric)) return numeric > 1e12 ? numeric : numeric * 1000
+    }
+    const parsed = Date.parse(trimmed)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return undefined
+}
+
+function imageXErrorMessage(payload: unknown): string | undefined {
+  if (typeof payload !== 'object' || payload === null) return undefined
+  const error = (payload as { ResponseMetadata?: { Error?: unknown } }).ResponseMetadata?.Error
+  if (typeof error !== 'object' || error === null) return undefined
+  const record = error as { Code?: unknown; Message?: unknown }
+  const code = nonEmptyString(record.Code)
+  const message = nonEmptyString(record.Message)?.slice(0, 200)
+  if (code !== undefined && message !== undefined) return `${code}: ${message}`
+  return message ?? code ?? '未知错误'
+}
+
+export async function uploadDoubaoImages(
   credential: DoubaoCredential,
   images: readonly DoubaoImageSource[],
   options: DoubaoImageUploadOptions = {},
@@ -277,131 +297,206 @@ export async function uploadDoubaoImagesViaBrowser(
   if (typeof credential.cookie !== 'string' || credential.cookie.length === 0) {
     throw new Error('豆包图片上传需要有效的账号 Cookie')
   }
+  const fetchImpl = options.fetchImpl ?? fetch
+  const now = options.now ?? Date.now
   const timeout = AbortSignal.timeout(options.timeoutMs ?? DOUBAO_IMAGE_UPLOAD_TIMEOUT_MS)
   const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
   signal.throwIfAborted()
-  const session = (options.sessionFactory ?? (() => new ChromiumSession({
-    hideWindow: true,
-    profilePrefix: 'doubao-image-upload-',
-    label: '豆包图片上传',
-    notFoundHint: '（图片需经豆包官方页面上传，需要 Chromium 内核浏览器）',
-    overrideEnvName: 'DOUBAO_CHROME_PATH',
-  })))()
-  let stage = '启动浏览器'
+  let stage = '准备图片上传凭据'
   try {
-    stage = '启动浏览器'
-    await withAbort(session.start(), signal)
-    const cdp = session.cdp
-    if (cdp === undefined) throw new Error('豆包图片上传：浏览器调试通道未就绪')
-    const call = (
-      method: string,
-      params: Record<string, unknown> = {},
-      sessionId?: string,
-    ): Promise<unknown> => withAbort(
-      cdp.send(method, params, CDP_CALL_TIMEOUT_MS, sessionId),
+    const prepareHeaders = doubaoHeaders(credential.cookie, { 'Content-Type': 'application/json' })
+    const prepareUrl = `${DOUBAO_WEB_BASE_URL}${DOUBAO_PREPARE_UPLOAD_PATH}?${doubaoQuery(credential).toString()}`
+    const prepareRes = await fetchImpl(prepareUrl, {
+      method: 'POST',
+      headers: prepareHeaders,
+      body: JSON.stringify({ tenant_id: '5', scene_id: '5', resource_type: 2 }),
       signal,
-    )
-    stage = '注入账号 Cookie'
-    await call('Storage.setCookies', { cookies: doubaoCookieParams(credential.cookie) })
-    stage = '创建官方聊天页面'
-    const created = await call('Target.createTarget', { url: DOUBAO_CHAT_PAGE_URL }) as { targetId?: unknown }
-    if (typeof created.targetId !== 'string') throw new Error('豆包图片上传：无法创建官方聊天页面')
-    const attached = await call('Target.attachToTarget', {
-      targetId: created.targetId,
-      flatten: true,
-    }) as { sessionId?: unknown }
-    if (typeof attached.sessionId !== 'string') throw new Error('豆包图片上传：无法连接官方聊天页面')
-    const pageSessionId = attached.sessionId
-    stage = '启用页面调试事件'
-    await call('Page.enable', {}, pageSessionId)
-    await call('Network.enable', {}, pageSessionId)
-    await call('Runtime.enable', {}, pageSessionId)
-
-    const uploaded: DoubaoImageAttachment[] = []
-    for (const image of images) {
-      signal.throwIfAborted()
-      const file = join(tmpdir(), `dsh-doubao-image-${Date.now()}-${randomUUID()}.${image.format}`)
-      let unsubscribe: (() => void) | undefined
-      try {
-        writeFileSync(file, image.data)
-        let requestId: string | undefined
-        let uri: string | undefined
-        let responseOk = false
-        let responseStatus: number | undefined
-        let completed = false
-        let failure: string | undefined
-        unsubscribe = cdp.subscribe((event: CdpEvent) => {
-          if (event.sessionId !== pageSessionId) return
-          if (event.method === 'Network.requestWillBeSent') {
-            const params = event.params as {
-              requestId?: unknown
-              request?: { method?: unknown; url?: unknown }
-            }
-            const method = params.request?.method
-            if (method !== 'POST' && method !== 'PUT') return
-            const candidate = typeof params.request?.url === 'string'
-              ? doubaoUploadUriOf(params.request.url)
-              : undefined
-            if (candidate === undefined || typeof params.requestId !== 'string') return
-            requestId = params.requestId
-            uri = candidate
-            return
-          }
-          if (requestId === undefined || event.params.requestId !== requestId) return
-          if (event.method === 'Network.responseReceived') {
-            const status = (event.params.response as { status?: unknown } | undefined)?.status
-            responseStatus = typeof status === 'number' ? status : undefined
-            responseOk = typeof status === 'number' && status >= 200 && status < 300
-            if (!responseOk) failure = `对象存储返回 HTTP ${String(status)}`
-          } else if (event.method === 'Network.loadingFinished') {
-            completed = responseOk
-            if (!responseOk) failure ??= '上传响应未确认成功'
-          } else if (event.method === 'Network.loadingFailed') {
-            failure = '对象存储上传连接中断'
-          }
-        })
-        stage = `等待第 ${uploaded.length + 1} 张图片的对话输入框`
-        const rect = await composerRect(call, pageSessionId, signal)
-        const data = { items: [], files: [file], dragOperationsMask: 1 }
-        // 新页面可能先渲染输入框、后挂上传统处理器。第一次 drop 没产生任何
-        // 上传请求时做有界重试；一旦见到请求就绝不重复拖放，避免重复附件。
-        for (let attempt = 1; attempt <= 3 && requestId === undefined; attempt += 1) {
-          for (const type of ['dragEnter', 'dragOver', 'drop']) {
-            stage = `拖放第 ${uploaded.length + 1} 张图片（第 ${attempt} 次，${type}）`
-            await call('Input.dispatchDragEvent', { type, x: rect.x, y: rect.y, data }, pageSessionId)
-            await sleep(120, signal)
-          }
-          const retryDeadline = Date.now() + 2_500
-          while (requestId === undefined && Date.now() < retryDeadline) {
-            signal.throwIfAborted()
-            stage = `等待第 ${uploaded.length + 1} 张图片的上传请求（第 ${attempt} 次拖放后）`
-            await sleep(150, signal)
-          }
-        }
-        stage = `等待第 ${uploaded.length + 1} 张图片的对象存储完成事件`
-        while (!completed) {
-          signal.throwIfAborted()
-          if (failure !== undefined) throw new Error(`豆包图片上传失败：${failure}`)
-          const detail = requestId === undefined
-            ? '尚未捕获上传请求'
-            : `已捕获上传请求，HTTP=${responseStatus ?? '待响应'}，完成事件=${completed ? '已到' : '未到'}`
-          stage = `等待第 ${uploaded.length + 1} 张图片的对象存储完成事件（${detail}）`
-          await sleep(150, signal)
-        }
-        if (uri === undefined) throw new Error('豆包图片上传没有返回资源 URI')
-        uploaded.push({
-          sourceId: image.sourceId,
-          uri,
-          name: image.name,
-          format: image.format,
-        })
-      } finally {
-        unsubscribe?.()
-        try { unlinkSync(file) } catch { /* 临时目录最终会回收 */ }
+    })
+    const prepareText = await prepareRes.text()
+    if (!prepareRes.ok) {
+      const reason = doubaoUpstreamReasonOf(prepareText)
+      throw new Error(`豆包图片上传：准备上传凭据失败（HTTP ${prepareRes.status}${reason.length > 0 ? `：${reason}` : ''}）`)
+    }
+    const prepareEnvelope = parseDoubaoEnvelope(prepareText)
+    if (prepareEnvelope === undefined || prepareEnvelope.code !== 0) {
+      const detail = doubaoErrorText(prepareEnvelope)
+      throw new Error(`豆包图片上传：准备上传凭据失败${detail.length > 0 ? `（${detail}）` : ''}`)
+    }
+    const prepareData = prepareEnvelope.data as {
+      service_id?: unknown
+      upload_auth_token?: {
+        access_key?: unknown
+        secret_key?: unknown
+        session_token?: unknown
+        current_time?: unknown
       }
+    } | null | undefined
+    const serviceId = nonEmptyString(prepareData?.service_id)
+    const token = prepareData?.upload_auth_token
+    const accessKey = nonEmptyString(token?.access_key)
+    const secretKey = nonEmptyString(token?.secret_key)
+    const sessionToken = nonEmptyString(token?.session_token)
+    if (serviceId === undefined || accessKey === undefined || secretKey === undefined || sessionToken === undefined) {
+      throw new Error('豆包图片上传：准备上传凭据返回缺少必要字段')
+    }
+    const localNowMs = now()
+    const serverTimeMs = parseServerTimestampMs(token?.current_time)
+    const clockSkewMs = serverTimeMs !== undefined && Math.abs(serverTimeMs - localNowMs) > DOUBAO_CLOCK_SKEW_THRESHOLD_MS
+      ? serverTimeMs - localNowMs
+      : 0
+    const imageXBaseHeaders: Record<string, string> = {
+      'User-Agent': prepareHeaders['User-Agent']!,
+      Referer: 'https://www.doubao.com/chat/',
+      cookie: credential.cookie,
+    }
+    const uploaded: DoubaoImageAttachment[] = []
+    for (let index = 0; index < images.length; index += 1) {
+      signal.throwIfAborted()
+      const image = images[index]!
+      const label = `第 ${index + 1} 张图片`
+      const fileExtension = image.format.startsWith('.') ? image.format : `.${image.format}`
+      stage = `申请${label}上传地址`
+      const applySigned = signDoubaoImageXRequest({
+        method: 'GET',
+        pathname: DOUBAO_IMAGEX_PATHNAME,
+        query: {
+          Action: 'ApplyImageUpload',
+          Version: DOUBAO_IMAGEX_VERSION,
+          ServiceId: serviceId,
+          FileSize: String(image.data.byteLength),
+          FileExtension: fileExtension,
+        },
+        accessKey,
+        secretKey,
+        sessionToken,
+        date: new Date(now() + clockSkewMs),
+      })
+      const applyRes = await fetchImpl(`${DOUBAO_IMAGEX_ENDPOINT}?${applySigned.queryString}`, {
+        method: 'GET',
+        headers: { ...imageXBaseHeaders, ...applySigned.headers },
+        signal,
+      })
+      const applyText = await applyRes.text()
+      if (!applyRes.ok) {
+        const reason = doubaoUpstreamReasonOf(applyText)
+        throw new Error(`豆包图片上传：${label}申请上传地址失败（HTTP ${applyRes.status}${reason.length > 0 ? `：${reason}` : ''}）`)
+      }
+      let applyJson: Record<string, unknown> | undefined
+      try { applyJson = JSON.parse(applyText) as Record<string, unknown> } catch { applyJson = undefined }
+      const applyErr = imageXErrorMessage(applyJson)
+      if (applyErr !== undefined) {
+        throw new Error(`豆包图片上传：${label}申请上传地址失败（${applyErr}）`)
+      }
+      const uploadAddress = (applyJson?.Result as { UploadAddress?: unknown } | undefined)?.UploadAddress as {
+        SessionKey?: unknown
+        UploadHosts?: unknown
+        StoreInfos?: unknown
+      } | undefined
+      const sessionKey = nonEmptyString(uploadAddress?.SessionKey)
+      const uploadHost = Array.isArray(uploadAddress?.UploadHosts)
+        ? nonEmptyString(uploadAddress.UploadHosts[0])
+        : undefined
+      const storeInfo = Array.isArray(uploadAddress?.StoreInfos)
+        ? uploadAddress.StoreInfos[0] as { StoreUri?: unknown; Auth?: unknown } | undefined
+        : undefined
+      const storeUri = nonEmptyString(storeInfo?.StoreUri)
+      const auth = nonEmptyString(storeInfo?.Auth)
+      if (sessionKey === undefined || uploadHost === undefined || storeUri === undefined || auth === undefined) {
+        throw new Error(`豆包图片上传：${label}申请上传地址返回缺少必要字段`)
+      }
+
+      stage = `上传${label}到对象存储`
+      const normalizedHost = uploadHost.replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+      const bodyBytes = Buffer.from(image.data.buffer, image.data.byteOffset, image.data.byteLength)
+      const tosRes = await fetchImpl(`https://${normalizedHost}/upload/v1/${storeUri}`, {
+        method: 'POST',
+        headers: {
+          Authorization: auth,
+          'Content-CRC32': doubaoCrc32Hex(image.data),
+          'Content-Type': 'application/octet-stream',
+        },
+        body: bodyBytes,
+        signal,
+      })
+      const tosText = await tosRes.text()
+      if (!tosRes.ok) {
+        throw new Error(`豆包图片上传：${label}对象存储返回 HTTP ${tosRes.status}`)
+      }
+      if (tosText.length > 0) {
+        let tosJson: { code?: unknown; message?: unknown } | undefined
+        try { tosJson = JSON.parse(tosText) as { code?: unknown; message?: unknown } } catch { tosJson = undefined }
+        if (typeof tosJson?.code === 'number' && tosJson.code !== 2000 && tosJson.code !== 0) {
+          const message = nonEmptyString(tosJson.message)?.slice(0, 200)
+          throw new Error(`豆包图片上传：${label}对象存储上传失败（code ${tosJson.code}${message !== undefined ? `：${message}` : ''}）`)
+        }
+      }
+
+      stage = `提交${label}上传结果`
+      const commitBody = JSON.stringify({ SessionKey: sessionKey })
+      const commitSigned = signDoubaoImageXRequest({
+        method: 'POST',
+        pathname: DOUBAO_IMAGEX_PATHNAME,
+        query: {
+          Action: 'CommitImageUpload',
+          Version: DOUBAO_IMAGEX_VERSION,
+          ServiceId: serviceId,
+        },
+        body: commitBody,
+        accessKey,
+        secretKey,
+        sessionToken,
+        date: new Date(now() + clockSkewMs),
+      })
+      const commitRes = await fetchImpl(`${DOUBAO_IMAGEX_ENDPOINT}?${commitSigned.queryString}`, {
+        method: 'POST',
+        headers: {
+          ...imageXBaseHeaders,
+          ...commitSigned.headers,
+          'Content-Type': 'application/json',
+        },
+        body: commitBody,
+        signal,
+      })
+      const commitText = await commitRes.text()
+      if (!commitRes.ok) {
+        const reason = doubaoUpstreamReasonOf(commitText)
+        throw new Error(`豆包图片上传：${label}提交上传结果失败（HTTP ${commitRes.status}${reason.length > 0 ? `：${reason}` : ''}）`)
+      }
+      let commitJson: Record<string, unknown> | undefined
+      try { commitJson = JSON.parse(commitText) as Record<string, unknown> } catch { commitJson = undefined }
+      const commitErr = imageXErrorMessage(commitJson)
+      if (commitErr !== undefined) {
+        throw new Error(`豆包图片上传：${label}提交上传结果失败（${commitErr}）`)
+      }
+      const pluginResults = (commitJson?.Result as { PluginResult?: unknown } | undefined)?.PluginResult
+      const plugin = Array.isArray(pluginResults)
+        ? pluginResults[0] as {
+            ImageUri?: unknown
+            ImageWidth?: unknown
+            ImageHeight?: unknown
+            ImageFormat?: unknown
+          } | undefined
+        : undefined
+      const uri = nonEmptyString(plugin?.ImageUri) ?? storeUri
+      const width = typeof plugin?.ImageWidth === 'number' && plugin.ImageWidth > 0
+        ? plugin.ImageWidth
+        : undefined
+      const height = typeof plugin?.ImageHeight === 'number' && plugin.ImageHeight > 0
+        ? plugin.ImageHeight
+        : undefined
+      const format = nonEmptyString(plugin?.ImageFormat) ?? image.format
+      uploaded.push({
+        sourceId: image.sourceId,
+        uri,
+        name: image.name,
+        format,
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+      })
     }
     return uploaded
   } catch (error) {
+    if (options.signal?.aborted) throw error
     if (error instanceof Error && error.name === 'TimeoutError') {
       const wrapped = new Error(`豆包图片上传超时：${stage}`)
       wrapped.name = 'TimeoutError'
@@ -409,7 +504,5 @@ export async function uploadDoubaoImagesViaBrowser(
       throw wrapped
     }
     throw error
-  } finally {
-    session.dispose()
   }
 }
