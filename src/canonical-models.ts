@@ -602,9 +602,12 @@ export function canonicalKeyFor(
  */
 const CANONICAL_NAMES: Readonly<Record<string, string>> = Object.freeze({
   'deepseek-v4-1-flash': 'DeepSeek V4.1 Flash',
+  'deepseek-v4-1-flash-1214': 'DeepSeek V4.1 Flash 1214',
+  'deepseek-v4-1-flash-sg': 'DeepSeek V4.1 Flash SG',
   'deepseek-v4-flash': 'DeepSeek V4 Flash',
   'deepseek-v4-flash-0731': 'DeepSeek V4 Flash 0731',
   'deepseek-v4-pro': 'DeepSeek V4 Pro',
+  'deepseek-v4-pro-official': 'DeepSeek V4 Pro Official',
   'deepseek-flash': 'DeepSeek Flash',
   'glm-5-3': 'GLM-5.3',
   'glm-5-3-flash': 'GLM-5.3-Flash',

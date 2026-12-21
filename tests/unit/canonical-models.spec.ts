@@ -671,4 +671,48 @@ describe('deepseek 的日期快照后缀（-1017 / -0813）：归到对应无后
     expect(canonicalKeyFor('workbuddy', 'deepseek-v4.1-flash', 'Deepseek-V4.1-Flash')?.key)
       .toBe('deepseek-v4-1-flash')
   })
+
+  it('补齐的 3 个 DeepSeek 规范键拥有可读展示名且不改变归组', () => {
+    expect(canonicalDisplayName('deepseek-v4-pro-official')).toBe('DeepSeek V4 Pro Official')
+    expect(canonicalDisplayName('deepseek-v4-1-flash-1214')).toBe('DeepSeek V4.1 Flash 1214')
+    expect(canonicalDisplayName('deepseek-v4-1-flash-sg')).toBe('DeepSeek V4.1 Flash SG')
+
+    const traeProOfficial = canonicalKeyFor('trae', 'DeepSeek-V4-Pro-Official', 'DeepSeek-V4-Pro')
+    expect(traeProOfficial?.key).toBe('deepseek-v4-pro-official')
+    expect(canonicalDisplayName(traeProOfficial!.key)).toBe('DeepSeek V4 Pro Official')
+    expect(traeProOfficial?.key).not.toBe('deepseek-v4-pro')
+
+    const trae1214 = canonicalKeyFor('trae', 'deepseek-v4.1-flash-1214', 'DeepSeek-V4.1-Flash-1214')
+    expect(trae1214?.key).toBe('deepseek-v4-1-flash-1214')
+    expect(canonicalDisplayName(trae1214!.key)).toBe('DeepSeek V4.1 Flash 1214')
+    expect(trae1214?.key).not.toBe('deepseek-v4-1-flash')
+
+    const modelscope1214 = canonicalKeyFor('modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1214', 'DeepSeek-V4.1-Flash-1214')
+    expect(modelscope1214?.key).toBe('deepseek-v4-1-flash-1214')
+    expect(canonicalDisplayName(modelscope1214!.key)).toBe('DeepSeek V4.1 Flash 1214')
+
+    const workbuddySg = canonicalKeyFor('workbuddy', 'deepseek-v4.1-flash-sg', 'Deepseek-V4.1-Flash')
+    expect(workbuddySg?.key).toBe('deepseek-v4-1-flash-sg')
+    expect(canonicalDisplayName(workbuddySg!.key)).toBe('DeepSeek V4.1 Flash SG')
+    expect(workbuddySg?.key).not.toBe('deepseek-v4-1-flash')
+  })
+
+  it('当前可产出的 DeepSeek 规范键均有可读展示名', () => {
+    const keys = [
+      'deepseek-v4-1-flash',
+      'deepseek-v4-1-flash-1214',
+      'deepseek-v4-1-flash-sg',
+      'deepseek-v4-flash',
+      'deepseek-v4-flash-0731',
+      'deepseek-v4-flash-official',
+      'deepseek-v4-pro',
+      'deepseek-v4-pro-official',
+      'deepseek-flash',
+    ]
+    for (const key of keys) {
+      const display = canonicalDisplayName(key)
+      expect(display).not.toBe(key)
+      expect(display.startsWith('DeepSeek ')).toBe(true)
+    }
+  })
 })
