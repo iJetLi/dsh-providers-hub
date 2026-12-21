@@ -20,7 +20,7 @@
  * 只需 Bearer —— **不需要**官方客户端那套 `yy` / `x-timestamp` / `x-signature` 签名头
  * （该签名只用于每日签到端点，见 `src/minimax-signin.ts`）。
  *
- * ## ⚠️⚠️ 判据为什么落在 `name` 非空，而不是 `statusInfo` 无错码
+ * ## ⚠️⚠️ 判据为什么落在 `name` 非空 **或** `realUserID` 可采信（非空且非哨兵 `"0"`），而不是 `statusInfo` 无错码
  *
  * 两站的**参数缺失失败形态完全不同**（实测矩阵）：
  *
@@ -119,8 +119,9 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
  *
  * ⚠️ **`statusInfo` 有非零 `code` ⇒ 直接判取不到**：国内站缺 `biz_id` 就是
  *    靠这一条拦住的（`code=1200019` 且 `userInfo` 整块缺失）。
- *    而国际站那条 `code=0` 的坏数据由下面的 **`name` 非空** 拦住 ——
- *    两道判据缺一不可（各挡一个站）。
+ *    而国际站那条 `code=0` 的坏数据由下面的 **`name` 非空 或 `realUserID` 可采信**
+ *    （非空且非哨兵 `"0"`）拦住 —— 缺 `biz_id` 时两者都不满足，仍被拒绝；
+ *    合法账号上游偶发返回空昵称时，可采信的 `realUserID` 也能放行（issue #275）。
  */
 export function parseMinimaxUserIdentity(payload: unknown): MinimaxUserIdentity | undefined {
   const root = recordOf(payload)
