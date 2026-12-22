@@ -2240,10 +2240,13 @@ export function traeUsageFromTokenUsage(raw: Record<string, unknown>): TokenUsag
   // 未命中 = 总输入 - 命中 - 写入；钳到 0（见函数注释的「宁可少算」）。
   const billed = (promptTokens ?? 0) - (cacheRead ?? 0) - (cacheWrite ?? 0)
   const inputTokens = Math.max(0, billed)
+  const outputTokens = completionTokens ?? 0
 
   return {
     inputTokens,
-    outputTokens: completionTokens ?? 0,
+    outputTokens,
+    // DSH normalizeUsage 要求 totalTokens 覆盖互斥的 input/cache/output 总和。
+    totalTokens: inputTokens + outputTokens + (cacheRead ?? 0) + (cacheWrite ?? 0),
     ...cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {},
     ...cacheWrite !== undefined && cacheWrite > 0 ? { cacheWriteTokens: cacheWrite } : {},
     ...reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {},

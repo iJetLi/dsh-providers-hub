@@ -221,7 +221,7 @@ describe('astudioResponsesToChatSse —— 事件翻译', () => {
     ]))
     expect(textOf(chunks, 'reasoning-delta')).toBe('想一下')
     expect(textOf(chunks, 'text-delta')).toBe('答案')
-    expect(chunks.find((c) => c.type === 'usage')?.usage).toEqual({ inputTokens: 11, outputTokens: 5, reasoningTokens: 3 })
+    expect(chunks.find((c) => c.type === 'usage')?.usage).toEqual({ inputTokens: 11, outputTokens: 5, totalTokens: 16, reasoningTokens: 3 })
     expect(chunks.find((c) => c.type === 'finish')?.reason).toEqual({ kind: 'stop' })
   })
 
@@ -306,7 +306,7 @@ describe('astudioResponsesToChatSse —— 事件翻译', () => {
         },
       }],
     ]))
-    expect(chunks.find(c => c.type === 'usage')?.usage).toEqual({ inputTokens: 100, outputTokens: 2, ...expected })
+    expect(chunks.find(c => c.type === 'usage')?.usage).toEqual({ inputTokens: 100, outputTokens: 2, totalTokens: 102, ...expected })
   })
 
   it('缓存命中要从 inputTokens 里扣出来单列（否则缓存命中率显示偏大）', async () => {
@@ -317,7 +317,7 @@ describe('astudioResponsesToChatSse —— 事件翻译', () => {
         response: { status: 'completed', usage: { input_tokens: 100, output_tokens: 2, input_tokens_details: { cached_tokens: 60 } } },
       }],
     ]))
-    expect(chunks.find((c) => c.type === 'usage')?.usage).toEqual({ inputTokens: 40, outputTokens: 2, cacheReadTokens: 60 })
+    expect(chunks.find((c) => c.type === 'usage')?.usage).toEqual({ inputTokens: 40, outputTokens: 2, totalTokens: 102, cacheReadTokens: 60 })
   })
 
   it('error 事件被归成 LlmError（HTTP 200 + 流内错误不能当成功）', async () => {

@@ -383,7 +383,35 @@ describe('BuddyAdapter', () => {
         signal: new AbortController().signal,
       } as never)
       const usage = chunks.find((chunk) => chunk.type === 'usage')
-      expect(usage).toMatchObject({ usage: { inputTokens: 1000, outputTokens: 10, cacheReadTokens: 0 } })
+      expect(usage).toMatchObject({
+        usage: { inputTokens: 1000, outputTokens: 10, cacheReadTokens: 0, totalTokens: 1010 },
+      })
+    })
+
+    it('★★ 输出 totalTokens，并在上游给出 cache_write_tokens 时一并透传计入', async () => {
+      // Issue #288：totalTokens 缺席且 cacheWriteTokens 未定义时，DSH normalizeUsage 会整条丢弃 usage。
+      const adapter = makeAdapter({
+        fetchImpl: async () => sseResponse(
+          'data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,'
+          + '"prompt_tokens_details":{"cached_tokens":800,"cache_write_tokens":5}}}\n\n'
+          + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        ),
+      })
+      const chunks = await collectChunks(adapter, {
+        model: 'deepseek-v4.1-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        signal: new AbortController().signal,
+      } as never)
+      const usage = chunks.find((chunk) => chunk.type === 'usage')
+      expect(usage).toMatchObject({
+        usage: {
+          inputTokens: 200,
+          outputTokens: 10,
+          cacheReadTokens: 800,
+          cacheWriteTokens: 5,
+          totalTokens: 1015,
+        },
+      })
     })
 
     it('调用方显式给出的 maxTokens 优先于远端与兜底表', async () => {

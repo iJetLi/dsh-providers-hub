@@ -640,11 +640,44 @@ describe('consumeMinimaxSse', () => {
       { type: 'block-start', index: 1, blockType: 'text' },
       { type: 'text-delta', index: 1, text: '收到' },
       { type: 'block-end', index: 1, block: { type: 'text', text: '收到' } },
-      { type: 'usage', usage: { inputTokens: 46, outputTokens: 87, reasoningTokens: 85 } },
+      { type: 'usage', usage: { inputTokens: 46, outputTokens: 87, totalTokens: 133, reasoningTokens: 85 } },
       { type: 'finish', reason: { kind: 'stop' } },
     ])
     // ⚠️ signature_delta 必须**不产生任何 chunk**（它会污染正文）
     expect(JSON.stringify(chunks)).not.toContain('abc123')
+  })
+
+  it('★★ usage 带 totalTokens（含缓存读写，issue #288）', async () => {
+    const chunks = await collect([
+      'event: message_start',
+      'data: {"type":"message_start","message":{"id":"x","usage":{"input_tokens":81,"cache_read_input_tokens":128,"cache_creation_input_tokens":5}}}',
+      '',
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+      '',
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}',
+      '',
+      'event: content_block_stop',
+      'data: {"type":"content_block_stop","index":0}',
+      '',
+      'event: message_delta',
+      'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":14}}',
+      '',
+      'event: message_stop',
+      'data: {"type":"message_stop"}',
+    ].join('\n'))
+    const usage = chunks.find((c) => c.type === 'usage')
+    expect(usage).toEqual({
+      type: 'usage',
+      usage: {
+        inputTokens: 81,
+        outputTokens: 14,
+        cacheReadTokens: 128,
+        cacheWriteTokens: 5,
+        totalTokens: 228,
+      },
+    })
   })
 
   it('⚠️ 工具调用：input_json_delta 累积成完整 arguments', async () => {

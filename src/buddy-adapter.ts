@@ -4653,15 +4653,19 @@ export class BuddyAdapter extends LlmAdapter {
             // **恒为 0**（实测）——只认 prompt_tokens_details，误取会永远读到 0。
             const cachedTokens = readCacheTokenCount(data.usage.prompt_tokens_details?.cached_tokens)
               ?? readCacheTokenCount(data.usage.prompt_cache_hit_tokens)
-            const cacheWriteTokens = data.usage.prompt_tokens_details?.cache_write_tokens
+            const cacheWriteTokens = readCacheTokenCount(data.usage.prompt_tokens_details?.cache_write_tokens)
             const reasoningTokens = data.usage.completion_tokens_details?.reasoning_tokens
+            const inputTokens = promptTokens - (cachedTokens ?? 0)
+            const outputTokens = data.usage.completion_tokens ?? 0
             yield {
               type: 'usage',
               usage: {
                 // 与 codearts 一致：inputTokens 只计**未命中缓存**的部分，
                 // 命中部分单列 cacheReadTokens，否则缓存命中率显示会偏大。
-                inputTokens: promptTokens - (cachedTokens ?? 0),
-                outputTokens: data.usage.completion_tokens ?? 0,
+                inputTokens,
+                outputTokens,
+                // DSH normalizeUsage 要求 totalTokens 覆盖互斥的 input/cache/output 总和。
+                totalTokens: inputTokens + outputTokens + (cachedTokens ?? 0) + (cacheWriteTokens ?? 0),
                 ...cachedTokens !== undefined ? { cacheReadTokens: cachedTokens } : {},
                 ...cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? { cacheWriteTokens } : {},
                 ...reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {},

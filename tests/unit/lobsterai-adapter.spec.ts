@@ -1215,7 +1215,9 @@ describe('LobsteraiAdapter SSE 消费', () => {
       JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
     ]))
     const usage = (await collect(generateOptions(), adapter)).find((c) => c.type === 'usage')
-    expect(usage).toMatchObject({ usage: { inputTokens: 200, outputTokens: 10, cacheReadTokens: 800 } })
+    expect(usage).toMatchObject({
+      usage: { inputTokens: 200, outputTokens: 10, cacheReadTokens: 800, totalTokens: 1010 },
+    })
   })
 
   it('★★ 上游明确上报 cached_tokens=0 时必须保留（不能折成「没上报」）', async () => {
@@ -1233,7 +1235,32 @@ describe('LobsteraiAdapter SSE 消费', () => {
       JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
     ]))
     const usage = (await collect(generateOptions(), adapter)).find((c) => c.type === 'usage')
-    expect(usage).toMatchObject({ usage: { inputTokens: 1000, outputTokens: 10, cacheReadTokens: 0 } })
+    expect(usage).toMatchObject({
+      usage: { inputTokens: 1000, outputTokens: 10, cacheReadTokens: 0, totalTokens: 1010 },
+    })
+  })
+
+  it('★★ 透传 cache_write_tokens 并计入 totalTokens（#288）', async () => {
+    const { adapter } = makeAdapter(() => sseResponse([
+      JSON.stringify({
+        choices: [{ delta: { content: 'x' } }],
+        usage: {
+          prompt_tokens: 1000, completion_tokens: 10,
+          prompt_tokens_details: { cached_tokens: 800, cache_write_tokens: 5 },
+        },
+      }),
+      JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+    ]))
+    const usage = (await collect(generateOptions(), adapter)).find((c) => c.type === 'usage')
+    expect(usage).toMatchObject({
+      usage: {
+        inputTokens: 200,
+        outputTokens: 10,
+        cacheReadTokens: 800,
+        cacheWriteTokens: 5,
+        totalTokens: 1015,
+      },
+    })
   })
 
   it('上游把错误放进 SSE 帧时抛出 SERVER 错误', async () => {

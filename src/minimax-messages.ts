@@ -862,7 +862,15 @@ export async function* consumeMinimaxSse(
       `minimax: 模型未返回任何内容块${sample === '' ? '' : `（响应原文：${sample.slice(0, 500)}）`}`,
     )
   }
-  yield { type: 'usage', usage }
+  // DSH normalizeUsage 要求 totalTokens 覆盖互斥的 input/cache/output 总和。
+  yield {
+    type: 'usage',
+    usage: {
+      ...usage,
+      totalTokens: usage.inputTokens + usage.outputTokens
+        + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0),
+    },
+  }
   /**
    * ⚠️ 丢弃过空名 `tool_use` 时**不得**报 `tool-calls`。
    *

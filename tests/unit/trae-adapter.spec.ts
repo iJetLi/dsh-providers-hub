@@ -966,9 +966,10 @@ describe('TRAE 适配器 · SOLO SSE 到 OpenAI chunk 转换', () => {
       ))],
     })
     const chunks = await collect(adapter, BASIC_OPTIONS)
-    const usage = chunks.find((c) => c.type === 'usage') as { usage: { inputTokens: number; outputTokens: number; reasoningTokens?: number } } | undefined
+    const usage = chunks.find((c) => c.type === 'usage') as { usage: { inputTokens: number; outputTokens: number; totalTokens?: number; reasoningTokens?: number } } | undefined
     expect(usage?.usage.inputTokens).toBe(21)
     expect(usage?.usage.outputTokens).toBe(142)
+    expect(usage?.usage.totalTokens).toBe(163)
     expect(usage?.usage.reasoningTokens).toBe(135)
   })
 
@@ -993,12 +994,13 @@ describe('TRAE 适配器 · SOLO SSE 到 OpenAI chunk 转换', () => {
     })
     const chunks = await collect(adapter, BASIC_OPTIONS)
     const usage = chunks.find((c) => c.type === 'usage') as {
-      usage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; reasoningTokens?: number }
+      usage: { inputTokens: number; outputTokens: number; totalTokens?: number; cacheReadTokens?: number; reasoningTokens?: number }
     } | undefined
     expect(usage?.usage.cacheReadTokens).toBe(5120)
     // 5144 是**含缓存**的总输入，未命中量必须是减完的 24。
     expect(usage?.usage.inputTokens).toBe(24)
     expect(usage?.usage.outputTokens).toBe(32)
+    expect(usage?.usage.totalTokens).toBe(5176)
     expect(usage?.usage.reasoningTokens).toBe(30)
   })
 

@@ -3951,13 +3951,17 @@ export class CodeArtsAdapter extends LlmAdapter {
             const promptTokens = data.usage.prompt_tokens ?? 0
             const cachedTokens = readCacheTokenCount((data.usage as { prompt_tokens_details?: { cached_tokens?: number } }).prompt_tokens_details?.cached_tokens)
               ?? readCacheTokenCount((data.usage as { prompt_cache_hit_tokens?: number }).prompt_cache_hit_tokens)
-            const cacheWriteTokens = (data.usage as { prompt_tokens_details?: { cache_write_tokens?: number } }).prompt_tokens_details?.cache_write_tokens
+            const cacheWriteTokens = readCacheTokenCount((data.usage as { prompt_tokens_details?: { cache_write_tokens?: number } }).prompt_tokens_details?.cache_write_tokens)
             const reasoningTokens = (data.usage as { completion_tokens_details?: { reasoning_tokens?: number } }).completion_tokens_details?.reasoning_tokens
+            const inputTokens = promptTokens - (cachedTokens ?? 0)
+            const outputTokens = data.usage.completion_tokens ?? 0
             yield {
               type: 'usage',
               usage: {
-                inputTokens: promptTokens - (cachedTokens ?? 0),
-                outputTokens: data.usage.completion_tokens ?? 0,
+                inputTokens,
+                outputTokens,
+                // DSH normalizeUsage 要求 totalTokens 覆盖互斥的 input/cache/output 总和。
+                totalTokens: inputTokens + outputTokens + (cachedTokens ?? 0) + (cacheWriteTokens ?? 0),
                 ...cachedTokens !== undefined ? { cacheReadTokens: cachedTokens } : {},
                 ...cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? { cacheWriteTokens } : {},
                 ...reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {},

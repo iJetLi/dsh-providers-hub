@@ -441,10 +441,10 @@ describe('MagicrewAdapter.stream SSE（共享 consumeOpenAiSse）', () => {
     expect(chunks[1]).toEqual({ type: 'reasoning-delta', index: 0, text: '想' })
     expect(chunks[4]).toEqual({ type: 'text-delta', index: 1, text: '你好' })
 
-    // ⚠️ `usage` 形状由共享件决定：**没有** `totalTokens`（它不发这个字段）。
+    // ⚠️ `usage` 形状由共享件决定：包含 DSH 校验所需的 `totalTokens`。
     expect(chunks[6]).toEqual({
       type: 'usage',
-      usage: { inputTokens: 10, outputTokens: 5, reasoningTokens: 3 },
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15, reasoningTokens: 3 },
     })
     // block-end 是**权威覆盖**：上游没发块内容时由收尾一次性给全。
     expect(chunks[7]).toEqual({ type: 'block-end', index: 1, block: { type: 'text', text: '你好！' } })
