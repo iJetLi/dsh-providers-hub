@@ -80,6 +80,14 @@ export const CANONICAL_REASONING_EFFORTS: readonly string[] = Object.freeze([
   'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra',
 ])
 
+const DOUBAO_EFFORT_NAMES = new Map([
+  ['3', 'low'], ['4', 'medium'], ['5', 'high'], ['6', 'xhigh'], ['7', 'max'],
+])
+
+function declaredEffortName(id: string, provider?: string): string {
+  return provider === 'doubao' ? DOUBAO_EFFORT_NAMES.get(id) ?? id : id
+}
+
 /** 强度序里登记过的名字（= 我们认识它，不是拼写错误）。 */
 export function isKnownReasoningEffort(effort: string): boolean {
   return reasoningRankOf(effort) !== undefined
@@ -131,6 +139,7 @@ export type ReasoningEffortTranslation =
 export function translateReasoningEffort(
   requested: string,
   declared: readonly string[],
+  provider?: string,
 ): ReasoningEffortTranslation {
   if (declared.includes(requested)) return { kind: 'exact', effort: requested }
   const rank = reasoningRankOf(requested)
@@ -138,7 +147,7 @@ export function translateReasoningEffort(
   const wantOff = rank === 0
   let best: { effort: string; distance: number; rank: number } | undefined
   for (const candidate of declared) {
-    const candidateRank = reasoningRankOf(candidate)
+    const candidateRank = reasoningRankOf(declaredEffortName(candidate, provider))
     // 未登记的私有 id 不参与匹配：不知道它的强度，猜出来的档位没有依据。
     if (candidateRank === undefined) continue
     if ((candidateRank === 0) !== wantOff) continue
@@ -161,7 +170,8 @@ export function translateReasoningEffort(
  * 未登记且不是规范名的 id（上游新冒出来的档位）返回 undefined ——
  * 那种情况下「该填什么」我们确实不知道，不能编。
  */
-export function canonicalReasoningEffortFor(effort: string): string | undefined {
+export function canonicalReasoningEffortFor(id: string, provider?: string): string | undefined {
+  const effort = declaredEffortName(id, provider)
   if (CANONICAL_REASONING_EFFORTS.includes(effort)) return effort
   const rank = reasoningRankOf(effort)
   if (rank === undefined) return undefined

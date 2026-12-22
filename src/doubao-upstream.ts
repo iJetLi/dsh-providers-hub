@@ -367,6 +367,7 @@ function doubaoModeId(value: unknown): DoubaoModeId | undefined {
 
 export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel[] {
   type Appearance = {
+    readonly referenceOnly: boolean
     readonly itemId: number | undefined
     readonly name: string
     readonly tags: readonly string[]
@@ -393,6 +394,7 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
       const itemId = typeof record.item_id === 'number' || typeof record.item_id === 'string'
         ? String(record.item_id) : ''
       rows.push({
+        referenceOnly: Object.keys(record).every((field) => field === 'model_item_key' || field === 'item_id'),
         itemId: /^\d+$/.test(itemId) && Number.isSafeInteger(Number(itemId)) ? Number(itemId) : undefined,
         name: typeof record.name === 'string' ? record.name.trim() : '',
         tags: doubaoTagList(record.tag_list),
@@ -424,9 +426,10 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
     const chosen = candidates.filter((row) => modeOf(row) === modeId)
     const ids = new Set(chosen.flatMap(row => row.itemId === undefined ? [] : [row.itemId]))
     const itemId = ids.size === 1 ? [...ids][0] : undefined
-    const reasoning = chosen[0]?.reasoning
+    const declarations = chosen.filter((row) => !row.referenceOnly)
+    const reasoning = declarations[0]?.reasoning
     // Conflicting descriptions of the same route are not a reliable capability declaration.
-    const sameEfforts = reasoning !== undefined && chosen.every((row) => JSON.stringify(row.reasoning) === JSON.stringify(reasoning))
+    const sameEfforts = reasoning !== undefined && declarations.every((row) => JSON.stringify(row.reasoning) === JSON.stringify(reasoning))
     const display = [...chosen, ...rows]
     return {
       key,

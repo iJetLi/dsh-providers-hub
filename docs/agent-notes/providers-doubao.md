@@ -749,6 +749,16 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
 > ⚠️ 这些数字来自**作者真机抓包（Qwen 4 Max 文本 / 图片）**，仓内**没有**对应 fixture。
 > 单测里的目录、SSE 帧与图片 URI 全是**合成数据**，只能锁住代码语义，不是抓包证据。
 
+同一模式下，`default_model` 和 `support_models[]` 可能只引用模型键及菜单编号。
+仅含 `model_item_key` 和可选 `item_id` 的引用仍参与选路，但不参与思考档位的一致性比较。
+档位只取自所选模式的完整声明。没有完整声明、完整项缺少档位、显式关闭或声明冲突时，
+仍不公开档位。目录结构与实测对照见 [#279 的记录](https://github.com/iJetLi/dsh-providers-hub/pull/279#issuecomment-7926129861)。
+
+豆包声明的 `3 / 4 / 5 / 6 / 7` 分别对应 `low / medium / high / xhigh / max`。
+网关直连、聚合和自动路由均按目标模型实际声明的档位翻译，原生数字字符串仍可直接指定。
+例如仅有 `3 / 5 / 6` 时，`medium` 同距取高落到 `5`，`max` 落到 `6`。
+其他渠道的数字 id 保持原义。
+
 ### 7.2 切换模型重建会话、`model_choice` 拦截与清缓存
 
 - 会话缓存条目新增 `modelKey`（写入时为 `remote.key`）。读缓存时

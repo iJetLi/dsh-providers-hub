@@ -536,7 +536,7 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
           // 可以直接抄进 OpenAI 客户端的规范名；`efforts` 为空时它也为空
           // （该模型不声明档位 → 网关不下发任何档位，按模型默认走）。
           openai_efforts: reasoning?.openai_efforts ?? [],
-          resolutions: effortResolutions(declared),
+          resolutions: effortResolutions(declared, model.provider),
         }
       }),
     })

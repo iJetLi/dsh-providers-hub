@@ -811,7 +811,7 @@ export class AutoAdapter extends LlmAdapter {
       )
       return { ...base, reasoningEffort: undefined }
     }
-    const mapped = translateReasoningEffort(requestedEffort, declared)
+    const mapped = translateReasoningEffort(requestedEffort, declared, target.provider)
     if (mapped.kind === 'exact') return base
     if (mapped.kind === 'mapped') {
       this.ctx.logger?.warn?.(

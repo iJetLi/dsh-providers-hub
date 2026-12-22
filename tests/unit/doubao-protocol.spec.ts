@@ -120,6 +120,50 @@ describe('doubao model catalog parsing', () => {
     }
   })
 
+  describe('模型目录同时包含完整项和引用项', () => {
+    const key = 'person-qwen4-max'
+    const ref = { model_item_key: key, item_id: '10001' }
+    const item = {
+      model_item_key: key, item_id: 10001, default_mode: '3', name: 'Qwen 4 Max',
+      reasoning_effort_config: { option_list: [{ level: 3, name: '低' }, { level: 6, name: '极高' }] },
+    }
+    const mode = { mode_id: '3', show_reasoning_effort: true }
+
+    it.each([true, false])('保留完整项的档位，引用在前=%s', (first) => {
+      const refs = { default_model: ref, support_models: [ref] }
+      const list = { model_list: { item_list: [item] } }
+      const [model] = doubaoRemoteModels({ ...mode, ...(first ? { ...refs, ...list } : { ...list, ...refs }) })
+      expect(model?.reasoning?.efforts).toEqual([{ id: '3', name: '低' }, { id: '6', name: '极高' }])
+      const body = JSON.parse(buildDoubaoChatBody({
+        ...options, model: key, reasoningEffort: '6' as GenerateOptions['reasoningEffort'],
+      }, model!))
+      expect(body.option.need_deep_think).toBe(10001)
+      expect(body.option.model_config).toMatchObject({ model_item_key: key, reasoning_effort: '6' })
+    })
+
+    it('引用仍参与路由编号判定，只有引用时不生成档位', () => {
+      const [only] = doubaoRemoteModels({ ...mode, support_models: [ref] })
+      expect(only).toMatchObject({ key, modeId: '3', itemId: 10001 })
+      expect(only?.reasoning).toBeUndefined()
+      const [conflict] = doubaoRemoteModels({
+        ...mode, default_model: { ...ref, item_id: '10002' }, model_list: { item_list: [item] },
+      })
+      expect(conflict?.itemId).toBeUndefined()
+    })
+
+    it('完整项缺少档位、显式关闭或档位冲突时仍不公开档位', () => {
+      for (const other of [
+        { ...ref, name: 'Qwen 4 Max' },
+        { ...item, show_reasoning_effort: false },
+        { ...item, reasoning_effort_config: { option_list: [{ level: 5, name: '高' }] } },
+      ]) {
+        const [model] = doubaoRemoteModels({ ...mode, model_list: { item_list: [item, other] }, support_models: [ref] })
+        expect(model?.key).toBe(key)
+        expect(model?.reasoning).toBeUndefined()
+      }
+    })
+  })
+
   it('parses tag list (string + {text} shapes)', () => {
     expect(doubaoTagList(['小额免费', { text: '0.65x' }, 42])).toEqual(['小额免费', '0.65x'])
     expect(doubaoTagSuffix(['限时优惠 0.01x'])).toBe('限时优惠 0.01x')
@@ -576,17 +620,18 @@ describe('doubao reasoning catalog and stream blocks', () => {
     '',
   ].join('\n')).join('\n')
 
-  it('loads model-advertised efforts from a mocked menu response and notifies DSH once', async () => {
+  it('从包含引用的菜单加载模型档位并只通知一次 DSH', async () => {
     let fetchCount = 0
     let loadedCount = 0
+    const ref = { model_item_key: flash, item_id: '10001' }
     const model = {
-      model_item_key: flash, name: 'Flash', default_mode: 3,
+      model_item_key: flash, item_id: 10001, name: 'Flash', default_mode: 3,
       reasoning_effort_config: { option_list: [{ level: 3, name: '低' }, { level: 7, name: '最高' }] },
     }
     const envelope = {
       code: 0,
       data: { entry_list: [{ active_switch_conf: { menu_conf_v2: { mode_list: { item_list: [
-        { mode_id: '3', show_reasoning_effort: true, model_list: { item_list: [model] } },
+        { mode_id: '3', show_reasoning_effort: true, default_model: ref, model_list: { item_list: [model] }, support_models: [ref] },
       ] } } } }] },
     }
     const adapter = new DoubaoAdapter({
