@@ -20,6 +20,29 @@ import {
  * | Cline 的 Extra | `xhigh` | `max` | 400，整轮失败 |
  * | TRAE 的 Light / Extra High | `low` / `xhigh` | `light` / `extra_high` | 400，整轮失败 |
  */
+describe('豆包数字思考档位', () => {
+  it('仅对豆包解释数字，原生 id 优先且可双向翻译', () => {
+    const declared = ['3', '4', '5', '6', '7']
+    for (const [i, name] of ['low', 'medium', 'high', 'xhigh', 'max'].entries()) {
+      const id = declared[i]!
+      expect(canonicalReasoningEffortFor(id, 'doubao')).toBe(name)
+      expect(translateReasoningEffort(name, declared, 'doubao')).toMatchObject({ kind: 'mapped', effort: id })
+      expect(translateReasoningEffort(id, declared, 'doubao')).toEqual({ kind: 'exact', effort: id })
+      expect(canonicalReasoningEffortFor(id, 'other')).toBeUndefined()
+      expect(translateReasoningEffort(name, declared, 'other')).toEqual({ kind: 'unexpressible' })
+    }
+  })
+
+  it('只在已声明的档位中就近取值，保留关闭和未知档位的处理', () => {
+    const resolve = (value: string) => translateReasoningEffort(value, ['3', '5', '6'], 'doubao')
+    expect(resolve('medium')).toMatchObject({ kind: 'mapped', effort: '5' })
+    expect(resolve('max')).toMatchObject({ kind: 'mapped', effort: '6' })
+    expect(resolve('none')).toEqual({ kind: 'unexpressible' })
+    expect(resolve('4')).toEqual({ kind: 'unknown' })
+    expect(canonicalReasoningEffortFor('8', 'doubao')).toBeUndefined()
+  })
+})
+
 describe('reasoning-ladder：档位强度序', () => {
   it('规范名就是 CC Switch 档位多选器里的那 8 个（由弱到强）', () => {
     expect([...CANONICAL_REASONING_EFFORTS]).toEqual([

@@ -4028,7 +4028,7 @@ export class AggregateAdapter extends LlmAdapter {
     if (target.efforts.length === 0) {
       return this.ctx.llm.stream({ ...base, reasoningEffort: undefined })
     }
-    const mapped = translateReasoningEffort(requestedEffort, target.efforts)
+    const mapped = translateReasoningEffort(requestedEffort, target.efforts, target.provider)
     if (mapped.kind === 'exact') return this.ctx.llm.stream(base)
     if (mapped.kind === 'mapped') {
       return this.ctx.llm.stream({

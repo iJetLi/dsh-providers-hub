@@ -692,6 +692,48 @@ describe('Responses API 出口', () => {
  * 对不上，用户照着 DSH 界面上的名字填，得到 400 + 整轮不可用）。
  */
 describe('OpenAI gateway 思考档位（翻译层与对照表）', () => {
+  it('豆包两份目录与 Chat、Responses 实际下发的档位一致', async () => {
+    const port = await freePort()
+    const seen: Array<string | undefined> = []
+    const row = { provider: 'doubao', id: 'person-qwen4-max', name: 'Qwen' }
+    const model = 'doubao/person-qwen4-max'
+    const efforts = ['3', '5', '6'].map(id => ({ id, name: id }))
+    const gateway = createOpenAiGateway({
+      env: ENV(port),
+      llm: {
+        listProviders: () => [{ id: row.provider }],
+        listModels: async () => [row],
+        resolveModelInfo: async () => ({ ...row, reasoning: { efforts } }),
+        stream: options => {
+          seen.push(options.reasoningEffort)
+          return responseStream(options.signal)
+        },
+      },
+    })
+    await gateway.start()
+    try {
+      const auth = { key: 'test-key' }
+      const models = JSON.parse((await call(port, '/v1/models', auth)).body)
+      const table = JSON.parse((await call(port, '/v1/reasoning-efforts', auth)).body)
+      expect(models.data[0].reasoning.openai_efforts).toEqual(['low', 'high', 'xhigh'])
+      expect(table.data[0]).toMatchObject(models.data[0].reasoning)
+      expect(table.data[0].resolutions).toContainEqual({ requested: 'max', outcome: 'mapped', applied: '6' })
+      const chat = await call(port, '/v1/chat/completions', {
+        ...auth, method: 'POST', body: { model, messages: [{ role: 'user', content: 'hi' }], reasoning_effort: 'high' },
+      })
+      expect(chat.status).toBe(200)
+      for (const effort of ['max', '3']) {
+        const result = await call(port, '/v1/responses', {
+          ...auth, method: 'POST', body: { model, input: 'hi', reasoning: { effort } },
+        })
+        expect(result.status).toBe(200)
+      }
+      expect(seen).toEqual(['5', '6', '3'])
+    } finally {
+      await gateway.close()
+    }
+  })
+
   const TRAE = {
     listProviders: () => [{ id: 'trae' }],
     listModels: async () => [{ provider: 'trae', id: 'deepseek-v4.1-flash', name: 'Flash' }],

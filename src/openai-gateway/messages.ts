@@ -199,7 +199,7 @@ export function normalizeReasoningEffort(
   // 模型未声明档位（declared 为空）：明确**不下发**，而不是原样透传。
   // modelInfo 为 undefined 也走这里 —— 那不是「没有限制」，是「不知道」。
   if (declared.length === 0) return null
-  const result = translateReasoningEffort(value, declared)
+  const result = translateReasoningEffort(value, declared, provider)
   if (result.kind === 'exact') return result.effort
   if (result.kind === 'mapped') {
     onNotice?.({ requested: value, outcome: 'translated', applied: result.effort })

@@ -60,6 +60,7 @@ function effortIdOf(raw: unknown): string | undefined {
 export function effortView(
   efforts: readonly { id?: unknown; name?: unknown }[] | undefined,
   defaultEffort?: unknown,
+  provider?: string,
 ): GatewayEffortView | undefined {
   if (!Array.isArray(efforts)) return undefined
   const rows: GatewayEffortView['efforts'] = []
@@ -68,7 +69,7 @@ export function effortView(
   for (const effort of efforts) {
     const id = effortIdOf(effort?.id)
     if (id === undefined) continue
-    const canonical = canonicalReasoningEffortFor(id)
+    const canonical = canonicalReasoningEffortFor(id, provider)
     rows.push({
       id,
       name: effortIdOf(effort?.name) ?? id,
@@ -98,12 +99,12 @@ export function effortView(
  *
  * `unknown` 不属于本函数的输出：8 个规范名全部登记在强度序里，逐一必有其结局。
  */
-export function effortResolutions(declared: readonly string[]): GatewayEffortResolution[] {
+export function effortResolutions(declared: readonly string[], provider?: string): GatewayEffortResolution[] {
   if (declared.length === 0) {
     return CANONICAL_REASONING_EFFORTS.map((requested) => ({ requested, outcome: 'ignored' as const }))
   }
   return CANONICAL_REASONING_EFFORTS.map((requested) => {
-    const result = translateReasoningEffort(requested, declared)
+    const result = translateReasoningEffort(requested, declared, provider)
     if (result.kind === 'exact') return { requested, outcome: 'exact' as const, applied: result.effort }
     if (result.kind === 'mapped') return { requested, outcome: 'mapped' as const, applied: result.effort }
     return { requested, outcome: 'unexpressible' as const }
