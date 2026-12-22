@@ -394,6 +394,10 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
       const itemId = typeof record.item_id === 'number' || typeof record.item_id === 'string'
         ? String(record.item_id) : ''
       rows.push({
+        // ⚠️ 白名单：上游给引用项加任何新字段（name/sort/tag_list…）会退回档位抑制（fail-closed）。
+        //    own keys 必须全部落在 { model_item_key, item_id } 内才算引用；多一个字段就被当作
+        //    完整声明、因无档位而参与一致性比较 ⇒ 整组档位被隐藏。方向安全（不会误报能力），
+        //    但上游一旦扩充引用项元数据，旧病（引用项无档位覆盖完整项）会复发，需同步改这里。
         referenceOnly: Object.keys(record).every((field) => field === 'model_item_key' || field === 'item_id'),
         itemId: /^\d+$/.test(itemId) && Number.isSafeInteger(Number(itemId)) ? Number(itemId) : undefined,
         name: typeof record.name === 'string' ? record.name.trim() : '',
@@ -429,6 +433,8 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
     const declarations = chosen.filter((row) => !row.referenceOnly)
     const reasoning = declarations[0]?.reasoning
     // Conflicting descriptions of the same route are not a reliable capability declaration.
+    // ⚠️ JSON.stringify 比较对 key 顺序敏感：同一份内容 key 顺序不同也会按「冲突」处理
+    //    ⇒ 隐藏整组档位。这是保守方向（宁可少公开，不误报能力），保持现状，不要改成引用比较或排序归一化。
     const sameEfforts = reasoning !== undefined && declarations.every((row) => JSON.stringify(row.reasoning) === JSON.stringify(reasoning))
     const display = [...chosen, ...rows]
     return {

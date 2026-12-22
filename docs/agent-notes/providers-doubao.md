@@ -754,10 +754,30 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
 档位只取自所选模式的完整声明。没有完整声明、完整项缺少档位、显式关闭或声明冲突时，
 仍不公开档位。目录结构与实测对照见 [#279 的记录](https://github.com/iJetLi/dsh-providers-hub/pull/279#issuecomment-7926129861)。
 
-豆包声明的 `3 / 4 / 5 / 6 / 7` 分别对应 `low / medium / high / xhigh / max`。
-网关直连、聚合和自动路由均按目标模型实际声明的档位翻译，原生数字字符串仍可直接指定。
+豆包声明的 `3 / 4 / 5 / 6 / 7` 分别对应 `low / medium / high / xhigh / max`
+（`6 → xhigh` 而不是 `extra_high` 是刻意取舍，已由文档与测试锁定）。
+网关直连（`/v1/chat/completions`、`/v1/responses`、`/v1/models`、`/v1/reasoning-efforts`）
+与聚合路由已按目标模型实际声明的档位翻译，原生数字字符串仍可直接指定。
 例如仅有 `3 / 5 / 6` 时，`medium` 同距取高落到 `5`，`max` 落到 `6`。
 其他渠道的数字 id 保持原义。
+
+**auto 自动路由当前不含 doubao**：`AUTO_PROVIDERS` = `codearts / loomy / zcode / buddy /
+workbuddy / marvis`，所以 `auto-adapter.ts` 里把 `target.provider` 传给
+`translateReasoningEffort` 的那处透传是**前瞻**，对所有现有 auto 目标行为等价（保留它：
+通用正确、将来接 doubao 时就位）。将来把 doubao 加入 `AUTO_PROVIDERS` 时还要处理
+gateway → `jet-hub-auto` 一层看到的 provider 是 `jet-hub-auto`（不是 `doubao`）的问题
+⇒ 需另想办法，不能只靠这处透传。
+
+**已知边界 / follow-up**（本次不改行为）：
+
+- `doubaoRemoteModels` 的 `referenceOnly` 是白名单启发式：own keys 只认
+  `model_item_key` / `item_id`。上游给引用项加任何新字段（`name` / `sort` / `tag_list`…）
+  它就不再算引用 ⇒ 被当作完整声明、因无档位把整组档位抑制（fail-closed，方向安全但旧病复发）。
+- `sameEfforts` 用 `JSON.stringify` 比较各完整声明的档位，对 key 顺序敏感：
+  内容相同但 key 顺序不同会判冲突并隐藏档位（保守，刻意不改比较实现）。
+- `reasoning-default.ts` 的 `strongestDeclaredEffort` / `weakestThinkingEffort` 与
+  `session-title.ts` 仍不认豆包数字 id（`reasoningRankOf('3')` 为 `undefined`）⇒
+  恢复档位后「默认最强档」与标题降档对 doubao 还不生效，属 follow-up。
 
 ### 7.2 切换模型重建会话、`model_choice` 拦截与清缓存
 

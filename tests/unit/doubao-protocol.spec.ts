@@ -162,6 +162,34 @@ describe('doubao model catalog parsing', () => {
         expect(model?.reasoning).toBeUndefined()
       }
     })
+
+    it('同一模式的两个完整声明档位相同仍公开；缺档位/不同档位在两种顺序下都隐藏', () => {
+      // ⚠️ M19：如果 `sameEfforts` 的 JSON.stringify 比较被换成引用比较（===），
+      //    两个**内容相同但对象不同**的完整声明会被误判为冲突 ⇒ 档位被整组隐藏。
+      //    这里必须是两条独立的声明对象（各带自己的 reasoning_effort_config），
+      //    所以 `declarations` 至少 2 项（引用项已被滤掉，不参与比较）。
+      const twin = {
+        model_item_key: key, item_id: 10001, default_mode: '3', name: 'Qwen 4 Max 副本',
+        reasoning_effort_config: { option_list: [{ level: 3, name: '低' }, { level: 6, name: '极高' }] },
+      }
+      const [same] = doubaoRemoteModels({ ...mode, model_list: { item_list: [item, twin] }, support_models: [ref] })
+      expect(same?.reasoning?.efforts).toEqual([{ id: '3', name: '低' }, { id: '6', name: '极高' }])
+
+      // 完整项缺档位：有 name / default_mode 等字段 ⇒ 不是引用项，必须参与一致性比较。
+      const missing = { model_item_key: key, item_id: 10001, default_mode: '3', name: 'Qwen 4 Max（缺档位）' }
+      // 完整项档位不同：与 item 冲突 ⇒ 整组隐藏（两种先后顺序都验）。
+      const conflict = {
+        ...twin,
+        reasoning_effort_config: { option_list: [{ level: 5, name: '高' }] },
+      }
+      for (const other of [missing, conflict]) {
+        for (const list of [[item, other], [other, item]]) {
+          const [model] = doubaoRemoteModels({ ...mode, model_list: { item_list: list }, support_models: [ref] })
+          expect(model?.key).toBe(key)
+          expect(model?.reasoning).toBeUndefined()
+        }
+      }
+    })
   })
 
   it('parses tag list (string + {text} shapes)', () => {

@@ -1341,6 +1341,51 @@ describe('prepareCall：真实链路 prepareCall → call.stream', () => {
     ])
   })
 
+  it('档位逐候选翻译：doubao 的数字档按目标声明翻译（删掉 target.provider 透传必红）', async () => {
+    // ⚠️ 聚合的候选可以包含 doubao；它的思考档位 id 是数字字符串（3/5/6）。
+    //    翻译必须带着**目标候选的 provider** 进入 translateReasoningEffort，否则
+    //    数字 id 不会被识别为档位名 ⇒ 用户请求的 high 被判 unexpressible 静默摘掉。
+    //    断言落在 `ctx.llm.stream` 实际收到的 reasoningEffort 上（不是只断 helper）：
+    //    删掉 aggregate-adapter 的 `target.provider` 实参时，'5' 会变成 undefined。
+    const seen: Array<{ provider: string; effort: string | undefined }> = []
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (provider === 'doubao'
+          ? [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }]
+          : []),
+        listProviders: () => [{ id: 'doubao', name: 'doubao' }],
+        resolveModelInfo: async (provider: string) => (provider === 'doubao'
+          ? { reasoning: { efforts: [{ id: '3' }, { id: '5' }, { id: '6' }] } }
+          : undefined),
+        stream: (options: { provider: string; reasoningEffort?: string }) => {
+          seen.push({ provider: options.provider, effort: options.reasoningEffort })
+          return (async function* () { yield { type: 'text', text: 'ok' } })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async () => 100,
+    })
+    const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    const cases: ReadonlyArray<readonly [string, string | undefined]> = [
+      ['high', '5'],    // 规范名 high(5) 同距同强落到数字 5（mapped）
+      ['medium', '5'],  // medium(4) 距 '3'(low=3) 和 '5'(high=5) 都是 1 ⇒ 同距取高 → '5'
+      ['max', '6'],     // max(7) 在声明里无 exact，最近的已声明档位是 '6'(xhigh=6)
+      ['low', '3'],     // low(3) 就近落到 '3'
+      ['none', undefined], // 声明里没有关闭族 ⇒ 不可表达，摘掉字段（不是随便下发）
+    ]
+    for (const [requested, expected] of cases) {
+      seen.length = 0
+      for await (const _ of call.stream({
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        reasoningEffort: requested,
+      } as never)) { /* drain */ }
+      expect(seen).toEqual([{ provider: 'doubao', effort: expected }])
+    }
+  })
+
   it('带图请求只用声明支持图片的候选（不支持的那个被改道掉）', async () => {
     // ⚠️ 第一交付物：带图时**不能**把图发给没声明 image 的渠道 —— 失败现象会是
     // 上游报错（用户看不出真因）。判据是「发往序列里没有 codearts」。
