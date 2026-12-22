@@ -61,6 +61,41 @@ const llm = {
 }
 
 describe('OpenAI gateway HTTP server', () => {
+  it('魔搭两个流式入口在首帧前返回 HTTP 错误，成功时首帧只转发一次', async () => {
+    const port = await freePort()
+    const gateway = createOpenAiGateway({ env: ENV(port), llm: {
+      listProviders: () => [{ id: 'modelscope' }],
+      listModels: async () => [],
+      resolveModelInfo: async () => ({}),
+      stream: async function* (options) {
+        if (options.model === 'Org/Busy') {
+          yield { type: 'finish' as const, reason: { kind: 'error' as const,
+            failure: { code: 'QUOTA_EXCEEDED', status: 429, message: 'rate limited' } } }
+          return
+        }
+        if (options.model === 'Org/Down') throw Object.assign(new Error('no provider'), { failure: { status: 503 } })
+        yield { type: 'text-delta' as const, index: 0, text: 'first' }
+        yield { type: 'finish' as const, reason: { kind: 'stop' as const } }
+      },
+    } })
+    await gateway.start()
+    try {
+      for (const path of ['/v1/chat/completions', '/v1/responses']) {
+        for (const [name, status] of [['Busy', 429], ['Down', 503], ['OK', 200]] as const) {
+          const result = await call(port, path, { method: 'POST', key: 'test-key', body: {
+            model: 'modelscope/Org/' + name, stream: true,
+            ...path === '/v1/responses' ? { input: 'hello' } : { messages: [{ role: 'user', content: 'hello' }] },
+          } })
+          expect(result.status, result.body).toBe(status)
+          if (status !== 200) expect(JSON.parse(result.body).error.message).toBe(name === 'Busy' ? 'rate limited' : 'no provider')
+          else expect(result.body.match(/"delta":(?:"first"|\{"content":"first"\})/g)).toHaveLength(1)
+        }
+      }
+    } finally {
+      await gateway.close()
+    }
+  })
+
   it('两个入口的元信息、生成参数与响应使用目录原名，保留模型内的斜杠', async () => {
     const port = await freePort()
     const calls: string[] = []

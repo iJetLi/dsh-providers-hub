@@ -24,6 +24,33 @@ import {
 } from './responses.js'
 import { collectOpenAiCompletion, failureToOpenAiError, toOpenAiSse } from './stream.js'
 
+// 魔搭的限流、无服务商等错误常发生于首帧前。若已发送 SSE 200，
+// 只解析 choices 的客户端会把错误当成空回答。两个入口共用同一迭代器，
+// 只预读一帧，后续错误仍交给各自的流式协议处理。
+async function primeModelscopeStream(stream: AsyncIterable<StreamChunk>): Promise<AsyncIterable<StreamChunk>> {
+  const iterator = stream[Symbol.asyncIterator]()
+  const first = await iterator.next()
+  if (first.done) throw new OpenAiGatewayError('modelscope: 上游没有返回数据', 502, 'server_error', 'empty_response')
+  const chunk = first.value
+  if (chunk.type === 'finish' && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) {
+    await iterator.return?.()
+    const { message, status, code } = chunk.reason.failure
+    throw new OpenAiGatewayError(message, status ?? 502, 'server_error', code)
+  }
+  return (async function* () {
+    try {
+      yield chunk
+      for (;;) {
+        const next = await iterator.next()
+        if (next.done) return
+        yield next.value
+      }
+    } finally {
+      await iterator.return?.()
+    }
+  })()
+}
+
 export interface GatewayLogger {
   info(message: string): void
   warn(message: string): void
@@ -781,9 +808,10 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
         bridge: options.attachments,
         limits: options.imageLimits,
       })
-      const stream = options.llm.stream(markGatewayChannel(generate))
+      let stream = options.llm.stream(markGatewayChannel(generate))
       const fullId = `${route.provider}/${route.model}`
       if (body.stream === true) {
+        if (route.provider === 'modelscope') stream = await primeModelscopeStream(stream)
         writeSseHead(response)
         // ⚠️⚠️ 同 `handleResponses` 的缺陷（Gitee issue IKQODR 缺陷 1 §4.3）：
         //
@@ -851,12 +879,13 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
           + ' 无法用 DSH 的 ToolSchema 表达，已从本次请求丢弃',
         )
       })
-      const stream = options.llm.stream(markGatewayChannel(generate))
+      let stream = options.llm.stream(markGatewayChannel(generate))
       const fullId = `${route.provider}/${route.model}`
       // 响应 id 由网关生成：本网关**无状态**，这个 id 只用于客户端关联，
       // 不能拿它回来查（`GET /v1/responses/{id}` 一律 404）。
       const responseId = `resp_${randomUUID().replaceAll('-', '')}`
       if (body.stream === true) {
+        if (route.provider === 'modelscope') stream = await primeModelscopeStream(stream)
         writeSseHead(response)
         // ⚠️⚠️ 必须区分「循环为什么结束」（Gitee issue IKQODR 缺陷 1，用户报障）：
         //
