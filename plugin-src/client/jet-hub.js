@@ -13079,6 +13079,12 @@ export const __modelToggleForTest = ModelToggle;
 export const __creditBalanceRowForTest = CreditBalanceRow;
 
 /**
+ * 账号卡片，供测试真正渲染以断言 `credits?.extra?.zcodeQuotaNote` 的透传
+ * （PR #286 双审 F5 / 变异 M19）。不是公共 API：客户端 bundle 内部使用。
+ */
+export const __accountCardForTest = AccountCard;
+
+/**
  * 「Token 用量」面板，供测试真正渲染。
  *
  * ⚠️ 与上面两个导出同一条取舍：本组件要等账本 RPC 回来、hooks 跑过几轮才会

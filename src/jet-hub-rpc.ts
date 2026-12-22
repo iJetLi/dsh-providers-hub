@@ -1057,7 +1057,7 @@ export interface CreditsEndpointDeps<
    *
    * ⚠️ 省略时本端点行为与升级前**逐字节相同**（未接线 = 无回写）。
    */
-  writeBalance?: (accountId: string, balance: CreditBalance) => void
+  writeBalance?: (accountId: string, balance: CreditBalance | null, extra?: RpcCreditsBalanceExtra) => void
   /**
    * ★ **共享余额读数缓存**的**读**出口（2026-10-16，issue IKMCOO 缺陷 1 + 用户要求）。
    *
@@ -1070,10 +1070,10 @@ export interface CreditsEndpointDeps<
    *
    * ⇒ 本钩子让端点**先吃共享读数**（含陈旧兼顶），命中即零网络请求。
    *
-   * ## ⚠️ 形状约束与 `writeBalance` 同源（端点响应有 `extra` 等额外字段）
+   * ## ⚠️ 形状约束：`extra` 现在**随读数一起缓存**（双审 F3）
    *
-   * 本钩子返回的是**折叠后的** `CreditBalance`（缓存里那份），**不含** `extra`
-   * ⇒ 命中时**不得**同时回传 `extra`，否则那是编造。
+   * 返回 `{ balance, stale, at, error?, extra? }`；`extra` 是上次成功读数
+   * 真实带回来的（ZCode `zcodeQuotaNote` / Gemini `accountTier`），不是编造。
    *
    * @param accountId - 账号池条目 id。
    * @param force - `true` 时跳过缓存（含兼顶），强制回源 —— 面板「刷新」按钮。
@@ -1553,6 +1553,8 @@ export interface CachedCreditBalance {
   at: number
   /** 失败原因（人话）；成功时为 `undefined`。 */
   error?: string
+  /** 读数附带的 `extra`（ZCode note / Gemini accountTier 等；双审 F3）。 */
+  extra?: RpcCreditsBalanceExtra
 }
 
 /**
@@ -1592,6 +1594,7 @@ export function cachedBalanceOf(
       balance: reading.value as CreditBalance,
       stale: reading.stale === true,
       at: reading.at,
+      ...reading.extra === undefined ? {} : { extra: reading.extra as RpcCreditsBalanceExtra },
       ...reading.error === undefined ? {} : { error: reading.error },
     }
   }
@@ -1709,7 +1712,9 @@ export async function collectCreditBalances<TCredential = BuddyCredential, TProd
      *
      * ⚠️ **必须排在解析凭据之前**：缓存命中时我们压根不需要凭据 ——
      * 而「凭据读不到」正是最该显示旧值的那种失败（凭据可能被并发续期覆盖）。
-     * ⚠️ 命中时**不设 `extra`**（缓存里那份没有该字段，见 `readCachedBalance` 注释）。
+     * ★ 命中时 `extra` **随读数一起还原**（双审 F3：缓存现在会存 `extra`，
+     *   见 `readCachedBalance` 注释）—— ZCode 的 `zcodeQuotaNote` 才不会在
+     *   命中缓存后丢失并被改写成「余额查询失败」。
      * ⚠️ 兼顶读数（`stale: true`）**照样回传**，并带上 `error` 让 UI 标注
      *    「本次查询失败，显示的是 HH:MM 的数据」—— 这正是用户 2026-10-16 的要求：
      *    拿不到新数据就读旧数据，而不是直接返回错误。
@@ -1723,6 +1728,10 @@ export async function collectCreditBalances<TCredential = BuddyCredential, TProd
       const cached = await deps.readCachedBalance(entry.id, { force: deps.force === true })
       if (cached !== undefined) {
         balance = cached.balance
+        // ★ 缓存的 extra 也要还原（ZCode note / Gemini accountTier；双审 F3）：
+        //   否则「有 note 的空额度行」命中缓存后会丢掉 note，甚至被改写成
+        //   「余额查询失败」。
+        extra = cached.extra
         /**
          * ★ **缓存层已经给过确定结论 ⇒ 本账号不再回源**
          *（2026-12-12 独立对抗审计 P1-3）。
@@ -1871,7 +1880,12 @@ export async function collectCreditBalances<TCredential = BuddyCredential, TProd
     //    面板刚查过的那一条（同一个 `(provider, accountId)` 键）。
     //    ⚠️ 失败**不写**：失败是瞬时的，写进去会让折算侧把「刚失败过一次」当结论
     //    （`balance-cache.ts` 的 `write` 也自带这道守卫，两处一致）。
-    if (balance !== null) deps.writeBalance?.(entry.id, balance)
+    if (balance !== null || (error === undefined && extra !== undefined)) {
+      // ★ `balance === null` 也可写：只要它是**无 error 的确定结论**（ZCode 的
+      //   正常空额度 / 有可领计划的 note 行），共享缓存要能把 extra 一起存下来
+      //   （双审 F3）。失败读数（error 有值）仍然绝不写。
+      deps.writeBalance?.(entry.id, balance, extra)
+    }
   }
   return results
 }
@@ -10571,37 +10585,54 @@ function registerJetHubEndpoints(
           const results: RpcCreditsClaimAllResponse['results'] = []
           const outcomes: ClaimOutcome[] = []
           for (const account of accounts) {
-            const resolved = await ctx.credentials.resolve(credentialRef(account.credentialRef))
             let accountOutcomes: ClaimOutcome[]
-            if (!resolved) {
-              accountOutcomes = [{ kind: 'failed', code: -1, message: '凭据未配置' }]
-            } else {
-              let credential: ZcodeCredential | undefined
-              try {
-                credential = JSON.parse(resolved.value) as ZcodeCredential
-              } catch {
-                credential = undefined
-              }
-              if (credential === undefined) {
-                accountOutcomes = [{ kind: 'failed', code: -1, message: '凭据解析失败' }]
+            /**
+             * ★ 逐账号 try/catch（双审 F2 必改）：
+             * `fetchZcodeClaimablePlans` 对 401/429、业务码非 0、结构异常与网络错误
+             * 按 issue #285 一律**抛**；`fetchAllClaimablePlans` 仅在 marketing 非空时
+             * 吞掉 preview 错误，否则原样 rethrow ⇒ 一个账号 preview 失败就会让整个
+             * `credits.claimAll` reject，其余账号的领取结果全丢。
+             * ⇒ 与 `collectClaimResults` 同款：resolve 与 claimDailyFor 一起罩在
+             *   per-account try 里，异常只影响该账号（failed/-1），继续下一个账号。
+             */
+            try {
+              const resolved = await ctx.credentials.resolve(credentialRef(account.credentialRef))
+              if (!resolved) {
+                accountOutcomes = [{ kind: 'failed', code: -1, message: '凭据未配置' }]
               } else {
-                /**
-                 * captcha 回调：每次都现产一个新 param。
-                 * 缺浏览器时抛错由 `claimDailyFor` 内部转成可读的
-                 * failed outcome（不让整个端点失败）。
-                 *
-                 * ⚠⚠ **必须原样把 `config` 透传给 `mintCaptcha`**（真实缺陷，
-                 * Gitee issue IKJNPS）。region 与 param 必须是**同一份配置**签出来的：
-                 * 阿里云验签成对校验二者，不一致即 `400 / 3007`。此前这里**自己**去
-                 * 拉一份 captcha 配置（拿到的是服务端真实 region，如 `sgp`），
-                 * 而 `claimDailyFor` 的 region 走兜底常量 `cn` ⇒ 非 cn 区账号
-                 * 「一键领取」100% 失败（用户报障：15/15 全部 captcha 校验失败）。
-                 * 现在配置由 `claimDailyWith` 解析一次并传进来，两边天然同源。
-                 */
-                accountOutcomes = await zcode.claimDailyFor(credential, async (config) => {
-                  return await zcode.mintCaptcha(config)
-                })
+                let credential: ZcodeCredential | undefined
+                try {
+                  credential = JSON.parse(resolved.value) as ZcodeCredential
+                } catch {
+                  credential = undefined
+                }
+                if (credential === undefined) {
+                  accountOutcomes = [{ kind: 'failed', code: -1, message: '凭据解析失败' }]
+                } else {
+                  /**
+                   * captcha 回调：每次都现产一个新 param。
+                   * 缺浏览器时抛错由 `claimDailyFor` 内部转成可读的
+                   * failed outcome（不让整个端点失败）。
+                   *
+                   * ⚠⚠ **必须原样把 `config` 透传给 `mintCaptcha`**（真实缺陷，
+                   * Gitee issue IKJNPS）。region 与 param 必须是**同一份配置**签出来的：
+                   * 阿里云验签成对校验二者，不一致即 `400 / 3007`。此前这里**自己**去
+                   * 拉一份 captcha 配置（拿到的是服务端真实 region，如 `sgp`），
+                   * 而 `claimDailyFor` 的 region 走兜底常量 `cn` ⇒ 非 cn 区账号
+                   * 「一键领取」100% 失败（用户报障：15/15 全部 captcha 校验失败）。
+                   * 现在配置由 `claimDailyWith` 解析一次并传进来，两边天然同源。
+                   */
+                  accountOutcomes = await zcode.claimDailyFor(credential, async (config) => {
+                    return await zcode.mintCaptcha(config)
+                  })
+                }
               }
+            } catch (error) {
+              ctx.logger?.warn?.(`[jet-hub] credits.claimAll 账号 ${account.id} 失败: ${String(error)}`)
+              accountOutcomes = [{
+                kind: 'failed', code: -1,
+                message: error instanceof Error ? error.message : String(error),
+              }]
             }
             // ⚠ 一个账号可能有多条 outcome（多个 plan）——
             // `RpcCreditsClaimAccountResult` 只装一条，故逐条展开。
@@ -11345,8 +11376,12 @@ function registerJetHubEndpoints(
           ...balanceCacheOf() === undefined
             ? {}
             : {
-                writeBalance: (accountId, balance) =>
-                  balanceCacheOf()!.write(req.provider, accountId, { at: Date.now(), value: balance }),
+                writeBalance: (accountId, balance, extra) =>
+                  balanceCacheOf()!.write(req.provider, accountId, {
+                    at: Date.now(),
+                    value: balance,
+                    ...extra === undefined ? {} : { extra },
+                  }),
                 /**
                  * ★ 载荷的 `force`（面板「刷新积分」按钮，2026-10-16 审计 P1-1）。
                  *
@@ -11367,7 +11402,6 @@ function registerJetHubEndpoints(
                  *    这里按既有可选字段的同款读法解析，不改响应形状。
                  */
                 readCachedBalance: async (accountId, readOptions) => {
-                  if (req.provider === ZCODE.id) return undefined
                   // ⚠️ 判据**只用** `readOptions.force`（2026-10-16 审计 P1-1）：
                   //   原先这里 `|| payload.force === true` 兜底，看起来两条腿都通，
                   //   但上一行 `collectCreditBalances` 传的是**硬编码 `{}`**

@@ -324,7 +324,7 @@ import { AGGREGATE_PROVIDER, registerAggregateLlm } from './aggregate-adapter.js
 import { createExpiryProbe } from './aggregate-expiry.js'
 // ⚠️ 共享余额读数缓存（2026-10-15，规格 §5.7）：装配层建**一个**实例，
 //    `credits.balances` 端点与 buddy 系四家的折算共用它（见下面 `balanceCache` 的长注释）。
-import { createBalanceCache, createBalanceRefresher, REFRESH_PERIOD_FALLBACK_MS, type BalanceCacheEntry } from './balance-cache.js'
+import { balanceReadingFromDetailed, createBalanceCache, createBalanceRefresher, REFRESH_PERIOD_FALLBACK_MS, type BalanceCacheEntry } from './balance-cache.js'
 // ★ 余额读数的磁盘缓存（SWR 的写盘调度）：三个写盘时机见下方接线处。
 import { forgetSubagentParent, isSubagentSession, rememberSubagentParent, subagentParentCount } from './subagent-rotation.js'
 import { BALANCE_DISK_FLUSH_INTERVAL_MS, flushDisk as flushBalanceDisk, primeFromDisk as primeBalanceDiskCache } from './balance-disk-cache.js'
@@ -7307,8 +7307,14 @@ async function fetchBalanceReading(
   // ⚠️ `fetchBalanceDetailed` 优先（它带 `error` / `extra`，是既有端点的口径）。
   if (impl.fetchBalanceDetailed !== undefined) {
     const detailed = await impl.fetchBalanceDetailed(entry.credential, callContext)
-    if (detailed.balance === null) throw new Error(detailed.error ?? '余额查询失败')
-    return detailed.balance
+    /**
+     * ★ ZCode 的「有 note 的空额度」：`balance: null` + 无 `error` + `extra.zcodeQuotaNote`
+     * 是一个**确定结论**（正常空额度 / 有可领计划），不是查询失败（双审 F3）。
+     * 统一走 `balanceReadingFromDetailed`：把 `null` 与 `extra` 一起包装成
+     * `BalanceFetchValue` 进共享缓存；其它 provider 的 `extra`（如 Gemini
+     * `accountTier`）也一并随读数缓存。失败仍照旧抛错。
+     */
+    return balanceReadingFromDetailed(detailed)
   }
   if (impl.fetchBalance === undefined) throw new Error(`unsupported provider: ${provider}`)
   const balance = await impl.fetchBalance(entry.credential, callContext)
@@ -8599,6 +8605,3 @@ async function fetchBalanceReading(
     })
   })
 }
-
-
-

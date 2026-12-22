@@ -58,7 +58,8 @@ describe('fetchZcodeBalance 合并 preview', () => {
       seen.push(new Headers(init?.headers).get('authorization') ?? '')
       if (String(url).includes('/preview')) {
         expect(init?.redirect).toBe('error')
-        return Response.json({ code: 0 })
+        // issue #285：{code:0} 缺 data 是「字段缺失」，必须按错误暴露（双审 F1）。
+        return Response.json({ code: 0, data: { plans: [] } })
       }
       return Response.json(empty)
     }

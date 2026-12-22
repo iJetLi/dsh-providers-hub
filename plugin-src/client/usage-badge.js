@@ -3838,3 +3838,12 @@ function summarizeClaim(result) {
     notes,
   };
 }
+
+/**
+ * 展开态的完整徽标组件，仅供行为级单测真正渲染（PR #286 双审 F5 / M20·M21）。
+ *
+ * ⚠️ 不是公共 API：客户端 bundle 内部使用，外部不要依赖。导出它是因为
+ * 「`row.balance === null` 时 muted/warn 的 `data-tone` 与文案」只能在真实
+ * 渲染的完整组件里验证 —— 源码文本断言挡不住 `!row.error` 之类的条件被删。
+ */
+export const __usageBadgeActiveForTest = UsageBadgeActive;

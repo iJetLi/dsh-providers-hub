@@ -94,6 +94,15 @@ export interface BalanceReading {
   /** 失败原因（人话）；成功时为 `undefined`。 */
   error?: string
   /**
+   * ★ 端点响应里的 `extra`（如 Gemini 的 `accountTier`、ZCode 的 `zcodeQuotaNote`）。
+   *
+   * 本模块**不解释**它，只做搬运：`credits.balances` 命中缓存时把它原样还给
+   * 调用方，否则「有 note 的空额度行」命中缓存后会丢掉 note、被改写成
+   * 「余额查询失败」（双审 F3）。只有 `value` 是确定结论（含 `null` = 正常
+   * 空额度）时才有意义；失败读数（`error` 有值）不应携带它。
+   */
+  extra?: unknown
+  /**
    * ★ 这条读数**是不是上一次的成功值**（陈旧兼顶，2026-10-16 审计 P1-2 修正）。
    *
    * ## 为什么需要它（实测复现的缺陷）
@@ -139,6 +148,51 @@ export interface StaleBalanceReading {
   error?: string
   /** 该值是否来自上一次的缓存（`true` = 陈旧）。 */
   stale: boolean
+  /** 同 {@link BalanceReading.extra} —— 端点需要把 note 一起回传。 */
+  extra?: unknown
+}
+
+/**
+ * ★ 取数原语可以返回它来**同时**给出 `value` 与 `extra`（双审 F3）。
+ *
+ * `credits.balances` 的 `extra`（ZCode note / Gemini accountTier）不属于
+ * `CreditBalance`，而共享缓存的 `fetch` 契约原本只能返回 `value`。把两者一起
+ * 交给缓存后：命中缓存不丢 extra、`force` 回源后也仍能拿到 note。
+ * 没有 extra 的 provider 照旧直接返回 `CreditBalance`（行为逐字节不变）。
+ */
+export class BalanceFetchValue {
+  readonly value: unknown
+  readonly extra?: unknown
+
+  constructor(value: unknown, extra?: unknown) {
+    this.value = value
+    this.extra = extra
+  }
+}
+
+/**
+ * 把 `fetchBalanceDetailed` 的 `{ balance, error?, extra? }` 转成共享缓存
+ * `fetch` 能理解的返回形状（PR #286 双审 F3）。
+ *
+ * - `balance: null` + 无 `error` + 有 `extra`（ZCode 的有 note 空额度）⇒
+ *   确定结论：`BalanceFetchValue(null, extra)`，**不是**查询失败；
+ * - 其余 `balance: null` ⇒ 抛错（沿用旧口径：失败读数）；
+ * - 有 `balance` 且带 `extra`（Gemini `accountTier` 等）⇒ 一起缓存。
+ */
+export function balanceReadingFromDetailed(detailed: {
+  balance: unknown
+  error?: string
+  extra?: unknown
+}): unknown {
+  if (detailed.balance === null) {
+    if (detailed.error === undefined && detailed.extra !== undefined) {
+      return new BalanceFetchValue(null, detailed.extra)
+    }
+    throw new Error(detailed.error ?? '余额查询失败')
+  }
+  return detailed.extra === undefined
+    ? detailed.balance
+    : new BalanceFetchValue(detailed.balance, detailed.extra)
 }
 
 /** 一条要读的账号条目（**最少**只有 `id`；取数原语需要什么由调用方附带）。 */
@@ -386,7 +440,15 @@ export function createBalanceCache(options: BalanceCacheOptions): BalanceCache {
   const fetchReading = async (provider: string, entry: BalanceCacheEntry): Promise<BalanceReading> => {
     const at = now()
     try {
-      const value = await options.fetch(provider, entry)
+      const fetched = await options.fetch(provider, entry)
+      // ★ `BalanceFetchValue` = 取数原语**同时**给了 value 与 extra（双审 F3）。
+      const value = fetched instanceof BalanceFetchValue ? fetched.value : fetched
+      const extra = fetched instanceof BalanceFetchValue ? fetched.extra : undefined
+      const reading: BalanceReading = {
+        at,
+        value,
+        ...(extra === undefined ? {} : { extra }),
+      }
       /**
        * ⚠️⚠️ **成功读数统一在这里记账**（2026-10-16 对抗审计 P2 修正）。
        *
@@ -397,8 +459,8 @@ export function createBalanceCache(options: BalanceCacheOptions): BalanceCache {
        * ⚠️ 为什么必须独立于 `TtlCache` 的槽位：槽位会被**并发**下的另一条
        *   `get()` 覆盖成失败读数（实测两个并发 `readStale` 都拿不到兼顶值）。
        */
-      lastSuccess.set(keyOf(provider, entry.id), { at, value })
-      return { at, value }
+      lastSuccess.set(keyOf(provider, entry.id), reading)
+      return reading
     } catch (error) {
       // ⚠️⚠️ **中止必须原样上抛**（铁律的第四种形态）：
       //    它不是「读不到余额」，而是「这次请求被取消了」—— 记成 `error` 读数会让
@@ -559,7 +621,11 @@ export function createBalanceCache(options: BalanceCacheOptions): BalanceCache {
         .then((refreshed) => {
           if (refreshed.error !== undefined) return
           if (refreshed.stale === true || refreshed.value === undefined) return
-          noteDiskReading(provider, entry.id, { at: refreshed.at, value: refreshed.value })
+          noteDiskReading(provider, entry.id, {
+            at: refreshed.at,
+            value: refreshed.value,
+            ...(refreshed.extra === undefined ? {} : { extra: refreshed.extra }),
+          })
         })
         .catch(() => {
           // 后台刷新失败静默：用户此刻看到的是磁盘缓存，功能正常。
@@ -752,7 +818,12 @@ export function createBalanceCache(options: BalanceCacheOptions): BalanceCache {
         && memoryFresh.value.value !== undefined
       ) {
         // ★ 内存有**新鲜且成功**的值 ⇒ 直接用它（最高优先级）。
-        return { at: memoryFresh.value.at, value: memoryFresh.value.value, stale: false }
+        return {
+          at: memoryFresh.value.at,
+          value: memoryFresh.value.value,
+          stale: false,
+          ...(memoryFresh.value.extra === undefined ? {} : { extra: memoryFresh.value.extra }),
+        }
       }
 
       const diskReading = force ? undefined : readDiskReading(provider, accountId)
@@ -766,7 +837,11 @@ export function createBalanceCache(options: BalanceCacheOptions): BalanceCache {
          *（磁盘缓存本来就是一个合法的「上次成功值」，丢掉它是浪费）。
          * 但**不能**写进 `TtlCache` 槽（那会把它标成新鲜 → 见上面 `getServingStale` 的说明）。
          */
-        lastSuccess.set(key, { at: cached.at, value: cached.value })
+        lastSuccess.set(key, {
+          at: cached.at,
+          value: cached.value,
+          ...(cached.extra === undefined ? {} : { extra: cached.extra }),
+        })
         /**
          * ★★★ **命中磁盘后必须触发后台刷新**（2026-11-21 真实缺陷修复）。
          *
@@ -797,12 +872,21 @@ export function createBalanceCache(options: BalanceCacheOptions): BalanceCache {
             if (refreshed.error !== undefined) return
             if (refreshed.stale === true || refreshed.value === undefined) return
             lastSuccess.set(key, refreshed)
-            noteDiskReading(provider, accountId, { at: refreshed.at, value: refreshed.value })
+            noteDiskReading(provider, accountId, {
+              at: refreshed.at,
+              value: refreshed.value,
+              ...(refreshed.extra === undefined ? {} : { extra: refreshed.extra }),
+            })
           })
           .catch(() => {
             // 后台刷新失败完全静默：用户此刻看到的是磁盘缓存，功能正常。
           })
-        return { at: cached.at, value: cached.value, stale: true }
+        return {
+          at: cached.at,
+          value: cached.value,
+          stale: true,
+          ...(cached.extra === undefined ? {} : { extra: cached.extra }),
+        }
       }
       const fresh = await cache.get({ force })
 
@@ -829,9 +913,18 @@ export function createBalanceCache(options: BalanceCacheOptions): BalanceCache {
          * ⚠️ 只置脏标记，不写盘（写盘时机由 30 分钟定时器 / 退出钩子控制）。
          */
         if (fresh.stale !== true && fresh.value !== undefined) {
-          noteDiskReading(provider, accountId, { at: fresh.at, value: fresh.value })
+          noteDiskReading(provider, accountId, {
+            at: fresh.at,
+            value: fresh.value,
+            ...(fresh.extra === undefined ? {} : { extra: fresh.extra }),
+          })
         }
-        return { at: fresh.at, value: fresh.value, stale: false }
+        return {
+          at: fresh.at,
+          value: fresh.value,
+          stale: false,
+          ...(fresh.extra === undefined ? {} : { extra: fresh.extra }),
+        }
       }
 
       // ⚠️ 兼顶来源是**独立的最后成功值表**，不是 `TtlCache` 的槽位
@@ -868,6 +961,7 @@ export function createBalanceCache(options: BalanceCacheOptions): BalanceCache {
         value: previous.value,
         error: fresh.error,
         stale: true,
+        ...(previous.extra === undefined ? {} : { extra: previous.extra }),
       }
     },
 
@@ -1224,4 +1318,3 @@ export function createBalanceRefresher(
     isArmed: () => timer !== undefined,
   }
 }
-

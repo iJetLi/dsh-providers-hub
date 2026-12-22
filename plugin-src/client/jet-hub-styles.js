@@ -2987,6 +2987,7 @@ col.dim-jh-ledgerColAccount { width: 12.68%; }
 .dim-jh-badgeWinReset { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; color: var(--dsw-alias-label-tertiary); text-align: right; }
 .dim-jh-badgeValue { flex: none; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .dim-jh-badgeValue[data-tone="warn"] { color: var(--dsw-alias-state-warn-primary); font-weight: 500; }
+.dim-jh-badgeValue[data-tone="muted"] { color: var(--dsw-alias-label-tertiary, #8f959e); font-weight: 500; }
 .dim-jh-badgeNote { font-size: 10px; line-height: 14px; color: var(--dsw-alias-label-tertiary); }
 /* 签到：两个按钮并排、等分（本渠道按钮在不支持签到时不渲染，另一个占满整行）
    ⚠️ 保留 .5px 主题描边：浅色下 layer-2 底与弹窗底色几乎同色，无描边就看不出是按钮。 */

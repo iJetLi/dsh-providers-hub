@@ -52,6 +52,11 @@ import { join } from 'node:path'
  *
  * ⚠️ `BalanceReading` 的形状变化时**必须** +1：旧文件会被静默当成有效数据，
  * 缺字段的表现是「某个账号的余额显示成 0 / 空桶」—— 与「真的没余额」同形。
+ *
+ * ⚠️ 例外：PR #286 给 `BalanceReading` 加的 `extra?: unknown` 是**纯可选增量**
+ *  ——旧文件缺它时不会把任何读数读成 0 / 空桶（旧代码从不缓存 `balance:null`
+ *  的 note 行），只是暂时少了 note，下一次回源即补齐 ⇒ 刻意不升版本，避免
+ *  升级瞬间丢弃整份磁盘缓存。
  */
 const CACHE_VERSION = 1
 
@@ -296,8 +301,14 @@ function contentKeyOf(reading: unknown): string {
     const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     return Object.fromEntries(entries.map(([k, v]) => [k, stable(v)]))
   }
-  // 只取语义字段（`at` 刻意排除，见上）。
-  return JSON.stringify(stable({ value: record.value, error: record.error, stale: record.stale }))
+  // 只取语义字段（`at` 刻意排除，见上）。`extra` 也要参与：ZCode note / Gemini
+  // accountTier 变了就是用户看到的文案变了，必须落盘（双审 F3）。
+  return JSON.stringify(stable({
+    value: record.value,
+    error: record.error,
+    stale: record.stale,
+    extra: record.extra,
+  }))
 }
 
 export function noteDiskReading(provider: string, accountId: string, reading: unknown): void {

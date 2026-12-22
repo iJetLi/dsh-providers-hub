@@ -485,11 +485,14 @@ export interface ZcodeBalanceResult {
    * 同一账号 `balances` 返回 0 个桶、`preview` 返回 `…start-plan-trust-1003`。
    * 只读 `buckets` 会让面板显示 0，而用户实际能领 1 亿 tokens。
    *
-   * ⚠ 取不到时是**空数组**（不 undefined）：preview 失败属降级，
-   * 绝不能让它影响 `remaining`/`total` 本身。
+   * ⚠ 取不到时是**空数组**（不 undefined）；失败原因另记在
+   * {@link ZcodeBalanceResult.previewError} 里 —— 绝不改写
+   * `remaining`/`total` 本身，但也**不能把失败伪装成「没有可领」**。
    */
   claimablePlans: ZcodeClaimablePlanSummary[]
+  /** 上游既无可用额度桶、也无待生效计划，且 `balances`/`plans` 都确认是空（正常空额度）。 */
   emptyQuota?: true
+  /** `preview` 查询失败的原因（缺 `data` / 业务码非 0 / 结构异常 / 非 2xx）。 */
   previewError?: string
   /**
    * ★★ **已领取、但还没到生效时刻**的计划（实测 2026-10-23）。
@@ -830,8 +833,9 @@ export interface ZcodeClaimablePlanSummary {
  * ⇒ **每日赠送的 start-plan 额度不在 `balances` 桶里**，只在 `plans` 里。
  * 只读 `balances` ⇒ 面板显示 0，而用户实际能领 1 亿 tokens。
  *
- * ⚠ **失败一律降级为空数组**，绝不影响 `balance` 本身 ——
- *   余额是主体，preview 是补充。
+ * ⚠ **失败不改写 `remaining`/`total`**：余额是主体，preview 是补充；
+ *   但 preview 的失败原因保留在 `previewError` 里（issue #285：业务码非 0、
+ *   字段缺失、鉴权失败与网络异常都要按错误暴露，**绝不能伪装成空列表**）。
  *
  * ⚠ 走**同一个** `preview` 端点与 `fetchZcodeClaimablePlans` 一致；
  *   这里只是不解析成领取结果、只留展示要的三个字段（少一次字段耦合）。
@@ -872,7 +876,6 @@ async function readZcodePreview(credential: ZcodeCredential, fetchImpl: typeof f
   if (!response.ok) throw new ZcodePreviewError(`可领取计划查询失败（HTTP ${response.status}）`)
   const parsed = await response.json() as { code?: unknown; data?: { plans?: unknown } }
   const success = parsed?.code === 0 || parsed?.code === '0'
-  if (success && parsed.data === undefined) return []
   if ((!success && parsed?.code !== undefined) || !Array.isArray(parsed?.data?.plans)) {
     throw new ZcodePreviewError('可领取计划返回异常，请稍后重试')
   }
