@@ -911,6 +911,13 @@ export function createProviderCredits(
         // ⚠️ `null` = 上游既没下发额度桶、也没有待生效计划 ⇒ 如实说「查不到」，
         //    绝不显示成 0（见 `buildZcodeBalance` 尾部注释）。
         if (built === null) {
+          if (result.previewError) return fail(result.previewError)
+          if (result.claimablePlans?.length) {
+            return { balance: null, extra: { zcodeQuotaNote: `有 ${result.claimablePlans.length} 个待领取计划，领取后刷新额度` } }
+          }
+          if (result.emptyQuota) {
+            return { balance: null, extra: { zcodeQuotaNote: '暂无可用额度，可在 ZCode 查看编程套餐' } }
+          }
           return fail('上游未下发任何额度信息（既无可用额度桶，也无待生效计划）—— 这不等于额度为 0，请在 ZCode 客户端核对')
         }
         return ok(built)

@@ -17,7 +17,9 @@
  *   但本设计要支持国际版账号（其 start-plan 同样是这个形态）⇒ 必须合。
  */
 import { describe, expect, it } from 'vitest'
-import { fetchZcodeBalance } from '../../src/zcode-upstream.js'
+import { fetchZcodeBalance, fetchZcodeClaimablePlans } from '../../src/zcode-upstream.js'
+import { createProviderCredits } from '../../src/provider-credits.js'
+import { collectCreditBalances } from '../../src/jet-hub-rpc.js'
 import type { ZcodeCredential } from '../../src/zcode.js'
 
 const CRED = {
@@ -35,6 +37,68 @@ function stubFetch(balanceBody: unknown, previewBody: unknown) {
 }
 
 describe('fetchZcodeBalance 合并 preview', () => {
+  const empty = { code: 0, data: { balances: [], plans: [] } }
+
+  async function panel(fetchImpl: typeof fetch) {
+    const zcode = { fetchBalanceFor: () => fetchZcodeBalance(CRED, fetchImpl) }
+    const impl = createProviderCredits({ zcode } as never).zcode!
+    const [row] = await collectCreditBalances([{
+      id: 'zcode-test', provider: 'zcode', nickname: 'test', enabled: true,
+      credentialRef: 'ZCODE_TEST', createdAt: 1,
+    } as never], undefined, {
+      resolve: async () => ({ value: JSON.stringify(CRED) }) as never,
+      fetchBalanceDetailed: () => impl.fetchBalanceDetailed!(CRED as never, {} as never),
+    })
+    return row!
+  }
+
+  it('查询余额和签到预览均使用当前账号认证，预览禁止重定向', async () => {
+    const seen: string[] = []
+    const check: typeof fetch = async (url, init) => {
+      seen.push(new Headers(init?.headers).get('authorization') ?? '')
+      if (String(url).includes('/preview')) {
+        expect(init?.redirect).toBe('error')
+        return Response.json({ code: 0 })
+      }
+      return Response.json(empty)
+    }
+    const row = await panel(check)
+    expect(row.balance).toBeNull()
+    expect(row.error).toBeUndefined()
+    expect(row.extra?.zcodeQuotaNote).toContain('暂无可用额度')
+    await expect(fetchZcodeClaimablePlans({ ...CRED, zcode_jwt: 'another' }, check)).resolves.toEqual([])
+    expect(seen).toEqual(['Bearer jwt', 'Bearer jwt', 'Bearer another'])
+  })
+
+  it('可领取的计划不计入余额', async () => {
+    const row = await panel(stubFetch(empty, { code: 0, data: { plans: [{ plan_id: 'gift' }] } }))
+    expect(row.balance).toBeNull()
+    expect(row.error).toBeUndefined()
+    expect(row.extra?.zcodeQuotaNote).toContain('1 个待领取计划')
+  })
+
+  it('预览鉴权失败与正常空列表分开处理', async () => {
+    const denied: typeof fetch = async url => String(url).includes('/preview')
+      ? new Response(null, { status: 401 }) : Response.json(empty)
+    const row = await panel(denied)
+    expect(row.error).toContain('401')
+    expect(row.extra).toBeUndefined()
+    await expect(fetchZcodeClaimablePlans(CRED, denied)).rejects.toThrow('401')
+  })
+
+  it('业务错误和字段缺失不能当成已确认的空列表', async () => {
+    for (const [balance, preview] of [
+      [{ ...empty, code: 401 }, { code: 0 }],
+      [empty, { code: 500, data: { plans: [] } }],
+      [{ code: 0, data: {} }, { code: 0 }],
+      [empty, {}],
+    ]) {
+      const row = await panel(stubFetch(balance, preview))
+      expect(row.error).toBeTruthy()
+      expect(row.extra).toBeUndefined()
+    }
+  })
+
   it('★ balances 空 + preview 有 plan ⇒ 仍带出 claimablePlans', async () => {
     const r = await fetchZcodeBalance(CRED, stubFetch(
       { code: 0, data: { balances: [] } },

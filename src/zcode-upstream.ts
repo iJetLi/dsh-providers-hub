@@ -489,6 +489,8 @@ export interface ZcodeBalanceResult {
    * 绝不能让它影响 `remaining`/`total` 本身。
    */
   claimablePlans: ZcodeClaimablePlanSummary[]
+  emptyQuota?: true
+  previewError?: string
   /**
    * ★★ **已领取、但还没到生效时刻**的计划（实测 2026-10-23）。
    *
@@ -688,8 +690,9 @@ export async function fetchZcodeBalance(
   } catch {
     return undefined
   }
-  const data = parsed.data
-  if (data === undefined) return undefined
+  const data = parsed?.data
+  if (parsed?.code !== undefined && parsed.code !== 0 && parsed.code !== '0') return undefined
+  if (!data || typeof data !== 'object') return undefined
   if (typeof data.displayMode === 'string' && data.displayMode === 'enterprise') {
     // ⚠ 企业版**不下发额度数字**，也就没有可领活动 ⇒ 不发 preview 请求。
     return { enterprise: true, buckets: [], remaining: 0, total: 0, claimablePlans: [], pendingPlans: [] }
@@ -731,13 +734,16 @@ export async function fetchZcodeBalance(
     if (exp !== undefined && (expiresAt === undefined || exp < expiresAt)) expiresAt = exp
   }
 
+  const preview = await fetchClaimablePlans(credential, fetchImpl)
   return {
     buckets,
     remaining,
     total,
     expiresAt,
     planName: buckets[0]?.showName,
-    claimablePlans: await fetchClaimablePlans(credential, fetchImpl),
+    ...preview,
+    ...(Array.isArray(data.balances) && data.balances.length === 0 &&
+      Array.isArray(data.plans) && data.plans.length === 0 ? { emptyQuota: true as const } : {}),
     pendingPlans: pendingPlansOf(data.plans),
   }
 }
@@ -833,18 +839,9 @@ export interface ZcodeClaimablePlanSummary {
 async function fetchClaimablePlans(
   credential: ZcodeCredential,
   fetchImpl: typeof fetch,
-): Promise<ZcodeClaimablePlanSummary[]> {
+): Promise<Pick<ZcodeBalanceResult, 'claimablePlans' | 'previewError'>> {
   try {
-    const appVersion = zcodeCredentialAppVersion(credential)
-    const response = await fetchWithTimeout(
-      fetchImpl,
-      `${ZCODE_BILLING_PREVIEW_URL}?app_version=${encodeURIComponent(appVersion)}&platform=win32`,
-      { method: 'GET', headers: buildZcodeHeaders(credential, { json: false, appVersion }) },
-      15_000,
-    )
-    if (!response.ok) return []
-    const parsed = await response.json() as { data?: { plans?: unknown } }
-    const raw = Array.isArray(parsed.data?.plans) ? parsed.data.plans : []
+    const raw = await readZcodePreview(credential, fetchImpl, 15_000)
     const out: ZcodeClaimablePlanSummary[] = []
     for (const item of raw as Array<Record<string, unknown>>) {
       if (typeof item !== 'object' || item === null) continue
@@ -856,10 +853,30 @@ async function fetchClaimablePlans(
         ...(typeof item['amount'] === 'number' ? { amount: item['amount'] } : {}),
       })
     }
-    return out
-  } catch {
-    return []
+    return { claimablePlans: out }
+  } catch (error) {
+    return { claimablePlans: [], previewError: error instanceof ZcodePreviewError ? error.message : '可领取计划查询失败，请稍后重试' }
   }
+}
+
+class ZcodePreviewError extends Error {}
+
+async function readZcodePreview(credential: ZcodeCredential, fetchImpl: typeof fetch, timeout: number): Promise<unknown[]> {
+  const appVersion = zcodeCredentialAppVersion(credential)
+  const url = `${ZCODE_BILLING_PREVIEW_URL}?app_version=${encodeURIComponent(appVersion)}&platform=win32`
+  const response = await fetchWithTimeout(fetchImpl, url, {
+    method: 'GET',
+    redirect: 'error',
+    headers: buildZcodeHeaders(credential, { json: false, appVersion, authorization: `Bearer ${credential.zcode_jwt}` }),
+  }, timeout)
+  if (!response.ok) throw new ZcodePreviewError(`可领取计划查询失败（HTTP ${response.status}）`)
+  const parsed = await response.json() as { code?: unknown; data?: { plans?: unknown } }
+  const success = parsed?.code === 0 || parsed?.code === '0'
+  if (success && parsed.data === undefined) return []
+  if ((!success && parsed?.code !== undefined) || !Array.isArray(parsed?.data?.plans)) {
+    throw new ZcodePreviewError('可领取计划返回异常，请稍后重试')
+  }
+  return parsed.data.plans
 }
 
 /**
@@ -898,20 +915,7 @@ export async function fetchZcodeClaimablePlans(
   credential: ZcodeCredential,
   fetchImpl: typeof fetch = fetch,
 ): Promise<readonly ZcodeClaimablePlan[]> {
-  const appVersion = zcodeCredentialAppVersion(credential)
-  const url = `${ZCODE_BILLING_PREVIEW_URL}?app_version=${encodeURIComponent(appVersion)}&platform=win32`
-  const response = await fetchWithTimeout(fetchImpl, url, {
-    method: 'GET',
-    headers: buildZcodeHeaders(credential, { json: false, appVersion }),
-  }, 25_000)
-  if (!response.ok) return []
-  let parsed: { data?: { plans?: unknown } }
-  try {
-    parsed = await response.json() as typeof parsed
-  } catch {
-    return []
-  }
-  const raw = Array.isArray(parsed.data?.plans) ? parsed.data.plans : []
+  const raw = await readZcodePreview(credential, fetchImpl, 25_000)
   const plans: ZcodeClaimablePlan[] = []
   for (const item of raw) {
     if (typeof item !== 'object' || item === null) continue

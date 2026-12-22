@@ -478,7 +478,7 @@ describe('ZCode 请求头与错误映射', () => {
     expect(headers['X-Device-Mid']).toBe('device-1234')
   })
 
-  it('Authorization 只在显式要求时出现（balance 需要、preview 不需要）', () => {
+  it('Authorization 只在显式要求时出现', () => {
     expect(buildZcodeHeaders(credential)).not.toHaveProperty('Authorization')
     expect(buildZcodeHeaders(credential, { authorization: 'Bearer x' })).toHaveProperty('Authorization', 'Bearer x')
   })

@@ -1847,7 +1847,7 @@ export async function collectCreditBalances<TCredential = BuddyCredential, TProd
             balance = detailed.balance
             error = detailed.error
             extra = detailed.extra
-            if (balance === null && error === undefined) error = '余额查询失败'
+            if (balance === null && error === undefined && !extra?.zcodeQuotaNote) error = '余额查询失败'
           } else {
             balance = await fetchBalance(credential, product, entry.id)
             // 查询函数以 null 表示"查不到"（网络/业务码异常），与"余额为 0"不同
@@ -11367,6 +11367,7 @@ function registerJetHubEndpoints(
                  *    这里按既有可选字段的同款读法解析，不改响应形状。
                  */
                 readCachedBalance: async (accountId, readOptions) => {
+                  if (req.provider === ZCODE.id) return undefined
                   // ⚠️ 判据**只用** `readOptions.force`（2026-10-16 审计 P1-1）：
                   //   原先这里 `|| payload.force === true` 兜底，看起来两条腿都通，
                   //   但上一行 `collectCreditBalances` 传的是**硬编码 `{}`**

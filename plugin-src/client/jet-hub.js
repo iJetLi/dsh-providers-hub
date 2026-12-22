@@ -1483,7 +1483,7 @@ function formatPackageLine(pkg, windowDays, now, imminentDays) {
  * @param windowDays - 后端 `credits.balances` 回传的「临时积分」窗口（天）。
  *   有它才显示**临时 / 长期**两桶（CodeBuddy / WorkBuddy / TRAE / LobsterAI 带）。
  */
-function CreditBalanceRow({ balance, error, loading, windowDays, imminentDays, provider, actions }) {
+function CreditBalanceRow({ balance, error, loading, windowDays, imminentDays, provider, actions, zcodeQuotaNote }) {
   /**
    * 有 `actions`（重测 / 重置 / 停用 / 删除）时，这一行是**三列**网格：
    * `标签 | 余额 | 按钮`，按钮贴最右 —— 用户报障「底部那排按钮别单独占一行」。
@@ -1497,12 +1497,18 @@ function CreditBalanceRow({ balance, error, loading, windowDays, imminentDays, p
   const all = balance?.packages || [];
   // ⚠ 单位从**包**上取（ZCode 是 token，其余是积分），标签与格式化都按它走。
   const unit = all.find(p => p && p.unit)?.unit;
-  const label = provider === 'modelscope' ? '魔粒' : unitLabel(unit);
+  const label = provider === 'modelscope' ? '魔粒' : provider === 'zcode' && !unit ? '额度' : unitLabel(unit);
   if (loading) {
     return React.createElement('div', rowProps,
       React.createElement('dt', null, label),
       React.createElement('dd', { 'data-tone': 'muted' }, '读取中…'),
       // 读取中也要挂按钮：否则按钮会在读数到达的那一瞬从右侧跳出来。
+      actions === undefined ? null : actions);
+  }
+  if (provider === 'zcode' && !balance && !error && zcodeQuotaNote) {
+    return React.createElement('div', rowProps,
+      React.createElement('dt', null, label),
+      React.createElement('dd', { 'data-tone': 'muted' }, zcodeQuotaNote),
       actions === undefined ? null : actions);
   }
   if (error || !balance) {
@@ -2432,6 +2438,7 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
         ? React.createElement(CreditBalanceRow, {
             balance: credits?.balance ?? null,
             error: credits?.error,
+            zcodeQuotaNote: credits?.extra?.zcodeQuotaNote,
             loading: creditsLoading,
             // 「临时 / 长期」分桶的窗口天数（buddy 系 + TRAE + LobsterAI 有值）。
             windowDays,

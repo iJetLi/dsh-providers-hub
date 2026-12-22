@@ -1326,7 +1326,14 @@ export class ZcodeAuth extends Service {
    *   见 `model-gate.ts`），且这里只多一跳只读请求。
    */
   private async fetchAllClaimablePlans(credential: ZcodeCredential): Promise<ZcodeClaimablePlan[]> {
-    const preview = await fetchZcodeClaimablePlans(credential, this.fetchImpl)
+    let preview: readonly ZcodeClaimablePlan[]
+    try {
+      preview = await fetchZcodeClaimablePlans(credential, this.fetchImpl)
+    } catch (error) {
+      const marketing = await fetchZcodeMarketingPlans(credential, this.fetchImpl)
+      if (!marketing.length) throw error
+      return mergeZcodeClaimablePlans([], marketing)
+    }
     const marketing = await fetchZcodeMarketingPlans(credential, this.fetchImpl)
     return mergeZcodeClaimablePlans(preview, marketing)
   }

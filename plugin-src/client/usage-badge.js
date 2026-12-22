@@ -3247,7 +3247,7 @@ function UsageBadgeActive(props) {
             React.createElement('span', {
               key: 'v',
               className: 'dim-jh-badgeValue',
-              'data-tone': row.balance === null ? 'warn' : 'ok',
+              'data-tone': row.balance === null ? (row.extra?.zcodeQuotaNote && !row.error ? 'muted' : 'warn') : 'ok',
               /**
                * ★ 总积分的 tooltip（用户 2026-11-18：「总也要加上 tooltip 提示」）。
                *
@@ -3259,7 +3259,7 @@ function UsageBadgeActive(props) {
                *    两处各算一次必然漂移（本仓反复记录过的缺陷形态）。
                */
               title: row.balance === null
-                ? (row.error || '查询失败')
+                ? (row.error || row.extra?.zcodeQuotaNote || '查询失败')
                 : (() => {
                   const total = totalCreditsText(row.balance);
                   return total === null
@@ -3272,7 +3272,7 @@ function UsageBadgeActive(props) {
                * ⚠️ 查询失败时**不加前缀**（`总查询失败` 说不通），原样显示原因。
                */
             }, row.balance === null
-              ? (row.error || '查询失败')
+              ? (row.error || row.extra?.zcodeQuotaNote || '查询失败')
               // ⚠️ totalCreditsText 返回 null = 该单位没有「总额」语义（配额窗口）
               //    ⇒ 退化成 balanceLine（不带「总」前缀，否则读成「总5小时 6%」）
               : (() => {

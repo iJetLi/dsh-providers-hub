@@ -1172,6 +1172,7 @@ export interface RpcCreditsBalanceAccount {
  * 而这类读数注定还会增加（每加一个 provider 就多一批字段）。
  */
 export interface RpcCreditsBalanceExtra {
+  zcodeQuotaNote?: string
   /**
    * 账号规格短标签（`Pro` / `Free` / `Ultra`）。
    *
