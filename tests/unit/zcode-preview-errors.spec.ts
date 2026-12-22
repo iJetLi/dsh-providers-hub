@@ -48,13 +48,41 @@ async function panel(fetchImpl: typeof fetch) {
 }
 
 describe('preview 返回体：字段缺失与结构异常一律是错误（F1 / M5）', () => {
-  it('★★ {code:0} 缺 data ⇒ fetchZcodeClaimablePlans 抛 + 面板行有 error、无 muted note（回归 F1）', async () => {
+  it('★★ {code:0} 缺 data ⇒ fetchZcodeClaimablePlans（签到路径）仍抛 —— 严格不走宽容分支', async () => {
     const bad = stubFetch(EMPTY_BALANCE, { code: 0 })
     await expect(fetchZcodeClaimablePlans(CRED, bad)).rejects.toThrow('可领取计划返回异常')
-    const row = await panel(bad)
+  })
+
+  it('★★ 余额展示窄兼容：balances/plans 皆空 + preview 数字 code 0 且 data 缺席 ⇒ 无 previewError、暂无可用额度（2026-12-22 真机实测）', async () => {
+    const compat = stubFetch(EMPTY_BALANCE, { code: 0, msg: 'ok', logid: 'x' })
+    const b = await fetchZcodeBalance(CRED, compat)
+    expect(b?.previewError).toBeUndefined()
+    expect(b?.claimablePlans).toEqual([])
+    expect(b?.emptyQuota).toBe(true)
+    const row = await panel(compat)
     expect(row.balance).toBeNull()
-    expect(row.error).toContain('可领取计划返回异常')
-    expect(row.extra).toBeUndefined()
+    expect(row.error).toBeUndefined()
+    expect(row.extra?.zcodeQuotaNote).toContain('暂无可用额度')
+  })
+
+  it('★★ 同一 preview（code 0 无 data）但余额有桶 ⇒ 仍记 previewError（缺 data 不能单独判断有没有套餐）', async () => {
+    const withBucket = { code: 0, data: { balances: [{ total_units: 5, used_units: 1, remaining_units: 4, available_units: 4, unit_type: 'token' }], plans: [] } }
+    const r = await fetchZcodeBalance(CRED, stubFetch(withBucket, { code: 0 }))
+    expect(r?.buckets.length).toBe(1)
+    expect(r?.previewError).toContain('可领取计划返回异常')
+    expect(r?.emptyQuota).toBeUndefined()
+  })
+
+  it('★ 窄兼容不适用于字符串 code:"0" + data 缺席（仍记 previewError）', async () => {
+    const r = await fetchZcodeBalance(CRED, stubFetch(EMPTY_BALANCE, { code: '0' }))
+    expect(r?.previewError).toContain('可领取计划返回异常')
+  })
+
+  it('★★ data:{} / data:null 仍是错误（只有「整个 data 缺席」才走窄兼容）', async () => {
+    for (const body of [{ code: 0, data: {} }, { code: 0, data: null }]) {
+      const r = await fetchZcodeBalance(CRED, stubFetch(EMPTY_BALANCE, body))
+      expect(r?.previewError).toContain('可领取计划返回异常')
+    }
   })
 
   it('★★ data.plans 非数组（"abc"）⇒ 抛 + 面板行有 error，不得当空列表（M5）', async () => {

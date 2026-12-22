@@ -737,7 +737,14 @@ export async function fetchZcodeBalance(
     if (exp !== undefined && (expiresAt === undefined || exp < expiresAt)) expiresAt = exp
   }
 
-  const preview = await fetchClaimablePlans(credential, fetchImpl)
+  /**
+   * 余额接口**明确**给出 `balances: []` 与 `plans: []`（两个空数组）才有 `emptyQuota`；
+   * 也只有这时，preview 的「数字 code 0 + data 缺席」才按「没有可领取计划」兼容。
+   * 「不折算成余额 0、不据此判定已签到」—— 只影响展示。
+   */
+  const emptyArrays = Array.isArray(data.balances) && data.balances.length === 0 &&
+    Array.isArray(data.plans) && data.plans.length === 0
+  const preview = await fetchClaimablePlans(credential, fetchImpl, { tolerateMissingData: emptyArrays })
   return {
     buckets,
     remaining,
@@ -745,8 +752,7 @@ export async function fetchZcodeBalance(
     expiresAt,
     planName: buckets[0]?.showName,
     ...preview,
-    ...(Array.isArray(data.balances) && data.balances.length === 0 &&
-      Array.isArray(data.plans) && data.plans.length === 0 ? { emptyQuota: true as const } : {}),
+    ...(emptyArrays ? { emptyQuota: true as const } : {}),
     pendingPlans: pendingPlansOf(data.plans),
   }
 }
@@ -843,6 +849,7 @@ export interface ZcodeClaimablePlanSummary {
 async function fetchClaimablePlans(
   credential: ZcodeCredential,
   fetchImpl: typeof fetch,
+  options: { tolerateMissingData?: boolean } = {},
 ): Promise<Pick<ZcodeBalanceResult, 'claimablePlans' | 'previewError'>> {
   try {
     const raw = await readZcodePreview(credential, fetchImpl, 15_000)
@@ -859,11 +866,28 @@ async function fetchClaimablePlans(
     }
     return { claimablePlans: out }
   } catch (error) {
+    /**
+     * ★ 窄范围兼容（2026-12-22 真机实测，PR #286 评论 7949375464）：
+     * 官方 ZCode 4.2.1 在**没有可领取计划**时，`/billing/preview` 返回
+     * HTTP 200 + 数字 `code: 0`，**整个 `data` 字段缺席**（响应只有 code/msg/logid）。
+     * 上一轮 F1 把「缺 data」一律当错误 ⇒ 余额接口已经明确 `balances: [] + plans: []`
+     * 的空额度账号被 `previewError` 覆盖，又显示成「可领取计划返回异常」。
+     *
+     * 只在**余额展示路径**、且余额已给出两个空数组（`tolerateMissingData`）时，
+     * 把「数字 code 0 + data 缺席」当成「没有可领取计划」。其它形态
+     * （`data: {}` / `data: null` / `plans` 类型异常 / `code: '0'` 字符串 / 401 / 业务失败）
+     * 仍是错误；签到路径 `fetchZcodeClaimablePlans` 不走这个宽容分支（严格校验）。
+     */
+    if (options.tolerateMissingData === true && error instanceof ZcodePreviewMissingDataError) {
+      return { claimablePlans: [] }
+    }
     return { claimablePlans: [], previewError: error instanceof ZcodePreviewError ? error.message : '可领取计划查询失败，请稍后重试' }
   }
 }
 
 class ZcodePreviewError extends Error {}
+/** `code: 0`（数字）+ `data` 整个缺席 —— 只在余额展示路径的窄范围兼容里可视为「无计划」。 */
+class ZcodePreviewMissingDataError extends ZcodePreviewError {}
 
 async function readZcodePreview(credential: ZcodeCredential, fetchImpl: typeof fetch, timeout: number): Promise<unknown[]> {
   const appVersion = zcodeCredentialAppVersion(credential)
@@ -876,6 +900,17 @@ async function readZcodePreview(credential: ZcodeCredential, fetchImpl: typeof f
   if (!response.ok) throw new ZcodePreviewError(`可领取计划查询失败（HTTP ${response.status}）`)
   const parsed = await response.json() as { code?: unknown; data?: { plans?: unknown } }
   const success = parsed?.code === 0 || parsed?.code === '0'
+  /**
+   * `data` 整个缺席：**上一轮 F1 统一当错误**。2026-12-22 真机实测（PR #286 评论
+   * 7949375464）：官方 ZCode 4.2.1 的 preview 成功响应**本来就没有 `data`**
+   * （只有 code/msg/logid，`code: 0` 为数字）—— 所以拆出一个专用错误类型，
+   * 让余额展示路径在「余额已确认空额度」时把它当「没有可领取计划」。
+   * 签到路径与其它调用方拿到的仍是 `ZcodePreviewError`（严格）。
+   */
+  if (success && parsed?.data === undefined) {
+    if (parsed?.code === 0) throw new ZcodePreviewMissingDataError('可领取计划返回异常，请稍后重试')
+    throw new ZcodePreviewError('可领取计划返回异常，请稍后重试')
+  }
   if ((!success && parsed?.code !== undefined) || !Array.isArray(parsed?.data?.plans)) {
     throw new ZcodePreviewError('可领取计划返回异常，请稍后重试')
   }
