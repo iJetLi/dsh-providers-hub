@@ -418,7 +418,7 @@ pnpm test:e2e:marvis
     `deepseek-v4-pro-external` `requests:2 / reportedRequests:2 / errors:0`；
     `deepseek-v4.1-flash-official` `requests:7 / reportedRequests:7 / errors:0`。
   （证据来自 DSH 会话日志 `assistant/message` 的 `usage` + `stream` 与插件账本；凭据/请求头原文不落盘。）
-- **纯 JS 出票的合规/产品风险（待用户/维护者裁定）**：见文末一节。
+- **纯 JS 出票的合规/产品裁定（2026-12-23 用户批准）**：见文末一节。
 
 ## ⚠️ 内容级风控指纹改写：2026-11-15 起 `marvis` 也登记在 `TENCENT_PROVIDERS` 里
 
@@ -939,7 +939,7 @@ return rewriteMarvisBlockedIdentities(rewriteTencentContentFingerprints(text, pr
 > **2026-12-23 更新**：本节记录的「不可离线复刻」技术结论已被后续纯 JS 实现取代（见文末 2026-12-23 一节）；
 > 本节其余实验取证（与内容/账号/场景无关、`4100403` 先于 `4100404` 等）**仍然有效**，作为历史保留。
 > 「不采纳往安装目录写 sitecustomize hook」的裁定**仍然有效**；纯 JS 路线的合规/产品裁定
-> **尚未有用户/维护者结论**（待定）。
+> **2026-12-23 用户已批准**（见文末一节）。
 
 > **这一节推翻上面「身份句替换表」的有效性前提** —— 改任何身份句相关代码前先读它。
 > GitHub PR #126 提的「注入 uskey 钩子」方案已由用户拍板**不采纳**（原因见下），代码未合入。
@@ -1024,20 +1024,20 @@ PR #126 的做法：往 `MarvisAgent\<version>\_internal\sitecustomize.py` 写�
 - 探针只打印 `status` 与 `code`，**不要打印 token / openid**。
 
 
-## 2026-12-23：纯 JS 的 uskey + qimei36 实现已接入（合规/产品裁定待定）
+## 2026-12-23：纯 JS 的 uskey + qimei36 实现已接入（用户已批准）
 
-> ⚠️ **合规/产品门禁：待用户/维护者裁定，尚无结论。**
+> ✅ **合规/产品裁定（2026-12-23）：用户批准。**
 >
-> 本 PR 的实现路线是：不碰第三方安装目录、不扫堆、不读 DPAPI，纯 JS 复刻 `mintUskey`
-> （`src/marvis-uskey.ts`）与 qimei36 申请（`src/marvis-qimei.ts`），通过 HTTP 自证
-> `uskey` / `qimei36`。这是本 PR 提交的技术路线，**不代表已获合规/产品裁定**；
-> 2026-11-18 否决 `sitecustomize` hook 方案的结论仍然有效，但也不能当成对纯 JS 路线的
-> 新裁定。真正的裁定由用户本人或维护者明确写入后再更新本节。
-
-**风险**（如后续批准，需一并确认）：封号史（本仓已有「登了两遍就彻底封了」报障）、逆向常量
-（`K_AES` / `K_TEA` / `C_CONST` / `BUSID` / TLV 模板）随客户端升级需维护、可能违反上游 ToS；
-账号风险由使用者承担。每个聊天请求前会向 `snowflake.qq.com` 发一条 qimei36 申请请求
-（独立 8s 超时、随机 MAC、伪设备字段），也会带来新的失败面、隐私面与 ToS 风险。
+> 用户在 2026-12-23 明确批准本路线：不碰第三方安装目录、不扫堆、不读 DPAPI，纯 JS 复刻
+> `mintUskey`（`src/marvis-uskey.ts`）与 qimei36 申请（`src/marvis-qimei.ts`），通过 HTTP
+> 自证 `uskey` / `qimei36`。2026-11-18 否决 `sitecustomize` hook 方案的结论**仍然有效**
+> （那是另一条路线）；本次批准只覆盖「纯 JS 现签」这一条路线，不改变对 hook / DPAPI 的否决。
+> 裁定依据：用户在维护者会话中 2026-12-23 的明确回复「批准」。
+>
+> **风险（批准时已知悉）**：封号史（本仓已有「登了两遍就彻底封了」报障）、逆向常量
+> （`K_AES` / `K_TEA` / `C_CONST` / `BUSID` / TLV 模板）随客户端升级需维护、可能违反上游 ToS；
+> 账号风险由使用者承担。每个聊天请求前会向 `snowflake.qq.com` 发一条 qimei36 申请请求
+> （独立 8s 超时、随机 MAC、伪设备字段），也会带来新的失败面、隐私面与 ToS 风险。
 
 实现要点：
 
