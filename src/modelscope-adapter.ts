@@ -203,14 +203,13 @@ export function parseModelscopeCatalog(body: unknown): ModelscopeCatalogEntry[] 
  *
  * ## 收录口径（严格，宁缺勿滥）
  *
- * **只收上游明确回 `has no provider supported` 的 id** —— 那一条是「该模型没有任何
- * 可用服务方」，属于**模型已下线**，与账号权限无关。
+ * 这份历史名单只收上游明确回过 `has no provider supported` 的 id。
+ * 新请求遇到该提示先按站点短暂冷却，单次失败不足以判定永久下线。
  *
- * ⚠️⚠️ **这条阳性信号是以 HTTP 502 到达的**（不是 400、更不是 404）：本仓的网关
+ * 旧版网关的历史记录中，这条信号以 HTTP 502 到达。旧版
  * 把上游那条 400 包成了 `502 + JSON body`。见 `canonical-models.ts` 的实测表里
  * `modelscope/…/DeepSeek-V4.1-Flash  ❌502 ← 上游 400 Model id : …, has no provider supported`。
- * 于是**不能**按「排除 5xx」的直觉办事 —— `502 + JSON body` 是**唯一阳性证据**，
- * 而 `502 + HTML 网关超时` 才是不可用信号，两者必须区分。
+ * 新版直连首帧前无服务商返回 503，判断依据始终是上游的明确文案。
  * ⚠️ 下列形态**一律不收**（都不是"下线"的证据）：
  * - `401 / 403`（授权令牌无效、无权访问）⇒ 换账号或申请权限即可，模型还活着；
  * - `404 invalid_model ... or you do not have access` ⇒ 存在性/权限不可区分；
@@ -443,6 +442,8 @@ export interface ModelscopeAdapterOptions {
 const RETRY_AFTER_CAP_MS = 30 * 60_000
 /** 首次 429 的默认冷却。 */
 const RATE_LIMIT_BASE_MS = 60_000
+// 目录中的模型可能暂时没有供给。只冷却当前站点，避免误入长期下架表。
+const NO_PROVIDER_BACKOFF_MS = 15 * 60_000
 
 /**
  * 把「错误语义 + 服务端给的延迟」换算成该槽该模型的受限时长。
@@ -779,6 +780,9 @@ export class ModelscopeAdapter extends LlmAdapter {
     // ⚠️ 传 modelId：接线层据此跳过「该模型正处于限流窗口」的账号。
     const slots = await this.options.slots(options.model)
     if (slots.length === 0) {
+      if ((await this.options.slots()).length > 0) {
+        throw new LlmError('modelscope: 当前模型正在冷却，请稍后重试', 'QUOTA_EXCEEDED', { status: 429 })
+      }
       throw new LlmError(
         'modelscope: 没有可用账号。请在 Jet Hub 的 ModelScope 面板粘贴一个 API Key'
         + '（https://modelscope.cn/my/myaccesstoken 生成）。',
@@ -787,15 +791,15 @@ export class ModelscopeAdapter extends LlmAdapter {
     }
 
     const tried = new Set<string>()
-    const limited: string[] = []
+    let unavailable = false
 
     for (;;) {
       const slot = slots.find((s) => !tried.has(s.id))
       if (slot === undefined) {
-        throw new LlmError(
-          `modelscope: 所有账号对该模型均受限${limited.length > 0 ? `（${limited.join('、')}）` : ''}`,
-          'QUOTA_EXCEEDED',
-        )
+        if (unavailable) {
+          throw new LlmError('modelscope: 该模型当前没有可用服务商，请稍后重试或改选其他模型', 'SERVER', { status: 503 })
+        }
+        throw new LlmError('modelscope: 该模型所有可用账号均被限流，请稍后重试', 'QUOTA_EXCEEDED', { status: 429 })
       }
       tried.add(slot.id)
       // Token 账本：回报「本笔请求实际使用的槽」。
@@ -828,11 +832,24 @@ export class ModelscopeAdapter extends LlmAdapter {
 
         const info = classifyModelscopeFailure(error)
         if (info.kind === 'invalid_request') {
+          if (error instanceof LlmError && error.failure.status === 400
+            && /\bhas\s+no\s+provider\s+supported\b/i.test(error.message)) {
+            const until = Date.now() + NO_PROVIDER_BACKOFF_MS
+            for (const peer of slots) {
+              if ((peer.region ?? 'cn') !== (slot.region ?? 'cn')) continue
+              if (peer !== slot && tried.has(peer.id)) continue
+              tried.add(peer.id)
+              await this.options.markLimited?.(peer.id, options.model, until)
+            }
+            unavailable = true
+            continue
+          }
           // 400/422：**换号无益**（每个槽发的是同一个体，形状问题与账号无关），
           // 且魔搭对形状极严格（工具未包装事故）⇒ 带上服务端原文直接上抛。
           throw new LlmError(
             `modelscope: 请求被上游拒绝（${info.detail}）`,
             'BAD_REQUEST',
+            { status: error instanceof LlmError ? error.failure.status ?? 400 : 400 },
           )
         }
         if (info.kind === 'auth') {
@@ -840,7 +857,6 @@ export class ModelscopeAdapter extends LlmAdapter {
           // 也不能在试完全部槽后报「所有账号均受限」—— 真实原因通常是
           // 「这条 Key 无效」，与额度无关。故最后一次失败**直接透传原文**。
           if (tried.size >= slots.length) throw error
-          limited.push(`${slot.id}(认证失败)`)
           continue
         }
         if (info.kind === 'server' || info.kind === 'transport') {
@@ -871,7 +887,6 @@ export class ModelscopeAdapter extends LlmAdapter {
         // 限流 / 额度：标记该槽后换下一个。
         const resetAtMs = Date.now() + modelscopeRetryAfterMs(info.kind, info.retryAfterMs, tried.size)
         await this.options.markLimited?.(slot.id, options.model, resetAtMs)
-        limited.push(`${slot.id}(${info.kind})`)
       }
     }
   }
@@ -895,12 +910,29 @@ export class ModelscopeAdapter extends LlmAdapter {
         : {},
     })
     // ★ 推理 host 按**该槽的站点**解析（一个 provider 双站，issue #215）
-    const response = await fetch(modelscopeChatUrl(this.product, slot.region), {
-      method: 'POST',
-      headers: modelscopeHeaders(slot.apiKey, 'text/event-stream'),
-      body: JSON.stringify(payload),
-      ...options.signal === undefined ? {} : { signal: options.signal },
-    })
+    // consumeOpenAiSse 的计时从读取响应体开始。另限等待响应头的时间，
+    // 收到响应头后立即解除限制，避免截断仍在输出的长回答。
+    const controller = new AbortController()
+    const signal = options.signal === undefined
+      ? controller.signal
+      : AbortSignal.any([options.signal, controller.signal])
+    const timer = setTimeout(() => controller.abort(
+      new LlmError('modelscope: 等待上游响应头超时', 'TIMEOUT', { status: 504 }),
+    ), this.product.chatHeaderTimeoutMs)
+    let response: Response
+    try {
+      response = await fetch(modelscopeChatUrl(this.product, slot.region), {
+        method: 'POST',
+        headers: modelscopeHeaders(slot.apiKey, 'text/event-stream'),
+        body: JSON.stringify(payload),
+        signal,
+      })
+    } catch (error) {
+      if (signal.aborted) throw signal.reason
+      throw error
+    } finally {
+      clearTimeout(timer)
+    }
     if (!response.ok) {
       // ⚠️ **必须先读体**：额度/限流的语义在响应体里，而 body 只能读一次 ——
       // 读了不传下去，轮换层只能按状态码猜（把「额度耗尽」误判成「Key 失效」）。
@@ -938,7 +970,8 @@ export class ModelscopeAdapter extends LlmAdapter {
         code,
         {
           status: response.status,
-          ...retryAfterMs === undefined ? {} : { providerRetryAfterMs: retryAfterMs },
+          // SDK 只接受正整数。Retry-After: 0 取最短延时，避免构造异常丢掉 429。
+          ...retryAfterMs === undefined ? {} : { providerRetryAfterMs: Math.max(1, retryAfterMs) },
         },
       )
     }
