@@ -51,6 +51,10 @@ const stateDir = mkdtempSync(join(tmpdir(), 'dsh-jet-hub-'))
 
 process.env.DSH_JET_HUB_STATE_DIR = stateDir
 
+// 单测不能真的去 qimei 网关申请设备指纹（网络 + 慢）：给一条固定的 qimei36，
+// `llmHeaders` 读到它会跳过现申请。需要测“现申请”的用例可自行覆盖/删除它。
+process.env.MARVIS_QIMEI36 = 'a0958967138a7a6a2cc662d830001001ac12'
+
 /**
  * ⚠️⚠️ **OfficeAce 的用户级目录必须隔离**（2026-10-14，IKLPTZ 修复时实测到的
  * **真实事故路径**，不是理论风险）。

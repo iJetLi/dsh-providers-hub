@@ -459,8 +459,9 @@ export class MarvisAdapter extends LlmAdapter {
       options.messages as readonly { role: string; content: unknown }[],
       imageUrls,
     ).map((message) => rewriteMarvisSystemMessage(message, this.product.id))
+    const model = normalizeMarvisModelId(options.model)
     const payload = buildMarvisPayload({
-      model: normalizeMarvisModelId(options.model),
+      model,
       messages,
       // ⚠️ `system` 要过腾讯系内容级风控指纹改写（IKJNA1 同一份表、同一判据）。
       //    ⚠️⚠️ **「marvis 当前不拦这些指纹」这条旧结论已作废（2026-11-16）**：
@@ -494,7 +495,12 @@ export class MarvisAdapter extends LlmAdapter {
       method: 'POST',
       // ⚠️ 模型网关**绝不能**带 `Ual-Access-Signature` 等业务签名头：
       //    加了会被判「登录态过期」（403 → 401）。
-      headers: llmHeaders(marvisAccountOf(slot.credential), { accept: 'text/event-stream' }),
+      headers: await llmHeaders(marvisAccountOf(slot.credential), {
+        accept: 'text/event-stream',
+        model,
+        agentTag: 'main',
+        scene: 'agent_chat',
+      }),
       body: JSON.stringify(payload),
       ...options.signal === undefined ? {} : { signal: options.signal },
     })

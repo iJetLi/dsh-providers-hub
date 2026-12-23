@@ -13,9 +13,9 @@
  *
  * ## 与 modelscope 的两处差异（都是 Marvis 特有）
  *
- * 1. **`stream_options: { include_usage: true }` 恒带**：Marvis 的 SSE 只有
- *    在请求里声明它时才会在末帧下发 `usage`（2026-11-09 实测），而账本
- *    （`wrapAdapterWithTokenLedger`）没有 `usage` 就记 0。
+ * 1. **不发 `stream_options`**：上游现在见到它会回 403 `4100404`（风控）。
+ *    以前声明 `include_usage` 才能拿到 `usage`，但现在发它会被拒；
+ *    不发时 SSE 自身仍会带 `usage`（随响应流返回）。
  * 2. **不发 `reasoning_effort` 之外的思考参数**：Marvis 的思考默认开启，
  *    `none` 才真正关闭（实测 `reasoning_tokens=0`）；但目录**刻意不声明**
  *    `reasoning.efforts`（用户裁定「抄 magpie」），所以正常情况下这个字段
@@ -145,7 +145,7 @@ export interface MarvisPayloadInput {
  *
  * 契约细节（每条都对齐仓库既有适配器）：
  * - `stream` **恒 true**：本适配器只走 SSE 路径；
- * - `stream_options` **恒带** `include_usage`（见模块头）；
+ * - **不发 `stream_options`**（上游会回 403 4100404）；
  * - `system` **不放顶层**：上游只从 `messages[]` 读系统提示词，顶层的 `system`
  *   被静默忽略（2026-11-17 真机，GitHub #97）⇒ 由 `foldSystemIntoMessages`
  *   折成**第一条** `messages[]` 成员；空串/undefined 时原样不动；
@@ -171,7 +171,6 @@ export function buildMarvisPayload(input: MarvisPayloadInput): Record<string, un
     model: input.model,
     messages: foldSystemIntoMessages(input.messages, input.system),
     stream: true,
-    stream_options: { include_usage: true },
     ...(input.tools !== undefined && input.tools.length > 0
       ? { tools: buildMarvisTools(input.tools) }
       : {}),

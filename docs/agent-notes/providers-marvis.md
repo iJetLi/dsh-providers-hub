@@ -54,15 +54,21 @@
   `package-version=2.32.0`、`os=Windows`、`arch=other:amd64`、`runtime=CPython`、
   `runtime-version=3.11.9`、`async=async:asyncio`、`raw-response=true`），
   以及 `Authorization: Bearer placeholder`（真鉴权全在 `Ual-Access-*` 里）。
-- ⚠️ **`Ual-Access-MarvisExt` 必须是紧凑 JSON、不能有空格**：服务端按**原文字符串**校验
-  （字段：`osVersion:'Windows-10-10.0.26200'`、`guid`、`uskey`、`nonce`、`reqScene:1`、
-  `taskType:'user'`、`clientVersion`、`isIoa:false`）。`JSON.stringify` 的默认输出正好紧凑，
-  但**别经过任何 pretty-print / 二次解析重排**。
-- `uskey` 是 **376 字节随机数的 base64**，每次请求现签（`uskeyOf()`）。magpie 的 README 称
-  同一个 uskey 用到第 3 次会 403 —— 本次**未复现**，但现签的代价可忽略，就保持现签。
-- 其它推理头：`Marvis-AgentTag`（默认 `auto_discovery`）、`Marvis-Conversation-ID`、
-  `Marvis-Response-ID`、`Marvis-Scene`（默认 `preload_summary`）、
-  `Marvis-Protocol-Version: '1000'`、`X-Device-GUID`。
+- ⚠️ **`Ual-Access-MarvisExt` 必须是紧凑 JSON、不能有空格**：服务端按**原文字符串**校验，
+  11 键固定键序：`qimei36`、`osVersion:'Windows-10-10.0.20348'`、`guid`、`uskey`、`nonce`、
+  `reqScene:0`（agent_chat；其它场景 1）、`taskType:'user'`、`clientVersion:'1.60.3800.870'`、
+  `clientPlatform:'Windows'`、`clientPlatformVersion:'1.60.3800.108'`、`isIoa:false`；
+  **不含 originOpenID**。`JSON.stringify` 的默认输出正好紧凑，但**别经过任何 pretty-print 重排**。
+- `uskey` 必须按**本次请求的 busInfo** 现签（`src/marvis-uskey.ts`，dev18 按账号+qimei36 稳定派生）；
+  `qimei36` 必须**现申请、立刻用**（`src/marvis-qimei.ts` 的 `freshQimei36()`）——同一个 qimei36
+  隔几秒再用会 4100404。
+- 其它推理头：`Ual-Access-Login-Type: '6'`（聊天请求恒 6，QQ/微信 1/2 只用于 /v3）、
+  `Marvis-AgentTag: 'main'`、`Marvis-Scene: 'agent_chat'`、`Marvis-Conversation-ID` = `conv_<32hex>`、
+  `Marvis-Response-ID` = `resp_<32hex>`（与 `Ual-Access-Requestid` 同一个）、
+  `Ual-Access-Requestid`、`Marvis-Protocol-Version: '1000'`、`X-Device-GUID`；
+  `X-Stainless-Read-Timeout: '600.0'`、`X-Stainless-Retry-Count: '0'`；
+  `Accept-Encoding` 按运行时是否支持 zstd 发 `gzip, deflate, br, zstd` 或 `gzip, deflate, br`。
+- 请求体**不要带 `stream_options`**（上游现在见到它会回 403 4100404）。
 
 ## 3. 登录
 
@@ -953,3 +959,16 @@ PR #126 的做法：往 `MarvisAgent\<version>\_internal\sitecustomize.py` 写�
   `undefined`**，症状是「四个账号全部 parse-fail」，第一次很容易误判成凭据坏了。
 - `lib/marvis.js` 需要先 `npx tsc -p tsconfig.json` 生成；`lib/` 是 gitignored。
 - 探针只打印 `status` 与 `code`，**不要打印 token / openid**。
+
+
+## 2026-12-23：纯 JS 的 uskey + qimei36 实现已接入
+
+上面 11-18 一节的「uskey 不可离线复刻」结论已经过时：2026-12-23 起本仓用纯 JS 实现了
+uskey 出票（`src/marvis-uskey.ts`）与 qimei36 申请（`src/marvis-qimei.ts`），并已实测 200。
+
+- 每个聊天请求前调用 `freshQimei36()` 现申请一枚全新 qimei36（随机 MAC）——
+  上游对 qimei36 有「刚申请就要立刻用」的时间窗，隔几秒再用同一枚就 4100404；
+- `llmHeaders()` 用本次请求的 busInfo 现签 uskey，并同时产出 MarvisExt 的 qimei36 / uskey / nonce；
+- 请求头与 MarvisExt 按 2026-12-23 官方 agent_chat 抓包对齐（见上面「2. 请求头矩阵」）；
+- 请求体不再发送 `stream_options`（会 403）。
+- 单测通过 `MARVIS_QIMEI36` 固定一枚 qimei36 避免联网（`tests/setup-isolation.ts`）。

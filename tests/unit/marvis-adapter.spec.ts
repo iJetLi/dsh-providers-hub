@@ -416,7 +416,7 @@ describe('★ 推理：正常流与 content-type 闸门', () => {
     expect(systems[1]).toBe('你是一个由 DSH 驱动的 AI 智能体。')
   })
 
-  it('★ 请求头只带 Ual-Access-*（绝无签名头），body 带 include_usage', async () => {
+  it('★ 请求头只带 Ual-Access-*（绝无签名头），body 不带 stream_options', async () => {
     const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(sseBody('ok'), {
       status: 200,
       headers: { 'content-type': 'text/plain; charset=utf-8' },
@@ -440,7 +440,7 @@ describe('★ 推理：正常流与 content-type 闸门', () => {
     }
     expect(payload.model).toBe('deepseek-v4-pro-external')
     expect(payload.stream).toBe(true)
-    expect(payload.stream_options?.include_usage).toBe(true)
+    expect(payload.stream_options).toBeUndefined()
   })
 })
 

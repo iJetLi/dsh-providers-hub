@@ -31,7 +31,6 @@ import {
   maskMarvisKey,
   parseMarvisCredential,
   ualSignature,
-  uskeyOf,
   type MarvisAccount,
   type MarvisCredential,
 } from '../../src/marvis.js'
@@ -137,52 +136,55 @@ describe('ualSignature', () => {
   })
 })
 
-describe('uskeyOf', () => {
-  it('376 字节 base64（每次现签，两次不同）', () => {
-    const first = uskeyOf()
-    const second = uskeyOf()
-    expect(Buffer.from(first, 'base64')).toHaveLength(376)
-    expect(first).not.toBe(second)
-  })
-})
-
 describe('llmHeaders（推理腿）', () => {
-  const headers = llmHeaders(ACCOUNT)
+  const QIMEI = process.env.MARVIS_QIMEI36 ?? 'a0958967138a7a6a2cc662d830001001ac12'
+  const headersOf = (options: NonNullable<Parameters<typeof llmHeaders>[1]> = {}) =>
+    llmHeaders(ACCOUNT, { model: 'main-auto', ...options })
 
-  it('Authorization 恒 Bearer placeholder（真正的凭据在 Ual-Access-* 里）', () => {
+  it('Authorization 恒 Bearer placeholder（真正的凭据在 Ual-Access-* 里）', async () => {
+    const headers = await headersOf()
     expect(headers.Authorization).toBe('Bearer placeholder')
     expect(headers['Ual-Access-Access-Token']).toBe(ACCOUNT.accessToken)
     expect(headers['Ual-Access-Openid']).toBe(ACCOUNT.openid)
-    expect(headers['Ual-Access-Login-Type']).toBe('1')
+    expect(headers['Ual-Access-Login-Type']).toBe('6')
     expect(headers['Ual-Access-Guid']).toBe(ACCOUNT.guid)
   })
 
-  it('★ 绝不带 UAL 签名头（带了 403 会变成 401 登录态过期）', () => {
+  it('★ 绝不带 UAL 签名头（带了 403 会变成 401 登录态过期）', async () => {
+    const headers = await headersOf()
     expect(Object.keys(headers).some((key) => key.startsWith('Ual-Access-Signature'))).toBe(false)
     expect(Object.keys(headers).some((key) => key.startsWith('Ual-Access-Businessid'))).toBe(false)
     expect(Object.keys(headers).some((key) => key.startsWith('Ual-Access-Timestamp'))).toBe(false)
-    expect(Object.keys(headers).some((key) => key.startsWith('Ual-Access-Nonce'))).toBe(false)
   })
 
-  it('★ Ual-Access-MarvisExt 是紧凑 JSON（不能有空格）且带 guid / reqScene / taskType / isIoa', () => {
+  it('★ Ual-Access-MarvisExt 是紧凑 JSON（不能有空格），固定 11 键、reqScene 0', async () => {
+    const headers = await headersOf()
     const ext = headers['Ual-Access-MarvisExt'] ?? ''
     expect(ext).not.toMatch(/\s/)
-    expect(JSON.parse(ext)).toMatchObject({
+    const parsed = JSON.parse(ext) as Record<string, unknown>
+    expect(parsed).toMatchObject({
+      qimei36: QIMEI,
+      osVersion: 'Windows-10-10.0.20348',
       guid: ACCOUNT.guid,
-      reqScene: 1,
+      reqScene: 0,
       taskType: 'user',
+      clientVersion: '1.60.3800.870',
+      clientPlatform: 'Windows',
+      clientPlatformVersion: '1.60.3800.108',
       isIoa: false,
     })
-    // uskey 必须是现签的那一份（376 字节）
-    expect(Buffer.from(JSON.parse(ext).uskey as string, 'base64')).toHaveLength(376)
+    expect(parsed.originOpenID).toBeUndefined()
+    // uskey 必须是按本次 busInfo 现签的那一张（504 字符）
+    expect(parsed.uskey).toHaveLength(504)
   })
 
-  it('UA 是 Marvis agent 自己的（换成浏览器 UA 会被风控 4100404）', () => {
+  it('UA 是 Marvis agent 自己的（换成浏览器 UA 会被风控 4100404）', async () => {
+    const headers = await headersOf()
     expect(headers['User-Agent']).toBe('AsyncOpenAI/Python 2.32.0')
   })
 
-  it('可覆盖 scene / agentTag / 会话 id', () => {
-    const custom = llmHeaders(ACCOUNT, {
+  it('可覆盖 scene / agentTag / 会话 id', async () => {
+    const custom = await headersOf({
       scene: 'chat',
       agentTag: 'agent',
       conversationId: 'c1',
@@ -192,23 +194,22 @@ describe('llmHeaders（推理腿）', () => {
     expect(custom['Marvis-AgentTag']).toBe('agent')
     expect(custom['Marvis-Conversation-ID']).toBe('c1')
     expect(custom['Marvis-Response-ID']).toBe('r1')
+    expect(JSON.parse(custom['Ual-Access-MarvisExt'] ?? '{}').reqScene).toBe(1)
   })
 
-  /**
-   * ⚠️ 2026-11-10 对抗性审计：默认值此前**零断言**（只测了「可覆盖」）⇒
-   * 把默认从 `auto_discovery` 改成别的（或删掉整个头）都不会红。
-   * 上游靠它区分「自动发现」与「用户主动发起的会话」，删了是**静默降级**。
-   */
-  it('★ 默认值：Marvis-AgentTag = auto_discovery / Marvis-Scene = preload_summary', () => {
-    const headers = llmHeaders(ACCOUNT)
-    expect(headers['Marvis-AgentTag']).toBe('auto_discovery')
-    expect(headers['Marvis-Scene']).toBe('preload_summary')
+  it('★ 默认值：Marvis-AgentTag = main / Marvis-Scene = agent_chat / 会话 id 带 conv_ / resp_ 前缀', async () => {
+    const headers = await headersOf()
+    expect(headers['Marvis-AgentTag']).toBe('main')
+    expect(headers['Marvis-Scene']).toBe('agent_chat')
     expect(headers['Marvis-Protocol-Version']).toBe('1000')
+    expect(headers['Marvis-Conversation-ID']).toMatch(/^conv_[0-9a-f]{32}$/)
+    expect(headers['Marvis-Response-ID']).toMatch(/^resp_[0-9a-f]{32}$/)
+    expect(headers['Ual-Access-Requestid']).toBe(headers['Marvis-Response-ID'])
   })
 
-  it('每次调用都重新现签 uskey（同一账号两次不同）', () => {
-    expect(llmHeaders(ACCOUNT)['Ual-Access-MarvisExt'])
-      .not.toBe(llmHeaders(ACCOUNT)['Ual-Access-MarvisExt'])
+  it('每次调用都重新现签 uskey（同一账号两次不同）', async () => {
+    expect((await headersOf())['Ual-Access-MarvisExt'])
+      .not.toBe((await headersOf())['Ual-Access-MarvisExt'])
   })
 })
 
@@ -230,8 +231,14 @@ describe('businessHeaders（/v3/* 业务腿）', () => {
 
 describe('marvisExt / 标签', () => {
   it('marvisExt 的 clientVersion 可覆盖', () => {
-    expect(JSON.parse(marvisExt({ ...ACCOUNT, clientVersion: '9.9.9' })).clientVersion).toBe('9.9.9')
-    expect(JSON.parse(marvisExt(ACCOUNT)).clientVersion).toBe('1.60.3300.765')
+    const options = {
+      nonce: '11111111-1111-1111-1111-111111111111',
+      qimei36: 'a0958967138a7a6a2cc662d830001001ac12',
+      uskey: 'u'.repeat(504),
+      scene: 'agent_chat',
+    }
+    expect(JSON.parse(marvisExt({ ...ACCOUNT, clientVersion: '9.9.9' }, options)).clientVersion).toBe('9.9.9')
+    expect(JSON.parse(marvisExt(ACCOUNT, options)).clientVersion).toBe('1.60.3800.870')
   })
 
   it('login_type → 请求里的 login_type 码（QC / WX）', () => {

@@ -112,7 +112,7 @@ suite('Marvis 真机探针（只读）', () => {
     const account = marvisAccountOf(credential as MarvisCredential)
     const response = await fetch(marvisChatUrl(MARVIS.baseUrl), {
       method: 'POST',
-      headers: llmHeaders(account, { accept: 'application/json' }),
+      headers: await llmHeaders(account, { accept: 'application/json', model: 'deepseek-v4-pro-external' }),
       body: JSON.stringify({
         model: 'deepseek-v4-pro-external',
         messages: [{ role: 'user', content: '回复一个字：好' }],
@@ -180,7 +180,7 @@ suite('Marvis 真机探针（只读）', () => {
     const account = marvisAccountOf(credential as MarvisCredential)
     const response = await fetch(marvisChatUrl(MARVIS.baseUrl), {
       method: 'POST',
-      headers: llmHeaders(account, { accept: 'application/json' }),
+      headers: await llmHeaders(account, { accept: 'application/json', model: 'deepseek-v4-1-flash-261017' }),
       body: JSON.stringify({
         model: 'deepseek-v4-1-flash-261017',
         messages: [{ role: 'user', content: 'hi' }],
