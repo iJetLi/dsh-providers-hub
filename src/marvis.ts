@@ -26,6 +26,9 @@
  */
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import * as zlib from 'node:zlib'
+import { freshQimei36, MarvisQimeiError } from './marvis-qimei.js'
+import { deriveDev18, mintUskey, type MintUskeyOptions } from './marvis-uskey.js'
 
 /** 业务接口基址（`/v3/*` 与登录回调都在这个 host 上）。 */
 export const MARVIS_BASE_URL = 'https://yybadaccess.3g.qq.com'
@@ -71,10 +74,13 @@ export const MARVIS_WX_APP_ID = 'wxb650708317d56f88'
 export const MARVIS_REDIRECT_URI = `${MARVIS_BASE_URL}/marvis_client_login/marvis_oauth`
 
 /** 默认客户端版本（`Ual-Access-MarvisExt.clientVersion`）。 */
-export const MARVIS_DEFAULT_CLIENT_VERSION = '1.60.3300.765'
+export const MARVIS_DEFAULT_CLIENT_VERSION = '1.60.3800.870'
 
-/** uskey 的字节数（Marvis 设备指纹的长度，实测 376）。 */
-const USKEY_BYTES = 376
+/** 官方 agent_chat 抓包里的平台固定取值。 */
+export const MARVIS_CLIENT_PLATFORM = 'Windows'
+export const MARVIS_CLIENT_PLATFORM_VERSION = '1.60.3800.108'
+export const MARVIS_OS_VERSION = 'Windows-10-10.0.20348'
+
 
 /** 一份可持久化的 Marvis 凭据。 */
 export interface MarvisCredential {
@@ -214,51 +220,110 @@ export function maskMarvisKey(value: string | undefined | null): string {
 }
 
 /**
- * 生成一次性的设备指纹（uskey）。
+ * `Ual-Access-MarvisExt` 的值（**紧凑 JSON，不能有空格**；键序固定）。
  *
- * ⚠️ **每次调用都现签**（376 字节随机 base64）：magpie 的 README 声称
- * 「同一 uskey 用第 3 次会 403」，本次实测未复现，但现签的代价可忽略，
- * 且能规避「指纹被服务端按次数判定」这类不可见风险。
+ * 服务端按原文字符串校验：`qimei36 / osVersion / guid / uskey / nonce /
+ * reqScene / taskType / clientVersion / clientPlatform / clientPlatformVersion / isIoa`。
  */
-export function uskeyOf(): string {
-  return randomBytes(USKEY_BYTES).toString('base64')
+export interface MarvisExtOptions {
+  /** 本次请求的 nonce（与 busInfo 里同一份）。 */
+  nonce: string
+  /** 本次请求现申请的 qimei36。 */
+  qimei36: string
+  /** 按本次 busInfo 现签的 uskey。 */
+  uskey: string
+  /** 场景（`agent_chat` 时 reqScene 为 0）。 */
+  scene?: string
 }
 
-/**
- * `Ual-Access-MarvisExt` 的值（**紧凑 JSON，不能有空格**）。
- *
- * 服务端按原文字符串校验，带空格会被判成不同的指纹。
- */
-export function marvisExt(account: MarvisAccount, uskey: string = uskeyOf()): string {
+export function marvisExt(account: MarvisAccount, options: MarvisExtOptions): string {
   return JSON.stringify({
-    osVersion: 'Windows-10-10.0.26200',
+    qimei36: options.qimei36,
+    osVersion: MARVIS_OS_VERSION,
     guid: account.guid ?? '',
-    uskey,
-    nonce: randomUUID(),
-    reqScene: 1,
+    uskey: options.uskey,
+    nonce: options.nonce,
+    reqScene: options.scene === 'agent_chat' ? 0 : 1,
     taskType: 'user',
     clientVersion: account.clientVersion ?? MARVIS_DEFAULT_CLIENT_VERSION,
+    clientPlatform: MARVIS_CLIENT_PLATFORM,
+    clientPlatformVersion: MARVIS_CLIENT_PLATFORM_VERSION,
     isIoa: false,
   })
 }
 
-/**
- * 模型网关（`/v1/chat/completions`）的完整请求头。
- *
- * ⚠️ **不含任何 UAL 签名头**（见模块头）。
- */
-export function llmHeaders(
+/** 运行时能不能解 zstd；能解就照发官方那一串，不能解只到 br。 */
+const ZSTD_OK = typeof (zlib as { zstdDecompressSync?: unknown }).zstdDecompressSync === 'function'
+
+/** `Accept-Encoding`：按运行时是否支持 zstd 发送。 */
+export const MARVIS_ACCEPT_ENCODING = ZSTD_OK ? 'gzip, deflate, br, zstd' : 'gzip, deflate, br'
+
+/** 模型网关（`/v1/chat/completions`）的完整请求头。 */
+export async function llmHeaders(
   account: MarvisAccount,
   options: {
     accept?: string
+    /** 请求体里的 model（busInfo 里的 model 必须与它一字不差）。 */
+    model?: string
     conversationId?: string
     responseId?: string
+    nonce?: string
     agentTag?: string
     scene?: string
+    /**
+     * 本次请求的 qimei36。省略时每个请求都现申请一枚（`freshQimei36()`）。
+     * 单测可显式传入固定值，**不再读 `MARVIS_QIMEI36` 环境变量**（生产代码读 env
+     * 会让用户环境误设时固定同一枚 qimei，且隔几秒就 4100404）。
+     */
+    qimei36?: string
+    /** 调用方取消信号（透传给 qimei36 申请，取消时立即中止）。 */
+    signal?: AbortSignal
+    /** 单测注入 uskey 的随机材料（生产不传）。 */
+    uskeyOptions?: MintUskeyOptions
   } = {},
-): Record<string, string> {
+): Promise<Record<string, string>> {
+  const id = randomBytes(16).toString('hex')
+  const conversationId = options.conversationId ?? `conv_${id}`
+  const responseId = options.responseId ?? `resp_${id}`
+  const nonce = options.nonce ?? randomUUID()
+  const agentTag = options.agentTag ?? 'main'
+  const scene = options.scene ?? 'agent_chat'
+  const model = options.model ?? 'main-auto'
+
+  let qimei36: string
+  if (options.qimei36 !== undefined) {
+    qimei36 = options.qimei36.trim().toLowerCase()
+  } else {
+    try {
+      qimei36 = await freshQimei36(options.signal === undefined ? {} : { signal: options.signal })
+    } catch (error) {
+      if (options.signal?.aborted === true) throw error
+      if (error instanceof MarvisQimeiError) throw error
+      throw new MarvisQimeiError(
+        `QIMEI 申请失败：${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      )
+    }
+  }
+
+  const busInfo = [
+    `marvisAgentTag=${agentTag}`,
+    `marvisConversationID=${conversationId}`,
+    `marvisResponseID=${responseId}`,
+    `marvisScene=${scene}`,
+    `model=${model}`,
+    `nonce=${nonce}`,
+    `originOpenID=${account.openid}`,
+  ].join('&')
+  const uskey = mintUskey(qimei36, busInfo, {
+    ...options.uskeyOptions,
+    dev18: deriveDev18(account.openid, qimei36),
+  })
+  const ext = marvisExt(account, { nonce, qimei36, uskey, scene })
+
   return {
     Accept: options.accept ?? 'application/json',
+    'Accept-Encoding': MARVIS_ACCEPT_ENCODING,
     'Content-Type': 'application/json',
     'User-Agent': MARVIS_CLIENT_UA,
     'X-Stainless-Lang': 'python',
@@ -269,18 +334,21 @@ export function llmHeaders(
     'X-Stainless-Runtime-Version': '3.11.9',
     'X-Stainless-Async': 'async:asyncio',
     'X-Stainless-Raw-Response': 'true',
+    'X-Stainless-Read-Timeout': '600.0',
+    'X-Stainless-Retry-Count': '0',
     Authorization: 'Bearer placeholder',
     'Ual-Access-Openid': account.openid,
     'Ual-Access-Access-Token': account.accessToken,
-    'Ual-Access-Login-Type': account.loginType,
+    'Ual-Access-Login-Type': '6',
     'Ual-Access-Guid': account.guid ?? '',
-    'Marvis-AgentTag': options.agentTag ?? 'auto_discovery',
-    'Marvis-Conversation-ID': options.conversationId ?? '',
-    'Marvis-Response-ID': options.responseId ?? '',
-    'Marvis-Scene': options.scene ?? 'preload_summary',
+    'Ual-Access-Requestid': responseId,
+    'Marvis-AgentTag': agentTag,
+    'Marvis-Conversation-ID': conversationId,
+    'Marvis-Response-ID': responseId,
+    'Marvis-Scene': scene,
     'Marvis-Protocol-Version': '1000',
     'X-Device-GUID': account.guid ?? '',
-    'Ual-Access-MarvisExt': marvisExt(account),
+    'Ual-Access-MarvisExt': ext,
   }
 }
 

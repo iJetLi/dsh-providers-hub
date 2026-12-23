@@ -151,14 +151,16 @@ describe('marvisErrorKindCode', () => {
   })
 })
 
-describe('Marvis 目录（单条 deepseek-v4-pro-external）', () => {
-  it('只有一条模型，显示名是美化名', () => {
-    expect(MARVIS_FALLBACK_MODELS).toHaveLength(1)
-    const [only] = MARVIS_FALLBACK_MODELS
-    expect(only?.id).toBe('deepseek-v4-pro-external')
-    expect(only?.name).toBe('DeepSeek V4.1 Flash')
-    expect(only?.contextWindow).toBe(1_000_000)
-    expect(only?.supportsImage).toBe(true)
+describe('Marvis 目录（与 magpie 插件一致的 11 个模型）', () => {
+  it('11 条模型，展示名 = 槽位 id，带思考档位', () => {
+    expect(MARVIS_FALLBACK_MODELS).toHaveLength(11)
+    const pro = MARVIS_FALLBACK_MODELS.find((m) => m.id === 'deepseek-v4-pro-external')
+    expect(pro?.name).toBe('deepseek-v4-pro-external')
+    expect(pro?.contextWindow).toBe(1_000_000)
+    expect(pro?.supportsImage).toBe(true)
+    expect(pro?.reasoningEfforts).toEqual(['low', 'high', 'max'])
+    expect(MARVIS_FALLBACK_MODELS.find((m) => m.id === 'hunyuan-turbos-vision')?.reasoningEfforts)
+      .toBeUndefined()
   })
 
   it('product 常量与 `src/marvis.ts` 同源（不重复写死 host）', () => {
@@ -169,14 +171,17 @@ describe('Marvis 目录（单条 deepseek-v4-pro-external）', () => {
   })
 
   it('findMarvisFallback 能按 id 找到唯一一条', () => {
-    expect(findMarvisFallback('deepseek-v4-pro-external')?.name).toBe('DeepSeek V4.1 Flash')
+    expect(findMarvisFallback('deepseek-v4-pro-external')?.name).toBe('deepseek-v4-pro-external')
     expect(findMarvisFallback('nope')).toBeUndefined()
   })
 })
 
 describe('normalizeMarvisModelId', () => {
-  it('去空白', () => {
+  it('去空白 + 大小写不敏感', () => {
     expect(normalizeMarvisModelId('  deepseek-v4-pro-external ')).toBe('deepseek-v4-pro-external')
+    expect(normalizeMarvisModelId('DEEPSEEK-V4-PRO-EXTERNAL')).toBe('deepseek-v4-pro-external')
+    // main-auto 自 2026-12-23 起是目录里的真实槽位（不再是别名），大小写归一后保留自身
+    expect(normalizeMarvisModelId('MAIN-AUTO')).toBe('main-auto')
   })
 
   it('旧持久化下标 "0" 归一成 deepseek-v4-pro-external（magpie 曾把数组下标写进配置）', () => {
@@ -185,6 +190,7 @@ describe('normalizeMarvisModelId', () => {
 
   it('真实模型 id 归一成槽位（响应体 model 字段被用户粘进配置过）', () => {
     expect(normalizeMarvisModelId('deepseek-v4-1-flash-261017')).toBe('deepseek-v4-pro-external')
+    expect(normalizeMarvisModelId('DEEPSEEK-V4-1-FLASH-261017')).toBe('deepseek-v4-pro-external')
   })
 
   it('未知 id 原样保留（交给上游判 400，而不是静默替换）', () => {

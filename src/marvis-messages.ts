@@ -13,14 +13,13 @@
  *
  * ## 与 modelscope 的两处差异（都是 Marvis 特有）
  *
- * 1. **`stream_options: { include_usage: true }` 恒带**：Marvis 的 SSE 只有
- *    在请求里声明它时才会在末帧下发 `usage`（2026-11-09 实测），而账本
- *    （`wrapAdapterWithTokenLedger`）没有 `usage` 就记 0。
- * 2. **不发 `reasoning_effort` 之外的思考参数**：Marvis 的思考默认开启，
- *    `none` 才真正关闭（实测 `reasoning_tokens=0`）；但目录**刻意不声明**
- *    `reasoning.efforts`（用户裁定「抄 magpie」），所以正常情况下这个字段
- *    不会出现 —— 保留透传只是为了「若将来声明了档位就必须真的发出去」
- *    （IKJJ0V：声明了却不发 = 选择器是 UI 装饰）。
+ * 1. **不发 `stream_options`**：上游现在见到它会回 403 `4100404`（风控），必须整个省略。
+ *    已真机确认删掉它后 SSE 仍下发 `usage`（2026-12-23 两条 marvis 会话均回报 usage，
+ *    token 账本 `reportedRequests:2 / errors:0`）—— 旧记录「只有声明 `include_usage`
+ *    才在末帧下发 usage」（2026-11-09）已被当前上游行为推翻。
+ * 2. **`reasoning_effort` 透传**：2026-12-23 起目录已对齐 magpie 插件、10 个模型声明
+ *    `reasoning.efforts = low / high / max`（`hunyuan-turbos-vision` 除外）⇒ 正常请求
+ *    会带上宿主选中的档位；只有非空字符串才带（非法值上游 400 `3000101`）。
  *
  * @module src/marvis-messages.ts
  */
@@ -145,7 +144,7 @@ export interface MarvisPayloadInput {
  *
  * 契约细节（每条都对齐仓库既有适配器）：
  * - `stream` **恒 true**：本适配器只走 SSE 路径；
- * - `stream_options` **恒带** `include_usage`（见模块头）；
+ * - **不发 `stream_options`**（上游会回 403 4100404；删掉后 usage 仍正常下发，2026-12-23 真机确认）；
  * - `system` **不放顶层**：上游只从 `messages[]` 读系统提示词，顶层的 `system`
  *   被静默忽略（2026-11-17 真机，GitHub #97）⇒ 由 `foldSystemIntoMessages`
  *   折成**第一条** `messages[]` 成员；空串/undefined 时原样不动；
@@ -171,7 +170,6 @@ export function buildMarvisPayload(input: MarvisPayloadInput): Record<string, un
     model: input.model,
     messages: foldSystemIntoMessages(input.messages, input.system),
     stream: true,
-    stream_options: { include_usage: true },
     ...(input.tools !== undefined && input.tools.length > 0
       ? { tools: buildMarvisTools(input.tools) }
       : {}),

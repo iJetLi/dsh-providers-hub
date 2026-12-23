@@ -211,6 +211,8 @@ function makeAdapter(): MarvisAdapter {
     product: MARVIS,
     accountPool: makePool(),
     slots: async () => [{ id: 'marvis-a1', credential: CREDENTIAL }],
+    // 单测注入固定 qimei36，避免走真实 qimei 网关申请
+    qimei36: async () => '00112233445566778899aabb3000deadbeef',
   })
 }
 

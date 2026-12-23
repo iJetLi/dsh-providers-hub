@@ -163,21 +163,32 @@ describe('主通道声明（T4：qoder 的 id 是内部代号）', () => {
    * ⚠️ 腾讯 Marvis（2026-11-09）：`deepseek-v4-pro-external` 是**服务端自动路由槽位** ——
    * 实测它落到 `deepseek-v4-1-flash-261017`，而 `app-auto` 落到另一个模型
    * （`deepseek-v4-flash-202605`）⇒ id 本身**不携带模型身份**，且会随上游路由
-   * 策略变化。真名只在展示名里（`DeepSeek V4.1 Flash`）⇒ 必须走 name 通道，
-   * 与 qoder / accio 同因。
+   * 策略变化。2026-12-23 起展示名 = 槽位 id，跨渠道归并靠 `CANONICAL_OVERRIDES`
+   * 的显式映射（只有实测确认等价的槽位才登记）。
    */
   it('★ marvis 走 name 通道（deepseek-v4-pro-external 是自动路由槽位，id 不携带模型身份）', () => {
     expect(channelOf('marvis')).toBe('name')
   })
 
-  it('★ 回归：marvis 的 deepseek-v4-pro-external 与 codearts 的 deepseek-v4.1-flash 归到同一个键', () => {
+  it('★ 回归：marvis 的 deepseek-v4-pro-external / main-auto 与 codearts 的 deepseek-v4.1-flash 归到同一个键（显式映射）', () => {
     // ⚠️ 判据是「**跨渠道同键**」，不是「字符串相等」—— 后者是近同义反复。
-    //    展示名逐字相同（`DeepSeek V4.1 Flash`）⇒ 两边归一化后必须同一个键，
-    //    否则聚合里会出现两个「DeepSeek V4.1 Flash」，用户按名字根本分不出。
-    const marvisKey = canonicalKeyFor('marvis', 'deepseek-v4-pro-external', 'DeepSeek V4.1 Flash')?.key
+    //    2026-11-14 实测 deepseek-v4-pro-external / main-auto 的真实下行都是
+    //    deepseek-v4-1-flash-261017；展示名改成槽位 id 后必须靠显式补丁保持归并。
     const codeartsKey = canonicalKeyFor('codearts', 'deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key
-    expect(marvisKey).toBeDefined()
-    expect(marvisKey).toBe(codeartsKey)
+    const pro = canonicalKeyFor('marvis', 'deepseek-v4-pro-external', 'deepseek-v4-pro-external')
+    const auto = canonicalKeyFor('marvis', 'main-auto', 'main-auto')
+    expect(pro?.key).toBe(codeartsKey)
+    expect(pro?.via).toBe('patch')
+    expect(auto?.key).toBe(codeartsKey)
+  })
+
+  it('★ 未实测的 marvis 槽位不猜着并（保持独立虚拟模型）', () => {
+    expect(
+      canonicalKeyFor('marvis', 'deepseek-v4.1-flash-external', 'deepseek-v4.1-flash-external')?.key,
+    ).toBe('deepseek-v4-1-flash-external')
+    expect(
+      canonicalKeyFor('marvis', 'hunyuan-turbos-vision', 'hunyuan-turbos-vision')?.key,
+    ).toBe('hunyuan-turbos-vision')
   })
 
   it('★ 回归：accio 的 Qwen 3.8 Flash 必须与 loomy / qoder / trae 归到同一个键', () => {

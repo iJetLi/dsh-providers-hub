@@ -46,10 +46,10 @@ describe('buildMarvisTools', () => {
 describe('buildMarvisPayload', () => {
   const base = { model: 'deepseek-v4-pro-external', messages: [{ role: 'user', content: 'hi' }] }
 
-  it('stream 恒 true，且带 stream_options.include_usage（账本要靠它）', () => {
+  it('stream 恒 true，且不带 stream_options（上游见到它会 403 4100404）', () => {
     const payload = buildMarvisPayload(base)
     expect(payload.stream).toBe(true)
-    expect(payload.stream_options).toEqual({ include_usage: true })
+    expect(payload.stream_options).toBeUndefined()
   })
 
   it('★★★ tools 为空时 wire 上必须整个省略（Gitee IKVL6C；「发 [] 会让模型臆造」仍是推断）', () => {

@@ -19,6 +19,9 @@ const CREDENTIAL: MarvisCredential = {
   login_type: '1',
 }
 
+/** 形状合法的手写 qimei36（非抓包值），单测注入以避免联网申请。 */
+const QIMEI = '00112233445566778899aabb3000deadbeef'
+
 /** 一个「有已登录账号」的账号池替身（只实现门控与黑名单两个消费点）。 */
 function makePool(
   options: { disabled?: readonly string[]; closed?: boolean; visible?: boolean } = {},
@@ -38,8 +41,13 @@ function makeAdapter(options: {
   readImage?: (ref: unknown) => Promise<{ data: Uint8Array; mediaType: string } | undefined>
   /** 记录 `slots()` 的入参（断言 sessionId 有没有透传下来）。 */
   slotsCalls?: Array<{ modelId?: string; sessionId?: string }>
+  /** `null` = 不注入（走真实 `freshQimei36()` 路径，用于测 qimei 失败）。 */
+  qimei36?: ((signal?: AbortSignal) => Promise<string>) | null
 } = {}): MarvisAdapter {
   const slots = options.slots ?? [{ id: 'marvis-a1', credential: CREDENTIAL }]
+  const qimei36 = options.qimei36 === undefined
+    ? async () => QIMEI
+    : options.qimei36
   return new MarvisAdapter({
     product: MARVIS,
     accountPool: options.pool ?? makePool(),
@@ -50,6 +58,7 @@ function makeAdapter(options: {
     ...(options.markLimited === undefined ? {} : { markLimited: options.markLimited }),
     ...(options.warn === undefined ? {} : { warn: options.warn }),
     ...(options.readImage === undefined ? {} : { readImage: options.readImage }),
+    ...(qimei36 === null ? {} : { qimei36 }),
   })
 }
 
@@ -77,30 +86,60 @@ async function collect(adapter: MarvisAdapter, model = 'deepseek-v4-pro-external
   return chunks.join('')
 }
 
-describe('★ 目录：只有 deepseek-v4-pro-external，且由共享骨架门控', () => {
-  it('★ 有账号 ⇒ 一条 deepseek-v4-pro-external，名字是美化名，声明 1M 上下文与图片能力', async () => {
-    const listed = await makeAdapter().listModels(MARVIS.id)
-    expect(listed).toHaveLength(1)
-    const [entry] = listed as unknown as Array<{
+describe('★ 目录：与插件一致的 11 个模型，且由共享骨架门控', () => {
+  const IDS = [
+    'deepseek-v4.1-flash-external',
+    'deepseek-v4-pro-external',
+    'deepseek-v4.1-flash-official',
+    'hy3-preview-agent-real',
+    'hunyuan-turbos-vision',
+    'venus-vision-llm',
+    'main-auto',
+    'file-auto',
+    'computer-auto',
+    'browser-auto',
+    'app-auto',
+  ]
+
+  it('★ 有账号 ⇒ 11 个模型，名 = 槽位 id，上下文/图片/思考档位正确', async () => {
+    const listed = await makeAdapter().listModels(MARVIS.id) as unknown as Array<{
       id: string
       name: string
       inputModalities?: readonly string[]
       contextWindow?: number
+      reasoning?: { efforts: readonly { id: string; name: string }[] }
     }>
-    expect(entry.id).toBe('deepseek-v4-pro-external')
-    expect(entry.name).toBe('DeepSeek V4.1 Flash')
-    // 宿主 `listModels` 会剥掉 contextWindow，但适配器必须交出去（网关走它）。
-    expect(entry.contextWindow).toBe(1_000_000)
-    expect(entry.inputModalities).toEqual(['text', 'image'])
-    // 刻意不声明档位（思考默认开、关不掉）。
-    expect((entry as { reasoning?: unknown }).reasoning).toBeUndefined()
+    expect(listed.map((e) => e.id)).toEqual(IDS)
+    const pro = listed.find((e) => e.id === 'deepseek-v4-pro-external')!
+    expect(pro.name).toBe('deepseek-v4-pro-external')
+    expect(pro.contextWindow).toBe(1_000_000)
+    expect(pro.inputModalities).toEqual(['text', 'image'])
+    const vision = listed.find((e) => e.id === 'hunyuan-turbos-vision')!
+    expect(vision.contextWindow).toBe(32_000)
+    expect(listed.find((e) => e.id === 'venus-vision-llm')?.contextWindow).toBe(200_000)
   })
 
-  it('★★ 关闭该模型 ⇒ 从 listModels 消失（黑名单对 Marvis 生效）', async () => {
+  it('★★ 逐模型 listModels → resolveModel 的思考档位双向断言（10 个有档位、hunyuan 无）', async () => {
+    const adapter = makeAdapter()
+    const listed = await adapter.listModels(MARVIS.id)
+    expect(listed).toHaveLength(MARVIS_FALLBACK_MODELS.length)
+    for (const model of listed) {
+      const resolved = await adapter.resolveModel(MARVIS.id, model.id)
+      if (model.id === 'hunyuan-turbos-vision') {
+        expect(resolved.reasoning).toBeUndefined()
+      } else {
+        expect(resolved.reasoning?.efforts.map((e) => e.id)).toEqual(['low', 'high', 'max'])
+        expect(resolved.reasoning?.efforts.map((e) => e.name)).toEqual(['Low', 'High', 'Max'])
+      }
+    }
+  })
+
+  it('★★ 关闭某模型 ⇒ 从 listModels 消失（黑名单对 Marvis 生效）', async () => {
     const listed = await makeAdapter({ pool: makePool({ disabled: ['deepseek-v4-pro-external'] }) }).listModels(
       MARVIS.id,
     )
-    expect(listed).toEqual([])
+    expect(listed).toHaveLength(10)
+    expect(listed.some((m) => m.id === 'deepseek-v4-pro-external')).toBe(false)
   })
 
   it('★★ 关闭整个供应商 ⇒ listModels 恒空', async () => {
@@ -114,21 +153,22 @@ describe('★ 目录：只有 deepseek-v4-pro-external，且由共享骨架门�
   it('★ listAllModels 必须同步（jet-hub-rpc 会 [...all]）', () => {
     const all = makeAdapter().listAllModels?.()
     expect(Array.isArray(all)).toBe(true)
-    expect(all?.map((m) => m.id)).toEqual(['deepseek-v4-pro-external'])
+    expect(all?.map((m) => m.id)).toEqual(IDS)
   })
 
-  it('★ 兜底表只有一条（防止有人顺手加回别的槽位）', () => {
-    expect(MARVIS_FALLBACK_MODELS.map((m) => m.id)).toEqual(['deepseek-v4-pro-external'])
+  it('★ 兜底表与插件列表一致', () => {
+    expect(MARVIS_FALLBACK_MODELS.map((m) => m.id)).toEqual(IDS)
   })
 })
 
 describe('★ 模型 id 归一', () => {
-  it('★ 数组下标 "0" 与真实模型 id 都归一成槽位 id', async () => {
+  it('★★ 大小写不敏感的模型 id 归一，并带 reasoning.efforts', async () => {
     const adapter = makeAdapter()
-    expect((await adapter.resolveModel(MARVIS.id, '0')).id).toBe('deepseek-v4-pro-external')
-    expect((await adapter.resolveModel(MARVIS.id, 'deepseek-v4-1-flash-261017')).id).toBe(
-      'deepseek-v4-pro-external',
-    )
+    const pro = await adapter.resolveModel(MARVIS.id, 'DeepSeek-V4-Pro-External')
+    expect(pro.id).toBe('deepseek-v4-pro-external')
+    expect(pro.reasoning?.efforts.map((e) => e.id)).toEqual(['low', 'high', 'max'])
+    const vision = await adapter.resolveModel(MARVIS.id, 'hunyuan-turbos-vision')
+    expect(vision.reasoning).toBeUndefined()
   })
 
   /**
@@ -139,9 +179,10 @@ describe('★ 模型 id 归一', () => {
     const adapter = makeAdapter()
     const upper = await adapter.resolveModel(MARVIS.id, 'DEEPSEEK-V4-PRO-EXTERNAL')
     expect(upper.id).toBe('deepseek-v4-pro-external')
-    expect(upper.name).toBe('DeepSeek V4.1 Flash')
+    expect(upper.name).toBe('deepseek-v4-pro-external')
     expect(upper.context).toEqual({ contextWindow: 1_000_000 })
     expect(upper.inputModalities).toEqual(['text', 'image'])
+    expect(upper.reasoning?.efforts.map((e) => e.id)).toEqual(['low', 'high', 'max'])
   })
 
   it('★ 未知 id 原样保留（静默替换成别的模型比报错更糟）', async () => {
@@ -416,7 +457,7 @@ describe('★ 推理：正常流与 content-type 闸门', () => {
     expect(systems[1]).toBe('你是一个由 DSH 驱动的 AI 智能体。')
   })
 
-  it('★ 请求头只带 Ual-Access-*（绝无签名头），body 带 include_usage', async () => {
+  it('★ 请求头只带 Ual-Access-*（绝无签名头），body 不带 stream_options', async () => {
     const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(sseBody('ok'), {
       status: 200,
       headers: { 'content-type': 'text/plain; charset=utf-8' },
@@ -440,7 +481,7 @@ describe('★ 推理：正常流与 content-type 闸门', () => {
     }
     expect(payload.model).toBe('deepseek-v4-pro-external')
     expect(payload.stream).toBe(true)
-    expect(payload.stream_options?.include_usage).toBe(true)
+    expect(payload.stream_options).toBeUndefined()
   })
 })
 
@@ -457,6 +498,54 @@ describe('★ 错误分类与槽轮换', () => {
       code = (error as { code?: string }).code
     }
     expect(code).toBe('MISSING_CREDENTIAL')
+  })
+
+  it('★★★ qimei36 申请失败 ⇒ 不按账号轮换（只申请一次、直接 TRANSPORT）', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      expect(String(url)).toContain('snowflake.qq.com')
+      return new Response('gateway down', { status: 502 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const adapter = makeAdapter({
+      qimei36: null,
+      slots: [
+        { id: 'marvis-a1', credential: CREDENTIAL },
+        { id: 'marvis-a2', credential: CREDENTIAL },
+      ],
+    })
+    let code: string | undefined
+    let message = ''
+    try {
+      await collect(adapter)
+    } catch (error) {
+      code = (error as { code?: string }).code
+      message = (error as Error).message
+    }
+    expect(code).toBe('TRANSPORT')
+    expect(message).toContain('QIMEI')
+    // 不换号、不重试：只发了一次 qimei 申请请求
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('★★ 取消信号透传给 qimei36 申请（取消后不再白等 8s）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(sseBody('ok'), {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    })))
+    const controller = new AbortController()
+    const seen: Array<AbortSignal | undefined> = []
+    const adapter = makeAdapter({
+      qimei36: async (signal) => {
+        seen.push(signal)
+        return QIMEI
+      },
+    })
+    for await (const chunk of adapter.stream({
+      model: 'deepseek-v4-pro-external',
+      messages: [{ role: 'user', content: 'hi' }],
+      signal: controller.signal,
+    } as never)) void chunk
+    expect(seen[0]).toBe(controller.signal)
   })
 
   it('★★ 推理路径必须把 options.sessionId 透传给 slots()（会话亲和的唯一输入）', async () => {

@@ -328,8 +328,8 @@
 - **登录回调不是成功证明而是一次性 code 的兑换入口**（`MARVIS_REDIRECT_URI` 预注册改不了）：浏览器开授权页 → **Request 阶段截停**（放出去 code 就被消费，二次兑换 `-107 RC_NO_AUTH_ERR`）→ Node 侧带 **`Ual-Access-Guid` 请求头**兑换（缺 guid / 放 query 都是 `-109 RC_PARAMS_INVALID`，浏览器顶层导航带不了自定义头）
 - **guid 每号随机**（`randomBytes(16)`），复用本机 guid 会让第二个号顶掉第一个，**别把「读 svid + md5」造设备身份的实现加回来**（评审 M1 已删）
 - **额度字段是字符串数字**（`typeof === 'number'` 判据恒假 ⇒ 静默读不到）、**读不到返回 `undefined` 绝不回落 0**、**响应无任何日期字段** ⇒ 只能 `expiryUnknown`，且**没有签到**（别照抄 astudio 的四件套）
-- **`content-type` 闸门必须放行 `text/plain`**（上游对 `stream:true` 回 `text/plain; charset=utf-8` 而 body 是标准 SSE，照抄 modelscope 会把每个正常请求当风控页）、推理 UA 只能是 `AsyncOpenAI/Python 2.32.0`（换浏览器/magpie UA 报 `4100404`）、`stream_options.include_usage` 必须恒带（否则账本记 0）、工具必须包 `{type:'function',…}`
-- **注意**：目录**只有 `main-auto` 一条且无远端端点**（9 个候选全 404）、**刻意不声明 `maxTokens` 与 `reasoning.efforts`**、`claude-*` 在本账号实测 `400 4130001`
+- **`content-type` 闸门必须放行 `text/plain`**（上游对 `stream:true` 回 `text/plain; charset=utf-8` 而 body 是标准 SSE，照抄 modelscope 会把每个正常请求当风控页）、推理 UA 只能是 `AsyncOpenAI/Python 2.32.0`（换浏览器/magpie UA 报 `4100404`）、**不发 `stream_options`**（上游见它回 403 `4100404`；已真机确认删后 usage 正常下发）、工具必须包 `{type:'function',…}`
+- **2026-12-23 起**：纯 JS uskey（`src/marvis-uskey.ts`）+ qimei36 申请（`src/marvis-qimei.ts`）现签接入；目录对齐 magpie 插件 **11 个文本模型**（10 个声明 `reasoning.efforts = low/high/max`，`hunyuan-turbos-vision` 无档位；`main-auto` 现为 200k 真实槽位，旧别名 `'0'` / `deepseek-v4-1-flash-261017` 仍归一到 `deepseek-v4-pro-external`）；**不声明 `maxTokens`**（`reasoning.efforts` 已改为声明）；`claude-*` 在部分账号实测 `400 4130001`
 - **注意**：客户端 marvis **不在** `PROVIDERS_ASKING_OPTIONS` 白名单（加进去会弹成「添加 ZCode 账号」），走 `createAccount` 里独立的早退分支。
 
 ### `docs/agent-notes/providers-monkeycode.md`

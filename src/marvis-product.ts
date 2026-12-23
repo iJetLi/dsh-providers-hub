@@ -1,20 +1,11 @@
 /**
  * 腾讯 Marvis 的产品常量、静态目录与错误分类。
  *
- * ## 为什么目录只有一条
+ * ## 目录与 magpie 插件一致
  *
- * 2026-11-09 在本机真实账号（QQ·Jet）上实测了 magpie-marvis 的整张槽位表：
- * 每一个槽位都能跑通推理（`hy3-preview-agent`、`claude-sonnet-4-6` 等），
- * 但**用户明确裁定只暴露一条**——其余槽位属于 Marvis 自己的产品线，
- * 与本插件的「一个渠道 = 一个可预期模型」定位不符。
- *
- * 上行槽位 2026-11-14 由 `main-auto` 改为 `deepseek-v4-pro-external`（用户裁定）；
- * 展示名仍是 `DeepSeek V4.1 Flash`。存量配置里的 `main-auto` / `0` / 真实模型 id
- * 由 `normalizeMarvisModelId` 归一到新槽位，老会话不会失效。
- *
- * ⚠️ 因此本文件**不**是「上游目录的镜像」，而是**产品决策**：
- * 想加回别的槽位要先问清楚它是不是真模型（`claude-*` 那几个在本账号下
- * 实测 **400 `4130001 无效模型id`**，即该账号根本没授权）。
+ * 2026-12-23 起目录对齐 magpie 插件的模型表：11 个文本模型（槽位 id 即展示名），
+ * 支持思考的模型声明 `reasoningEfforts: low / high / max`。`marvis-image` 是文生图
+ * 模型，不走对话目录。
  *
  * ## 为什么没有远端目录端点
  *
@@ -73,55 +64,104 @@ export const MARVIS: MarvisProduct = {
 export interface MarvisFallbackModel {
   /** 上游槽位 id（**不是**真实模型 id —— 真实 id 直传会 400）。 */
   readonly id: string
-  /** 展示名（美化名）。 */
+  /** 展示名（与槽位 id 相同）。 */
   readonly name: string
-  /**
-   * 上下文窗口。
-   *
-   * ⚠️ `0` 是「**不知道**」哨兵 ⇒ `resolveModel` 判 `> 0` 才下发 `context`。
-   * 本家 magpie 表口径是 1,000,000；实测只验证到 18k（36k 汉字），
-   * 但这只是「没测到上界」，不是「上界是 18k」。
-   */
+  /** 上下文窗口。 */
   readonly contextWindow: number
   readonly supportsImage: boolean
+  /** 思考档位（`low` / `high` / `max`）；省略 = 该模型不支持思考档位。 */
+  readonly reasoningEfforts?: readonly string[]
 }
 
 /**
- * 上行槽位 id。
- *
- * ⚠️ 这是**槽位名**（模型网关只认槽位名），不是真实模型 id ——
- * 真实 id `deepseek-v4-1-flash-261017` 直传上游会 `400 4130001 无效模型id`。
- * 2026-11-14 起目录唯一条目与「存量归一」的归一出点都是它。
+ * 默认槽位 id（兼容旧配置「0」的归一出点）。
  */
 export const MARVIS_SLOT_ID = 'deepseek-v4-pro-external'
 
+const MARVIS_REASONING_EFFORTS: readonly string[] = ['low', 'high', 'max']
+
 /**
- * 唯一的目录条目。
+ * 兜底目录 —— 与 magpie 插件的模型列表一致（11 个文本模型；`marvis-image` 是文生图
+ * 模型，不走对话目录）。
  *
- * ⚠️ 显示名是**产品决策**（用户要求「映射被 ds v4.1 flash 的美化名字」），
- * 不是上游下发的名字 —— 上游只回真实模型 id `deepseek-v4-1-flash-261017`。
- *
- * ⚠️ **刻意不声明 `maxTokens`**（2026-11-09 评审 M4 的定案，不是遗漏）。
- *
- * magpie 的 `DEFAULT_OUTPUT = 32_000` 是**它自己**给 OpenAI SDK 用的默认值：
- * 它每一发都显式写 `max_tokens`。我们这边不写 —— 理由与 codearts 同向
- * （`src/models.ts:105-124`）：出站预算由宿主 `GenerateOptions.maxTokens`
- * 决定，模型能力不在目录里硬编一个数，免得「用户设 128k、插件偷偷改成 32k」。
- *
- * 实测（2026-11-09 wire）：32_000 / 65_536 / 131_072 / 1_000_000 全 200，
- * 上游不校验上界；`max_tokens` 缺席时走上游默认值，正文正常。
- * ⇒ 这里**不**写 `MARVIS_DEFAULT_OUTPUT`，也不要「补上」它。
+ * ⚠️ 展示名 = 槽位 id（与插件一致）。
  */
 export const MARVIS_FALLBACK_MODELS: readonly MarvisFallbackModel[] = [
   {
-    id: MARVIS_SLOT_ID,
-    name: 'DeepSeek V4.1 Flash',
+    id: 'deepseek-v4.1-flash-external',
+    name: 'deepseek-v4.1-flash-external',
     contextWindow: 1_000_000,
-    // 2026-11-14 实测：`deepseek-v4-pro-external` 收
-    // `{type:'image_url',image_url:{url:'data:image/png;base64,…'}}` 并正确答出颜色
-    // （reasoning 里描述了图片本身 ⇒ 真看到图，不是 200 + 静默忽略）。
-    // 与 main-auto 同款结论（**目录标的 false 不可信**，以 wire 实测为准）。
     supportsImage: true,
+    reasoningEfforts: MARVIS_REASONING_EFFORTS,
+  },
+  {
+    id: 'deepseek-v4-pro-external',
+    name: 'deepseek-v4-pro-external',
+    contextWindow: 1_000_000,
+    supportsImage: true,
+    reasoningEfforts: MARVIS_REASONING_EFFORTS,
+  },
+  {
+    id: 'deepseek-v4.1-flash-official',
+    name: 'deepseek-v4.1-flash-official',
+    contextWindow: 1_000_000,
+    supportsImage: true,
+    reasoningEfforts: MARVIS_REASONING_EFFORTS,
+  },
+  {
+    id: 'hy3-preview-agent-real',
+    name: 'hy3-preview-agent-real',
+    contextWindow: 1_000_000,
+    supportsImage: true,
+    reasoningEfforts: MARVIS_REASONING_EFFORTS,
+  },
+  {
+    id: 'hunyuan-turbos-vision',
+    name: 'hunyuan-turbos-vision',
+    contextWindow: 32_000,
+    supportsImage: true,
+  },
+  {
+    id: 'venus-vision-llm',
+    name: 'venus-vision-llm',
+    contextWindow: 200_000,
+    supportsImage: true,
+    reasoningEfforts: MARVIS_REASONING_EFFORTS,
+  },
+  {
+    id: 'main-auto',
+    name: 'main-auto',
+    contextWindow: 200_000,
+    supportsImage: true,
+    reasoningEfforts: MARVIS_REASONING_EFFORTS,
+  },
+  {
+    id: 'file-auto',
+    name: 'file-auto',
+    contextWindow: 200_000,
+    supportsImage: true,
+    reasoningEfforts: MARVIS_REASONING_EFFORTS,
+  },
+  {
+    id: 'computer-auto',
+    name: 'computer-auto',
+    contextWindow: 200_000,
+    supportsImage: true,
+    reasoningEfforts: MARVIS_REASONING_EFFORTS,
+  },
+  {
+    id: 'browser-auto',
+    name: 'browser-auto',
+    contextWindow: 200_000,
+    supportsImage: true,
+    reasoningEfforts: MARVIS_REASONING_EFFORTS,
+  },
+  {
+    id: 'app-auto',
+    name: 'app-auto',
+    contextWindow: 200_000,
+    supportsImage: true,
+    reasoningEfforts: MARVIS_REASONING_EFFORTS,
   },
 ]
 
@@ -138,23 +178,23 @@ export function findMarvisFallback(modelId: string): MarvisFallbackModel | undef
  * 但**静默替换成别的模型更糟**（用户以为在跟 A 说话，实际是 B）。
  * 故只归一**确知等价**的写法，其余原样交给上游判错。
  *
- * ⚠️ 2026-11-14 起槽位由 `main-auto` 切到 `deepseek-v4-pro-external`：
- * 存量配置里的 `main-auto`（以及它的等价写法 `0` / 真实模型 id）**全部迁移**
- * 到新槽位 —— 否则老会话会「目录未命中」静默退化成未知模型
- * （text-only、无上下文、无图片能力，而且**不报错**）。
+ * 保留的两条 legacy alias（大小写不敏感）：
+ * - `'0'`：magpie 早期把数组下标写进了配置；
+ * - `'deepseek-v4-1-flash-261017'`：响应体里的真实模型 id（上游只认槽位名）。
+ *
+ * ⚠️ `main-auto` 自 2026-12-23 起是**目录里的真实槽位**（200k 上下文），不再是
+ * 旧槽位的别名 —— 存量配置里的 `main-auto` 会落到它自己（见 providers-marvis.md）。
  */
 export function normalizeMarvisModelId(model: string): string {
   const trimmed = model.trim()
-  // ⚠️ **大小写不敏感**（2026-11-10 对抗性审计 I6）：`MAIN-AUTO` / `Main-Auto`
-  //    原样透传会目录未命中 ⇒ 静默退化成「未知模型」（text-only、无上下文、
-  //    无图片能力），而且**不报错** —— 用户只会发现「图发不出去了」。
+  // ⚠️ **大小写不敏感**（2026-11-10 对抗性审计 I6）：`DEEPSEEK-V4-PRO-EXTERNAL`
+  //    原样透传会目录未命中 ⇒ 静默退化成「未知模型」（text-only / 无上下文 /
+  //    无图片），且**不报错**。
   const lower = trimmed.toLowerCase()
-  // 存量写法（main-auto 时代的持久化值）与新槽位等价，统一迁到新槽位。
-  if (lower === '0') return MARVIS_SLOT_ID
-  if (lower === 'deepseek-v4-1-flash-261017') return MARVIS_SLOT_ID
-  if (lower === 'main-auto') return MARVIS_SLOT_ID
-  // 新槽位自身也要大小写不敏感（否则手填大写会目录未命中）。
-  if (lower === MARVIS_SLOT_ID) return MARVIS_SLOT_ID
+  // 旧持久化写法与新槽位等价，统一迁到 `deepseek-v4-pro-external`（别再原样发给上游）。
+  if (lower === '0' || lower === 'deepseek-v4-1-flash-261017') return MARVIS_SLOT_ID
+  const known = MARVIS_FALLBACK_MODELS.find((m) => m.id.toLowerCase() === lower)
+  if (known) return known.id
   return trimmed
 }
 
@@ -293,24 +333,27 @@ export function classifyMarvisError(
   if (code === 4100403 || status === 401) return { kind: 'auth', detail }
 
   /**
-   * ③ 风控（4100404 实测是 403；不按文案抢判，避免「登录」二字把风控误判成 auth）
+   * ③ 风控 / uskey 门禁（4100404 实测是 403；不按文案抢判，避免「登录」二字把风控误判成 auth）
    *
    * ★★★ **`4100404` 是 `uskey` 门禁，不是普通风控**（GitHub #225 报障者实证 + 本仓
    * `docs/agent-notes/providers-marvis.md` 的「2026-11-18：`uskey` 门禁生效」一节）：
    *
-   * - 本渠道对**所有非官方进程**回 403 / 4100404，与内容、头、账号、`scene` 全部无关；
-   * - 真 `uskey` 由 **QIMEI SDK 在官方 agent 进程内加密生成**（524 字符 / 解码 392 字节 /
-   *   前缀恒 `CsDVDCER` / 有效期约 60 秒），**不可离线复刻** ——
-   *   报障者用「524 字符 + `CsDVDCER` 前缀但内容随机」实测仍 403，坐实校验的是密文本身；
-   * - 报障者另用 **Python（OpenSSL）与 .NET（SChannel）两种 TLS 栈**各打一次，**同样 403**
-   *   ⇒ TLS 指纹假设被**双重排除**。
+   * - 本渠道对「uskey / qimei36 不合法」的请求回 403 / 4100404，与内容、头、账号、`scene`
+   *   全部无关（2026-11-18 实测对所有非官方进程 403）；
+   * - 2026-12-23 起本插件用纯 JS 实现 uskey 出票（`src/marvis-uskey.ts`）与 qimei36 申请
+   *   （`src/marvis-qimei.ts`），按本次请求的 busInfo 现签；11-18 记录的「524 字符 /
+   *   392 字节 / 不可离线复刻」是当时另一种形态/版本（旧报障实测），**不是**本实现
+   *   （504 字符 / 376 字节，前缀 `CsDVDCER`）—— 该结论已随纯 JS 复刻落地而过时，
+   *   详见 `docs/agent-notes/providers-marvis.md` 的 2026-12-23 一节；
+   * - 即便现在能自己出票，4100404 仍**不是**账号/网络问题：换号、换 IP、重登、换 TLS 栈
+   *   都无效；先查 qimei36 / uskey 是否过期（qimei36 必须现申请立刻用）或客户端版本 / 头形状漂移。
    *
-   * ⇒ 失败文案必须给出**正确指引**：这不是账号/网络问题，换号、换 IP、重登、换 TLS 都无效；
-   *   否则用户会在这四件事上白费大量时间（#225 的报障者就为此做了 11 组实验）。
+   * ⇒ 失败文案必须给出**正确指引**，否则用户会在这四件事上白费大量时间
+   *   （#225 的报障者就为此做了 11 组实验）。
    */
   if (code === 4100404 || status === 403) {
     const gate = code === 4100404
-      ? '（上游 uskey 门禁：QIMEI 设备证明，2026-11-18 生效，官方客户端进程内生成，本插件无法通过 — 换号/换 IP/重登/换 TLS 栈均无效；官方通道开放前该渠道不可用）'
+      ? '（上游 uskey 门禁：QIMEI 设备证明（qimei36 + uskey），本插件已内置现签实现；仍失败时换号/换 IP/重登/换 TLS 栈均无效，请更新插件版本或稍后再试）'
       : ''
     return { kind: 'risk', detail: `${detail}${gate}` }
   }

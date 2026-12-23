@@ -228,8 +228,8 @@ export function titleEffortWhenStrongest(declaredEfforts: readonly string[]): st
  * - 选出来的档位**必定来自 `efforts`** ⇒ 不可能触发 `INVALID_MODEL_REASONING`
  *   （`dsh-llm` 校验 `defaultEffort` 必须在声明内）；
  * - 模型没声明档位（`reasoning === undefined` / `efforts` 为空）时**不动**
- *   —— 那五家（officeace / codely / marvis / baizhi / monkeycode）本来就
- *   没有档位可调，见 {@link PROVIDERS_WITHOUT_REASONING}。
+ *   —— 结构上没有档位的那几家（见 {@link PROVIDERS_WITHOUT_REASONING}）本来就
+ *   没有档位可调。
  *
  * @param info - 适配器 `resolveModel` / `prepareCall` 产出的元数据。
  * @returns 可能被改写的元数据（无变化时是同一对象）。
@@ -292,8 +292,9 @@ export const PROVIDERS_WITHOUT_REASONING: readonly string[] = Object.freeze([
   'monkeycodeintl',
   // 百智云：兜底表与远端条目都不带档位（`baizhi-adapter` 全程不写 `reasoning`）。
   'baizhi',
-  // 腾讯 Marvis：`marvis-adapter.ts` 明写「思考默认开且关不掉 ⇒ 刻意不声明」。
-  'marvis',
+  // 腾讯 Marvis（2026-12-23 起目录对齐 magpie 插件）：10 个模型声明
+  // `reasoning.efforts = low / high / max`（`hunyuan-turbos-vision` 除外）
+  // ⇒ 它**不在**本名单里。
   // Codely：能力表里的 `reasoning` 是**徽标**（`CODERLY_ABILITY_LABEL`），
   // 不是 DSH 的档位声明 —— `resolveModel` 从不返回 `reasoning`。
   'codely',

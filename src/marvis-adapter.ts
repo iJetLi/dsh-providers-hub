@@ -9,15 +9,15 @@
  * | 关注点 | 落点 |
  * | --- | --- |
  * | 目录门控与黑名单 | `model-catalog.ts` 的 `createModelCatalog` |
- * | 请求体（工具包装 / `include_usage`） | `marvis-messages.ts` |
+ * | 请求体（工具包装 / 不发 `stream_options`） | `marvis-messages.ts` |
  * | 流帧解析（思考 / 工具增量 / usage） | `openai-compat.ts` 的 `consumeOpenAiSse` |
  * | 取消判定 | `aggregate-adapter.ts` 的 `isAbortLike`（**共享唯一一份**） |
  * | 限流冷却终点 | `model-queue.ts` 的 `nextUtc8DayStartMs` |
  *
  * ## 本家独有的三处
  *
- * 1. **目录只有一条且没有远端端点**（实测 9 个候选端点全 404）⇒ `catalog()`
- *    恒返回静态表；保留 `createModelCatalog` 是为了黑名单/门控与其余家同源。
+ * 1. **没有远端目录端点**（实测 9 个候选端点全 404）⇒ `catalog()` 恒返回静态表；
+ *    保留 `createModelCatalog` 是为了黑名单/门控与其余家同源。
  * 2. **槽里是完整凭据对象**（`MarvisSlot.credential`），不是裸 Key ——
  *    请求头需要 `openid` / `guid` / `login_type` 三格。
  * 3. **`content-type` 闸门必须放行 `text/plain`**：实测上游对 `stream:true`
@@ -31,6 +31,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { LlmError } from './llm-error-compat.js'
 import {
   LlmAdapter,
+  ReasoningEffortId,
   type GenerateOptions,
   type LlmModelInfo,
   type LlmProviderInfo,
@@ -47,6 +48,7 @@ import { nextUtc8DayStartMs } from './model-queue.js'
 import { retryAfterMsFromResponse } from './retry-after.js'
 import { reportLedgerAccount } from './token-ledger.js'
 import { llmHeaders, marvisAccountOf, marvisChatUrl, type MarvisCredential } from './marvis.js'
+import { MarvisQimeiError } from './marvis-qimei.js'
 import { buildMarvisPayload } from './marvis-messages.js'
 import { rewriteMarvisBlockedIdentities } from './marvis-identity.js'
 import {
@@ -109,6 +111,11 @@ export interface MarvisAdapterOptions {
   warn?: (message: string) => void
   /** 读取图片附件（`analyzeImage` 工具用）。 */
   readImage?: (ref: unknown) => Promise<{ data: Uint8Array; mediaType: string } | undefined>
+  /**
+   * 取本次请求的 qimei36（默认由 `llmHeaders` 调 `freshQimei36()` 现申请）。
+   * 单测注入固定值；生产接线不传。
+   */
+  qimei36?: (signal?: AbortSignal) => Promise<string>
   /** 产品配置；默认 {@link MARVIS}。 */
   product?: MarvisProduct
 }
@@ -191,6 +198,13 @@ function rewriteMarvisSystemMessage<T extends Record<string, unknown>>(
   return rewritten === content ? message : { ...message, content: rewritten } as T
 }
 
+/** 思考档位的展示名（DSH 选择器直接渲染这个）。 */
+const MARVIS_EFFORT_NAMES: Readonly<Record<string, string>> = {
+  low: 'Low',
+  high: 'High',
+  max: 'Max',
+}
+
 /** Marvis 适配器。 */
 export class MarvisAdapter extends LlmAdapter {
   private readonly product: MarvisProduct
@@ -222,8 +236,16 @@ export class MarvisAdapter extends LlmAdapter {
       name: model.name,
       inputModalities: model.supportsImage ? ['text', 'image'] : ['text'],
       ...(model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
-      // ⚠️ 刻意**不声明** `reasoning`：Marvis 的思考默认开且关不掉
-      // （`none` 才真关），声明单档会让选择器出现一个点了没区别的按钮。
+      ...(model.reasoningEfforts !== undefined && model.reasoningEfforts.length > 0
+        ? {
+            reasoning: {
+              efforts: model.reasoningEfforts.map((id) => ({
+                id: ReasoningEffortId(id),
+                name: MARVIS_EFFORT_NAMES[id] ?? id,
+              })),
+            },
+          }
+        : {}),
     }
   }
 
@@ -272,16 +294,22 @@ export class MarvisAdapter extends LlmAdapter {
     _signal?: AbortSignal,
   ): Promise<LlmResolvedModelInfo> {
     const id = normalizeMarvisModelId(model)
-    const entry = MARVIS_FALLBACK_MODELS.find((m) => m.id === id)
+    // ⚠️ 与 `listModels` 共用同一份 `catalogEntries()`（`toCatalogEntry`）：
+    //    此前 reasoning/context 在这里又手写了一遍，`toCatalogEntry` 的 reasoning
+    //    映射无人消费（删掉也全绿）。共用后只留一处映射，删掉它 resolveModel 即红。
+    const entry = this.catalogEntries().find((item) => item.id === id)
     const resolved: LlmResolvedModelInfo = {
       provider,
       id,
       name: entry?.name ?? id,
-      inputModalities: entry?.supportsImage === true ? ['text', 'image'] : ['text'],
+      inputModalities: entry?.inputModalities ?? ['text'],
     }
     // `contextWindow = 0` 是「不知道」哨兵：下发 0 会让宿主压缩算术除零。
     const contextWindow = entry?.contextWindow ?? 0
     if (contextWindow > 0) resolved.context = { contextWindow }
+    if (entry?.reasoning !== undefined && entry.reasoning.efforts.length > 0) {
+      resolved.reasoning = entry.reasoning
+    }
     return resolved
   }
 
@@ -391,6 +419,10 @@ export class MarvisAdapter extends LlmAdapter {
         // ⚠️ 取消必须排在一切分类之前：否则 AbortError 落进兜底 `server`
         //    分支会被当成「换个号再试」，用户点了取消还在继续发请求。
         if (isAbortLike(error, options.signal)) throw error
+        // qimei36 申请失败与账号无关：不按账号轮换重试（否则 N 个号 × 8s 超时）。
+        if (error instanceof MarvisQimeiError) {
+          throw new LlmError(`marvis: ${error.message}`, 'TRANSPORT')
+        }
 
         const info = classifyMarvisFailure(error)
         // 400/422：**换号无益**（每个槽发的是同一个体），直接上抛原文。
@@ -459,8 +491,22 @@ export class MarvisAdapter extends LlmAdapter {
       options.messages as readonly { role: string; content: unknown }[],
       imageUrls,
     ).map((message) => rewriteMarvisSystemMessage(message, this.product.id))
+    const model = normalizeMarvisModelId(options.model)
+    // 单测可注入固定 qimei36；生产不注入 ⇒ `llmHeaders` 现申请一枚（带取消信号）。
+    let qimei36: string | undefined
+    if (this.options.qimei36 !== undefined) {
+      try {
+        qimei36 = await this.options.qimei36(options.signal)
+      } catch (error) {
+        if (options.signal?.aborted === true) throw error
+        throw new MarvisQimeiError(
+          `QIMEI 申请失败：${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        )
+      }
+    }
     const payload = buildMarvisPayload({
-      model: normalizeMarvisModelId(options.model),
+      model,
       messages,
       // ⚠️ `system` 要过腾讯系内容级风控指纹改写（IKJNA1 同一份表、同一判据）。
       //    ⚠️⚠️ **「marvis 当前不拦这些指纹」这条旧结论已作废（2026-11-16）**：
@@ -494,7 +540,14 @@ export class MarvisAdapter extends LlmAdapter {
       method: 'POST',
       // ⚠️ 模型网关**绝不能**带 `Ual-Access-Signature` 等业务签名头：
       //    加了会被判「登录态过期」（403 → 401）。
-      headers: llmHeaders(marvisAccountOf(slot.credential), { accept: 'text/event-stream' }),
+      headers: await llmHeaders(marvisAccountOf(slot.credential), {
+        accept: 'text/event-stream',
+        model,
+        agentTag: 'main',
+        scene: 'agent_chat',
+        ...qimei36 === undefined ? {} : { qimei36 },
+        ...options.signal === undefined ? {} : { signal: options.signal },
+      }),
       body: JSON.stringify(payload),
       ...options.signal === undefined ? {} : { signal: options.signal },
     })

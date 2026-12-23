@@ -256,6 +256,9 @@ const CREDENTIAL_CONSTRUCTOR_SAMPLES: ReadonlySet<string> = new Set([
   'tok-probe-minimax',
   'bm-token',
   'ms-wire-test-key',
+  // ⚠️ 腾讯 Marvis 的客户端 app_key：厂商公开的客户端参数（随客户端分发，
+  //    不是秘密；qimei 申请用），按本仓纪律逐条登记。
+  '0WIN06Y06DKV1IUQ',
   // ⚠️ 腾讯 Marvis（2026-11-09）单测的构造样例：形状合法（`mv_` 前缀 +
   //    够长）但**纯属手写假值**，不含任何真实凭据。逐条列出（同一条纪律：
   //    不用「含 test 字样就放过」的启发式）。
