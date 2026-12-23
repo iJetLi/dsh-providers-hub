@@ -16,8 +16,8 @@
  *
  * ## 本家独有的三处
  *
- * 1. **目录只有一条且没有远端端点**（实测 9 个候选端点全 404）⇒ `catalog()`
- *    恒返回静态表；保留 `createModelCatalog` 是为了黑名单/门控与其余家同源。
+ * 1. **没有远端目录端点**（实测 9 个候选端点全 404）⇒ `catalog()` 恒返回静态表；
+ *    保留 `createModelCatalog` 是为了黑名单/门控与其余家同源。
  * 2. **槽里是完整凭据对象**（`MarvisSlot.credential`），不是裸 Key ——
  *    请求头需要 `openid` / `guid` / `login_type` 三格。
  * 3. **`content-type` 闸门必须放行 `text/plain`**：实测上游对 `stream:true`
@@ -31,6 +31,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { LlmError } from './llm-error-compat.js'
 import {
   LlmAdapter,
+  ReasoningEffortId,
   type GenerateOptions,
   type LlmModelInfo,
   type LlmProviderInfo,
@@ -191,6 +192,13 @@ function rewriteMarvisSystemMessage<T extends Record<string, unknown>>(
   return rewritten === content ? message : { ...message, content: rewritten } as T
 }
 
+/** 思考档位的展示名（DSH 选择器直接渲染这个）。 */
+const MARVIS_EFFORT_NAMES: Readonly<Record<string, string>> = {
+  low: 'Low',
+  high: 'High',
+  max: 'Max',
+}
+
 /** Marvis 适配器。 */
 export class MarvisAdapter extends LlmAdapter {
   private readonly product: MarvisProduct
@@ -222,8 +230,16 @@ export class MarvisAdapter extends LlmAdapter {
       name: model.name,
       inputModalities: model.supportsImage ? ['text', 'image'] : ['text'],
       ...(model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
-      // ⚠️ 刻意**不声明** `reasoning`：Marvis 的思考默认开且关不掉
-      // （`none` 才真关），声明单档会让选择器出现一个点了没区别的按钮。
+      ...(model.reasoningEfforts !== undefined && model.reasoningEfforts.length > 0
+        ? {
+            reasoning: {
+              efforts: model.reasoningEfforts.map((id) => ({
+                id: ReasoningEffortId(id),
+                name: MARVIS_EFFORT_NAMES[id] ?? id,
+              })),
+            },
+          }
+        : {}),
     }
   }
 
@@ -282,6 +298,14 @@ export class MarvisAdapter extends LlmAdapter {
     // `contextWindow = 0` 是「不知道」哨兵：下发 0 会让宿主压缩算术除零。
     const contextWindow = entry?.contextWindow ?? 0
     if (contextWindow > 0) resolved.context = { contextWindow }
+    if (entry?.reasoningEfforts !== undefined && entry.reasoningEfforts.length > 0) {
+      resolved.reasoning = {
+        efforts: entry.reasoningEfforts.map((id) => ({
+          id: ReasoningEffortId(id),
+          name: MARVIS_EFFORT_NAMES[id] ?? id,
+        })),
+      }
+    }
     return resolved
   }
 

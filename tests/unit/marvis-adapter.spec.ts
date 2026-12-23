@@ -77,30 +77,45 @@ async function collect(adapter: MarvisAdapter, model = 'deepseek-v4-pro-external
   return chunks.join('')
 }
 
-describe('★ 目录：只有 deepseek-v4-pro-external，且由共享骨架门控', () => {
-  it('★ 有账号 ⇒ 一条 deepseek-v4-pro-external，名字是美化名，声明 1M 上下文与图片能力', async () => {
-    const listed = await makeAdapter().listModels(MARVIS.id)
-    expect(listed).toHaveLength(1)
-    const [entry] = listed as unknown as Array<{
+describe('★ 目录：与插件一致的 11 个模型，且由共享骨架门控', () => {
+  const IDS = [
+    'deepseek-v4.1-flash-external',
+    'deepseek-v4-pro-external',
+    'deepseek-v4.1-flash-official',
+    'hy3-preview-agent-real',
+    'hunyuan-turbos-vision',
+    'venus-vision-llm',
+    'main-auto',
+    'file-auto',
+    'computer-auto',
+    'browser-auto',
+    'app-auto',
+  ]
+
+  it('★ 有账号 ⇒ 11 个模型，名 = 槽位 id，上下文/图片/思考档位正确', async () => {
+    const listed = await makeAdapter().listModels(MARVIS.id) as unknown as Array<{
       id: string
       name: string
       inputModalities?: readonly string[]
       contextWindow?: number
+      reasoning?: { efforts: readonly { id: string; name: string }[] }
     }>
-    expect(entry.id).toBe('deepseek-v4-pro-external')
-    expect(entry.name).toBe('DeepSeek V4.1 Flash')
-    // 宿主 `listModels` 会剥掉 contextWindow，但适配器必须交出去（网关走它）。
-    expect(entry.contextWindow).toBe(1_000_000)
-    expect(entry.inputModalities).toEqual(['text', 'image'])
-    // 刻意不声明档位（思考默认开、关不掉）。
-    expect((entry as { reasoning?: unknown }).reasoning).toBeUndefined()
+    expect(listed.map((e) => e.id)).toEqual(IDS)
+    const pro = listed.find((e) => e.id === 'deepseek-v4-pro-external')!
+    expect(pro.name).toBe('deepseek-v4-pro-external')
+    expect(pro.contextWindow).toBe(1_000_000)
+    expect(pro.inputModalities).toEqual(['text', 'image'])
+    const vision = listed.find((e) => e.id === 'hunyuan-turbos-vision')!
+    expect(vision.contextWindow).toBe(32_000)
+    expect(listed.find((e) => e.id === 'venus-vision-llm')?.contextWindow).toBe(200_000)
   })
 
-  it('★★ 关闭该模型 ⇒ 从 listModels 消失（黑名单对 Marvis 生效）', async () => {
+  it('★★ 关闭某模型 ⇒ 从 listModels 消失（黑名单对 Marvis 生效）', async () => {
     const listed = await makeAdapter({ pool: makePool({ disabled: ['deepseek-v4-pro-external'] }) }).listModels(
       MARVIS.id,
     )
-    expect(listed).toEqual([])
+    expect(listed).toHaveLength(10)
+    expect(listed.some((m) => m.id === 'deepseek-v4-pro-external')).toBe(false)
   })
 
   it('★★ 关闭整个供应商 ⇒ listModels 恒空', async () => {
@@ -114,21 +129,22 @@ describe('★ 目录：只有 deepseek-v4-pro-external，且由共享骨架门�
   it('★ listAllModels 必须同步（jet-hub-rpc 会 [...all]）', () => {
     const all = makeAdapter().listAllModels?.()
     expect(Array.isArray(all)).toBe(true)
-    expect(all?.map((m) => m.id)).toEqual(['deepseek-v4-pro-external'])
+    expect(all?.map((m) => m.id)).toEqual(IDS)
   })
 
-  it('★ 兜底表只有一条（防止有人顺手加回别的槽位）', () => {
-    expect(MARVIS_FALLBACK_MODELS.map((m) => m.id)).toEqual(['deepseek-v4-pro-external'])
+  it('★ 兜底表与插件列表一致', () => {
+    expect(MARVIS_FALLBACK_MODELS.map((m) => m.id)).toEqual(IDS)
   })
 })
 
 describe('★ 模型 id 归一', () => {
-  it('★ 数组下标 "0" 与真实模型 id 都归一成槽位 id', async () => {
+  it('★★ 大小写不敏感的模型 id 归一，并带 reasoning.efforts', async () => {
     const adapter = makeAdapter()
-    expect((await adapter.resolveModel(MARVIS.id, '0')).id).toBe('deepseek-v4-pro-external')
-    expect((await adapter.resolveModel(MARVIS.id, 'deepseek-v4-1-flash-261017')).id).toBe(
-      'deepseek-v4-pro-external',
-    )
+    const pro = await adapter.resolveModel(MARVIS.id, 'DeepSeek-V4-Pro-External')
+    expect(pro.id).toBe('deepseek-v4-pro-external')
+    expect(pro.reasoning?.efforts.map((e) => e.id)).toEqual(['low', 'high', 'max'])
+    const vision = await adapter.resolveModel(MARVIS.id, 'hunyuan-turbos-vision')
+    expect(vision.reasoning).toBeUndefined()
   })
 
   /**
@@ -139,9 +155,10 @@ describe('★ 模型 id 归一', () => {
     const adapter = makeAdapter()
     const upper = await adapter.resolveModel(MARVIS.id, 'DEEPSEEK-V4-PRO-EXTERNAL')
     expect(upper.id).toBe('deepseek-v4-pro-external')
-    expect(upper.name).toBe('DeepSeek V4.1 Flash')
+    expect(upper.name).toBe('deepseek-v4-pro-external')
     expect(upper.context).toEqual({ contextWindow: 1_000_000 })
     expect(upper.inputModalities).toEqual(['text', 'image'])
+    expect(upper.reasoning?.efforts.map((e) => e.id)).toEqual(['low', 'high', 'max'])
   })
 
   it('★ 未知 id 原样保留（静默替换成别的模型比报错更糟）', async () => {
