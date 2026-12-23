@@ -101,10 +101,19 @@ describe('isTraeEndpointRejection / classifyTraeError 分类矩阵', () => {
   })
 
   it('★ 三个门禁缺一不可：非 403 / 非 JSON / 非 access_rejected 一律不判 access-rejected', () => {
-    // 非 403：即使是同名文案也不归类（尚未取证的状态码不扩大）
+    // 非 403：即使是同名文案也不归类（尚未取证的状态码不扩大）。
+    // 401 尤其要锁死：401 + access_rejected 仍须走旧的 refresh 路径，不能被误判成 fast-fail。
+    expect(isTraeEndpointRejection(401, U002_BODY)).toBe(false)
+    expect(isTraeEndpointRejection(500, U002_BODY)).toBe(false)
     expect(isTraeEndpointRejection(429, U002_BODY)).toBe(false)
     expect(isTraeEndpointRejection(400, U002_BODY)).toBe(false)
     expect(isTraeEndpointRejection(200, U002_BODY)).toBe(false)
+    // 429 + access_rejected 仍是真限流（soft-rate），不因同名文案升级成端点拒绝
+    expect(classifyTraeError(429, U002_BODY)).toBe('soft-rate')
+    expect(classifyTraeError(401, U002_BODY)).not.toBe('access-rejected')
+    expect(classifyTraeError(500, U002_BODY)).not.toBe('access-rejected')
+    expect(classifyTraeError(500, '{"message":"access_rejected [U002]"}')).toBe('server')
+    expect(classifyTraeError(401, '{"message":"access_rejected [U002]"}')).toBe('session-dead')
     // 非 JSON（SSE 文本里碰巧出现 access_rejected 字样、HTML 网关页）
     expect(isTraeEndpointRejection(403, 'event:error\ndata:{"code":4011,"message":"access_rejected"}')).toBe(false)
     expect(isTraeEndpointRejection(403, 'access_rejected [U002]')).toBe(false)
@@ -117,6 +126,19 @@ describe('isTraeEndpointRejection / classifyTraeError 分类矩阵', () => {
     // 普通 403 空体 / HTML 维持既有 client 分类
     expect(classifyTraeError(403, '')).toBe('client')
     expect(classifyTraeError(403, '<html>Forbidden</html>')).toBe('client')
+  })
+
+  it('★ msg / error.message 兜底：顶层 message 缺失、为空或被别的字段盖住时仍识别', () => {
+    expect(isTraeEndpointRejection(403, '{"code":4011,"msg":"access_rejected [U002]"}')).toBe(true)
+    expect(isTraeEndpointRejection(403, '{"code":4011,"error":{"message":"access_rejected [U002]"}}')).toBe(true)
+    expect(isTraeEndpointRejection(403, '{"code":4011,"message":"","msg":"access_rejected [U002]"}')).toBe(true)
+    expect(isTraeEndpointRejection(403, '{"code":4011,"message":"","msg":"ok","error":{"message":"access_rejected"}}')).toBe(true)
+    expect(isTraeEndpointRejection(403, '{"code":4011,"error":{"message":"Access_Rejected [U001]"}}')).toBe(true)
+    // 三个字段都没有该标识时仍为 false（兜底不是「任何字段有东西就算」）
+    expect(isTraeEndpointRejection(403, '{"code":4011,"message":"","msg":"other"}')).toBe(false)
+    expect(isTraeEndpointRejection(403, '{"code":4011,"message":"","error":{"message":"other"}}')).toBe(false)
+    expect(isTraeEndpointRejection(403, '{"code":4011,"error":{"message":""}}')).toBe(false)
+    expect(isTraeEndpointRejection(403, '{"code":4011,"msg":{"message":"access_rejected"}}')).toBe(false)
   })
 
   it('★ 4008 或 1005 字样与 access_rejected 同现时也不能写长冷却（端点拒绝优先）', () => {
@@ -170,6 +192,11 @@ describe('TraeAdapter.stream 端点级拒绝快速失败（issue #292）', () =>
       expect(message).toContain('access_rejected')
       expect(message).toContain('U002')
       expect(message).toContain('4011')
+      // M8：不能只断言「没有旧词」—— 必须正向锁住「重登无效」这句，并禁止出现字面 AUTH
+      expect(message).toContain('刷新或重新登录不会恢复')
+      expect(message).toContain('请升级到包含此修复的插件版本')
+      expect(message).not.toContain('AUTH')
+      expect(message).not.toContain('官方客户端对话协议')
       // 文案本身要能在宿主 UI 显示出来（不被 failureMessage 替换），且不能触发自动续跑正则：
       expect(classifyRateLimitFailure({ code, status, message })).toBeUndefined()
       expect(looksLikeMissingModel(message)).toBe(false)
@@ -177,7 +204,11 @@ describe('TraeAdapter.stream 端点级拒绝快速失败（issue #292）', () =>
       // 网关出口也不得把 422 改成 404 model_not_found 或变成可重试 5xx：
       const gw = failureToOpenAiError(error)
       const norm = normalizeUpstreamFailure({ status: gw.status, type: 'server_error', code, message })
+      expect(gw.status).toBe(422)
+      expect(gw.body.error.type).toBe('server_error')
+      expect(gw.body.error.code).toBe('INVALID_REQUEST')
       expect(norm.status).toBe(422)
+      expect(norm.type).toBe('server_error')
       expect(norm.code).toBe('INVALID_REQUEST')
     })
   }
@@ -239,5 +270,106 @@ describe('TraeAdapter.stream 端点级拒绝快速失败（issue #292）', () =>
     expect(h.refresh).not.toHaveBeenCalled()
     expect(h.pool.updateModelRateLimit).toHaveBeenCalledTimes(1)
     expect(chunks.some(c => c.type === 'text-delta' && c.text.includes('流内换号成功'))).toBe(true)
+  })
+})
+
+describe('双审补齐：refresh / rotate 之后才出现的 access_rejected，以及 message 变体', () => {
+  it('★★ P1：首响应 401 → refresh → 第二发 403 access_rejected：仍快速失败，不换号/不写冷却', async () => {
+    const h = makeHarness({
+      withPool: true,
+      withModelAccess: true,
+      responses: [
+        new Response('{"code":401,"message":"token expired"}', { status: 401 }),
+        new Response(U002_BODY, { status: 403, headers: { 'content-type': 'application/json' } }),
+      ],
+    })
+
+    const error = await drain(h.adapter).then(() => undefined, (e: unknown) => e) as Record<string, unknown>
+    const failure = (error.failure ?? {}) as Record<string, unknown>
+    expect(h.fetcher).toHaveBeenCalledTimes(2)
+    expect(h.refresh).toHaveBeenCalledTimes(1)
+    expect(h.pool.getAvailableAccount, 'refresh 后重发的 403 必须直接抛错，不能再换号').not.toHaveBeenCalled()
+    expect(h.pool.updateModelRateLimit, '端点拒绝不能给任何账号写冷却').not.toHaveBeenCalled()
+    expect(h.modelAccess.reject).not.toHaveBeenCalled()
+    expect(String(error.code ?? failure.code)).toBe('INVALID_REQUEST')
+    expect(Number(failure.status)).toBe(422)
+    expect(String(error.message)).toContain('access_rejected')
+    expect(String(error.message)).toContain('U002')
+  })
+
+  it('★★ P2：首响应 429 → rotate → 第二发 403 access_rejected：只为首个 429 写 1 次冷却，随后快速失败', async () => {
+    const h = makeHarness({
+      withPool: true,
+      responses: [
+        new Response('too many requests', { status: 429 }),
+        new Response(U002_BODY, { status: 403, headers: { 'content-type': 'application/json' } }),
+      ],
+    })
+
+    const error = await drain(h.adapter).then(() => undefined, (e: unknown) => e) as Record<string, unknown>
+    const failure = (error.failure ?? {}) as Record<string, unknown>
+    expect(h.fetcher).toHaveBeenCalledTimes(2)
+    expect(h.refresh).not.toHaveBeenCalled()
+    expect(h.pool.getAvailableAccount, '429 换号一次后，403 端点拒绝不能再换第二个号').toHaveBeenCalledTimes(1)
+    expect(h.pool.updateModelRateLimit, '只有首个 429 账号写冷却，403 不再写任何冷却').toHaveBeenCalledTimes(1)
+    expect(String(error.code ?? failure.code)).toBe('INVALID_REQUEST')
+    expect(Number(failure.status)).toBe(422)
+    expect(String(error.message)).toContain('access_rejected')
+  })
+
+  it('★ 401 + access_rejected 文本不得 fast-fail：仍走 refresh 重发并恢复成功', async () => {
+    const h = makeHarness({
+      responses: [
+        new Response(U002_BODY, { status: 401, headers: { 'content-type': 'application/json' } }),
+        sseResponse(soloSse(['output', { response: '401 恢复成功' }], ['done', { finish_reason: 'stop' }])),
+      ],
+    })
+    const chunks = await drain(h.adapter)
+    expect(h.fetcher).toHaveBeenCalledTimes(2)
+    expect(h.refresh).toHaveBeenCalledTimes(1)
+    expect(chunks.some(c => c.type === 'text-delta' && c.text.includes('401 恢复成功'))).toBe(true)
+  })
+
+  for (const [name, body] of [
+    ['msg', '{"code":4011,"msg":"access_rejected [U002]"}'],
+    ['error.message 嵌套', '{"code":4011,"error":{"message":"access_rejected [U002]"}}'],
+    ['message 为空但 msg 有', '{"code":4011,"message":"","msg":"access_rejected [U002]"}'],
+  ] as const) {
+    it(`★★ ${name} 变体经 adapter 同样快速失败，且最终文案保留 access_rejected [U002]`, async () => {
+      const h = makeHarness({
+        withPool: true,
+        withModelAccess: true,
+        responses: [new Response(body, { status: 403, headers: { 'content-type': 'application/json' } })],
+      })
+      const error = await drain(h.adapter).then(() => undefined, (e: unknown) => e) as Record<string, unknown>
+      const failure = (error.failure ?? {}) as Record<string, unknown>
+      expect(h.fetcher).toHaveBeenCalledTimes(1)
+      expect(h.refresh).not.toHaveBeenCalled()
+      expect(h.pool.getAvailableAccount).not.toHaveBeenCalled()
+      expect(h.pool.updateModelRateLimit).not.toHaveBeenCalled()
+      expect(String(error.code ?? failure.code)).toBe('INVALID_REQUEST')
+      expect(Number(failure.status)).toBe(422)
+      expect(String(error.message)).toContain('access_rejected')
+      expect(String(error.message)).toContain('U002')
+    })
+  }
+
+  it('★ P9：401 → refresh → resolveCredential 为空：抛 AUTH 且 status 仍是原始 401（不是 200）', async () => {
+    let resolveCalls = 0
+    const fetcher = vi.fn(async () => new Response('{"code":401,"message":"token expired"}', { status: 401 }))
+    const refresh = vi.fn(async () => {})
+    const adapter = new TraeAdapter({
+      credentialRef: 'TRAE_ACCESS_TOKEN' as never,
+      resolveCredential: async () => (++resolveCalls === 1 ? makeCredential('AT-1') : undefined) as never,
+      refresh,
+      fetchImpl: fetcher as unknown as typeof fetch,
+      product: TRAE,
+    })
+    const error = await drain(adapter).then(() => undefined, (e: unknown) => e) as Record<string, unknown>
+    const failure = (error.failure ?? {}) as Record<string, unknown>
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(String(error.code)).toBe('AUTH')
+    expect(Number(failure.status)).toBe(401)
   })
 })

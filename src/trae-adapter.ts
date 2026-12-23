@@ -695,15 +695,21 @@ export function serializeTraeMessages(
 function errorDetail(body: string): string {
   try {
     const data = JSON.parse(body) as Record<string, unknown>
+    const nestedError = data.error !== null && typeof data.error === 'object' && !Array.isArray(data.error)
+      ? (data.error as Record<string, unknown>).message
+      : undefined
     const parts = [
       typeof data.code === 'number' || typeof data.code === 'string' ? `code=${String(data.code)}` : undefined,
       typeof data.message === 'string' ? data.message : undefined,
       typeof data.msg === 'string' ? data.msg : undefined,
+      // `{"error":{"message":"access_rejected [U002]"}}` 形态：不读嵌套 message 的话
+      // 最终文案只会剩 `code=4011`，用户看不出这是端点拒绝。
+      typeof nestedError === 'string' ? nestedError : undefined,
       // ⚠️ 上游代理的 `{"error":"…","detail":"<真实原因>"}` 形态（IKLBSH A1）。
       // 判据只留一份实现（`openai-compat.ts` 的 `detailFieldText`）；必须是最后一条腿。
       detailFieldText(data),
-    ].filter((value): value is string => value !== undefined)
-    if (parts.length > 0) return parts.join(' ')
+    ].filter((value): value is string => value !== undefined && value.length > 0)
+    if (parts.length > 0) return [...new Set(parts)].join(' ')
   } catch { /* 非 JSON 错误体 */ }
   return body
 }
@@ -723,7 +729,7 @@ function errorDetail(body: string): string {
 function traeAccessRejectedError(model: string, body: string): LlmError {
   return new LlmError(
     `trae: 上游拒绝了该端点的对话请求（模型 ${model}，HTTP 403 ${errorDetail(body)}）。`
-      + '这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复；请升级到支持官方客户端对话协议的插件版本。',
+      + '这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复；请升级到包含此修复的插件版本。',
     'INVALID_REQUEST',
     { status: 422 },
   )
@@ -1619,16 +1625,14 @@ export class TraeAdapter extends LlmAdapter {
       // ⚠️ 端点级拒绝与凭证无关（issue #292）：若在这里照旧 refresh + 重发，
       // 每次用户请求都会白刷一次 token（且刷的是池里第一个可用号，未必是刚被拒的号）
       // 并多打一发必败请求。
-      // 注意：读了 body 就必须重装回 Response，否则后面 response.text() 会抛流已消费。
+      // 注意：这里不需要重装 `Response`。预读后若未命中端点拒绝，这个响应不会再被
+      // 消费：紧随其后的 `refresh()` + `resolveCredential()` 成功时会用 `send()` 的
+      // 新响应覆盖 `response`，失败时只用原 `response.status` 构造 AUTH 错误
+      //（状态码因此仍保留原始的 401/403）。
       const preRefreshText = await response.text().catch(() => '')
       if (isTraeEndpointRejection(response.status, preRefreshText)) {
         throw traeAccessRejectedError(options.model, preRefreshText)
       }
-      response = new Response(preRefreshText, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-      })
       await this.options.refresh()
       // 与主路径一致：按本模型选号（跳过正在限流的账号）。
       const refreshed = await this.options.resolveCredential(options.model, options.sessionId)

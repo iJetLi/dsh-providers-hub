@@ -1779,21 +1779,34 @@ token；该脚本是本地草稿、未入库）：
 
 ### 本仓库采取的修法（PR1：错误分类 + 快速失败）
 
-- **判据收窄到可证伪的形态**（`isTraeEndpointRejection`）：必须同时满足 `status === 403`、body 是合法 JSON 对象、且 `message`（兼容 `msg` / `error.message`）字段包含 `access_rejected`（大小写不敏感）。
+- **判据收窄到可证伪的形态**（`isTraeEndpointRejection`）：必须同时满足 `status === 403`、body 是合法 JSON 对象、且 `message` / `msg` / `error.message` **任一非空字符串字段**包含 `access_rejected`（大小写不敏感）。
+  - 逐字段检查而不是「取第一个字符串」：`{"message":"","msg":"access_rejected [U002]"}` 也识别（空 `message` 不能挡掉 `msg`），`{"error":{"message":"…"}}` 嵌套形态也识别；`errorDetail` 同步读嵌套 `error.message`，最终文案不会只剩 `code=4011`。
   - 裸 `{"code":4011}` 不含 `access_rejected` → 仍判 `soft-rate`（不误伤）；
   - HTTP 200 流内 `event:error` 4011 `exceeded the rate limit` → 走 `classifyTraeStreamCode`，完全不经本判据；
   - 普通 HTTP 403 HTML/WAF 拦截页、`invalid token` → 不是 JSON 或不含 `access_rejected` → 维持原分类；
-  - HTTP 429 + 同文案 → `status !== 403` 不命中，仍走 429 `soft-rate`（它是真限流）。
+  - HTTP 429 + 同文案 → `status !== 403` 不命中，仍走 429 `soft-rate`（它是真限流）；HTTP 401 / 500 + 同文案同样不命中（`isTraeEndpointRejection(401|500, …) === false`：401 仍走 refresh 路径，500 按 `server` 分类）。
 - **四类动作全部对齐**（有池 / 无池一致）：
-  1. **不刷新 token**：在 `stream()` 401/403 refresh 分支**先预读 body 判据**，命中即抛；未命中则把预读的文本重新封装成 `Response`（保留 `status` / `statusText` / `headers`）再走原 refresh 逻辑，避免响应体被消费后 `response.text()` 抛 `Body is unusable`。
+  1. **不刷新 token**：在 `stream()` 401/403 refresh 分支**先预读 body 判据**，命中即抛。未命中时该响应**不会**再被消费：紧随其后的 `refresh()` + `resolveCredential()` 成功时用 `send()` 的新响应覆盖 `response`；refresh 后凭据为空时只用原 `response.status` 构造 AUTH 错误（状态码仍是原始 401/403）。因此**不重装 `Response`**（旧实现的重装是死代码，已删）。
   2. **不轮换账号**：`shouldRotateTraeAccount('access-rejected') === false`，并在 `!response.ok` 分支的最前面（进入池换号判断之前）直接抛专用错误，保证有池/无池行为完全一致。
   3. **不写限流冷却**：`recordsTraeRateLimit('access-rejected') === false`，`TRAE_COOLDOWN_MS['access-rejected'] = 0`（防未知类别 1 小时兜底）；`isTraeTerminalError('access-rejected') === false`（不拉黑账号、不影响续期）。
   4. **错误码与文案说真话**：抛 `LlmError(..., 'INVALID_REQUEST', { status: 422 })`（经 `./llm-error-compat.js`）。
      - **为什么不用 `AUTH`**：`code === 'AUTH'` 会触发宿主 `failureMessage` 把 message 整体替换为「API 密钥无效/请登录」（`docs/agent-notes/client-ui.md` 红线）。
-     - **为什么不用 `RATE_LIMIT` / 429 / 不写「限流」字样**：`DEFAULT_RETRYABLE_CODES` 含 `RATE_LIMIT`（宿主默认自动重试 5 次），`rate-limit-resume.ts` 与 `account-probe.ts` 的正则**不认否定句**（写「非限流」也会命中！），会触发自动续跑与探测风暴。故文案刻意不含 `限流/受限/解禁/重置/配额/额度/rate limit/throttl` 等词，只陈述「上游拒绝了该端点的对话请求（HTTP 403 access_rejected），这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复」。
+     - **为什么不用 `RATE_LIMIT` / 429 / 不写「限流」字样**：`DEFAULT_RETRYABLE_CODES` 含 `RATE_LIMIT`（宿主默认自动重试 5 次），`rate-limit-resume.ts` 与 `account-probe.ts` 的正则**不认否定句**（写「非限流」也会命中！），会触发自动续跑与探测风暴。故文案刻意不含 `限流/受限/解禁/重置/配额/额度/rate limit/throttl` 等词，只陈述「上游拒绝了该端点的对话请求（HTTP 403 access_rejected），这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复；请升级到包含此修复的插件版本」。
+     - **网关出口实情**：`failureToOpenAiError` 保留 `status: 422`，但 `type` 是 `server_error`（**不是** `invalid_request_error`），`code` 为 `INVALID_REQUEST`；`normalizeUpstreamFailure` 因 `looksLikeMissingModel` 为 false 原样透传。用例直接断言 `gw.status` / `gw.body.error.type` / `gw.body.error.code` 与 `norm.type`。
 
 ### 测试与反向验证
 
-- 行为级测试 `tests/unit/trae-access-rejected.spec.ts`（11 例）：有池/无池、四端形态矩阵、真 401 与 429 与裸 4011 与流内 4011 对照组（确认仍 refresh/换号/写 60s 冷却）、宿主 `classifyRateLimitFailure` / 网关 `failureToOpenAiError` / `normalizeUpstreamFailure` / 续跑 `RATE_TEXT` / 账号探测 `isRateLimited` 交叉守卫。
-- 变异反向验证 9/9 全部检出（去分类分支、放宽 status、裸子串匹配、允许换号、refresh 分支不查、循环删抛错、改回 `AUTH`、文案加「非限流」、预读不重装 Response），每次变异后按 sha256 恢复原文件。
+- 行为级测试 `tests/unit/trae-access-rejected.spec.ts`（19 例）：分类矩阵（含 401/429/500 边界、`msg` / `error.message` / 空 `message` 兜底）、有池/无池首响应即拒绝、P1（401→refresh→403）与 P2（429→rotate→403）的循环内守卫、401+access_rejected 仍 refresh 的边界、msg/error.message 经 adapter 的最终文案、P9（refresh 后凭据为空时 status 仍 401）、真 401 与 429 与裸 4011 与流内 4011 对照组，以及宿主 `classifyRateLimitFailure` / `looksLikeMissingModel` / 网关 `failureToOpenAiError` / `normalizeUpstreamFailure` 的交叉守卫。另有 `tests/unit/trae-errors.spec.ts` 23 例（含 `access-rejected` 在四个分类谓词与冷却表上的断言）。
+- **双审变异复核（2026-12-24，每次只改一处、跑 `trae-access-rejected.spec.ts` + `trae-errors.spec.ts`，跑完按原文恢复）**：
+
+| 编号 | 植入的缺陷 | 结果 |
+|---|---|---|
+| M3 | 删掉循环内 `kind === 'access-rejected' \|\| …` 的提前抛错（落回 `AUTH`） | **红**：P1/P2 报 `expected 'AUTH' to be 'INVALID_REQUEST'`（2 failed / 40 passed） |
+| M8 | 文案删「刷新或重新登录不会恢复」并塞入字面 `AUTH` | **红**：有池/无池两条主用例（2 failed / 40 passed） |
+| M17 | `isTraeEndpointRejection` 额外放行 401 | **红**：分类矩阵 + 「401+access_rejected 仍 refresh」行为用例（2 failed / 40 passed） |
+| M18 | 删 `msg` / `error.message` 兜底（只认顶层 `message`） | **红**：兜底矩阵 + 三条 adapter 变体用例（4 failed / 38 passed） |
+| M16 等价 | 预读后重装 `Response` 丢 `status`（原死代码 M16/M19 的语义） | **红**：P9 `expected 200 to be 401`（1 failed / 41 passed） |
+
+- M16/M19 的原「重装 Response」经查是**死代码**（该响应在未命中端点拒绝后会随 refresh 重发被覆盖，失败路径只读 `response.status`）⇒ 按简化方案**删除**，不再有可变异点；保留 P9 锁「401 → refresh → resolveCredential 为空 ⇒ 抛 AUTH 且 `failure.status` 仍是 401」。
+- 未纳入本轮（记录为后续）：401/403 预读 `response.text()` 没有空闲超时/大小上限（P8：body 永不结束时会在预读处挂住）；`{"message":"not access_rejected"}` 仍因子串命中（否定句未收紧，word boundary 也解决不了否定）。
 - PR2（`create_agent_task` 主通道）在此之上把主对话切到官方客户端协议 `/api/agent/v3/create_agent_task`；PR1 合入后即使回退旧通道也能立刻给出真实原因而不是假 `AUTH` 和 60s 冷却。

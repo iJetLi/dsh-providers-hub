@@ -100,10 +100,11 @@ export function isTraeEndpointRejection(status: number, body: string): boolean {
   const nested = record.error !== null && typeof record.error === 'object' && !Array.isArray(record.error)
     ? (record.error as Record<string, unknown>).message
     : undefined
-  const message = typeof record.message === 'string' ? record.message
-    : typeof record.msg === 'string' ? record.msg
-      : typeof nested === 'string' ? nested : ''
-  return message.toLowerCase().includes('access_rejected')
+  // 逐字段检查而非「取第一个字符串」：上游有的回 `message: ""` 同时把原因放在
+  // `msg` / `error.message` 里，空串不能把后面两条腿挡掉。
+  return [record.message, record.msg, nested].some(
+    value => typeof value === 'string' && value.toLowerCase().includes('access_rejected'),
+  )
 }
 
 /**

@@ -43,7 +43,7 @@ Content-Type: application/json
 | **HTTP 403 + JSON 对象 + `message` 含 `access_rejected`**（如 `access_rejected [U002]`） | **新类别 `access-rejected`** | 不刷新、不换号、不写冷却、不判 terminal，立即抛 `INVALID_REQUEST`（`status: 422`） |
 | HTTP 200 SSE `event:error` `code=4011` `exceeded the rate limit` | `soft-rate`（未变） | 维持 `TRAE_STREAM_ERROR_KINDS` 原逻辑（换号 + 60s 冷却） |
 | HTTP 200 SSE 流内 `code=4011` 但 message 文本里恰好带 `access_rejected` | 不经 HTTP 判据 | `classifyTraeStreamCode` 只读数值 code，仍为 `soft-rate`（有专项用例） |
-| HTTP 401（含带 `access_rejected` 字样的 JSON） | `session-dead`（未变） | 照旧 refresh 一次、换号、写 terminal |
+| HTTP 401（含带 `access_rejected` 字样的 JSON） | 原分类不变（body 无 `4011` 时 `session-dead`；含 `4011` 时仍 `soft-rate`） | 照旧 refresh 一次并按原分类处理，不判端点拒绝 |
 | HTTP 429（含带 `access_rejected` 字样的 JSON） | `soft-rate`（未变） | 照旧 refresh（403/401 分支不含 429）+ 换号 + 60s 冷却 |
 | HTTP 403 非 JSON（HTML/WAF 页）、空 body、`{"code":4011}` 无 `access_rejected`、普通 `Forbidden` | `client` 等（未变） | 403 仍照旧 refresh 一次 + 按原分类换号（有对照用例锁定） |
 
@@ -53,50 +53,52 @@ Content-Type: application/json
 
 - `src/trae-errors.ts`
   - `TraeErrorKind` 新增 `'access-rejected'`；
-  - 新增导出 `isTraeEndpointRejection(status, body)`：仅 `403` + 非数组 JSON 对象 + `message`（兼容 `msg` / `error.message`）含 `access_rejected`（大小写不敏感）返回 true；
+  - 新增导出 `isTraeEndpointRejection(status, body)`：仅 `403` + 非数组 JSON 对象 + `message` / `msg` / `error.message` 任一非空字符串字段含 `access_rejected`（大小写不敏感）返回 true（逐字段检查，空 `message` 不挡后面的腿）；
   - `classifyTraeError` 在 `1005`/`4008`/`4011` 子串匹配**之前**先判 `isTraeEndpointRejection`（否则会被 `'4011'` 子串抢走判成 `soft-rate`）；
   - `shouldRotateTraeAccount('access-rejected')` 返回 `false`；`recordsTraeRateLimit` 与 `isTraeTerminalError` 靠显式白名单自然返回 `false`。
 - `src/trae-cooldown-table.ts`：`TRAE_COOLDOWN_MS` 显式加 `'access-rejected': 0`（防止 `traeCooldownFor` 对未知 key 回落 1 小时冷却）。
 - `src/trae-adapter.ts`
-  - 新增模块内函数 `traeAccessRejectedError(model, body)`：`new LlmError('trae: 上游拒绝了该端点的对话请求（模型 …，HTTP 403 …）。这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复；请升级到支持官方客户端对话协议的插件版本。', 'INVALID_REQUEST', { status: 422 })`（`LlmError` 从 `./llm-error-compat.js` 导入）；
-  - `stream()` 的 401/403 refresh 分支：先 `await response.text()` 预读（仅 `!response.ok` 时），若 `isTraeEndpointRejection` 立即抛出；否则把预读文本封装回 `new Response(text, { status, statusText, headers })` 继续原 refresh 流程（保证后续 `response.text()` / 流消费不遇到已消费 body）；
+  - 新增模块内函数 `traeAccessRejectedError(model, body)`：`new LlmError('trae: 上游拒绝了该端点的对话请求（模型 …，HTTP 403 …）。这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复；请升级到包含此修复的插件版本。', 'INVALID_REQUEST', { status: 422 })`（`LlmError` 从 `./llm-error-compat.js` 导入）；
+  - `errorDetail` 增加嵌套 `error.message` 这条腿（并去重），`{"error":{"message":"access_rejected [U002]"}}` 的最终文案因此仍带 `access_rejected [U002]`；
+  - `stream()` 的 401/403 refresh 分支：先 `await response.text()` 预读（仅 `!response.ok` 时），若 `isTraeEndpointRejection` 立即抛出；否则直接继续原 refresh 流程。**不重装 `Response`**：未命中时该响应不会再被消费 —— refresh 成功后用 `send()` 的新响应覆盖，refresh 后凭据为空时只用原 `response.status` 构造 AUTH（状态码仍是原始 401/403）。原实现的重装经对抗审计确认是死代码，已删；
   - `stream()` 循环内 `!response.ok` 分支：在换号判断**之前**判 `kind === 'access-rejected' || isTraeEndpointRejection(status, text)` 直接抛出（兼容 `rotate()` 内部 `send` 出来的响应，也保证无 `accountPool` 时行为一致）。
 - 错误码与文案的选型依据（对照仓库既有守卫）：
   - **不选 `AUTH`**：避免宿主 `failureMessage` / `displayFailure` 把真实文案替换为登录提示；
   - **不选 `RATE_LIMIT` 或 `status: 429`**：`@deepseek-ai/dsh-llm` 的 `DEFAULT_RETRYABLE_CODES` 含 `RATE_LIMIT`（宿主默认重试 5 次），`rate-limit-resume.ts` 把 `status === 429` 视为可续跑限流，会放大请求风暴；
   - **文案不含「限流/受限/配额/额度/重置」等词**：`rate-limit-resume.ts` 的 `RATE_TEXT` 与 `src/account-probe.ts` 的 `isRateLimited` 都不认否定句（写「非限流」也会命中），`classifyRateLimitFailure` 的额度/配额词表同理。测试里对这三处真实函数做了直接调用断言；
-  - **`status: 422` + `INVALID_REQUEST`**：在 `classifyRateLimitFailure` 下返回 `undefined`（非限流非额度），`normalizeUpstreamFailure` 原样保留，网关 `failureToOpenAiError` 输出 `invalid_request_error` 并保留完整 message（见测试断言）。
+  - **`status: 422` + `INVALID_REQUEST`**：在 `classifyRateLimitFailure` 下返回 `undefined`（非限流非额度），`normalizeUpstreamFailure` 原样保留。**网关出口实情**：`failureToOpenAiError` 保留 `status: 422` 与完整 message，`type` 是 `server_error`（**不是** `invalid_request_error`），`code` 为 `INVALID_REQUEST` —— 测试直接断言这三个字段。
 
 ## 5. 测试与变异反向验证
 
-- 新增 `tests/unit/trae-access-rejected.spec.ts`（11 例，全部行为级、注入 `fetch`/`refresh`/内存替身 `accountPool`，零真实网络；已加入 `tsconfig.tests.json` include，`tsc -p tsconfig.tests.json --noEmit` 零诊断）：
-  1. `isTraeEndpointRejection` 正例矩阵（紧凑/带空格 JSON、`msg` 字段、`error.message` 包装、大小写混写、不同方括号编号）；
-  2. 反例矩阵（裸 4011、403 空 body、HTML WAF、SSE 文本、401、429、500、缺 message 字段）；
-  3. 有池下完整 `stream()`：3 个可用账号 + 每模型计数冷却池替身 → 只发出 **1** 次 fetch、`refresh` **0** 次、`updateModelRateLimit` **0** 次、池里其它账号未被调用，抛出 code `INVALID_REQUEST`、status `422`、message 含 `access_rejected [U002]` 且不含 `AUTH`/限流词；
-  4. 无 `accountPool` 直连 adapter：同样只发 **1** 次 fetch、抛同一错误（不包成 `所有账号均不可用`）；
-  5. `rotate()` 之后响应才变成 `access-rejected`（构造首次为真 401 或普通错误、后续返回 `access_rejected`）也能命中快速失败；
-  6. 交叉宿主守卫：`classifyRateLimitFailure`、`normalizeUpstreamFailure`、`looksLikeMissingModel`（确保不会被误判成「模型不存在」）、`failureToOpenAiError`、`rate-limit-resume` 的限流文案正则、`account-probe` 的 `isRateLimited` 全部断言不判为限流/额度/鉴权；
-  7. **对照组（防误伤）**：普通 403 `Forbidden` 仍然触发 1 次 refresh + 重发；HTTP 401 仍然 refresh + 重发；`{"code":4011}` 裸 4011 仍写 60s 冷却；HTTP 200 SSE `event:error` `code=4011` + `exceeded the rate limit` 仍走 `TRAE_ROTATABLE_STREAM_ERROR` 换号 + 60s 冷却；
-  8. `classifyTraeError` / `shouldRotateTraeAccount` / `recordsTraeRateLimit` / `isTraeTerminalError` / `traeCooldownFor` 纯函数矩阵。
+- `tests/unit/trae-access-rejected.spec.ts`（19 例，全部行为级、注入 `fetch`/`refresh`/内存替身 `accountPool`，零真实网络；已加入 `tsconfig.tests.json` include，`tsc -p tsconfig.tests.json --noEmit` 零诊断）：
+  1. `isTraeEndpointRejection` / `classifyTraeError` 分类矩阵：403 + JSON 的三条 message 腿（`message` / `msg` / `error.message`，含 `message: ""` 但 `msg` 有）正例、大小写与 U 编号变体；401 / 429 / 500 边界（401 与 500 不得命中，429 仍 `soft-rate`）；非 JSON / 非对象 / HTML / 空体 / 裸 4011 反例；
+  2. 有池/无池完整 `stream()` 首响应即 403：只发 **1** 次 fetch、`refresh` **0**、不换号、不写冷却、不进 `modelAccess.reject`；抛 `INVALID_REQUEST` / status `422`，文案含 `access_rejected`、`U002`、`4011`、「刷新或重新登录不会恢复」「请升级到包含此修复的插件版本」，且不含字面 `AUTH`；
+  3. **P1**：首响应 401 → refresh → 第二发 403 `access_rejected` ⇒ fetch 2 / refresh 1 / 不换号 / 不写冷却 / 422 `INVALID_REQUEST`（锁死循环内守卫，删掉即落回 `AUTH`）；
+  4. **P2**：首响应 429 → 换号 → 第二发 403 `access_rejected` ⇒ fetch 2 / refresh 0 / 只对首个 429 账号写 1 次冷却、不再换号/不再写冷却 / 422 `INVALID_REQUEST`；
+  5. **边界**：HTTP 401 + `access_rejected` 文本仍走 refresh 重发并恢复；`msg` / `error.message` / 空 `message` 三种变体经 adapter 均快速失败，且最终文案仍带 `access_rejected [U002]`（`errorDetail` 会读嵌套 `error.message`）；
+  6. **P9**：401 → refresh → `resolveCredential` 为空 ⇒ 抛 `AUTH` 且 `failure.status` 仍是 401；
+  7. **对照组（防误伤）**：普通 HTTP 401 仍 refresh 重发；403 裸 `{"code":4011}` 仍 refresh + 换号 + 60s 冷却；HTTP 200 SSE 流内 4011 `exceeded the rate limit` 仍换号 + 60s 冷却；
+  8. 交叉守卫：宿主 `classifyRateLimitFailure`、`looksLikeMissingModel`、网关 `failureToOpenAiError`（`status: 422`、`type: 'server_error'`、`code: 'INVALID_REQUEST'`）与 `normalizeUpstreamFailure`（原样透传）。
 - `tests/unit/trae-errors.spec.ts` 同步补 `'access-rejected'` 在四个分类谓词与冷却表上的断言。
-- **变异反向验证（9 个变异，9/9 被测试杀死，每次变异后恢复文件并核对 sha256 一致）**：
 
-| 编号 | 植入的缺陷 | 结果 |
+### 双审补齐（2026-12-24：对抗审计 19 变异 → 6 存活 → 补齐）
+
+首轮对抗审计（独立 worktree，基于 `b552c225`，19 个变异跑全部 14 个 `tests/unit/trae*.spec.ts`）的结果是 13 killed / 6 survived：M3（循环内守卫）、M8（文案）、M16（重装丢 status）、M17（401 放行）、M18（msg/error.message 兜底）、M19（整段删重装）全部存活。本轮处置：
+
+| 编号 | 植入的缺陷（二次复核实测） | 结果 |
 |---|---|---|
-| M1 | 删掉 `classifyTraeError` 的 `access-rejected` 前置分支 | 检出 |
-| M2 | `isTraeEndpointRejection` 把 429 也放进 status 门禁 | 检出 |
-| M3 | `isTraeEndpointRejection` 退化为非 JSON 裸子串匹配 | 检出 |
-| M4 | `shouldRotateTraeAccount` 允许 `access-rejected` 换号 | 检出 |
-| M5 | `stream()` refresh 分支不查端点拒绝（恢复先 refresh 重发） | 检出 |
-| M6 | 删掉循环 `!response.ok` 里的专用抛错（落回 `AUTH`） | 检出 |
-| M7 | `traeAccessRejectedError` 的 code 改回 `'AUTH'` | 检出 |
-| M8 | 错误文案里加入「（非限流）」三字（测试不触发自续跑正则即失败） | 检出 |
-| M9 | refresh 分支预读 `response.text()` 后不重装 `Response`（body 被消费） | 检出 |
+| M3 | 删掉循环内 `kind === 'access-rejected' \|\| …` 的提前抛错（落回 `AUTH`） | **红**：P1/P2 报 `expected 'AUTH' to be 'INVALID_REQUEST'`（2 failed / 40 passed） |
+| M8 | 文案删「刷新或重新登录不会恢复」并塞入字面 `AUTH` | **红**：有池/无池两条主用例（2 failed / 40 passed） |
+| M17 | `isTraeEndpointRejection` 额外放行 401 | **红**：分类矩阵 + 「401+access_rejected 仍 refresh」行为用例（2 failed / 40 passed） |
+| M18 | 删 `msg` / `error.message` 兜底（只认顶层 `message`） | **红**：兜底矩阵 + 三条 adapter 变体用例（4 failed / 38 passed） |
+| M16 等价 | 预读后重装 `Response` 丢 `status`（原死代码 M16/M19 的语义） | **红**：P9 `expected 200 to be 401`（1 failed / 41 passed） |
 
-- 测试执行情况（如实报告）：
-  - `tsc -p tsconfig.json --noEmit` 通过；`tsc -p tsconfig.tests.json --noEmit` 通过。
-  - Trae 相关单测（`trae-access-rejected`、`trae-errors`、`trae-adapter`、`trae-device-id`）及 `llm-error-compat` 共 **196 例全过**。
-  - 全量 `npm test`：17167 例中 17136 通过；5 个失败在**未改动的 master 基线**（`git stash` 后复测）同样失败，均与本改动无关：`rail-pinned-aggregate` 2 例（本机 Node 为 small-icu，缺 `zh` pinyin collation）、`magicrew-local-browser` 1 例（Windows 临时目录存在性用例基线失败）、`doubao-aggregate` 1 例（基线失败）、`dsml-normalizer-coverage` 1 例（全量并行满载时 5s 超时，单独跑 2.6s 全过）。
+- M16/M19 的原「重装 `Response`」经查是**死代码**（该响应在未命中端点拒绝后会被 refresh 重发的新响应覆盖，失败路径只读 `response.status`）⇒ 按简化方案**删除**，不再有可变异点；保留 P9 锁「401 → refresh → resolveCredential 为空 ⇒ 抛 `AUTH` 且 `failure.status` 仍是 401」。
+- 未纳入本轮（记录为后续）：401/403 预读 `response.text()` 没有空闲超时/大小上限（P8：body 永不结束时会在预读处挂住）；`{"message":"not access_rejected"}` 仍因子串命中（否定句未收紧，word boundary 也解决不了否定）。
+- 测试执行（本机实测）：
+  - `tsc -p tsconfig.json --noEmit` = 0；`tsc -p tsconfig.tests.json --noEmit` = 0；`node plugin-src/client/build.mjs` = 0；`tsc -p tsconfig.json`（emit）= 0。
+  - `tests/unit/trae*.spec.ts`（14 files）+ `repo-pii-guard.spec.ts` + `llm-error-compat.spec.ts`：**16 files / 610 passed**（其中 `trae*.spec.ts` 14 files / 585 passed；`trae-access-rejected` 19、`trae-errors` 23）。
+  - 全量 `./node_modules/.bin/vitest run --maxWorkers=4 --testTimeout=20000 --hookTimeout=60000`：**777 files / 17175 tests**，17154 passed、19 skipped、**2 failed**（退出码 1，耗时 305.70s）。两条失败均为已知基线红：`tests/unit/doubao-aggregate.spec.ts`（时间炸弹：`expected -1 to be 1797937149723`）与 `tests/unit/openai-gateway-tencent-fingerprint.spec.ts`（漂移守卫读到本机会话数据）；无其它失败。
 
 ## 6. 影响面与回退
 
