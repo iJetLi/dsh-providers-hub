@@ -252,7 +252,7 @@ describe('★★ 注册漏斗：resolveModel 与 prepareCall 两条腿都必须�
   })
 
   it('⚠️ 该渠道声明无档位时，两条腿都原样透传（不编造 reasoning）', async () => {
-    /** officeace / marvis 那类：`resolveModel` 从不返回 `reasoning`。 */
+    /** officeace 那类：`resolveModel` 从不返回 `reasoning`。 */
     class NoReasoningAdapter {
       async resolveModel(provider: string, model: string): Promise<Record<string, unknown>> {
         return { provider, id: model, name: 'M' }

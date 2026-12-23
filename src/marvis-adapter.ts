@@ -9,7 +9,7 @@
  * | 关注点 | 落点 |
  * | --- | --- |
  * | 目录门控与黑名单 | `model-catalog.ts` 的 `createModelCatalog` |
- * | 请求体（工具包装 / `include_usage`） | `marvis-messages.ts` |
+ * | 请求体（工具包装 / 不发 `stream_options`） | `marvis-messages.ts` |
  * | 流帧解析（思考 / 工具增量 / usage） | `openai-compat.ts` 的 `consumeOpenAiSse` |
  * | 取消判定 | `aggregate-adapter.ts` 的 `isAbortLike`（**共享唯一一份**） |
  * | 限流冷却终点 | `model-queue.ts` 的 `nextUtc8DayStartMs` |
@@ -48,6 +48,7 @@ import { nextUtc8DayStartMs } from './model-queue.js'
 import { retryAfterMsFromResponse } from './retry-after.js'
 import { reportLedgerAccount } from './token-ledger.js'
 import { llmHeaders, marvisAccountOf, marvisChatUrl, type MarvisCredential } from './marvis.js'
+import { MarvisQimeiError } from './marvis-qimei.js'
 import { buildMarvisPayload } from './marvis-messages.js'
 import { rewriteMarvisBlockedIdentities } from './marvis-identity.js'
 import {
@@ -110,6 +111,11 @@ export interface MarvisAdapterOptions {
   warn?: (message: string) => void
   /** 读取图片附件（`analyzeImage` 工具用）。 */
   readImage?: (ref: unknown) => Promise<{ data: Uint8Array; mediaType: string } | undefined>
+  /**
+   * 取本次请求的 qimei36（默认由 `llmHeaders` 调 `freshQimei36()` 现申请）。
+   * 单测注入固定值；生产接线不传。
+   */
+  qimei36?: (signal?: AbortSignal) => Promise<string>
   /** 产品配置；默认 {@link MARVIS}。 */
   product?: MarvisProduct
 }
@@ -288,23 +294,21 @@ export class MarvisAdapter extends LlmAdapter {
     _signal?: AbortSignal,
   ): Promise<LlmResolvedModelInfo> {
     const id = normalizeMarvisModelId(model)
-    const entry = MARVIS_FALLBACK_MODELS.find((m) => m.id === id)
+    // ⚠️ 与 `listModels` 共用同一份 `catalogEntries()`（`toCatalogEntry`）：
+    //    此前 reasoning/context 在这里又手写了一遍，`toCatalogEntry` 的 reasoning
+    //    映射无人消费（删掉也全绿）。共用后只留一处映射，删掉它 resolveModel 即红。
+    const entry = this.catalogEntries().find((item) => item.id === id)
     const resolved: LlmResolvedModelInfo = {
       provider,
       id,
       name: entry?.name ?? id,
-      inputModalities: entry?.supportsImage === true ? ['text', 'image'] : ['text'],
+      inputModalities: entry?.inputModalities ?? ['text'],
     }
     // `contextWindow = 0` 是「不知道」哨兵：下发 0 会让宿主压缩算术除零。
     const contextWindow = entry?.contextWindow ?? 0
     if (contextWindow > 0) resolved.context = { contextWindow }
-    if (entry?.reasoningEfforts !== undefined && entry.reasoningEfforts.length > 0) {
-      resolved.reasoning = {
-        efforts: entry.reasoningEfforts.map((id) => ({
-          id: ReasoningEffortId(id),
-          name: MARVIS_EFFORT_NAMES[id] ?? id,
-        })),
-      }
+    if (entry?.reasoning !== undefined && entry.reasoning.efforts.length > 0) {
+      resolved.reasoning = entry.reasoning
     }
     return resolved
   }
@@ -415,6 +419,10 @@ export class MarvisAdapter extends LlmAdapter {
         // ⚠️ 取消必须排在一切分类之前：否则 AbortError 落进兜底 `server`
         //    分支会被当成「换个号再试」，用户点了取消还在继续发请求。
         if (isAbortLike(error, options.signal)) throw error
+        // qimei36 申请失败与账号无关：不按账号轮换重试（否则 N 个号 × 8s 超时）。
+        if (error instanceof MarvisQimeiError) {
+          throw new LlmError(`marvis: ${error.message}`, 'TRANSPORT')
+        }
 
         const info = classifyMarvisFailure(error)
         // 400/422：**换号无益**（每个槽发的是同一个体），直接上抛原文。
@@ -484,6 +492,19 @@ export class MarvisAdapter extends LlmAdapter {
       imageUrls,
     ).map((message) => rewriteMarvisSystemMessage(message, this.product.id))
     const model = normalizeMarvisModelId(options.model)
+    // 单测可注入固定 qimei36；生产不注入 ⇒ `llmHeaders` 现申请一枚（带取消信号）。
+    let qimei36: string | undefined
+    if (this.options.qimei36 !== undefined) {
+      try {
+        qimei36 = await this.options.qimei36(options.signal)
+      } catch (error) {
+        if (options.signal?.aborted === true) throw error
+        throw new MarvisQimeiError(
+          `QIMEI 申请失败：${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        )
+      }
+    }
     const payload = buildMarvisPayload({
       model,
       messages,
@@ -524,6 +545,8 @@ export class MarvisAdapter extends LlmAdapter {
         model,
         agentTag: 'main',
         scene: 'agent_chat',
+        ...qimei36 === undefined ? {} : { qimei36 },
+        ...options.signal === undefined ? {} : { signal: options.signal },
       }),
       body: JSON.stringify(payload),
       ...options.signal === undefined ? {} : { signal: options.signal },

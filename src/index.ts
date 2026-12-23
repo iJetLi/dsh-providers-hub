@@ -4909,7 +4909,7 @@ export function apply(ctx: Context): void {
   // ===== 腾讯 Marvis（2026-11-09）=====
   //
   // 形态：OpenAI 兼容（`/v1/chat/completions`）+ OAuth 授权码（QQ / 微信）。
-  // 目录**只有一条**（上行槽位 `deepseek-v4-pro-external`，见 `src/marvis-product.ts`；
+  // 目录对齐 magpie 插件的 11 个文本模型（见 `src/marvis-product.ts`；
   // 上游无目录端点 ⇒ 静态兜底）。
   //
   // ⚠️ 与 modelscope / qiniu 的槽制同形：`slots()` 由**接线层**解析，适配器

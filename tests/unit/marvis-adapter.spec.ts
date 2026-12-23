@@ -19,6 +19,9 @@ const CREDENTIAL: MarvisCredential = {
   login_type: '1',
 }
 
+/** 形状合法的手写 qimei36（非抓包值），单测注入以避免联网申请。 */
+const QIMEI = '00112233445566778899aabb3000deadbeef'
+
 /** 一个「有已登录账号」的账号池替身（只实现门控与黑名单两个消费点）。 */
 function makePool(
   options: { disabled?: readonly string[]; closed?: boolean; visible?: boolean } = {},
@@ -38,8 +41,13 @@ function makeAdapter(options: {
   readImage?: (ref: unknown) => Promise<{ data: Uint8Array; mediaType: string } | undefined>
   /** 记录 `slots()` 的入参（断言 sessionId 有没有透传下来）。 */
   slotsCalls?: Array<{ modelId?: string; sessionId?: string }>
+  /** `null` = 不注入（走真实 `freshQimei36()` 路径，用于测 qimei 失败）。 */
+  qimei36?: ((signal?: AbortSignal) => Promise<string>) | null
 } = {}): MarvisAdapter {
   const slots = options.slots ?? [{ id: 'marvis-a1', credential: CREDENTIAL }]
+  const qimei36 = options.qimei36 === undefined
+    ? async () => QIMEI
+    : options.qimei36
   return new MarvisAdapter({
     product: MARVIS,
     accountPool: options.pool ?? makePool(),
@@ -50,6 +58,7 @@ function makeAdapter(options: {
     ...(options.markLimited === undefined ? {} : { markLimited: options.markLimited }),
     ...(options.warn === undefined ? {} : { warn: options.warn }),
     ...(options.readImage === undefined ? {} : { readImage: options.readImage }),
+    ...(qimei36 === null ? {} : { qimei36 }),
   })
 }
 
@@ -108,6 +117,21 @@ describe('★ 目录：与插件一致的 11 个模型，且由共享骨架门�
     const vision = listed.find((e) => e.id === 'hunyuan-turbos-vision')!
     expect(vision.contextWindow).toBe(32_000)
     expect(listed.find((e) => e.id === 'venus-vision-llm')?.contextWindow).toBe(200_000)
+  })
+
+  it('★★ 逐模型 listModels → resolveModel 的思考档位双向断言（10 个有档位、hunyuan 无）', async () => {
+    const adapter = makeAdapter()
+    const listed = await adapter.listModels(MARVIS.id)
+    expect(listed).toHaveLength(MARVIS_FALLBACK_MODELS.length)
+    for (const model of listed) {
+      const resolved = await adapter.resolveModel(MARVIS.id, model.id)
+      if (model.id === 'hunyuan-turbos-vision') {
+        expect(resolved.reasoning).toBeUndefined()
+      } else {
+        expect(resolved.reasoning?.efforts.map((e) => e.id)).toEqual(['low', 'high', 'max'])
+        expect(resolved.reasoning?.efforts.map((e) => e.name)).toEqual(['Low', 'High', 'Max'])
+      }
+    }
   })
 
   it('★★ 关闭某模型 ⇒ 从 listModels 消失（黑名单对 Marvis 生效）', async () => {
@@ -474,6 +498,54 @@ describe('★ 错误分类与槽轮换', () => {
       code = (error as { code?: string }).code
     }
     expect(code).toBe('MISSING_CREDENTIAL')
+  })
+
+  it('★★★ qimei36 申请失败 ⇒ 不按账号轮换（只申请一次、直接 TRANSPORT）', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      expect(String(url)).toContain('snowflake.qq.com')
+      return new Response('gateway down', { status: 502 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const adapter = makeAdapter({
+      qimei36: null,
+      slots: [
+        { id: 'marvis-a1', credential: CREDENTIAL },
+        { id: 'marvis-a2', credential: CREDENTIAL },
+      ],
+    })
+    let code: string | undefined
+    let message = ''
+    try {
+      await collect(adapter)
+    } catch (error) {
+      code = (error as { code?: string }).code
+      message = (error as Error).message
+    }
+    expect(code).toBe('TRANSPORT')
+    expect(message).toContain('QIMEI')
+    // 不换号、不重试：只发了一次 qimei 申请请求
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('★★ 取消信号透传给 qimei36 申请（取消后不再白等 8s）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(sseBody('ok'), {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    })))
+    const controller = new AbortController()
+    const seen: Array<AbortSignal | undefined> = []
+    const adapter = makeAdapter({
+      qimei36: async (signal) => {
+        seen.push(signal)
+        return QIMEI
+      },
+    })
+    for await (const chunk of adapter.stream({
+      model: 'deepseek-v4-pro-external',
+      messages: [{ role: 'user', content: 'hi' }],
+      signal: controller.signal,
+    } as never)) void chunk
+    expect(seen[0]).toBe(controller.signal)
   })
 
   it('★★ 推理路径必须把 options.sessionId 透传给 slots()（会话亲和的唯一输入）', async () => {

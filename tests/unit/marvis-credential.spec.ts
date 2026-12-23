@@ -17,9 +17,10 @@
  * @module tests/unit/marvis-credential.spec.ts
  */
 import { createHash } from 'node:crypto'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   MARVIS_ACCESS_KEY,
+  MARVIS_ACCEPT_ENCODING,
   businessHeaders,
   credentialExpiresAtMs,
   isMarvisCredentialExpired,
@@ -34,6 +35,8 @@ import {
   type MarvisAccount,
   type MarvisCredential,
 } from '../../src/marvis.js'
+import { MarvisQimeiError } from '../../src/marvis-qimei.js'
+import { deriveDev18, mintUskey } from '../../src/marvis-uskey.js'
 
 const CREDENTIAL: MarvisCredential = {
   access_token: 'mv-test-access-token',
@@ -137,9 +140,14 @@ describe('ualSignature', () => {
 })
 
 describe('llmHeaders（推理腿）', () => {
-  const QIMEI = process.env.MARVIS_QIMEI36 ?? 'a0958967138a7a6a2cc662d830001001ac12'
+  /**
+   * 固定 qimei36 样例（**形状合法的手写常量**，不是抓包值、非真实设备）。
+   * 生产路径不传 `qimei36` 时每个请求都会 `freshQimei36()` 现申请；
+   * 单测显式注入固定值以离线、可复现（不再读 `MARVIS_QIMEI36` 环境变量）。
+   */
+  const QIMEI = '00112233445566778899aabb3000deadbeef'
   const headersOf = (options: NonNullable<Parameters<typeof llmHeaders>[1]> = {}) =>
-    llmHeaders(ACCOUNT, { model: 'main-auto', ...options })
+    llmHeaders(ACCOUNT, { model: 'main-auto', qimei36: QIMEI, ...options })
 
   it('Authorization 恒 Bearer placeholder（真正的凭据在 Ual-Access-* 里）', async () => {
     const headers = await headersOf()
@@ -157,11 +165,24 @@ describe('llmHeaders（推理腿）', () => {
     expect(Object.keys(headers).some((key) => key.startsWith('Ual-Access-Timestamp'))).toBe(false)
   })
 
-  it('★ Ual-Access-MarvisExt 是紧凑 JSON（不能有空格），固定 11 键、reqScene 0', async () => {
+  it('★ Ual-Access-MarvisExt 是紧凑 JSON（不能有空格），固定 11 键且键序固定、reqScene 0', async () => {
     const headers = await headersOf()
     const ext = headers['Ual-Access-MarvisExt'] ?? ''
     expect(ext).not.toMatch(/\s/)
     const parsed = JSON.parse(ext) as Record<string, unknown>
+    expect(Object.keys(parsed)).toEqual([
+      'qimei36',
+      'osVersion',
+      'guid',
+      'uskey',
+      'nonce',
+      'reqScene',
+      'taskType',
+      'clientVersion',
+      'clientPlatform',
+      'clientPlatformVersion',
+      'isIoa',
+    ])
     expect(parsed).toMatchObject({
       qimei36: QIMEI,
       osVersion: 'Windows-10-10.0.20348',
@@ -176,6 +197,13 @@ describe('llmHeaders（推理腿）', () => {
     expect(parsed.originOpenID).toBeUndefined()
     // uskey 必须是按本次 busInfo 现签的那一张（504 字符）
     expect(parsed.uskey).toHaveLength(504)
+  })
+
+  it('★ Accept-Encoding 按运行时 zstd 能力发送（不是恒 gzip）', async () => {
+    const headers = await headersOf()
+    expect(headers['Accept-Encoding']).toBe(MARVIS_ACCEPT_ENCODING)
+    expect(MARVIS_ACCEPT_ENCODING).toMatch(/^gzip, deflate, br(, zstd)?$/)
+    expect(MARVIS_ACCEPT_ENCODING).not.toBe('gzip')
   })
 
   it('UA 是 Marvis agent 自己的（换成浏览器 UA 会被风控 4100404）', async () => {
@@ -205,12 +233,77 @@ describe('llmHeaders（推理腿）', () => {
     expect(headers['Marvis-Conversation-ID']).toMatch(/^conv_[0-9a-f]{32}$/)
     expect(headers['Marvis-Response-ID']).toMatch(/^resp_[0-9a-f]{32}$/)
     expect(headers['Ual-Access-Requestid']).toBe(headers['Marvis-Response-ID'])
+    expect(headers['X-Stainless-Read-Timeout']).toBe('600.0')
+    expect(headers['X-Stainless-Retry-Count']).toBe('0')
+    expect(headers['Marvis-Conversation-ID']).not.toBe(headers['Marvis-Response-ID'])
+  })
+
+  it('★ uskey 联动：用同一份 busInfo/nonce/qimei/dev18 可逐字节复算（锁死输入任一变化）', async () => {
+    const fixed = {
+      rnd8: Buffer.alloc(8, 0x11),
+      blob: Buffer.alloc(15, 0x22),
+      head8: Buffer.alloc(8, 0x33),
+      nowMs: 1_794_924_501_000,
+      anchorSec: 1_794_924_501,
+      weekCount: 19,
+    }
+    const baseOptions = {
+      model: 'deepseek-v4-pro-external',
+      qimei36: QIMEI,
+      nonce: '11111111-1111-1111-1111-111111111111',
+      conversationId: 'conv_0123456789abcdef0123456789abcdef',
+      responseId: 'resp_0123456789abcdef0123456789abcdef',
+      agentTag: 'main',
+      scene: 'agent_chat',
+      uskeyOptions: fixed,
+    }
+    const headers = await headersOf(baseOptions)
+    const ext = JSON.parse(headers['Ual-Access-MarvisExt'] ?? '{}') as { nonce: string; uskey: string; qimei36: string }
+    expect(ext.nonce).toBe(baseOptions.nonce)
+    expect(ext.qimei36).toBe(QIMEI)
+    const busInfo = [
+      `marvisAgentTag=${baseOptions.agentTag}`,
+      `marvisConversationID=${baseOptions.conversationId}`,
+      `marvisResponseID=${baseOptions.responseId}`,
+      `marvisScene=${baseOptions.scene}`,
+      `model=${baseOptions.model}`,
+      `nonce=${baseOptions.nonce}`,
+      `originOpenID=${ACCOUNT.openid}`,
+    ].join('&')
+    const expected = mintUskey(QIMEI, busInfo, {
+      ...fixed,
+      dev18: deriveDev18(ACCOUNT.openid, QIMEI),
+    })
+    expect(ext.uskey).toBe(expected)
+
+    // 任一 busInfo 字段变化（model / openid）⇒ uskey 必须变（锁死「写死 model」「丢 originOpenID」）
+    const otherModel = await headersOf({ ...baseOptions, model: 'main-auto' })
+    expect(JSON.parse(otherModel['Ual-Access-MarvisExt'] ?? '{}').uskey).not.toBe(expected)
+    const otherAccount = await llmHeaders(
+      { ...ACCOUNT, openid: 'fedcba9876543210fedcba9876543210' },
+      baseOptions,
+    )
+    expect(JSON.parse(otherAccount['Ual-Access-MarvisExt'] ?? '{}').uskey).not.toBe(expected)
+    // 同一 qimei 下 dev18 必须来自 deriveDev18（不是随机）—— 同一输入两次复算一致
+    const again = await headersOf(baseOptions)
+    expect(JSON.parse(again['Ual-Access-MarvisExt'] ?? '{}').uskey).toBe(expected)
   })
 
   it('每次调用都重新现签 uskey（同一账号两次不同）', async () => {
     expect((await headersOf())['Ual-Access-MarvisExt'])
       .not.toBe((await headersOf())['Ual-Access-MarvisExt'])
   })
+
+  it('★★ 不传 qimei36 ⇒ 走 freshQimei36 现申请；失败包装成 MarvisQimeiError', async () => {
+    const fetchMock = vi.fn(async () => { throw new Error('qimei gateway down') })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(llmHeaders(ACCOUNT, { model: 'main-auto' })).rejects.toBeInstanceOf(MarvisQimeiError)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
 })
 
 describe('businessHeaders（/v3/* 业务腿）', () => {
@@ -233,7 +326,7 @@ describe('marvisExt / 标签', () => {
   it('marvisExt 的 clientVersion 可覆盖', () => {
     const options = {
       nonce: '11111111-1111-1111-1111-111111111111',
-      qimei36: 'a0958967138a7a6a2cc662d830001001ac12',
+      qimei36: '00112233445566778899aabb3000deadbeef',
       uskey: 'u'.repeat(504),
       scene: 'agent_chat',
     }

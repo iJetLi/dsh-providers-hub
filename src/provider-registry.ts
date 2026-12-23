@@ -1367,16 +1367,15 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
   {
     // 腾讯 Marvis（2026-11-09 接入）。
     //
-    // ## 为什么只有一条模型
+    // ## 目录：11 个文本模型（2026-12-23 对齐 magpie 插件）
     // 上游**没有模型目录端点**（累计试过 10 条候选路径，全 404 / 400），模型列表
-    // 只能静态兜底。2026-11-14 用户裁定：只显示一条，**上行槽位切到
-    // `deepseek-v4-pro-external`**（此前是 `main-auto`，展示名仍是 `DeepSeek V4.1 Flash`）。
-    // 两者真实下行**同一个**模型 `deepseek-v4-1-flash-261017`（响应体 `model` 可证，
-    // 2026-11-14 探针 2/2 稳定）；`hy3-*` / `claude-*` / `gpt-5.4` / `hunyuan-*`
-    // 本账号无授权（400 无效模型 id）或不在用户选择范围内 ⇒ **目录只列一条**。
+    // 只能静态兜底。2026-12-23 起目录对齐 magpie 插件的模型表：11 个文本模型
+    // （槽位 id 即展示名，10 个声明 `reasoning.efforts = low / high / max`，
+    // `hunyuan-turbos-vision` 无档位）；`marvis-image` 是文生图模型，不进对话目录。
     // ⚠️ 真实模型 id（`deepseek-v4-1-flash-261017`）**不能直传**：上游回
     //    `400 {"code":4130001,"msg":"客户端AI业务错误: 无效模型id"}`，
-    //    只有槽位名可作 `model` 上行 —— 归一逻辑见 `normalizeMarvisModelId`。
+    //    只有槽位名可作 `model` 上行 —— 归一逻辑见 `normalizeMarvisModelId`
+    //    （保留 `'0'` / 真实模型 id 两条 legacy alias）。
     //
     // ## 能力登记的依据
     // · `balance: true`：`POST /v3/marvis_get_wallet` 实测 200，

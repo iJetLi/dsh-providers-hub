@@ -167,32 +167,58 @@ token 与 guid 绑定：共用本机 guid 会让第二个号**把第一个号顶
 
 ## 5. 模型目录
 
-- **只有一条**：上行槽位 `deepseek-v4-pro-external`（展示名 `DeepSeek V4.1 Flash`）。这是**产品决策**，
-  不是上游镜像：2026-11-09 在真实账号上实测 magpie 的整张槽位表（`hy3-preview-agent`、
-  `claude-sonnet-4-6` …），**每个槽位都能正常推理**，但用户裁定只暴露一条。
-- ⚠️⚠️ **2026-11-14 用户裁定：槽位从 `main-auto` 切到 `deepseek-v4-pro-external`。**
-  两个槽位的**真实下行是同一个模型**（`deepseek-v4-1-flash-261017`，响应体 `model` 字段可证，
-  探针 2/2 稳定）⇒ 目录只显示这一条，展示名保持 `DeepSeek V4.1 Flash`（对用户透明）。
-- 存量配置里的 `main-auto` / `0` / 真实模型 id 由 `normalizeMarvisModelId` **归一**到新槽位
-  （否则老会话会「目录未命中」静默退化成未知模型：text-only / 无上下文 / 无图片，且不报错）。
-- ⚠️ `claude-*` / `gpt-5.4` 在本账号实测 **`400 4130001 无效模型id`**（未授权）—— 所以「槽位表里有」
-  不等于「这个号能用」；且**槽位按账号/套餐下发**，magpie 静态表的可用集合与 2026-11-14 实测不一致
-  （README 的「18 个槽位」是旧口径）。
-- ⚠️ **DS V4.1 Pro 不存在**：官方注册表无条目，所有猜测槽位 / 真实名直传全部 `400 4130001`。
+- **2026-12-23 起对齐 magpie 插件的模型表**：11 个文本模型（槽位 id 即展示名），
+  10 个声明 `reasoning.efforts = low / high / max`，`hunyuan-turbos-vision` 无档位；
+  `marvis-image` 是文生图模型，不进对话目录（本适配器只做文本对话）。
+
+| 槽位 | contextWindow | supportsImage | reasoning.efforts |
+|---|---|---|---|
+| `deepseek-v4.1-flash-external` | 1,000,000 | ✅ | low / high / max |
+| `deepseek-v4-pro-external` | 1,000,000 | ✅ | low / high / max |
+| `deepseek-v4.1-flash-official` | 1,000,000 | ✅ | low / high / max |
+| `hy3-preview-agent-real` | 1,000,000 | ✅ | low / high / max |
+| `hunyuan-turbos-vision` | 32,000 | ✅ | — |
+| `venus-vision-llm` | 200,000 | ✅ | low / high / max |
+| `main-auto` | 200,000 | ✅ | low / high / max |
+| `file-auto` | 200,000 | ✅ | low / high / max |
+| `computer-auto` | 200,000 | ✅ | low / high / max |
+| `browser-auto` | 200,000 | ✅ | low / high / max |
+| `app-auto` | 200,000 | ✅ | low / high / max |
+
+- ⚠️ **`main-auto` 语义变更（release note，2026-12-23）**：`main-auto` 现在是目录里的**真实槽位**
+  （contextWindow **200,000**），不再是旧默认槽位别名。存量配置里写 `main-auto` 的会话会从
+  旧展示的 1M 上下文**静默变成 200k** —— 这是对齐 magpie 表后的预期变化，用户如需 1M 请改选
+  `deepseek-v4-pro-external` 等槽位。
+- 仍保留的 legacy alias（`normalizeMarvisModelId`，大小写不敏感）：`'0'`（magpie 早期写进配置的
+  数组下标）与 `'deepseek-v4-1-flash-261017'`（响应体里的真实模型 id）→ `deepseek-v4-pro-external`。
+  真实模型 id 直传上游会 `400 4130001 无效模型id`，不能原样发给上游。
+- 聚合归并：展示名变成槽位 id 后，`src/canonical-models.ts` 只对 **2026-11-14 实测同一真实模型**
+  （`deepseek-v4-1-flash-261017`）的 `deepseek-v4-pro-external` 与 `main-auto` 登记显式映射到
+  `deepseek-v4-1-flash`；其余 9 个槽位没有实测依据，各自成独立虚拟模型（不凭名字猜着并）。
+- 历史（2026-11-09 ~ 2026-11-14）：当时用户裁定只暴露一条，槽位先后是 `main-auto` /
+  `deepseek-v4-pro-external`，展示名 `DeepSeek V4.1 Flash`；2026-11-14 实测这两个槽位的**真实下行
+  是同一个模型** `deepseek-v4-1-flash-261017`（响应体 `model` 字段可证）。以上是历史裁定，已被
+  2026-12-23 的「对齐 magpie 11 模型」取代。
+- ⚠️ 2026-11-14 实测记录：`claude-*` / `gpt-5.4` 在某些账号 **`400 4130001 无效模型id`**（未授权）
+  —— 所以「槽位表里有」不等于「这个号能用」；槽位可用集合按账号/套餐下发，未在其他账号复测。
 - ⚠️ **没有远端目录端点**：实测 10 个候选全 404 / 400（`/v1/models`、`/v1/model/list`、
   `/v3/marvis_get_models`、`/v3/marvis_get_model_list`、`/v3/marvis_models`、`/v3/model/list`、
   `/marvis_client/marvis_get_models`、`/v3/marvis_get_config`，含 2 个带 md5 签名的 POST 腿），
   magpie 自己也是静态表 ⇒ `catalog()` 只能恒返回静态兜底 `MARVIS_FALLBACK_MODELS`；保留
   `createModelCatalog` 只是为了黑名单 / 关闭供应商 / 无账号门控与其余家同源。
-- `contextWindow: 1_000_000`：`0` 是「不知道」的哨兵值，这里填的是上游宣传值；**实测只验证到
-  18k（36k 汉字）**，即「没测到上界」。
+- `contextWindow`：`0` 是「不知道」的哨兵值；`deepseek-v4-pro-external` 此前只验证到 18k（36k 汉字），
+  `1_000_000` 是上游宣传值，「没测到上界」不等于上界。
 - `supportsImage: true`：2026-11-14 实测 `deepseek-v4-pro-external` 收
   `{type:'image_url',image_url:{url:'data:image/png;base64,…'}}` 并**答出颜色**（reasoning 里描述了图片
   本身 ⇒ 真看到图，不是 200 + 静默忽略）⇒ 任何「目录里标不支持图片」的说法不可信。
 - ⚠️ **刻意不声明 `maxTokens`**（评审 M4 定案）：实测 `32_000 / 65_536 / 131_072 / 1_000_000`
   全部 `200`，上游不校验上界；缺席时走上游默认更安全。别「补全」它。
-- ⚠️ **刻意不声明 `reasoning.efforts`**（用户裁定「抄 magpie」）。但 `marvis-messages.ts` 仍保留
-  `reasoning_effort` 透传：将来若真的声明了档位，就必须真发出去（声明了却不发 = 选择器是 UI 装饰）。
+- 2026-12-23 起**声明 `reasoning.efforts`**（对齐 magpie 表；取代旧的「刻意不声明」裁定）。
+  `marvis-messages.ts` 的 `reasoning_effort` 透传会把宿主选中的档位真发出去。
+  ⚠️ `withStrongestReasoningDefault` 会给未声明 `defaultEffort` 的 marvis 模型补
+  `defaultEffort='max'` ⇒ DSH 实际会下发 `reasoning_effort: 'max'`。**已真机验证**：
+  2026-12-23 会话 `session-ae440789…` 的 `request/header.config.reasoningEffort = "max"`，
+  响应流完整、usage 回报、`turn/end = completed`（详见 §9）。
 
 ## 6. 适配器独有的三处约定（`src/marvis-adapter.ts` 模块头）
 
@@ -201,14 +227,14 @@ token 与 guid 绑定：共用本机 guid 会让第二个号**把第一个号顶
 | 关注点 | 落点 |
 |---|---|
 | 目录门控与黑名单 | `model-catalog.ts` 的 `createModelCatalog` |
-| 请求体（工具包装 / `include_usage`） | `marvis-messages.ts` |
+| 请求体（工具包装 / 不发 `stream_options`） | `marvis-messages.ts` |
 | 流帧解析（思考 / 工具增量 / usage） | `openai-compat.ts` 的 `consumeOpenAiSse` |
 | 取消判定 | `aggregate-adapter.ts` 的 `isAbortLike`（**全仓唯一一份**） |
 | 限流冷却终点 | `model-queue.ts` 的 `nextUtc8DayStartMs` |
 
 本家独有的三处：
 
-1. **目录只有一条且没有远端端点**（见上）。
+1. **没有远端目录端点，11 个模型来自静态兜底表**（见上）。
 2. **槽里放的是完整凭据对象**（`MarvisSlot.credential`），不是裸 Key —— 请求头需要
    `openid` / `guid` / `login_type` 三格。
 3. ⚠️⚠️ **`content-type` 闸门必须放行 `text/plain`**：实测上游对 `stream:true` 回
@@ -218,9 +244,11 @@ token 与 guid 绑定：共用本机 guid 会让第二个号**把第一个号顶
 
 `src/marvis-messages.ts` 的两处 Marvis 特有：
 
-- **`stream_options: { include_usage: true }` 恒带**：Marvis 的 SSE 只有请求里声明它时才会在
-  末帧下发 `usage`（2026-11-09 实测），而 `wrapAdapterWithTokenLedger` 没有 `usage` 就记 0
-  ⇒ 账本永远空。
+- **不发 `stream_options`**（2026-12-23 起）：上游见到它会回 403 `4100404`（风控），必须整个省略。
+  ✅ **已真机确认**删掉它后 SSE 仍下发 `usage`：2026-12-23 两条 marvis 会话均回报 usage，
+  token 账本里 `deepseek-v4-pro-external` / `deepseek-v4.1-flash-official` 各
+  `requests:2 / reportedRequests:2 / errors:0`。旧记录（2026-11-09 实测「只有声明
+  `include_usage` 才在末帧下发 usage」）已被当前上游行为推翻。
 - **工具必须包装成 `{type:'function', function:{…}}`**：原样透传 DSH 的扁平 schema 会让上游回
   `400 'type' is a required property - 'tools.0'`，而 DSH 每轮都带工具 ⇒「一次都没请求成功」，
   且反代把它当上游不可用**静默跳过**。这是本仓 2026-10-07 modelscope 的同款事故。
@@ -315,14 +343,14 @@ ZCODE 配置块内」，且槽制需要的是**完整有序序列**（换号重�
 | 2 | 额度字段是字符串 ⇒ `typeof === 'number'` 判据静默失效 | 已修（`readMarvisAmount` 走 `Number()`） |
 | 3 | 额度读不到回落 `0` ⇒ 面板误报「已用光」 | 已修（返回 `undefined`） |
 | 4 | `content-type` 只放行 `text/event-stream` ⇒ 每个正常请求都被当风控页 | 已修（放行 `text/plain`） |
-| 5 | 不带 `stream_options.include_usage` ⇒ 账本记 0 | 已修 |
+| 5 | 不带 `stream_options.include_usage` ⇒ 账本记 0 | 已修（2026-11-09）；2026-12-23 起改为**不发** `stream_options`（上游见它回 403 `4100404`），并已真机确认删后 `usage` 正常下发（账本 `reportedRequests:2` / `errors:0`） |
 | 6 | 让用户在弹窗里手抄凭据 JSON | 已修（改宿主读 magpie 文件 / 浏览器登录） |
 | 7 | 复用本机 guid ⇒ 同机第二个号把第一个号顶掉 | 已修（每号随机 guid） |
 | 8 | 把 marvis 加进 `PROVIDERS_ASKING_OPTIONS` 白名单 ⇒ 弹成「添加 ZCode 账号」 | 已修（`createAccount` 里独立早退） |
 | 9 | 缺 `Ual-Access-Guid` 的兑换（`-109`） | 已修（guid 放请求头） |
 | 10 | 「读 svid + md5 造设备 guid」的不可达实现 + 16 条空转用例 | 已删（评审 M1） |
 | 11 | 额度接口无日期字段 ⇒ 曾按「明天 0 点」编造到期 | 已修（`expiryUnknown: true`） |
-| 12 | 目录里声明 `maxTokens` / `reasoning.efforts` 的冲动 | 未采纳（评审 M4 + 产品裁定，见上） |
+| 12 | 目录里声明 `maxTokens` / `reasoning.efforts` 的冲动 | `maxTokens` 仍未采纳（评审 M4）；`reasoning.efforts` 自 2026-12-23 起已声明 `low / high / max`（对齐 magpie 表，见上） |
 | 13 | 该渠道在 README「支持的渠道」表里**长期缺席**（合并提交漏更新文档） | 已修（`1a647fe` 补齐 18→29） |
 | 14 | 11 个号里只有第 1 个在干活（另 10 个是纯备份，账本可证） | **部分**修（会话分散，见 §6.1）—— **只对 DSH 宿主对话生效**；本地 OpenAI 网关流量没有会话标识 ⇒ 仍原样池序（见 §6.1「已知限制」） |
 | 15 | 上游偶发 `400 3000101 invalid parameter`（同一报文重发即成功）曾直接终止会话 | 已修（换号重发；确定性 400 仍直抛） |
@@ -334,7 +362,9 @@ ZCODE 配置块内」，且槽制需要的是**完整有序序列**（换号重�
 pnpm exec vitest run tests/unit/marvis-auth.spec.ts tests/unit/marvis-credits.spec.ts \
   tests/unit/marvis-browser-login.spec.ts tests/unit/marvis-rpc-branches.spec.ts \
   tests/unit/marvis-client-panel.spec.ts \
-  tests/unit/marvis-adapter.spec.ts tests/unit/marvis-session-balance.spec.ts
+  tests/unit/marvis-adapter.spec.ts tests/unit/marvis-session-balance.spec.ts \
+  tests/unit/marvis-uskey.spec.ts tests/unit/marvis-qimei.spec.ts \
+  tests/unit/marvis-credential.spec.ts tests/unit/marvis-classify.spec.ts
 
 # 槽序接线（改 `slots` 签名 / 面板开关门控时必跑）
 pnpm exec vitest run tests/unit/rotation-session-id-wiring.spec.ts \
@@ -361,6 +391,24 @@ pnpm test:e2e:marvis
   `config_defaults`（Fernet 解密产物）；上游若换 key 需要重新挖。
 - 上游若把「预注册回调 + 域名白名单」改成动态校验，整条截停登录链会失效 ——
   届时症状会是兑换回 `-109`（而不是 `-107`）。
+- **uskey 长度差异**：本仓纯 JS 实现（`src/marvis-uskey.ts`）输出 **504 字符 / 376 字节**
+  （前缀 `CsDVDCER`，解码后为 `030057040111` 头 + dev18 + AES 密文），不是 2026-11-18
+  旧报障记录的 **524 字符 / 392 字节**（当时另一形态/版本）。两者不是同一实现，
+  不要拿 524 去校验本实现。
+- **`reasoning_effort: 'max'` 已真机验证可通过**：`withStrongestReasoningDefault`
+  会给 marvis 补 `defaultEffort='max'` 并实际下发 `reasoning_effort: 'max'`；2026-12-23 会话
+  `session-ae440789…`（`deepseek-v4.1-flash-official`）的
+  `request/header.config.reasoningEffort = "max"`，响应流完整、usage 回报、`turn/end = completed`
+  （旧记录「非法值 400 `3000101`」不适用于该档位）。
+- **实机 200 证据（2026-12-23）**：
+  - `session-94caf31d…`：`marvis / deepseek-v4-pro-external`，usage
+    `inputTokens 20260 / outputTokens 69 / reasoningTokens 13`，`turn/end = completed`；
+  - `session-ae440789…`：`marvis / deepseek-v4.1-flash-official`，`reasoningEffort = "max"`，
+    usage `inputTokens 20265 / outputTokens 90 / reasoningTokens 35`，`turn/end = completed`；
+  - 同期 token 账本（`~/.dsh/jet-hub/token-ledger.json`，2026-12-23）两个模型各
+    `requests:2 / reportedRequests:2 / errors:0`。
+  （证据来自 DSH 会话日志 `assistant/message` 的 `usage` + `stream` 与插件账本；凭据/请求头原文不落盘。）
+- **纯 JS 出票的合规/产品风险（2026-12-23 用户显式新裁定）**：见文末一节。
 
 ## ⚠️ 内容级风控指纹改写：2026-11-15 起 `marvis` 也登记在 `TENCENT_PROVIDERS` 里
 
@@ -878,6 +926,10 @@ return rewriteMarvisBlockedIdentities(rewriteTencentContentFingerprints(text, pr
 
 ## ⚠️⚠️⚠️ 2026-11-18：`uskey` 门禁生效 ⇒ **内容级判据整体失效**（本渠道对所有非官方进程 403）
 
+> **2026-12-23 更新**：本节记录的「不可离线复刻」结论已被纯 JS 实现推翻（见文末 2026-12-23 一节）；
+> 本节其余实验取证（与内容/账号/场景无关、`4100403` 先于 `4100404` 等）**仍然有效**，作为历史保留。
+> 「不采纳往安装目录写 sitecustomize hook」的裁定**仍然有效**（2026-12-23 走的是另一条路线）。
+
 > **这一节推翻上面「身份句替换表」的有效性前提** —— 改任何身份句相关代码前先读它。
 > GitHub PR #126 提的「注入 uskey 钩子」方案已由用户拍板**不采纳**（原因见下），代码未合入。
 
@@ -961,14 +1013,36 @@ PR #126 的做法：往 `MarvisAgent\<version>\_internal\sitecustomize.py` 写�
 - 探针只打印 `status` 与 `code`，**不要打印 token / openid**。
 
 
-## 2026-12-23：纯 JS 的 uskey + qimei36 实现已接入
+## 2026-12-23：纯 JS 的 uskey + qimei36 实现已接入（**用户显式新裁定**）
 
-上面 11-18 一节的「uskey 不可离线复刻」结论已经过时：2026-12-23 起本仓用纯 JS 实现了
-uskey 出票（`src/marvis-uskey.ts`）与 qimei36 申请（`src/marvis-qimei.ts`），并已实测 200。
+⚠️ 这一节记录的是**显式新裁定**，不是「旧结论悄悄过时」：
+
+- 2026-11-18 用户否决的是 PR #126 的「往 Marvis 安装目录写 `sitecustomize` hook / 读 DPAPI」
+  方案（理由见上面那节，**仍然有效**）；
+- 2026-12-23 用户明确选择**另一条路线**：不碰第三方安装目录、不扫堆、不读 DPAPI，
+  纯 JS 复刻 `mintUskey`（`src/marvis-uskey.ts`）与 qimei36 申请（`src/marvis-qimei.ts`），
+  通过 HTTP 自证 `uskey` / `qimei36`。这是用户显式裁定，记在这里以免被当成未授权的规避。
+- **风险必须一起记**：封号史（本仓已有「登了两遍就彻底封了」报障）、逆向常量
+  （`K_AES` / `K_TEA` / `C_CONST` / `BUSID` / TLV 模板）随客户端升级需维护、可能违反上游 ToS；
+  账号风险由使用者承担。
+
+实现要点：
 
 - 每个聊天请求前调用 `freshQimei36()` 现申请一枚全新 qimei36（随机 MAC）——
   上游对 qimei36 有「刚申请就要立刻用」的时间窗，隔几秒再用同一枚就 4100404；
 - `llmHeaders()` 用本次请求的 busInfo 现签 uskey，并同时产出 MarvisExt 的 qimei36 / uskey / nonce；
+- **实际长度**：本实现输出 **504 字符 / 376 字节**（前缀 `CsDVDCER`），不是 11-18 报障实测的
+  524 字符 / 392 字节 —— 旧数字来自当时另一形态/版本，两者不是同一实现；
 - 请求头与 MarvisExt 按 2026-12-23 官方 agent_chat 抓包对齐（见上面「2. 请求头矩阵」）；
-- 请求体不再发送 `stream_options`（会 403）。
-- 单测通过 `MARVIS_QIMEI36` 固定一枚 qimei36 避免联网（`tests/setup-isolation.ts`）。
+- 请求体不再发送 `stream_options`（上游见它回 403 4100404）；已真机确认删后 SSE 仍正常下发
+  `usage`（2026-12-23，见 §9）；
+- qimei36 申请透传 `options.signal`（取消立即中止），失败抛 `MarvisQimeiError` ⇒ 适配器直接
+  抛 `TRANSPORT`、**不按账号轮换重试**（避免 N 个号 × 8s 超时）；
+- 单测**不再读 `MARVIS_QIMEI36` 环境变量**（生产代码读 env 会让用户环境误设时固定同一枚 qimei，
+  隔几秒就 4100404）：测试通过 `MarvisAdapterOptions.qimei36` / `llmHeaders(..., { qimei36 })`
+  显式注入固定值；
+- 实机 200 证据：2026-12-23 两条真机会话（`deepseek-v4-pro-external` /
+  `deepseek-v4.1-flash-official`）均 `completed` 并回报 usage，token 账本
+  `reportedRequests:2 / errors:0`（详见 §9）；
+- 单测：`tests/unit/marvis-uskey.spec.ts`（字节级 golden / TLV 字段 / dev18 / 自定义 base64）、
+  `tests/unit/marvis-qimei.spec.ts`（mock fetch 成功解码 / HTTP 错 / 非 JSON / 超时 / 取消 / MAC 随机性）。

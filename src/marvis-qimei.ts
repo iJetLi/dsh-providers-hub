@@ -570,8 +570,29 @@ export function randomMac(): string {
   return [...b].map((x) => x.toString(16).padStart(2, '0')).join('')
 }
 
-/** 向 qimei 网关申请一枚新的 qimei36（按给定 MAC）。 */
-export async function generateQimei(mac: string, timeoutMs = 8000): Promise<string> {
+/** qimei36 申请/解码失败（与 chat 上游失败区分：调用方不应按账号轮换重试）。 */
+export class MarvisQimeiError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options)
+    this.name = 'MarvisQimeiError'
+  }
+}
+
+/** `generateQimei` 的选项（`key`/`iv`/`nonce`/`rsaPadding` 仅供单测注入固定随机材料）。 */
+export interface GenerateQimeiOptions {
+  /** 请求超时（毫秒，默认 8000）。 */
+  timeoutMs?: number
+  /** 调用方取消信号（与内部超时取 OR）。 */
+  signal?: AbortSignal
+  /** 可注入的 fetch 实现（默认全局 fetch，单测用）。 */
+  fetchImpl?: typeof fetch
+  key?: Buffer
+  iv?: Buffer
+  nonce?: Buffer
+  rsaPadding?: Buffer
+}
+
+async function generateQimeiInner(mac: string, options: GenerateQimeiOptions): Promise<string> {
   const config = QIMEI_CONFIG
   const macHex = normalizeMac(mac)
 
@@ -588,10 +609,14 @@ export async function generateQimei(mac: string, timeoutMs = 8000): Promise<stri
   const device = buildQimeiDevice(config, macHex, guid)
 
   const innerKey = config.inner_key_hex ? Buffer.from(config.inner_key_hex, 'hex') : FALLBACK_INNER_KEY
-  const key = randomBytes(16)
-  const iv = randomBytes(16)
-  const nonce = randomBytes(8)
-  const rsaPadding = randomNonZero(221)
+  const key = options.key ?? randomBytes(16)
+  const iv = options.iv ?? randomBytes(16)
+  const nonce = options.nonce ?? randomBytes(8)
+  if (key.length !== 16 || iv.length !== 16 || nonce.length !== 8) {
+    throw new Error('注入的 key/iv/nonce 长度不合法')
+  }
+  const rsaPadding = options.rsaPadding ?? randomNonZero(221)
+  if (rsaPadding.length !== 221) throw new Error('注入的 rsaPadding 必须是 221 字节')
 
   const inner = encodeInnerFrame(
     encodeHeader(header),
@@ -618,12 +643,17 @@ export async function generateQimei(mac: string, timeoutMs = 8000): Promise<stri
   })
 
   const headers = { ...config.headers, 'Accept-Encoding': 'identity' }
-  const response = await fetch(config.endpoint, {
+  const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? 8000)
+  const signal = options.signal === undefined
+    ? timeoutSignal
+    : AbortSignal.any([options.signal, timeoutSignal])
+  const fetchImpl = options.fetchImpl ?? fetch
+  const response = await fetchImpl(config.endpoint, {
     method: 'POST',
     headers,
     body,
     redirect: 'manual',
-    signal: AbortSignal.timeout(timeoutMs),
+    signal,
   })
   const text = await response.text()
   if (!response.ok) {
@@ -633,7 +663,26 @@ export async function generateQimei(mac: string, timeoutMs = 8000): Promise<stri
   return decoded.qimei36.toLowerCase()
 }
 
-/** 每次聊天请求前现申请一枚全新的 qimei36。 */
-export async function freshQimei36(): Promise<string> {
-  return generateQimei(randomMac())
+/**
+ * 向 qimei 网关申请一枚新的 qimei36（按给定 MAC）。
+ *
+ * 失败统一包成 {@link MarvisQimeiError}（`signal` 已被调用方取消时保留原始
+ * AbortError，让上层按「取消」而不是「qimei 失败」处理）。
+ */
+export async function generateQimei(mac: string, options: GenerateQimeiOptions = {}): Promise<string> {
+  try {
+    return await generateQimeiInner(mac, options)
+  } catch (error) {
+    if (error instanceof MarvisQimeiError) throw error
+    if (options.signal?.aborted === true) throw error
+    throw new MarvisQimeiError(
+      `QIMEI 申请失败：${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    )
+  }
+}
+
+/** 每次聊天请求前现申请一枚全新的 qimei36（可传调用方取消信号；单测可注入固定随机材料）。 */
+export async function freshQimei36(options: GenerateQimeiOptions = {}): Promise<string> {
+  return generateQimei(randomMac(), options)
 }

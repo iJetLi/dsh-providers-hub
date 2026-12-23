@@ -127,8 +127,8 @@ suite('Marvis 真机探针（只读）', () => {
       choices?: Array<{ message?: { content?: unknown } }>
       usage?: { prompt_tokens?: unknown; completion_tokens?: unknown }
     }
-    // ⚠️ 这是整个集成的**核心断言**：目录里只有槽位名 `deepseek-v4-pro-external`，
-    //    但服务端把它路由到了真实模型 —— 展示名「DeepSeek V4.1 Flash」的依据。
+    // ⚠️ 这是整个集成的**核心断言**：目录里是槽位名 `deepseek-v4-pro-external`，
+    //    但服务端把它路由到了真实模型（响应体 `model` 透露真实下行）。
     expect(typeof body.model).toBe('string')
     expect(body.model as string).toMatch(/^deepseek-/)
     expect(Array.isArray(body.choices)).toBe(true)
@@ -159,6 +159,18 @@ suite('Marvis 真机探针（只读）', () => {
     // 流式必须真的出块（思考默认开 ⇒ 大概率先出 reasoning-delta；
     // 只要 block-start / text-delta / reasoning-delta 任一出现即证明链路通）。
     expect(chunks.some((type) => type === 'text-delta' || type === 'reasoning-delta' || type === 'block-start')).toBe(true)
+  })
+
+  it.skipIf(credential === undefined)('★ 真实模型 id 经适配器**归一**成 `deepseek-v4-pro-external`（用户从别处抄来的真名也能用）', async () => {
+    const adapter = new MarvisAdapter({
+      slots: async () => [{ id: 'marvis-e2e', credential: credential as MarvisCredential }],
+      product: MARVIS,
+    })
+    // 归一发生在 `resolveModel` 里：真实 id 不是合法的上行 `model` 值，
+    // 但用户在别处（日志 / 官方文档）看到的就是它 ⇒ 不能报「未知模型」。
+    const resolved = await adapter.resolveModel(MARVIS.id, 'deepseek-v4-1-flash-261017')
+    expect(resolved.id).toBe('deepseek-v4-pro-external')
+    expect(resolved.name).toBe('deepseek-v4-pro-external')
   })
 
   it.skipIf(credential === undefined)('★★ 但真实模型 id **直传上游** ⇒ 400 `4130001`，分类为 `model_unavailable`', async () => {

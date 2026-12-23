@@ -27,8 +27,8 @@
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import * as zlib from 'node:zlib'
-import { freshQimei36 } from './marvis-qimei.js'
-import { deriveDev18, mintUskey } from './marvis-uskey.js'
+import { freshQimei36, MarvisQimeiError } from './marvis-qimei.js'
+import { deriveDev18, mintUskey, type MintUskeyOptions } from './marvis-uskey.js'
 
 /** 业务接口基址（`/v3/*` 与登录回调都在这个 host 上）。 */
 export const MARVIS_BASE_URL = 'https://yybadaccess.3g.qq.com'
@@ -270,7 +270,16 @@ export async function llmHeaders(
     nonce?: string
     agentTag?: string
     scene?: string
+    /**
+     * 本次请求的 qimei36。省略时每个请求都现申请一枚（`freshQimei36()`）。
+     * 单测可显式传入固定值，**不再读 `MARVIS_QIMEI36` 环境变量**（生产代码读 env
+     * 会让用户环境误设时固定同一枚 qimei，且隔几秒就 4100404）。
+     */
     qimei36?: string
+    /** 调用方取消信号（透传给 qimei36 申请，取消时立即中止）。 */
+    signal?: AbortSignal
+    /** 单测注入 uskey 的随机材料（生产不传）。 */
+    uskeyOptions?: MintUskeyOptions
   } = {},
 ): Promise<Record<string, string>> {
   const id = randomBytes(16).toString('hex')
@@ -281,10 +290,21 @@ export async function llmHeaders(
   const scene = options.scene ?? 'agent_chat'
   const model = options.model ?? 'main-auto'
 
-  const envQimei = String(process.env.MARVIS_QIMEI36 ?? '').trim()
-  const qimei36 = /^[0-9a-f]{36}$/i.test(envQimei)
-    ? envQimei.toLowerCase()
-    : (options.qimei36 ?? (await freshQimei36()))
+  let qimei36: string
+  if (options.qimei36 !== undefined) {
+    qimei36 = options.qimei36.trim().toLowerCase()
+  } else {
+    try {
+      qimei36 = await freshQimei36(options.signal === undefined ? {} : { signal: options.signal })
+    } catch (error) {
+      if (options.signal?.aborted === true) throw error
+      if (error instanceof MarvisQimeiError) throw error
+      throw new MarvisQimeiError(
+        `QIMEI 申请失败：${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      )
+    }
+  }
 
   const busInfo = [
     `marvisAgentTag=${agentTag}`,
@@ -295,7 +315,10 @@ export async function llmHeaders(
     `nonce=${nonce}`,
     `originOpenID=${account.openid}`,
   ].join('&')
-  const uskey = mintUskey(qimei36, busInfo, { dev18: deriveDev18(account.openid, qimei36) })
+  const uskey = mintUskey(qimei36, busInfo, {
+    ...options.uskeyOptions,
+    dev18: deriveDev18(account.openid, qimei36),
+  })
   const ext = marvisExt(account, { nonce, qimei36, uskey, scene })
 
   return {

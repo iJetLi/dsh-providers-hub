@@ -180,6 +180,17 @@ describe('normalizeMarvisModelId', () => {
   it('去空白 + 大小写不敏感', () => {
     expect(normalizeMarvisModelId('  deepseek-v4-pro-external ')).toBe('deepseek-v4-pro-external')
     expect(normalizeMarvisModelId('DEEPSEEK-V4-PRO-EXTERNAL')).toBe('deepseek-v4-pro-external')
+    // main-auto 自 2026-12-23 起是目录里的真实槽位（不再是别名），大小写归一后保留自身
+    expect(normalizeMarvisModelId('MAIN-AUTO')).toBe('main-auto')
+  })
+
+  it('旧持久化下标 "0" 归一成 deepseek-v4-pro-external（magpie 曾把数组下标写进配置）', () => {
+    expect(normalizeMarvisModelId('0')).toBe('deepseek-v4-pro-external')
+  })
+
+  it('真实模型 id 归一成槽位（响应体 model 字段被用户粘进配置过）', () => {
+    expect(normalizeMarvisModelId('deepseek-v4-1-flash-261017')).toBe('deepseek-v4-pro-external')
+    expect(normalizeMarvisModelId('DEEPSEEK-V4-1-FLASH-261017')).toBe('deepseek-v4-pro-external')
   })
 
   it('未知 id 原样保留（交给上游判 400，而不是静默替换）', () => {

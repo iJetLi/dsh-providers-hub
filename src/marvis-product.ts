@@ -178,10 +178,12 @@ export function findMarvisFallback(modelId: string): MarvisFallbackModel | undef
  * 但**静默替换成别的模型更糟**（用户以为在跟 A 说话，实际是 B）。
  * 故只归一**确知等价**的写法，其余原样交给上游判错。
  *
- * ⚠️ 2026-11-14 起槽位由 `main-auto` 切到 `deepseek-v4-pro-external`：
- * 存量配置里的 `main-auto`（以及它的等价写法 `0` / 真实模型 id）**全部迁移**
- * 到新槽位 —— 否则老会话会「目录未命中」静默退化成未知模型
- * （text-only、无上下文、无图片能力，而且**不报错**）。
+ * 保留的两条 legacy alias（大小写不敏感）：
+ * - `'0'`：magpie 早期把数组下标写进了配置；
+ * - `'deepseek-v4-1-flash-261017'`：响应体里的真实模型 id（上游只认槽位名）。
+ *
+ * ⚠️ `main-auto` 自 2026-12-23 起是**目录里的真实槽位**（200k 上下文），不再是
+ * 旧槽位的别名 —— 存量配置里的 `main-auto` 会落到它自己（见 providers-marvis.md）。
  */
 export function normalizeMarvisModelId(model: string): string {
   const trimmed = model.trim()
@@ -189,6 +191,8 @@ export function normalizeMarvisModelId(model: string): string {
   //    原样透传会目录未命中 ⇒ 静默退化成「未知模型」（text-only / 无上下文 /
   //    无图片），且**不报错**。
   const lower = trimmed.toLowerCase()
+  // 旧持久化写法与新槽位等价，统一迁到 `deepseek-v4-pro-external`（别再原样发给上游）。
+  if (lower === '0' || lower === 'deepseek-v4-1-flash-261017') return MARVIS_SLOT_ID
   const known = MARVIS_FALLBACK_MODELS.find((m) => m.id.toLowerCase() === lower)
   if (known) return known.id
   return trimmed
@@ -329,24 +333,27 @@ export function classifyMarvisError(
   if (code === 4100403 || status === 401) return { kind: 'auth', detail }
 
   /**
-   * ③ 风控（4100404 实测是 403；不按文案抢判，避免「登录」二字把风控误判成 auth）
+   * ③ 风控 / uskey 门禁（4100404 实测是 403；不按文案抢判，避免「登录」二字把风控误判成 auth）
    *
    * ★★★ **`4100404` 是 `uskey` 门禁，不是普通风控**（GitHub #225 报障者实证 + 本仓
    * `docs/agent-notes/providers-marvis.md` 的「2026-11-18：`uskey` 门禁生效」一节）：
    *
-   * - 本渠道对**所有非官方进程**回 403 / 4100404，与内容、头、账号、`scene` 全部无关；
-   * - 真 `uskey` 由 **QIMEI SDK 在官方 agent 进程内加密生成**（524 字符 / 解码 392 字节 /
-   *   前缀恒 `CsDVDCER` / 有效期约 60 秒），**不可离线复刻** ——
-   *   报障者用「524 字符 + `CsDVDCER` 前缀但内容随机」实测仍 403，坐实校验的是密文本身；
-   * - 报障者另用 **Python（OpenSSL）与 .NET（SChannel）两种 TLS 栈**各打一次，**同样 403**
-   *   ⇒ TLS 指纹假设被**双重排除**。
+   * - 本渠道对「uskey / qimei36 不合法」的请求回 403 / 4100404，与内容、头、账号、`scene`
+   *   全部无关（2026-11-18 实测对所有非官方进程 403）；
+   * - 2026-12-23 起本插件用纯 JS 实现 uskey 出票（`src/marvis-uskey.ts`）与 qimei36 申请
+   *   （`src/marvis-qimei.ts`），按本次请求的 busInfo 现签；11-18 记录的「524 字符 /
+   *   392 字节 / 不可离线复刻」是当时另一种形态/版本（旧报障实测），**不是**本实现
+   *   （504 字符 / 376 字节，前缀 `CsDVDCER`）—— 该结论已随纯 JS 复刻落地而过时，
+   *   详见 `docs/agent-notes/providers-marvis.md` 的 2026-12-23 一节；
+   * - 即便现在能自己出票，4100404 仍**不是**账号/网络问题：换号、换 IP、重登、换 TLS 栈
+   *   都无效；先查 qimei36 / uskey 是否过期（qimei36 必须现申请立刻用）或客户端版本 / 头形状漂移。
    *
-   * ⇒ 失败文案必须给出**正确指引**：这不是账号/网络问题，换号、换 IP、重登、换 TLS 都无效；
-   *   否则用户会在这四件事上白费大量时间（#225 的报障者就为此做了 11 组实验）。
+   * ⇒ 失败文案必须给出**正确指引**，否则用户会在这四件事上白费大量时间
+   *   （#225 的报障者就为此做了 11 组实验）。
    */
   if (code === 4100404 || status === 403) {
     const gate = code === 4100404
-      ? '（上游 uskey 门禁：QIMEI 设备证明，2026-11-18 生效，官方客户端进程内生成，本插件无法通过 — 换号/换 IP/重登/换 TLS 栈均无效；官方通道开放前该渠道不可用）'
+      ? '（上游 uskey 门禁：QIMEI 设备证明（qimei36 + uskey），本插件已内置现签实现；仍失败时换号/换 IP/重登/换 TLS 栈均无效，请更新插件版本或稍后再试）'
       : ''
     return { kind: 'risk', detail: `${detail}${gate}` }
   }
