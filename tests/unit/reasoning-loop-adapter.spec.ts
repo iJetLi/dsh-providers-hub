@@ -634,6 +634,7 @@ async function collectTrae(sse: string | Response): Promise<Array<Record<string,
     status: 200, headers: { 'content-type': 'text/event-stream' },
   }) : sse]
   const adapter = new TraeAdapter({
+    chatTransport: 'legacy',
     credentialRef: 'TRAE_ACCESS_TOKEN' as never,
     resolveCredential: async () => ({
       access_token: 'AT', refresh_token: 'RT',

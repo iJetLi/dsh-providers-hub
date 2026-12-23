@@ -68,6 +68,7 @@ import {
 } from './llm-register-compat.js'
 import { reportLedgerAccount } from './token-ledger.js'
 import { planSessionTitleThinking } from './session-title.js'
+import { isTraeAgentTaskChatEnabled, openAgentTaskStreamResponse } from './trae-agent-task.js'
 // ⚠️ `detail` 那条腿**只留一份实现**（`openai-compat.ts`）：本仓库 6 份同义的
 // `errorDetail` 各写一条判据必然漂移（IKLBSH A1）。
 import { carriesOffloadedImage, detailFieldText, OFFLOADED_IMAGE_TEXT } from './openai-compat.js'
@@ -364,6 +365,12 @@ export interface TraeAdapterOptions {
    * 缓存的**兜底表**会永久留在对话框里，远端目录真的落地也不重读。
    */
   onCatalogLoaded?: () => void
+  /**
+   * 对话协议通道：`agent-task`（默认，官方桌面客户端 `create_agent_task`，AES-GCM 加密体）或
+   * `legacy`（旧 `llm_utils_chat` 明文接口，上游自 2026-12 起对该端点返回 403 `access_rejected`）。
+   * 不传时读环境变量 `DSH_TRAE_CHAT_TRANSPORT`（`legacy`/`llm_utils_chat`/`off`/`0` 回退旧通道）。
+   */
+  chatTransport?: 'agent-task' | 'legacy'
 }
 
 /** 安全读取 Error.message。 */
@@ -1582,6 +1589,11 @@ export class TraeAdapter extends LlmAdapter {
     // 一次性完成 OpenAI → SOLO 转换（含 messages 规范化、tools 序列化、
     // tool_choice 归一化、config_name 注入），并**按模型路由通道** ——
     // 同一模型只在列出它的通道里可调用（发错通道会得到流内 4001）。
+    // 保留未转换的 OpenAI 请求快照给 `create_agent_task` 桥接：
+    // `transformToSOLOBody` 会把 `tools[].function.parameters` 原地序列化为字符串、
+    // 并把 `tool_calls.function` 改名为 `function_call`，桥接需要原始结构。
+    const rawOpenaiBody: Record<string, unknown> = structuredClone(openaiBody)
+
     // ★ 第四参传 DSH 的会话 id（issue #218 ①：促销模型要求 **body** 里有 session_id）
     const bodyObj = transformToSOLOBody(
       openaiBody,
@@ -1593,7 +1605,7 @@ export class TraeAdapter extends LlmAdapter {
     const body = JSON.stringify(bodyObj)
 
     // 4. 发送请求（401/403 时刷新一次凭据后重试）
-    let response = await this.send(credential, body, options)
+    let response = await this.send(credential, body, options, rawOpenaiBody)
     if (!response.ok && (response.status === 401 || response.status === 403)) {
       await this.options.refresh()
       // 与主路径一致：按本模型选号（跳过正在限流的账号）。
@@ -1603,7 +1615,7 @@ export class TraeAdapter extends LlmAdapter {
       }
       credential = refreshed
       await identifyAccount(credential)
-      response = await this.send(credential, body, options)
+      response = await this.send(credential, body, options, rawOpenaiBody)
     }
     // 5. 消费 SSE 流（SOLO → OpenAI 转换）
     //
@@ -1643,7 +1655,7 @@ export class TraeAdapter extends LlmAdapter {
       credential = next.credential
       currentAccountId = next.entry.id
       reportLedgerAccount(this.product.id, currentAccountId)
-      response = await this.send(credential, body, options)
+      response = await this.send(credential, body, options, rawOpenaiBody)
       return true
     }
 
@@ -1731,9 +1743,16 @@ export class TraeAdapter extends LlmAdapter {
         if (!empty || emptyRetried.has(currentAccountId)) throw error
         if (options.signal?.aborted) throw error
         emptyRetried.add(currentAccountId)
-        response = await this.send(credential, body, options)
+        response = await this.send(credential, body, options, rawOpenaiBody)
       }
     }
+  }
+
+  /** 当前是否使用官方客户端 `create_agent_task` 对话通道（默认开启）。 */
+  private useAgentTaskTransport(): boolean {
+    if (this.options.chatTransport === 'legacy') return false
+    if (this.options.chatTransport === 'agent-task') return true
+    return isTraeAgentTaskChatEnabled(process.env)
   }
 
   /** 发起一次 chat 请求；网络失败映射为可重试的 TRANSPORT 错误。 */
@@ -1741,10 +1760,34 @@ export class TraeAdapter extends LlmAdapter {
     credential: TraeCredential,
     body: string,
     options: GenerateOptions,
+    rawOpenaiBody?: Record<string, unknown>,
   ): Promise<Response> {
     this.sendCount += 1
+    const machineGeneration = this.machineIdGeneration()
+    if (rawOpenaiBody && this.useAgentTaskTransport()) {
+      try {
+        return await openAgentTaskStreamResponse(credential, this.product, {
+          fetchImpl: this.fetchImpl,
+          model: options.model,
+          messages: rawOpenaiBody.messages,
+          tools: rawOpenaiBody.tools as Parameters<typeof openAgentTaskStreamResponse>[2]['tools'],
+          toolChoice: rawOpenaiBody.tool_choice,
+          reasoningEffort: typeof rawOpenaiBody.reasoning_effort === 'string' ? rawOpenaiBody.reasoning_effort : undefined,
+          maxMode: this.maxModeFor(options.model),
+          sessionId: options.sessionId,
+          machineIdGeneration: machineGeneration,
+          signal: options.signal,
+        })
+      } catch (error) {
+        if (options.signal?.aborted) throw error
+        if (isTransportError(error)) {
+          throw new LlmError(`trae: transport error: ${errorMessage(error)}`, 'TRANSPORT', { cause: error as Error })
+        }
+        throw error
+      }
+    }
     const headers = new Headers(
-      traeSOLOHeaders(credential, this.product, true, this.machineIdGeneration()),
+      traeSOLOHeaders(credential, this.product, true, machineGeneration),
     )
     try {
       return await this.fetchImpl(`${this.product.agentHost}/api/agent/v3/llm_utils_chat`, {

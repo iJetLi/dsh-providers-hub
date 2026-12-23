@@ -176,6 +176,7 @@ describe('H2 · 适配器把 options.model 传给 resolveCredential', () => {
     const seen: Array<string | undefined> = []
     const sse = 'event:output\ndata:{"response":"ok"}\n\nevent:done\ndata:{"finish_reason":"stop"}\n\n'
     const adapter = new TraeAdapter({
+    chatTransport: 'legacy',
       credentialRef: 'TRAE_ACCOUNT_A' as never,
       resolveCredential: async (modelId?: string) => {
         seen.push(modelId)

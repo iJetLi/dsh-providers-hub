@@ -1,13 +1,13 @@
 # `docs/agent-notes/` 事故史与实测约束速查索引
 
-本文件汇总 `docs/agent-notes/` 下全部 **30 份**专题笔记的高密度事故记录、实测数字、Issue/PR 编号与不可违背的工程约束（自原 `AGENTS.md` 首屏索引区无损归档，并补全此前历史截断句及缺失条目）。
+本文件汇总 `docs/agent-notes/` 下全部 **31 份**专题笔记的高密度事故记录、实测数字、Issue/PR 编号与不可违背的工程约束（自原 `AGENTS.md` 首屏索引区无损归档，并补全此前历史截断句及缺失条目）。
 
 > **使用规则**：改动某 provider 或跨渠道模块前，先在 `AGENTS.md` 第 7 章定位对应文件，再精读完整原始笔记。这里的每一条都是线上踩坑或对抗审计的实证。
 
 ## 目录
 
 - [一、通用架构、UI、网关与专题笔记（9 份）](#一通用架构ui网关与专题笔记9-份)
-- [二、各 Provider 专属协议与事故笔记（21 份）](#二各-provider-专属协议与事故笔记21-份)
+- [二、各 Provider 专属协议与事故笔记（22 份）](#二各-provider-专属协议与事故笔记22-份)
 
 ---
 
@@ -147,7 +147,7 @@
 
 ---
 
-## 二、各 Provider 专属协议与事故笔记（21 份）
+## 二、各 Provider 专属协议与事故笔记（22 份）
 
 ### `docs/agent-notes/providers-accio.md`（14 节）
 
@@ -434,6 +434,10 @@
 - 本层**无任何逐笔日期** ⇒ **必须置 `expiryUnknown`**（否则卡片又写「永久」）
 - `available === false` ⇒ `active:false`（不得进聚合轮换）
 - fixture 必须让 `cap ≠ remaining ≠ used+remaining`，否则 `total:cap` 改成 `total:remaining` **全绿**（初版就这么漏的）
+
+### `docs/agent-notes/trae-agent-task.md`（9 节）
+
+- **`create_agent_task` 主对话协议（2026-12-24，issue #292 PR2）** —— 旧 `llm_utils_chat` 被端点级 403 `access_rejected [U002]` 拒绝；不走 `v5/generate` 的 `solo_agent_remote` MCP 延迟加载老路（只调云端 `ToolSearch` 不出业务工具）；设备头从 `traeSOLOHeaders` 展开继承（严禁在 `trae.ts` 外写该头字符串字面量，注释也不行）；`thought` 事件 `d.thought` 才是正文；`mcp_tool_name` 必须是 map；工具结果回传末尾必须拼 `TOOL_RESULT_FOLLOWUP_NOTE` 否则重复调工具；图片走 `get_resource_upload_url` → PUT（带 `Content-CRC32`）→ commit，缓存 key 含 `uid`；预缓冲阶段无 code 断流直接抛 `SERVER` 绝不伪造 4011，产出后中断绝不重放
 
 ### `docs/agent-notes/providers-trae.md`（2 节）
 

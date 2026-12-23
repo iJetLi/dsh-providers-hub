@@ -56,6 +56,7 @@ function fixture() {
     balance: { kind: 'buddy', isFreeModel: async () => true, selector: {} as never, lockedError: () => new Error() },
   })
   const adapter = new TraeAdapter({
+    chatTransport: 'legacy',
     credentialRef: 'TRAE' as never, refresh: async () => {}, resolveCredential: resolve,
     fetchRemoteModels: () => access.refresh(), modelAccess: access, accountPool: pool as never, fetchImpl: fetcher,
   })

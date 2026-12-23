@@ -147,6 +147,7 @@
     // #234 同一套换号流程用于日常离线回归和显式授权的付费实测。
     "tests/buddy-flash-conversation.ts",
     "tests/unit/buddy-flash-conversation.spec.ts",
+    "tests/unit/trae-agent-task.spec.ts",
     "tests/e2e/buddy-flash-conversation.e2e.spec.ts",
     // ⚠️⚠️ **`model-desc-row.spec.ts` 刻意不纳入**（同 PR，另一条判据）：
     //    它 `await import('../../plugin-src/client/jet-hub.js')` —— 那是**无类型

@@ -368,6 +368,7 @@ function collectCodeArts(sse: string): Promise<Array<Record<string, unknown>>> {
 function collectTrae(sse: string): Promise<Array<Record<string, unknown>>> {
   const responses: Response[] = [streamedResponse(sse)]
   const adapter = new TraeAdapter({
+    chatTransport: 'legacy',
     credentialRef: 'TRAE_ACCESS_TOKEN' as never,
     resolveCredential: async () => ({
       access_token: 'AT', refresh_token: 'RT',

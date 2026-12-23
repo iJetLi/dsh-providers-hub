@@ -191,6 +191,7 @@ data: ${JSON.stringify(data)}
 
   async function consume(chunks: readonly string[]): Promise<Record<string, any>> {
     const adapter = new TraeAdapter({
+    chatTransport: 'legacy',
       credentialRef: CREDENTIAL_REF,
       resolveCredential: async () => ({
         access_token: 'AT', refresh_token: 'RT', expires_at: String(Date.now() + 7_200_000), uid: 'u',

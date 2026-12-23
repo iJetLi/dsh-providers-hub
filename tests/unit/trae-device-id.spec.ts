@@ -159,6 +159,7 @@ describe('issue #239 · 出站点覆盖（真实调用链）', () => {
       { status: 200, headers: { 'content-type': 'text/event-stream' } },
     ))
     const adapter = new TraeAdapter({
+    chatTransport: 'legacy',
       credentialRef: TRAE_CREDENTIAL_REF as never,
       resolveCredential: async () => makeCredential(),
       refresh: async () => {},

@@ -326,6 +326,7 @@ function collectCodeArts(sse: string): Promise<Chunk[]> {
 /** trae：真实 `TraeAdapter`（SOLO 自定义 SSE 事件形态）。 */
 function collectTrae(sse: string): Promise<Chunk[]> {
   const adapter = new TraeAdapter({
+    chatTransport: 'legacy',
     credentialRef: 'TRAE_ACCESS_TOKEN' as never,
     resolveCredential: async () => ({
       access_token: 'AT', refresh_token: 'RT',

@@ -95,6 +95,7 @@ function makeAdapter(options: {
   })
   const refresh = vi.fn(async () => {})
   const adapter = new TraeAdapter({
+    chatTransport: 'legacy',
     credentialRef: 'TRAE_ACCESS_TOKEN' as never,
     resolveCredential: async () => credential,
     refresh,
@@ -269,6 +270,7 @@ describe('TRAE 适配器 · listModels', () => {
         throw new Error('本用例不应发起任何请求')
       })
       const adapter = new TraeAdapter({
+    chatTransport: 'legacy',
         credentialRef: 'TRAE_ACCESS_TOKEN' as never,
         resolveCredential: async () => makeCredential(),
         refresh: vi.fn(async () => {}),

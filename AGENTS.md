@@ -14,7 +14,7 @@
 - [4. 账号池与凭据续期铁律](#4-账号池与凭据续期铁律)
 - [5. 跨渠道工程红线与核心机制定案](#5-跨渠道工程红线与核心机制定案)
 - [6. 开发、调试与 Subagent 审计纪律](#6-开发调试与-subagent-审计纪律)
-- [7. 深细节按需索引（docs/agent-notes/ 全 32 份导航）](#7-深细节按需索引docsagent-notes-全-32-份导航)
+- [7. 深细节按需索引（docs/agent-notes/ 全 33 份导航）](#7-深细节按需索引docsagent-notes-全-33-份导航)
 
 ---
 
@@ -997,9 +997,9 @@ cmd /c mklink /J "D:\...\wt-a1\node_modules" "D:\...\主工作区\node_modules"
 
 ---
 
-## 7. 深细节按需索引（docs/agent-notes/ 全 32 份导航）
+## 7. 深细节按需索引（docs/agent-notes/ 全 33 份导航）
 
-> **按需阅读原则**：以下 32 份专项笔记**不进每轮默认上下文**。改动某个 provider 或触及对应主题前，**必须先按表定位并完整阅读对应笔记**；历史长篇摘要索引已无损归档于 `docs/agent-notes/README.md`。
+> **按需阅读原则**：以下 33 份专项笔记**不进每轮默认上下文**。改动某个 provider 或触及对应主题前，**必须先按表定位并完整阅读对应笔记**；历史长篇摘要索引已无损归档于 `docs/agent-notes/README.md`。
 
 ### 7.1 通用架构、UI、网关与专题笔记（9 份）
 
@@ -1015,7 +1015,7 @@ cmd /c mklink /J "D:\...\wt-a1\node_modules" "D:\...\主工作区\node_modules"
 | `docs/agent-notes/provider-abstraction-g3-exceptions.md` | 改动 provider 抽象骨架或核对行为等价性前 | 2026-10-08 抽象重构 G3「零行为变化」的 6 处逐项登记例外、基线对比与变异验证结论 |
 | `docs/agent-notes/pr102-manual-acceptance.md` | 验收聚合未接入渠道放行、手工排序或余额缓存时 | PR #102（`IKL7F9` / `IKLQR2`）7 项真机手工验收清单及离线探针脚本局限说明 |
 
-### 7.2 各 Provider 专属实测与事故笔记（23 份）
+### 7.2 各 Provider 专属实测与事故笔记（24 份）
 
 | 文档路径 | 对应 Provider | 关键协议特征与必防陷阱 |
 |---|---|---|
@@ -1038,6 +1038,7 @@ cmd /c mklink /J "D:\...\wt-a1\node_modules" "D:\...\主工作区\node_modules"
 | `docs/agent-notes/providers-opencode.md` | `opencode` | Key 放行 `oc_sk_` 及合法 ref 防撞、同源 `proxyFetch`、models.dev `provider.api` 权威可达性、`src/models-dev-cache.ts` 白名单三级缓存 |
 | `docs/agent-notes/providers-qiniu.md` | `qiniu` | 无余额/无 refresh、模型 id 原样透传、非空静态快照防误判已关闭、UTC+8 自然日 250 额度冷却、超限映射 `CONTEXT_WINDOW_EXCEEDED_CODE`、`QINIU` ref 哈希后缀 |
 | `docs/agent-notes/providers-qoder.md` | `qoder` / `qodercn` | WASM 签名与 `COSY_VERSION` 门槛、`chat ∪ app` 场景去重、`QoderAuth.fetchModels(pool)`、企业版 `orgResourcePackage` 与 `expiryUnknown`、出口代理三域修复、业务码 `110` 链 |
+| `docs/agent-notes/trae-agent-task.md` | `trae`（`create_agent_task` 主对话协议） | AES-256-GCM pin/at 加密、设备头复用 `traeSOLOHeaders` 避开字面量守卫、`thought` 事件正文在 `d.thought`、工具结果末尾尾注防重调、图片先传 TOS 拿 `image_id`（按 uid 缓存）、无 code 断流抛 `SERVER` 不伪造 4011 |
 | `docs/agent-notes/providers-trae.md` | `trae` | `Cloud-IDE-JWT` 与多身份头、多通道合并档位保护、`code=4006` 映射 `CONTEXT_WINDOW_EXCEEDED` 防 5 次大包重发、`ScreenName` 脱敏与倍率字段解析 |
 | `docs/agent-notes/providers-workbuddy-intl-checkin.md` | `workbuddy` 国际版 | 签到端点与国内版同形、`41000`/`40901` 归 `inactive`、`userId` 必填激活 `/v2/report` 连登、`DSH_WORKBUDDY_INTL_WEB_SESSION` 防污染会话 |
 | `docs/agent-notes/providers-qurwork.md` | `qurwork` | QuWork 标准 OpenAI 兼容网关、网页登录读 `localStorage['quwork-chat-auth'].session.llmToken`、`access_token` 只服务积分且会自动续期、出图/视频/向量模型过滤、未接签到与临期折算 |

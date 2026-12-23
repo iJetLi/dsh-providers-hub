@@ -399,6 +399,7 @@ describe('trae：关不掉时抬预算（远端档位无 off）', () => {
     const { TRAE } = await import('../../src/trae-product.js')
     const body = await captureVia(
       (fetchImpl) => new TraeAdapter({
+    chatTransport: 'legacy',
         credentialRef: 'TRAE_ACCESS_TOKEN' as never,
         resolveCredential: async () => ({
           access_token: 'AT', refresh_token: 'RT',
@@ -436,6 +437,7 @@ describe('trae：关不掉时抬预算（远端档位无 off）', () => {
     // 一个异常小的远端值会把预算压到 512 以下，思考又被腰斩、本 issue 复发。
     const body = await captureVia(
       (fetchImpl) => new TraeAdapter({
+    chatTransport: 'legacy',
         credentialRef: 'TRAE_ACCESS_TOKEN' as never,
         resolveCredential: async () => ({
           access_token: 'AT', refresh_token: 'RT',

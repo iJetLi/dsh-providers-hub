@@ -1755,3 +1755,11 @@ token；该脚本是本地草稿、未入库）：
 
 ⇒ 升级即生效，**回评时必须纠正「请重新登录」这一条**（否则用户白重登一遍）。
 派生值本身是账号的伪匿名标识，故不入库、只在探针输出里看。
+
+## `create_agent_task` 默认对话通道与回退开关（2026-12-24，issue #292 PR2）
+
+- 旧 `llm_utils_chat` 明文端点遭上游返回 HTTP 403 JSON `{"code":4011,"message":"access_rejected [U002]"}` 端点级拒绝后，默认对话通道切至官方桌面客户端 `POST {agentHost}/api/agent/v3/create_agent_task`（AES-256-GCM 加密体 + 桌面 3.4.38 头）。完整协议细节与踩坑记录见专项笔记 [`docs/agent-notes/trae-agent-task.md`](./trae-agent-task.md)。
+- 设备号/机器指纹头通过展开 `traeSOLOHeaders(...)` 继承，不在 `src/trae-agent-task.ts` 或 `src/trae-agent-task-wire.ts` 中写出设备头字符串字面量（遵守出站点③守卫）。
+- 回退旧通道：环境变量 `DSH_TRAE_CHAT_TRANSPORT=legacy`（兼容 `llm_utils_chat`/`off`/`0`）或适配器选项 `chatTransport: "legacy"`。
+- **流内与断流错误边界**：预缓冲阶段收到带结构化数字 code（如 4011/1005/4008）的错误 → 透传为 SOLO `event: error` 走既有换号冷却；无 code 的报错/提前断流 → 直接抛 `SERVER`，**绝不伪造 4011 写冷却**；已产出正文后中断绝不重放。
+- 工具结果回传末尾必须拼 `TOOL_RESULT_FOLLOWUP_NOTE`（在 `toolNote` 之后，同步 `query`/`user_input.query`/`user_input.messages`/`render_context.variables` 四处），否则模型易同参重复调工具。

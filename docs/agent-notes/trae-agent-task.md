@@ -1,0 +1,93 @@
+# TRAE `create_agent_task` 官方客户端对话协议（issue #292 PR2，2026-12-24）
+
+> 本文记录把 TRAE 默认对话通道从 `/api/agent/v3/llm_utils_chat` 切到官方桌面客户端
+> `/api/agent/v3/create_agent_task` 的实测依据、线协议形状、实现边界与反直觉陷阱。
+> 相关笔记：`docs/agent-notes/providers-trae.md`。（若同时合入错误分类小步 PR，HTTP 403 JSON `access_rejected [U002]` 还会额外走快速失败，不刷 token、不写冷却；本 PR 独立不依赖它。）
+
+## 1. 为什么必须换端点（实测事实，非猜测）
+
+- 旧接口 `POST {agentHost}/api/agent/v3/llm_utils_chat`（`User-Agent: Trae/0.1.52`、`X-App-Version: default`、明文 JSON body）：
+  - 本机 3 个账号（1 个 Lite 会员、2 个免费未充值）× 3 个模型（`deepseek-v4.1-flash-1214`、`kimi-k3.2-flash`、`minimax-m4`）在 2026-12-23T20:07Z 复测 **9/9 返回 HTTP 403 JSON `{"code":4011,"message":"access_rejected [U002]"}`**（48 字节，`application/json`，不是 SSE，55~71ms 即拒）。
+  - 12 组头部与参数变体（官方 SOLO UA、`function` 切换、轮换 machine_id、15 位数字设备号、`X-Uid` 等）**12/12 全 403**，共 21/21 全拒。同账号同日早些时候的同端点请求仍有成功记录，说明这是上游对该明文端点/客户端形态的灰度或分批端点级拒绝，不是账号封禁、不是凭证过期、也不是传统按量限流。
+- 同一批账号同一时刻改打 `POST {agentHost}/api/agent/v3/create_agent_task`：**9/9 HTTP 200 正常出字**。
+
+## 2. 与 `/api/agent/v5/generate` 的取舍（重要：不要盲走 v5 的 MCP 延迟加载老路）
+
+- 社区在 issue #44（`xunianooo/All-in`）等仓库记录过两条替代路径：`/api/agent/v5/generate` 与 `/api/agent/v3/create_agent_task`。
+- 真机实测 `v5/generate` 在 `solo_agent_remote` 模型（如 `deepseek-v4.1-flash-1214`）上挂载业务 MCP 工具时，服务端 `metadata` 会把 `allowed_tool_names` 限制成 `["ToolSearch"]`（模型 `dynamic_tool_loading_cn_defer_execute` 云端延迟加载），模型只调云端 `ToolSearch` 然后以 `finish_reason="tool_calls"` 结束本轮，**不会返回业务工具调用**；把工具结果以无状态文本内联回传还会诱导模型重复调同一个工具。
+- `create_agent_task`（`agent_type: "solo_agent"`、`function: "solo_agent"`）把工具放进 `mcp_tool_list` 后，模型直接发起 `run_mcp`（或 `client_<tool>`）工具调用，客户端在本地执行工具结果后再发一轮即可继续推进多步任务，且支持图片。因此本实现选 `create_agent_task`。
+
+## 3. 加密体与设备头
+
+- **AES-256-GCM**：
+  - 固定根密钥 hex：`6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955`。
+  - 每次请求生成 8 字节随机 `salt`（hex 后 16 字符作为请求头 `X-Request-Pin`），实际密钥 = 根密钥**前 8 字节**与 `salt` 逐字节 XOR + 根密钥后 24 字节。
+  - 12 字节随机 `nonce`；AAD = `String(unixSeconds)`（与请求头 `X-Requested-At` 完全一致）。
+  - 密文传输格式：`base64(nonce || ciphertext || authTag)`，`Content-Type: application/json` 不变。
+  - 验证方法：`unseal` 单测做加解密往返，并用 `node:crypto` 独立按 `pin` / `at` 解开线上抓到的真实请求体验证字段结构。
+- **请求头**：
+  - 直接复用 `traeSOLOHeaders(credential, product, true, machineIdGeneration)` 产出设备号（uid 派生 15 位纯数字）、机器指纹（`X-Machine-Id`）与账号身份头（`X-Uid`、`Authorization` 等）。
+  - 再覆盖桌面客户端 3.4.38 头：`User-Agent: TraeClient/TTNet`、`App-Version` / `X-App-Version` / `X-Ide-Version: 3.4.38`、`X-Ide-Version-Code` / `X-App-Version-Code: 20261124`、`X-Device-Type: windows`、`X-Harness: 1`、`X-Bridge-Transport: aha` 等，并附 `X-Request-Pin` / `X-Requested-At`。
+  - ⚠️ **设备头源码守卫红线**（`tests/unit/trae-device-id.spec.ts` 出站点③）：`src/` 下除 `trae.ts` 外任何 `.ts` 文件（含注释）都不得出现该设备头完整字符串字面量。因此 `buildAgentTaskHeaders` 一律从 `traeSOLOHeaders(...)` 展开继承，绝不自己手写该头键名。
+
+## 4. 请求体要点与模型/工具约定
+
+- 固定字段：`agent_type: "solo_agent"`、`function: "solo_agent"`、`agent_version: "v3"`、`mode_type: 2`（常规；`maxMode` 时 `mode_type: 1` + `model_selection_strategy: "max"` + `model_auto_selection`）、`session_type: "side_chat"`、`permission_profile_id: "auto_approval"`、`config_name = model_name = model.split("__")[0]`。
+- `system` 消息放进 `raw_rules`（`file_path: "SYSTEM_INSTRUCTIONS.md"`，`rule_type: "always_apply"`），其余消息经 `flatten` 拍平为 `User: ...` / `Assistant: ...` / `Tool result (call_id=..., name=...): ...` 文本。
+- **工具挂载**：
+  - `mcp_tool_list: [{ server_name: "client", defer_loading_server_name: "client", tools: [{ name, full_label: "client_"+name, description, input_schema: JSON.stringify(schema) }] }]`；
+  - `mcp_tool_name` **必须是 `{ server_name: [names...] }` 的 map**（传数组上游报 400），无工具时为 `{}`；
+  - 根级 `input_schema` 必须归一为 `type: "object"`（非 object 根级或缺 `properties` 会在上游报 4027 参数错）；
+  - prompt 末尾拼 `toolNote`：指导模型通过 `run_mcp` 传 `server_name: "client"`、`tool_name: <业务工具名>` 调用。
+- **回包解析（极易踩错字段！）**：
+  - `thought` 事件里 **`d.thought` 是正文**，`d.reasoning_content` 才是思考（`output` / `message` 事件正文取 `d.response ?? d.content`）；
+  - `tool_call` 事件按 `toolcall_id || tool_call_id || id` 聚合，同一工具参数可能按任意字符边界切成多段 JSON 字符串，也可能是 Trae 的逐 key 累积片段：`mergeArgs` 先尝试整体拼接后 `JSON.parse`，失败再走按 key 拼接；
+  - 解包 `run_mcp` 的 `{ server_name, tool_name, args }` 还原真实工具名与参数（`args` 若是字符串再 `JSON.parse` 一次）；若模型直接以 `client_<name>` 作为工具名调用且去掉前缀后在已声明集合里，同样剥掉 `client_` 前缀；
+  - 结束：收到 `turn_completion` / `done` / `chat_done` 才算正常结束（`finish_reason`：`end_turn`/`stop`→`stop`、`tool_use`/`tool_calls`→`tool_calls`、`max_tokens`→`length`）。
+
+## 5. 工具结果回传「重复调同一工具」的坑与尾注修法
+
+- 现象：把上一轮工具结果以 `Tool result (...)` 文本放进历史后，`deepseek-v4.1-flash-1214` 很容易**原参数再调一次同一个工具**，陷入重复调用。
+- 实测解法：当消息含工具结果时，把 `TOOL_RESULT_FOLLOWUP_NOTE` 追加到 **prompt 最末尾**（必须在 `toolNote` **之后**），并同步写回 `query`、`user_input.query`、`user_input.messages`、`render_context.variables`（`input` 与 `raw_input`）四处。尾注明确告知工具结果已完成、不要以相同参数重调同一工具、信息足够就直接用纯文本作答。
+- 实测对照（真机，1214）：
+  - 加尾注前：回传天气结果后重复调 `get_weather`；
+  - 加尾注后：单工具天气结果直接回答「杭州当前气温 19°C，多云。」；多步任务（先 `read` `/tmp/a.txt` 拿到结果后）正确推进到下一步 `write` `/tmp/b.txt`（内容含读到的 `hello trae 42`），不重复 `read`。
+- 注意：**不要**把历史 assistant 消息里的工具调用名改写成 `run_mcp`（实测改写反而诱导重调，保持原工具名即可）。
+
+## 6. 图片上传链路与顺序对应
+
+- `llm_utils_chat` 直接塞 base64 data URL，而 `create_agent_task` 的 `user_input.messages` 图片项需要 `image_id`，必须先上传到对象存储：
+  1. `POST {agentHost}/api/ide/v1/get_resource_upload_url`，body `{ targets: ["<uuid>.<ext>"], biz_type: "image" }`（头复用身份头、去掉一次性 `X-Request-Pin`/`X-Requested-At`）。响应可能包在 `Result` / `result` / `data` 里，取 `store_infos[0]` 的 `store_uri`、`auth`、`override_resource_id` 与 `session_key`、`upload_hosts`。
+  2. `PUT <upload_host>/<store_uri>`（若 `store_uri` 本身是完整 URL 就直接用），头带 `Authorization: <auth>`、**`Content-CRC32: <8位hex CRC32>`**、`Content-Type: <mime>`，body 为原始字节。
+  3. `POST {agentHost}/api/ide/v1/commit_resource_upload_result`（best-effort，失败不影响已上传对象），取 `override_resource_id || store_uri` 作为 `image_id`。
+  - 上传缓存按 `uid + sha256(bytes)` 做进程内有界 LRU（上限 2048）：**`image_id` 与上传账号绑定**，不同账号必须各自上传，不可跨号复用 `image_id`。
+- **编号对应**：文本中的 `[Image #1]`、`[Image #2]` 与 `user_input.messages` / `query` 里图片项的**数组先后顺序**一一对应（盲测交换 `image_id` 顺序后模型描述的图片顺序随之互换，已证实）。
+
+## 7. SSE 桥接与 `consumeSse` 的契约边界
+
+- 桥接层 `openAgentTaskStreamResponse` **把上游 agent SSE 实时转译回 SOLO SSE**（`event: output` / `token_usage` / `done` / `error`），塞进 `Response` 交还原有的 `TraeAdapter.consumeSse` 消费。
+  - 好处：DSML 工具格式纠偏、死循环守卫、空白思考抑制、参数合法性校验、`resolveEmptyResponseReason` 等既有成熟逻辑 **100% 复用**，不重写第二份。
+- **预缓冲策略（防错误重放与误写冷却）**：
+  - 在 yield 第一段可见内容（非空正文 / 非空白思考 / 工具调用）之前先预读缓冲：
+    - 若遇到带**结构化数字 code**（4011 / 1005 / 4008 等）的上游错误 → 返回 HTTP 200 的 SOLO `event: error {code, message}`，交 `consumeSse` 既有 `TRAE_ROTATABLE_STREAM_ERROR` 逻辑换号并写对应冷却（此时 `gotAnyContent` 为 false，换号安全）；
+    - 若遇到**无结构化 code** 的错误、未收到 `turn_completion` 提前断流或空回答 → **直接抛 `LlmError(..., "SERVER")`**，**绝不伪造 4011**（伪造 4011 会把无瓜账号写进 60s 冷却并触发无效换号）。
+  - 一旦已经产出可见内容后流中断：带 code 的发 SOLO `event: error`（`consumeSse` 在 `gotAnyContent` 后不重放），无 code 的直接 `controller.error` 抛 `SERVER`，**绝不重放请求**（防重复扣费与重复正文拼接）。
+  - 上游 HTTP 非 2xx：保留原 HTTP status 与 body 返回，交 `stream()` 既有 `!response.ok` 路径处理（若合并了 PR1 的 `access-rejected` 分类，端点拒绝会自动走快速失败；未合并 PR1 时 `llm_utils_chat` 已非默认路径，不会打给它）。
+- `token_usage` 映射成 SOLO 的**平铺** `prompt_tokens` / `completion_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens` / `reasoning_tokens`（`reasoning_tokens` 兼容从 `completion_tokens_details.reasoning_tokens` 取值），因为 `traeUsageFromTokenUsage` 只读平铺字段。
+
+## 8. 开关与回退
+
+- 默认启用 `create_agent_task`。
+- 环境变量 `DSH_TRAE_CHAT_TRANSPORT=legacy`（兼容 `llm_utils_chat` / `off` / `0`，忽略大小写与首尾空格）切回旧 `llm_utils_chat` 明文通道。
+- 适配器选项 `chatTransport: "agent-task" | "legacy"` 可显式指定（优先级高于环境变量，供测试与特殊调用方固定通道）。
+- 仓库内断言 `llm_utils_chat` 线协议形状的既有单测已显式传 `chatTransport: "legacy"`，原有用例语义零改变。
+
+## 9. 许可证与代码来源
+
+- `src/trae-agent-task-wire.ts` 的线协议构造与事件解析参考自 `magpie-community/plugins`（包 `@magpie-community/opencode-trae-auth`）的 `packages/trae/agentv3.mjs`，**MIT License**，`Copyright (c) 2026 magpie-community contributors`（完整 MIT 许可声明已原样保留在该文件头部注释中）。
+- 相对上游 `agentv3.mjs` 的改动：
+  1. 改写为 TypeScript 严格类型并通过 `tsc`；
+  2. **删除上游文件内的 `v3Headers` 导出**，请求头统一在本仓库 `trae-agent-task.ts` 经 `traeSOLOHeaders` 派生，以符合本仓库设备头单点守卫（设备号形态、轮换 machine_id 完全对齐）；
+  3. `mergeArgs` 增加原始 JSON 字符流拼接容错（上游仅按 key 片段合并，遇到按字符切分的分片会丢参数）；
+  4. `unwrapCall` 增加 `client_<name>` 直接调用的前缀还原。
+- 图片上传流程参考 `shuishuipingan/trae2api-hub`（同为 **MIT License**）的 `trae_agent_v3.py` 实现，并独立用 TypeScript 编写（复用本仓库的 `crc32Hex` 与请求头构造函数）。
