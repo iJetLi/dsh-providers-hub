@@ -16,7 +16,8 @@ import {
 } from '../../src/marvis-qimei.js'
 
 const MAC = '020000000001'
-const QIMEI = 'ae4d11adae8bf584ed1aed8730001911ac06'
+/** 手写合成 qimei36 样例（形状合法：24hex + 3000 + 8hex；非真实设备/非抓包值）。 */
+const QIMEI = '00112233445566778899aabb3000deadbeef'
 
 const KEY = Buffer.from('00112233445566778899aabbccddeeff', 'hex')
 const IV = Buffer.from('ffeeddccbbaa99887766554433221100', 'hex')

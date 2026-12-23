@@ -106,8 +106,12 @@ const PRIMARY_CHANNEL: Readonly<Record<string, 'id' | 'name'>> = Object.freeze({
   //    **槽位名**（服务端路由名，不是真实模型 id），本身不携带模型身份，且会随
   //    上游路由策略变化。2026-12-23 目录对齐 magpie 插件后 11 个槽位的展示名
   //    等于槽位 id（不再有 `DeepSeek V4.1 Flash` 这个人类展示名），name 通道与
-  //    id 通道结果相同；跨渠道归并改由 `CANONICAL_OVERRIDES` 的 explicit 映射
-  //    负责（只登记有实测依据的槽位），其余槽位各自成独立虚拟模型是预期行为。
+  //    id 通道结果相同。
+  //    ⚠️ **不登记 `CANONICAL_OVERRIDES`**：曾按 2026-11-14 旧探针把
+  //    `deepseek-v4-pro-external` / `main-auto` 映射到 `deepseek-v4-1-flash`，
+  //    二轮审查指出旧探针不足以证明对齐 magpie 新目录后的等价（且把 pro-external
+  //    并进 flash 与命名相悖）⇒ 已撤回。当前 11 个槽位各自成独立虚拟模型；
+  //    将来若要归并，必须逐槽实测 `response.model` 后再逐条登记。
   marvis: 'name',
 })
 
@@ -509,24 +513,6 @@ export const CANONICAL_OVERRIDES: Readonly<Record<string, Readonly<Record<string
     today: TODAY_CANONICAL_OVERRIDES,
     todayintl: TODAY_CANONICAL_OVERRIDES,
     doubao: DOUBAO_CANONICAL_OVERRIDES,
-    /**
-     * **腾讯 Marvis**（2026-12-23 目录对齐 magpie 插件后的显式归并）。
-     *
-     * 2026-11-14 真机实测：`deepseek-v4-pro-external`（以及此前的默认槽位
-     * `main-auto`）**真实下行都是 `deepseek-v4-1-flash-261017`**（响应体 `model`
-     * 字段可证）⇒ 它们与 codearts / buddy 等家的 `deepseek-v4-1-flash` 是同一个
-     * 模型，必须归到同一规范键（旧展示名 `DeepSeek V4.1 Flash` 走 name 通道时
-     * 本来就会归并；展示名改成槽位 id 后只能靠本补丁保持）。
-     *
-     * ⚠️ 其余 9 个槽位**不登记**：没有实测依据说明它们与别家哪个模型等价，
-     * 按本文件铁律「宁可拆开、不可误并」各自为独立虚拟模型。后续实测后再逐条补。
-     * ⚠️ `main-auto` 现为目录里的 200k 槽位（不再是旧槽位别名），若将来实测路由
-     * 变了，删掉这一行即可。
-     */
-    marvis: Object.freeze({
-      'deepseek-v4-pro-external': 'deepseek-v4-1-flash',
-      'main-auto': 'deepseek-v4-1-flash',
-    }),
   })
 
 /**

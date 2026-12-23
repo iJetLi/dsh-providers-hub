@@ -17,6 +17,8 @@ import {
   mintUskey,
 } from '../../src/marvis-uskey.js'
 
+// 以下 QIMEI / BUS_INFO / openid 取自 magpie 插件 `local-uskey.mjs` 的 selftest() 参考向量，
+// 是参考实现的固定测试输入（非真实账号 openid / 非抓包值）；GOLDEN_USKEY 为同源参考输出。
 const QIMEI = 'ae4d11adae8bf584ed1aed8730001911ac06'
 const BUS_INFO = 'marvisAgentTag=main&marvisConversationID=11111111-1111-1111-1111-111111111111'
   + '&marvisResponseID=chatcmpl-22222222-2222-2222-2222-222222222222'
