@@ -192,9 +192,15 @@ token 与 guid 绑定：共用本机 guid 会让第二个号**把第一个号顶
 - 仍保留的 legacy alias（`normalizeMarvisModelId`，大小写不敏感）：`'0'`（magpie 早期写进配置的
   数组下标）与 `'deepseek-v4-1-flash-261017'`（响应体里的真实模型 id）→ `deepseek-v4-pro-external`。
   真实模型 id 直传上游会 `400 4130001 无效模型id`，不能原样发给上游。
-- 聚合归并：展示名变成槽位 id 后，`src/canonical-models.ts` 只对 **2026-11-14 实测同一真实模型**
-  （`deepseek-v4-1-flash-261017`）的 `deepseek-v4-pro-external` 与 `main-auto` 登记显式映射到
-  `deepseek-v4-1-flash`；其余 9 个槽位没有实测依据，各自成独立虚拟模型（不凭名字猜着并）。
+- 聚合归并：2026-12-23 曾按 2026-11-14 旧探针把 `deepseek-v4-pro-external` / `main-auto`
+  映射到 `deepseek-v4-1-flash`；**二轮审查指出旧探针不足以证明对齐 magpie 新目录后的等价**
+  （且把 pro-external 并进 flash 与命名相悖）⇒ **已撤回该显式映射**。当前 11 个槽位各自成
+  独立虚拟模型；后续若要归并，必须逐槽实测 `response.model` 后逐条登记。
+- ⚠️ **本轮真机会话覆盖范围**：11 个槽位来自 magpie 插件静态表（2026-12-19）；2026-12-23
+  本轮只对 `deepseek-v4-pro-external` / `deepseek-v4.1-flash-official` 有真机会话，其余 9 个
+  （含 `hy3-preview-agent-real` / `hunyuan-turbos-vision`）**未逐条复测**。2026-11-14 的旧账号上
+  `hy3-*` / `hunyuan-*` 曾 `400 4130001`（未授权）—— 加回它们是因为对齐 magpie 表，不是断言
+  它们在该账号可用；槽位可用性按账号/套餐下发，被拒时按 `4130001 → model_unavailable` 处理。
 - 历史（2026-11-09 ~ 2026-11-14）：当时用户裁定只暴露一条，槽位先后是 `main-auto` /
   `deepseek-v4-pro-external`，展示名 `DeepSeek V4.1 Flash`；2026-11-14 实测这两个槽位的**真实下行
   是同一个模型** `deepseek-v4-1-flash-261017`（响应体 `model` 字段可证）。以上是历史裁定，已被
@@ -246,8 +252,9 @@ token 与 guid 绑定：共用本机 guid 会让第二个号**把第一个号顶
 
 - **不发 `stream_options`**（2026-12-23 起）：上游见到它会回 403 `4100404`（风控），必须整个省略。
   ✅ **已真机确认**删掉它后 SSE 仍下发 `usage`：2026-12-23 两条 marvis 会话均回报 usage，
-  token 账本里 `deepseek-v4-pro-external` / `deepseek-v4.1-flash-official` 各
-  `requests:2 / reportedRequests:2 / errors:0`。旧记录（2026-11-09 实测「只有声明
+  token 账本（测试时快照，含会话标题生成请求）中 `deepseek-v4-pro-external`
+  `requests:2 / reportedRequests:2 / errors:0`、`deepseek-v4.1-flash-official`
+  `requests:7 / reportedRequests:7 / errors:0`。旧记录（2026-11-09 实测「只有声明
   `include_usage` 才在末帧下发 usage」）已被当前上游行为推翻。
 - **工具必须包装成 `{type:'function', function:{…}}`**：原样透传 DSH 的扁平 schema 会让上游回
   `400 'type' is a required property - 'tools.0'`，而 DSH 每轮都带工具 ⇒「一次都没请求成功」，
@@ -405,10 +412,13 @@ pnpm test:e2e:marvis
     `inputTokens 20260 / outputTokens 69 / reasoningTokens 13`，`turn/end = completed`；
   - `session-ae440789…`：`marvis / deepseek-v4.1-flash-official`，`reasoningEffort = "max"`，
     usage `inputTokens 20265 / outputTokens 90 / reasoningTokens 35`，`turn/end = completed`；
-  - 同期 token 账本（`~/.dsh/jet-hub/token-ledger.json`，2026-12-23）两个模型各
-    `requests:2 / reportedRequests:2 / errors:0`。
+  - `session-4a895172…`：`marvis / deepseek-v4.1-flash-official`，`reasoningEffort = "max"`，
+    3 个 `turn/end` 均 `completed`，4 条 `assistant/message` 均含 usage；
+  - 同期 token 账本（`~/.dsh/jet-hub/token-ledger.json`，2026-12-23 测试时快照，含会话标题生成请求）：
+    `deepseek-v4-pro-external` `requests:2 / reportedRequests:2 / errors:0`；
+    `deepseek-v4.1-flash-official` `requests:7 / reportedRequests:7 / errors:0`。
   （证据来自 DSH 会话日志 `assistant/message` 的 `usage` + `stream` 与插件账本；凭据/请求头原文不落盘。）
-- **纯 JS 出票的合规/产品风险（2026-12-23 用户显式新裁定）**：见文末一节。
+- **纯 JS 出票的合规/产品风险（待用户/维护者裁定）**：见文末一节。
 
 ## ⚠️ 内容级风控指纹改写：2026-11-15 起 `marvis` 也登记在 `TENCENT_PROVIDERS` 里
 
@@ -926,9 +936,10 @@ return rewriteMarvisBlockedIdentities(rewriteTencentContentFingerprints(text, pr
 
 ## ⚠️⚠️⚠️ 2026-11-18：`uskey` 门禁生效 ⇒ **内容级判据整体失效**（本渠道对所有非官方进程 403）
 
-> **2026-12-23 更新**：本节记录的「不可离线复刻」结论已被纯 JS 实现推翻（见文末 2026-12-23 一节）；
+> **2026-12-23 更新**：本节记录的「不可离线复刻」技术结论已被后续纯 JS 实现取代（见文末 2026-12-23 一节）；
 > 本节其余实验取证（与内容/账号/场景无关、`4100403` 先于 `4100404` 等）**仍然有效**，作为历史保留。
-> 「不采纳往安装目录写 sitecustomize hook」的裁定**仍然有效**（2026-12-23 走的是另一条路线）。
+> 「不采纳往安装目录写 sitecustomize hook」的裁定**仍然有效**；纯 JS 路线的合规/产品裁定
+> **尚未有用户/维护者结论**（待定）。
 
 > **这一节推翻上面「身份句替换表」的有效性前提** —— 改任何身份句相关代码前先读它。
 > GitHub PR #126 提的「注入 uskey 钩子」方案已由用户拍板**不采纳**（原因见下），代码未合入。
@@ -1013,18 +1024,20 @@ PR #126 的做法：往 `MarvisAgent\<version>\_internal\sitecustomize.py` 写�
 - 探针只打印 `status` 与 `code`，**不要打印 token / openid**。
 
 
-## 2026-12-23：纯 JS 的 uskey + qimei36 实现已接入（**用户显式新裁定**）
+## 2026-12-23：纯 JS 的 uskey + qimei36 实现已接入（合规/产品裁定待定）
 
-⚠️ 这一节记录的是**显式新裁定**，不是「旧结论悄悄过时」：
+> ⚠️ **合规/产品门禁：待用户/维护者裁定，尚无结论。**
+>
+> 本 PR 的实现路线是：不碰第三方安装目录、不扫堆、不读 DPAPI，纯 JS 复刻 `mintUskey`
+> （`src/marvis-uskey.ts`）与 qimei36 申请（`src/marvis-qimei.ts`），通过 HTTP 自证
+> `uskey` / `qimei36`。这是本 PR 提交的技术路线，**不代表已获合规/产品裁定**；
+> 2026-11-18 否决 `sitecustomize` hook 方案的结论仍然有效，但也不能当成对纯 JS 路线的
+> 新裁定。真正的裁定由用户本人或维护者明确写入后再更新本节。
 
-- 2026-11-18 用户否决的是 PR #126 的「往 Marvis 安装目录写 `sitecustomize` hook / 读 DPAPI」
-  方案（理由见上面那节，**仍然有效**）；
-- 2026-12-23 用户明确选择**另一条路线**：不碰第三方安装目录、不扫堆、不读 DPAPI，
-  纯 JS 复刻 `mintUskey`（`src/marvis-uskey.ts`）与 qimei36 申请（`src/marvis-qimei.ts`），
-  通过 HTTP 自证 `uskey` / `qimei36`。这是用户显式裁定，记在这里以免被当成未授权的规避。
-- **风险必须一起记**：封号史（本仓已有「登了两遍就彻底封了」报障）、逆向常量
-  （`K_AES` / `K_TEA` / `C_CONST` / `BUSID` / TLV 模板）随客户端升级需维护、可能违反上游 ToS；
-  账号风险由使用者承担。
+**风险**（如后续批准，需一并确认）：封号史（本仓已有「登了两遍就彻底封了」报障）、逆向常量
+（`K_AES` / `K_TEA` / `C_CONST` / `BUSID` / TLV 模板）随客户端升级需维护、可能违反上游 ToS；
+账号风险由使用者承担。每个聊天请求前会向 `snowflake.qq.com` 发一条 qimei36 申请请求
+（独立 8s 超时、随机 MAC、伪设备字段），也会带来新的失败面、隐私面与 ToS 风险。
 
 实现要点：
 
@@ -1041,8 +1054,9 @@ PR #126 的做法：往 `MarvisAgent\<version>\_internal\sitecustomize.py` 写�
 - 单测**不再读 `MARVIS_QIMEI36` 环境变量**（生产代码读 env 会让用户环境误设时固定同一枚 qimei，
   隔几秒就 4100404）：测试通过 `MarvisAdapterOptions.qimei36` / `llmHeaders(..., { qimei36 })`
   显式注入固定值；
-- 实机 200 证据：2026-12-23 两条真机会话（`deepseek-v4-pro-external` /
-  `deepseek-v4.1-flash-official`）均 `completed` 并回报 usage，token 账本
-  `reportedRequests:2 / errors:0`（详见 §9）；
+- 实机 200 证据：2026-12-23 真机会话覆盖 `deepseek-v4-pro-external` /
+  `deepseek-v4.1-flash-official`，均 `completed` 并回报 usage；token 账本（测试时快照，含标题请求）
+  `pro-external requests:2 / reportedRequests:2 / errors:0`、
+  `flash-official requests:7 / reportedRequests:7 / errors:0`（详见 §9）；
 - 单测：`tests/unit/marvis-uskey.spec.ts`（字节级 golden / TLV 字段 / dev18 / 自定义 base64）、
   `tests/unit/marvis-qimei.spec.ts`（mock fetch 成功解码 / HTTP 错 / 非 JSON / 超时 / 取消 / MAC 随机性）。

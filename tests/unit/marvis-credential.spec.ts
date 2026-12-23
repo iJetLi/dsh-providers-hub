@@ -163,6 +163,8 @@ describe('llmHeaders（推理腿）', () => {
     expect(Object.keys(headers).some((key) => key.startsWith('Ual-Access-Signature'))).toBe(false)
     expect(Object.keys(headers).some((key) => key.startsWith('Ual-Access-Businessid'))).toBe(false)
     expect(Object.keys(headers).some((key) => key.startsWith('Ual-Access-Timestamp'))).toBe(false)
+    // 推理腿的鉴权头里也不该出现 Ual-Access-Nonce（业务腿专用的签名四件套之一）
+    expect(Object.keys(headers).some((key) => key.startsWith('Ual-Access-Nonce'))).toBe(false)
   })
 
   it('★ Ual-Access-MarvisExt 是紧凑 JSON（不能有空格），固定 11 键且键序固定、reqScene 0', async () => {

@@ -161,31 +161,28 @@ describe('主通道声明（T4：qoder 的 id 是内部代号）', () => {
 
   /**
    * ⚠️ 腾讯 Marvis（2026-11-09）：`deepseek-v4-pro-external` 是**服务端自动路由槽位** ——
-   * 实测它落到 `deepseek-v4-1-flash-261017`，而 `app-auto` 落到另一个模型
-   * （`deepseek-v4-flash-202605`）⇒ id 本身**不携带模型身份**，且会随上游路由
-   * 策略变化。2026-12-23 起展示名 = 槽位 id，跨渠道归并靠 `CANONICAL_OVERRIDES`
-   * 的显式映射（只有实测确认等价的槽位才登记）。
+   * id 本身**不携带模型身份**，且会随上游路由策略变化。2026-12-23 起展示名 = 槽位 id。
+   * 二轮审查指出：按 2026-11-14 旧探针把 `deepseek-v4-pro-external` / `main-auto`
+   * 显式映射到 `deepseek-v4-1-flash` 与 magpie 新目录命名相悖 ⇒ 已撤回显式映射，
+   * 11 个槽位各自独立（后续要归并必须先逐槽实测 `response.model`）。
    */
   it('★ marvis 走 name 通道（deepseek-v4-pro-external 是自动路由槽位，id 不携带模型身份）', () => {
     expect(channelOf('marvis')).toBe('name')
   })
 
-  it('★ 回归：marvis 的 deepseek-v4-pro-external / main-auto 与 codearts 的 deepseek-v4.1-flash 归到同一个键（显式映射）', () => {
-    // ⚠️ 判据是「**跨渠道同键**」，不是「字符串相等」—— 后者是近同义反复。
-    //    2026-11-14 实测 deepseek-v4-pro-external / main-auto 的真实下行都是
-    //    deepseek-v4-1-flash-261017；展示名改成槽位 id 后必须靠显式补丁保持归并。
+  it('★ marvis 不登记显式映射：11 个槽位各自独立（二轮审查撤回了旧 pro/main-auto → flash 映射）', () => {
     const codeartsKey = canonicalKeyFor('codearts', 'deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key
     const pro = canonicalKeyFor('marvis', 'deepseek-v4-pro-external', 'deepseek-v4-pro-external')
-    const auto = canonicalKeyFor('marvis', 'main-auto', 'main-auto')
-    expect(pro?.key).toBe(codeartsKey)
-    expect(pro?.via).toBe('patch')
-    expect(auto?.key).toBe(codeartsKey)
-  })
-
-  it('★ 未实测的 marvis 槽位不猜着并（保持独立虚拟模型）', () => {
+    expect(pro?.key).toBe('deepseek-v4-pro-external')
+    expect(pro?.key).not.toBe(codeartsKey)
+    expect(pro?.via).toBe('id')
+    expect(canonicalKeyFor('marvis', 'main-auto', 'main-auto')?.key).toBe('main-auto')
     expect(
       canonicalKeyFor('marvis', 'deepseek-v4.1-flash-external', 'deepseek-v4.1-flash-external')?.key,
     ).toBe('deepseek-v4-1-flash-external')
+    expect(
+      canonicalKeyFor('marvis', 'deepseek-v4.1-flash-official', 'deepseek-v4.1-flash-official')?.key,
+    ).toBe('deepseek-v4-1-flash-official')
     expect(
       canonicalKeyFor('marvis', 'hunyuan-turbos-vision', 'hunyuan-turbos-vision')?.key,
     ).toBe('hunyuan-turbos-vision')

@@ -192,6 +192,17 @@ describe('★ 模型 id 归一', () => {
     expect(resolved.inputModalities).toEqual(['text'])
     expect(resolved.context).toBeUndefined()
   })
+
+  it('★★ 适配器级 legacy alias 回归：\'0\' / 真实模型 id 经 resolveModel 归一（不只纯函数层）', async () => {
+    const adapter = makeAdapter()
+    const zero = await adapter.resolveModel(MARVIS.id, '0')
+    expect(zero.id).toBe('deepseek-v4-pro-external')
+    expect(zero.name).toBe('deepseek-v4-pro-external')
+    expect(zero.context).toEqual({ contextWindow: 1_000_000 })
+    const real = await adapter.resolveModel(MARVIS.id, 'deepseek-v4-1-flash-261017')
+    expect(real.id).toBe('deepseek-v4-pro-external')
+    expect(real.reasoning?.efforts.map((e) => e.id)).toEqual(['low', 'high', 'max'])
+  })
 })
 
 describe('★ 推理：正常流与 content-type 闸门', () => {
