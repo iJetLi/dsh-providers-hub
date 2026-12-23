@@ -1018,6 +1018,39 @@ describe('TRAE 适配器 · SOLO SSE 到 OpenAI chunk 转换', () => {
     expect(usage?.usage.inputTokens).toBe(4894)
   })
 
+  it('cache_creation_input_tokens=0 时不输出 cacheWriteTokens；read+write>prompt 时 total 用钳位后 input', async () => {
+    const zeroWrite = makeAdapter({
+      responses: [sseResponse(soloSse(
+        ['output', { response: 'x' }],
+        ['token_usage', {
+          prompt_tokens: 1000, completion_tokens: 10,
+          cache_read_input_tokens: 200, cache_creation_input_tokens: 0,
+        }],
+        ['done', { finish_reason: 'stop' }],
+      ))],
+    })
+    const zeroUsage = (await collect(zeroWrite.adapter, BASIC_OPTIONS))
+      .find((c) => c.type === 'usage') as { usage: Record<string, unknown> } | undefined
+    expect(zeroUsage?.usage).not.toHaveProperty('cacheWriteTokens')
+    expect(zeroUsage?.usage.inputTokens).toBe(800)
+    expect(zeroUsage?.usage.totalTokens).toBe(1010)
+
+    const clamped = makeAdapter({
+      responses: [sseResponse(soloSse(
+        ['output', { response: 'x' }],
+        ['token_usage', {
+          prompt_tokens: 100, completion_tokens: 10,
+          cache_read_input_tokens: 80, cache_creation_input_tokens: 50,
+        }],
+        ['done', { finish_reason: 'stop' }],
+      ))],
+    })
+    const clampedUsage = (await collect(clamped.adapter, BASIC_OPTIONS))
+      .find((c) => c.type === 'usage') as { usage: Record<string, unknown> } | undefined
+    expect(clampedUsage?.usage.inputTokens).toBe(0)
+    expect(clampedUsage?.usage.totalTokens).toBe(140)
+  })
+
   it('tool_calls 产出 tool-call-delta 与 block-end(tool-call)', async () => {
     const { adapter } = makeAdapter({
       responses: [sseResponse(soloSse(

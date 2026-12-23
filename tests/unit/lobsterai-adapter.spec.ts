@@ -1254,12 +1254,68 @@ describe('LobsteraiAdapter SSE 消费', () => {
     const usage = (await collect(generateOptions(), adapter)).find((c) => c.type === 'usage')
     expect(usage).toMatchObject({
       usage: {
-        inputTokens: 200,
+        inputTokens: 195,
         outputTokens: 10,
         cacheReadTokens: 800,
         cacheWriteTokens: 5,
-        totalTokens: 1015,
+        totalTokens: 1010,
       },
+    })
+  })
+
+  it('★★ cache_write_tokens=0 时不得输出 cacheWriteTokens 键（有 cached / 无 cached 两态）', async () => {
+    // 守卫 M20d：去掉 `> 0` 门会让 0 被输出。
+    for (const details of [
+      { cached_tokens: 800, cache_write_tokens: 0 },
+      { cache_write_tokens: 0 },
+    ]) {
+      const { adapter } = makeAdapter(() => sseResponse([
+        JSON.stringify({
+          choices: [{ delta: { content: 'x' } }],
+          usage: {
+            prompt_tokens: 1000, completion_tokens: 10,
+            prompt_tokens_details: details,
+          },
+        }),
+        JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+      ]))
+      const usage = (await collect(generateOptions(), adapter)).find((c) => c.type === 'usage') as
+        { usage: Record<string, unknown> } | undefined
+      expect(usage?.usage).not.toHaveProperty('cacheWriteTokens')
+      expect(usage?.usage).toMatchObject({
+        inputTokens: details.cached_tokens === undefined ? 1000 : 200,
+        outputTokens: 10,
+        totalTokens: 1010,
+      })
+    }
+  })
+
+  it('只有 write 没有 read 时仍读到 write 并扣除；read + write > prompt 时 input 钳到 0', async () => {
+    const collectUsage = async (usage: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const { adapter } = makeAdapter(() => sseResponse([
+        JSON.stringify({ choices: [{ delta: { content: 'x' } }], usage }),
+        JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+      ]))
+      const chunk = (await collect(generateOptions(), adapter)).find((c) => c.type === 'usage') as
+        { usage: Record<string, unknown> } | undefined
+      return chunk!.usage
+    }
+    const writeOnly = await collectUsage({
+      prompt_tokens: 1000, completion_tokens: 10,
+      prompt_tokens_details: { cache_write_tokens: 5 },
+    })
+    expect(writeOnly).toEqual({ inputTokens: 995, outputTokens: 10, cacheWriteTokens: 5, totalTokens: 1010 })
+    expect(writeOnly).not.toHaveProperty('cacheReadTokens')
+    const clamped = await collectUsage({
+      prompt_tokens: 100, completion_tokens: 10,
+      prompt_tokens_details: { cached_tokens: 80, cache_write_tokens: 50 },
+    })
+    expect(clamped).toEqual({
+      inputTokens: 0,
+      outputTokens: 10,
+      cacheReadTokens: 80,
+      cacheWriteTokens: 50,
+      totalTokens: 140,
     })
   })
 

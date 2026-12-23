@@ -507,12 +507,69 @@ describe('CodeArtsAdapter', () => {
     const usage = chunks.find((chunk) => chunk.type === 'usage')
     expect(usage).toMatchObject({
       usage: {
-        inputTokens: 200,
+        inputTokens: 195,
         outputTokens: 10,
         cacheReadTokens: 800,
         cacheWriteTokens: 5,
-        totalTokens: 1015,
+        totalTokens: 1010,
       },
+    })
+  })
+
+  it('★★ cache_write_tokens=0 时不得输出 cacheWriteTokens 键（有 cached / 无 cached 两态）', async () => {
+    // 守卫 M13b / M20c：`> 0` 门改成 `>= 0` 或去掉门槛都会让 0 被输出。
+    for (const details of [
+      { cached_tokens: 800, cache_write_tokens: 0 },
+      { cache_write_tokens: 0 },
+    ]) {
+      const fetchImpl = vi.fn(async () => new Response(
+        `data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":${JSON.stringify(details)}}}\n\n`
+        + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      ))
+      const adapter = makeAdapter({ fetchImpl })
+      const chunks: Array<Record<string, any>> = []
+      for await (const chunk of adapter.stream(streamOptions)) chunks.push(chunk as never)
+      const usage = chunks.find((chunk) => chunk.type === 'usage') as { usage: Record<string, unknown> } | undefined
+      expect(usage?.usage).not.toHaveProperty('cacheWriteTokens')
+      expect(usage?.usage).toMatchObject({
+        inputTokens: details.cached_tokens === undefined ? 1000 : 200,
+        outputTokens: 10,
+        totalTokens: 1010,
+      })
+    }
+  })
+
+  it('只有 write 没有 read 时仍读到 write 并扣除', async () => {
+    const fetchImpl = vi.fn(async () => new Response(
+      'data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":{"cache_write_tokens":5}}}\n\n'
+      + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    ))
+    const adapter = makeAdapter({ fetchImpl })
+    const chunks: Array<Record<string, any>> = []
+    for await (const chunk of adapter.stream(streamOptions)) chunks.push(chunk as never)
+    const usage = chunks.find((chunk) => chunk.type === 'usage') as { usage: Record<string, unknown> } | undefined
+    expect(usage?.usage).toEqual({ inputTokens: 995, outputTokens: 10, cacheWriteTokens: 5, totalTokens: 1010 })
+    expect(usage?.usage).not.toHaveProperty('cacheReadTokens')
+  })
+
+  it('read + write > prompt 时 input 钳到 0', async () => {
+    const fetchImpl = vi.fn(async () => new Response(
+      'data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":80,"cache_write_tokens":50}}}\n\n'
+      + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    ))
+    const adapter = makeAdapter({ fetchImpl })
+    const chunks: Array<Record<string, any>> = []
+    for await (const chunk of adapter.stream(streamOptions)) chunks.push(chunk as never)
+    const usage = chunks.find((chunk) => chunk.type === 'usage') as { usage: Record<string, unknown> } | undefined
+    expect(usage?.usage).toEqual({
+      inputTokens: 0,
+      outputTokens: 10,
+      cacheReadTokens: 80,
+      cacheWriteTokens: 50,
+      totalTokens: 140,
     })
   })
 

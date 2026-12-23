@@ -1213,6 +1213,43 @@ describe('TRAE token_usage → TokenUsage 口径', () => {
     expect(usage.totalTokens).toBe(1010)
   })
 
+  it('cache_creation_input_tokens=0 时不得输出 cacheWriteTokens 键（有 cached / 无 cached 两态）', () => {
+    // 守卫 M20e：去掉 `> 0` 门会让 0 被输出。
+    for (const extra of [{ cache_read_input_tokens: 200 }, {}] as Array<{ cache_read_input_tokens?: number }>) {
+      const usage = traeUsageFromTokenUsage({
+        prompt_tokens: 1000, completion_tokens: 10, cache_creation_input_tokens: 0, ...extra,
+      })
+      expect(usage).not.toHaveProperty('cacheWriteTokens')
+      expect(usage.inputTokens).toBe(1000 - (extra.cache_read_input_tokens ?? 0))
+      expect(usage.totalTokens).toBe(1010)
+    }
+  })
+
+  it('只有 write 没有 read 时仍读到 write 并扣除', () => {
+    const usage = traeUsageFromTokenUsage({
+      prompt_tokens: 1000, completion_tokens: 10, cache_creation_input_tokens: 5,
+    })
+    expect(usage).toEqual({
+      inputTokens: 995,
+      outputTokens: 10,
+      cacheWriteTokens: 5,
+      totalTokens: 1010,
+    })
+    expect(usage).not.toHaveProperty('cacheReadTokens')
+  })
+
+  it('read + write > prompt 时 total 必须用钳位后的 input（X5）', () => {
+    // 若 total 写成 prompt + output 会得到 110；钳位后应为 0 + 10 + 80 + 50 = 140。
+    const usage = traeUsageFromTokenUsage({
+      prompt_tokens: 100, completion_tokens: 10,
+      cache_read_input_tokens: 80, cache_creation_input_tokens: 50,
+    })
+    expect(usage.inputTokens).toBe(0)
+    expect(usage.totalTokens).toBe(140)
+    expect(usage.totalTokens).toBe(usage.inputTokens + usage.outputTokens
+      + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0))
+  })
+
   it('上游字段矛盾（命中 + 写入 > 总量）时钳到 0，不下发负数', () => {
     const usage = traeUsageFromTokenUsage({
       prompt_tokens: 100, completion_tokens: 5, cache_read_input_tokens: 400,

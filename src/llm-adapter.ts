@@ -3953,7 +3953,8 @@ export class CodeArtsAdapter extends LlmAdapter {
               ?? readCacheTokenCount((data.usage as { prompt_cache_hit_tokens?: number }).prompt_cache_hit_tokens)
             const cacheWriteTokens = readCacheTokenCount((data.usage as { prompt_tokens_details?: { cache_write_tokens?: number } }).prompt_tokens_details?.cache_write_tokens)
             const reasoningTokens = (data.usage as { completion_tokens_details?: { reasoning_tokens?: number } }).completion_tokens_details?.reasoning_tokens
-            const inputTokens = promptTokens - (cachedTokens ?? 0)
+            // 上游 prompt_tokens 含 cache write，必须从 input 扣除（prompt_tokens_details 是 prompt 的 breakdown）。
+            const inputTokens = Math.max(0, promptTokens - (cachedTokens ?? 0) - (cacheWriteTokens ?? 0))
             const outputTokens = data.usage.completion_tokens ?? 0
             yield {
               type: 'usage',

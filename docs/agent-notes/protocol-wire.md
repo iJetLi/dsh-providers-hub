@@ -3147,3 +3147,32 @@ DeepSeek `prompt_cache_hit_tokens`）有**三种**状态，不是两种：
   `readCacheTokenCount(a) ?? readCacheTokenCount(b)` 这种兜底链**只能接同义字段**
   （我第一版在 `usage.ts` 里把两者串起来 ⇒ 完全没有缓存读取的请求被凭空多报命中，
   且 `inputTokens` 也跟着缩水）。
+
+## PR #289 双审：OpenAI 风格 usage 的 cache write 口径与 `> 0` 门（2026-12-22）
+
+- **F1 双计数**：`openai-compat` / `buddy-adapter` / `lobsterai-adapter` / `llm-adapter`
+  四处原先把 `inputTokens = promptTokens - (cachedTokens ?? 0)`，随后在 `totalTokens`
+  里再加 `cacheWriteTokens`。但 `prompt_tokens` 是**含 cache write** 的总输入
+  （`prompt_tokens_details` 是 prompt 的 breakdown，同一对象里的 `cached_tokens` 已是
+  子集；DSH `Usage` 的桶互斥）。⇒ input 与 total 各多算一份 write。
+  修后统一：
+  `inputTokens = Math.max(0, prompt - (read ?? 0) - (write ?? 0))`，
+  `totalTokens = input + output + (read ?? 0) + (write ?? 0)`；
+  例：1000 prompt / 800 read / 5 write / 10 out ⇒ **195 / 1010**（旧 200 / 1015）。
+  `trae.ts` 原本就是正确口径（read 与 write 都从 prompt 扣并钳到 0），不动。
+- **边界与门**：`cacheWriteTokens` 只在 `> 0` 时输出（5 家：openai-compat / buddy /
+  llm-adapter / lobsterai / trae，`0` 一律不出键）；`openai-compat` 的
+  `prompt_cache_hit_tokens` 回退与「write 不必依赖 cached 已定义」、buddy 的
+  `readCacheTokenCount` 截断/负数忽略、trae 钳位后用 `input` 求和，都各有行为用例锁死
+  （变异复核 M13a/b、M20a–e、X1、X5、X8、X10 全红）。
+- **测试对账**：作者原文写「旧代码 20 条断言失败」，实测为 **21 failed 用例 / 9 files
+  failed**（以实测为准，不改原文）。
+- **follow-up（本 PR 不修，另开 issue 跟踪）**：
+  - `src/deveco-adapter.ts` 的 `readDevecoUsage` 不产出 `totalTokens` ⇒ 整条 usage
+    仍会被 DSH 丢弃；
+  - `src/today-adapter.ts` 固定 `{inputTokens:0,outputTokens:0}` 且无 `totalTokens`；
+    补 `totalTokens:0` 等于声称「实测为 0」，语义待定；
+  - `src/token-ledger.ts` 的 `totalTokens = input + cacheRead + output` 漏了
+    `cacheWriteTokens`（既有；F1 修后 write 单列会让它显现，对互斥桶的
+    zcode/trae/minimax 等同样有此漏）；
+  - `gemini-messages` 依赖上游 `totalTokenCount` 透传（既有）。
