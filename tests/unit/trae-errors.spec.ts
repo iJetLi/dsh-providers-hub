@@ -148,6 +148,8 @@ describe('TRAE 换号策略', () => {
       expect(shouldRotateTraeAccount(kind), kind).toBe(true)
     }
     expect(shouldRotateTraeAccount('none')).toBe(false)
+    // 端点级拒绝（access_rejected）：换号放大请求且全池都拒，必须快速失败（issue #292）。
+    expect(shouldRotateTraeAccount('access-rejected')).toBe(false)
   })
 
   it('只有真正需要冷却的类别才记限流标记', () => {
@@ -157,6 +159,7 @@ describe('TRAE 换号策略', () => {
     expect(recordsTraeRateLimit('not-found')).toBe(true)
     expect(recordsTraeRateLimit('quota-exceeded')).toBe(true)
     expect(recordsTraeRateLimit('session-dead')).toBe(false)
+    expect(recordsTraeRateLimit('access-rejected')).toBe(false)
     expect(recordsTraeRateLimit('server')).toBe(false)
     expect(recordsTraeRateLimit('client')).toBe(false)
     expect(recordsTraeRateLimit('none')).toBe(false)
@@ -166,7 +169,7 @@ describe('TRAE 换号策略', () => {
     // 用途：TraeAuth.refresh 据此抛 RefreshTokenExpiredError 停止续期。
     // 网络抖动/5xx 必须走可重试路径，否则一次瞬时故障就让用户重新登录。
     expect(isTraeTerminalError('session-dead')).toBe(true)
-    for (const kind of ['hard-plan', 'soft-rate', 'quota-exceeded', 'not-found', 'server', 'client', 'none'] as const) {
+    for (const kind of ['hard-plan', 'soft-rate', 'quota-exceeded', 'not-found', 'server', 'client', 'none', 'access-rejected'] as const) {
       expect(isTraeTerminalError(kind), kind).toBe(false)
     }
   })
@@ -194,6 +197,7 @@ describe('TRAE 换号策略', () => {
       expect(traeCooldownFor('server')).toBe(3_600_000)
       expect(traeCooldownFor('client')).toBe(3_600_000)
       expect(traeCooldownFor('session-dead')).toBe(0)
+      expect(traeCooldownFor('access-rejected')).toBe(0)
       expect(traeCooldownFor('none')).toBe(0)
       // 未知类别回落 1 小时兜底
       expect(traeCooldownFor('unheard-of')).toBe(3_600_000)

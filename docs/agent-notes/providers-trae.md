@@ -1755,3 +1755,45 @@ token；该脚本是本地草稿、未入库）：
 
 ⇒ 升级即生效，**回评时必须纠正「请重新登录」这一条**（否则用户白重登一遍）。
 派生值本身是账号的伪匿名标识，故不入库、只在探针输出里看。
+
+## HTTP 403 JSON `access_rejected [U002]` 与流内 `4011` 的区分（issue #292，2026-12-24）
+
+**与上文「`4011` 为什么不改分类与冷却（Gitee IL25VS 建议 3）」不冲突**：那一条针对的是
+**HTTP 200 SSE 流内 `event:error` `code=4011`、文案 `We're sorry, your requests have exceeded the rate limit...`**，
+该形态继续保留 `soft-rate`、60 秒冷却、换号与 `TRAE_STREAM_ERROR_KINDS` 原样，本改动**一行未动**。
+
+2026-12-24 起（本机实测自 2026-12-23T17:53:23Z 起 100% 复现）出现另一种完全不同的返回形态：
+
+- **状态码**：`HTTP 403`（不是 200），`Content-Type: application/json`（**不是** SSE 事件流）；
+- **响应体**（48 字节，完整原文）：`{"code":4011,"message":"access_rejected [U002]"}`（无空格紧凑 JSON，网关/WAF 直接拒绝，请求未进入模型调度）；
+- **范围**：官方 master（`a1c2ba35`）在 3 个账号（1 个 Lite 会员、2 个免费未充值）× 3 个模型（`deepseek-v4.1-flash-1214`、`kimi-k3.2-flash`、`minimax-m4`）× 全部 `function` 通道、`X-Device-Id` 已是 15 位纯数字、`X-Uid` 已携带、`DSH_TRAE_ROTATE_MACHINE_ID=1` 开关下**全部 HTTP 403 `access_rejected [U002]`**（`repro` 矩阵 12 组头部变体 + 9 组账号×模型 = 21/21 全 403，耗时 50~176ms）。
+
+### 为什么老链路会放大请求并给出错误提示
+
+`llm_utils_chat` 收到 HTTP 403 后，master 旧链路依次发生：
+
+1. `stream()` 的「401/403 先 refresh 再重发一次」分支在**分类之前**执行（该分支不读 body），导致 403 也触发一次 `refresh()` 并重发一次；
+2. 进入换号循环后，`classifyTraeError` 靠子串 `'4011'` 命中 `soft-rate`，写 **60 秒模型级 `modelRateLimits` 冷却**，并 `rotate()` 换下一个账号；
+3. 单账号最多打 `1（首轮）+ 1（403 refresh 后重发）+ 1（rotate 内）` 次，`TRAE_MAX_ROTATE = 3` 下一个请求最多打出 **4 次** 403（3 账号池实际发出 `acc1 → acc1(refresh) → acc2 → acc3` 共 4 次），全部失败后在循环尾部抛出 `所有账号均不可用`；
+4. 抛错走 `httpErrorCode(403)` → **`AUTH`**，宿主 UI 的 `failureMessage` 会把整条 message 替换成通用「API 密钥无效 / 请登录」，网关侧 `type` 也落成 `authentication_error` —— 用户看到「限流 / 密钥失效」，被误导去重登，但重登完全无效。
+
+### 本仓库采取的修法（PR1：错误分类 + 快速失败）
+
+- **判据收窄到可证伪的形态**（`isTraeEndpointRejection`）：必须同时满足 `status === 403`、body 是合法 JSON 对象、且 `message`（兼容 `msg` / `error.message`）字段包含 `access_rejected`（大小写不敏感）。
+  - 裸 `{"code":4011}` 不含 `access_rejected` → 仍判 `soft-rate`（不误伤）；
+  - HTTP 200 流内 `event:error` 4011 `exceeded the rate limit` → 走 `classifyTraeStreamCode`，完全不经本判据；
+  - 普通 HTTP 403 HTML/WAF 拦截页、`invalid token` → 不是 JSON 或不含 `access_rejected` → 维持原分类；
+  - HTTP 429 + 同文案 → `status !== 403` 不命中，仍走 429 `soft-rate`（它是真限流）。
+- **四类动作全部对齐**（有池 / 无池一致）：
+  1. **不刷新 token**：在 `stream()` 401/403 refresh 分支**先预读 body 判据**，命中即抛；未命中则把预读的文本重新封装成 `Response`（保留 `status` / `statusText` / `headers`）再走原 refresh 逻辑，避免响应体被消费后 `response.text()` 抛 `Body is unusable`。
+  2. **不轮换账号**：`shouldRotateTraeAccount('access-rejected') === false`，并在 `!response.ok` 分支的最前面（进入池换号判断之前）直接抛专用错误，保证有池/无池行为完全一致。
+  3. **不写限流冷却**：`recordsTraeRateLimit('access-rejected') === false`，`TRAE_COOLDOWN_MS['access-rejected'] = 0`（防未知类别 1 小时兜底）；`isTraeTerminalError('access-rejected') === false`（不拉黑账号、不影响续期）。
+  4. **错误码与文案说真话**：抛 `LlmError(..., 'INVALID_REQUEST', { status: 422 })`（经 `./llm-error-compat.js`）。
+     - **为什么不用 `AUTH`**：`code === 'AUTH'` 会触发宿主 `failureMessage` 把 message 整体替换为「API 密钥无效/请登录」（`docs/agent-notes/client-ui.md` 红线）。
+     - **为什么不用 `RATE_LIMIT` / 429 / 不写「限流」字样**：`DEFAULT_RETRYABLE_CODES` 含 `RATE_LIMIT`（宿主默认自动重试 5 次），`rate-limit-resume.ts` 与 `account-probe.ts` 的正则**不认否定句**（写「非限流」也会命中！），会触发自动续跑与探测风暴。故文案刻意不含 `限流/受限/解禁/重置/配额/额度/rate limit/throttl` 等词，只陈述「上游拒绝了该端点的对话请求（HTTP 403 access_rejected），这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复」。
+
+### 测试与反向验证
+
+- 行为级测试 `tests/unit/trae-access-rejected.spec.ts`（11 例）：有池/无池、四端形态矩阵、真 401 与 429 与裸 4011 与流内 4011 对照组（确认仍 refresh/换号/写 60s 冷却）、宿主 `classifyRateLimitFailure` / 网关 `failureToOpenAiError` / `normalizeUpstreamFailure` / 续跑 `RATE_TEXT` / 账号探测 `isRateLimited` 交叉守卫。
+- 变异反向验证 9/9 全部检出（去分类分支、放宽 status、裸子串匹配、允许换号、refresh 分支不查、循环删抛错、改回 `AUTH`、文案加「非限流」、预读不重装 Response），每次变异后按 sha256 恢复原文件。
+- PR2（`create_agent_task` 主通道）在此之上把主对话切到官方客户端协议 `/api/agent/v3/create_agent_task`；PR1 合入后即使回退旧通道也能立刻给出真实原因而不是假 `AUTH` 和 60s 冷却。
