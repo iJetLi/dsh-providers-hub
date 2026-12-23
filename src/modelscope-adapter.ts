@@ -791,12 +791,16 @@ export class ModelscopeAdapter extends LlmAdapter {
     }
 
     const tried = new Set<string>()
+    // 只有当**所有试过的槽**都只回过「该站点无供给」时才报 503。
+    // 一旦出现过限流/额度这类真实失败，耗尽后必须保留真实失败（429/QUOTA_EXCEEDED）——
+    // 否则「国内站无供给 → 国际站 429」会被一句 503 掩盖，调用方与用户都误以为模型下线了。
     let unavailable = false
+    let sawRealFailure = false
 
     for (;;) {
       const slot = slots.find((s) => !tried.has(s.id))
       if (slot === undefined) {
-        if (unavailable) {
+        if (unavailable && !sawRealFailure) {
           throw new LlmError('modelscope: 该模型当前没有可用服务商，请稍后重试或改选其他模型', 'SERVER', { status: 503 })
         }
         throw new LlmError('modelscope: 该模型所有可用账号均被限流，请稍后重试', 'QUOTA_EXCEEDED', { status: 429 })
@@ -833,7 +837,7 @@ export class ModelscopeAdapter extends LlmAdapter {
         const info = classifyModelscopeFailure(error)
         if (info.kind === 'invalid_request') {
           if (error instanceof LlmError && error.failure.status === 400
-            && /\bhas\s+no\s+provider\s+supported\b/i.test(error.message)) {
+            && /\bhas\s+no\s+provider\s+supported\b/i.test(upstreamBodyOf(error))) {
             const until = Date.now() + NO_PROVIDER_BACKOFF_MS
             for (const peer of slots) {
               if ((peer.region ?? 'cn') !== (slot.region ?? 'cn')) continue
@@ -885,9 +889,37 @@ export class ModelscopeAdapter extends LlmAdapter {
           throw error
         }
         // 限流 / 额度：标记该槽后换下一个。
+        // 这是真实失败：即便同批槽里还有站点回过「无供给」，耗尽后也不能拿 503 掩盖它。
+        sawRealFailure = true
         const resetAtMs = Date.now() + modelscopeRetryAfterMs(info.kind, info.retryAfterMs, tried.size)
         await this.options.markLimited?.(slot.id, options.model, resetAtMs)
       }
+    }
+  }
+
+  /**
+   * 读取上游响应体（非 2xx 的错误体、或 200 但非 SSE 的探测体），带读取超时。
+   *
+   * 响应头计时器在收到响应头后已清掉；此时若 body 永不结束，原先的裸
+   * `response.text()` 会永远 pending。这里给同一 controller 再上一层计时器：
+   * 超时以 `TIMEOUT`（504）中止并上抛；取消除外（直接抛调用方的 reason）。
+   * 其它读取失败沿用旧兜底（按空串处理，不影响主判据）。
+   */
+  private async readResponseBody(
+    response: Response,
+    controller: AbortController,
+    signal: AbortSignal,
+  ): Promise<string> {
+    const timer = setTimeout(() => controller.abort(
+      new LlmError('modelscope: 读取上游响应体超时', 'TIMEOUT', { status: 504 }),
+    ), this.product.chatHeaderTimeoutMs)
+    try {
+      return await response.text()
+    } catch {
+      if (signal.aborted) throw signal.reason
+      return ''
+    } finally {
+      clearTimeout(timer)
     }
   }
 
@@ -936,7 +968,7 @@ export class ModelscopeAdapter extends LlmAdapter {
     if (!response.ok) {
       // ⚠️ **必须先读体**：额度/限流的语义在响应体里，而 body 只能读一次 ——
       // 读了不传下去，轮换层只能按状态码猜（把「额度耗尽」误判成「Key 失效」）。
-      const text = await response.text().catch(() => '')
+      const text = await this.readResponseBody(response, controller, signal)
       // ⚠️ 只解析一次：头值是 HTTP 日期时，两次调用会算出毫秒级不同的值。
       const retryAfterMs = retryAfterMsFromResponse(response.headers)
       // ⚠️⚠️ **额度必须用字面量 `'QUOTA_EXCEEDED'`，不能交给 `httpErrorCode`**
@@ -965,7 +997,8 @@ export class ModelscopeAdapter extends LlmAdapter {
           : info.kind === 'auth'
             ? 'AUTH'
             : httpErrorCode(response.status)
-      throw new LlmError(
+      throw attachUpstreamBody(new LlmError(
+        // 只展示头 300 字符；判据（分类/无供给检测）读 attach 的**全文**。
         `modelscope: HTTP ${response.status} — ${text.slice(0, 300)}`,
         code,
         {
@@ -973,7 +1006,7 @@ export class ModelscopeAdapter extends LlmAdapter {
           // SDK 只接受正整数。Retry-After: 0 取最短延时，避免构造异常丢掉 429。
           ...retryAfterMs === undefined ? {} : { providerRetryAfterMs: Math.max(1, retryAfterMs) },
         },
-      )
+      ), text)
     }
     // ⚠️⚠️ **content-type 闸门**（2026-10-17 审计 P1 修复）。此前本文件只有
     //    `!response.ok` 一个闸门 ⇒ 网关返回 **HTTP 200 + `text/html`**（风控拦截页 /
@@ -987,7 +1020,7 @@ export class ModelscopeAdapter extends LlmAdapter {
     //    ⚠️ 归类 `SERVER`（**不重试**）：风控是身份/环境问题，原样重发只会再被拦。
     const contentType = response.headers.get('content-type') ?? ''
     if (!contentType.includes('text/event-stream')) {
-      const peek = await response.text().catch(() => '')
+      const peek = await this.readResponseBody(response, controller, signal)
       throw new LlmError(
         `modelscope: 上游未返回事件流（content-type: ${contentType || '(空)'}）——`
         + `通常是被风控拦截（网关返回 200 + HTML 拦截页）。`
@@ -1010,6 +1043,46 @@ export class ModelscopeAdapter extends LlmAdapter {
 }
 
 /**
+ * 随 `LlmError` 携带的**未截断**上游响应体。
+ *
+ * 展示文案只放头 300 字符（避免把整页 HTML 塞给用户），但分类与「无供给」检测
+ * 必须基于全文 —— 否则 `has no provider supported` 落在 300 字符之后就漏标冷却。
+ * 符号键不可枚举、不参与序列化，也不改 LlmFailure 的公开形状。
+ */
+const UPSTREAM_BODY = Symbol('modelscopeUpstreamBody')
+
+function attachUpstreamBody<T extends Error>(error: T, body: string): T {
+  Object.defineProperty(error, UPSTREAM_BODY, { value: body, enumerable: false, configurable: true })
+  return error
+}
+
+/** 取错误携带的全文；没有附带全文的普通 LlmError 退回 `message`。 */
+function upstreamBodyOf(error: unknown): string {
+  if (typeof error === 'object' && error !== null) {
+    const attached = (error as Record<PropertyKey, unknown>)[UPSTREAM_BODY]
+    if (typeof attached === 'string') return attached
+  }
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * 槽（账号）在某模型上是否仍处于限流冷却窗口。
+ *
+ * 接线层 `slots(modelId)` 的读取端判据（`modelRateLimits[modelId] > now`）；
+ * 抽成纯函数以便用假时钟钉住窗口两侧边界。`modelId` 缺省/空串时不判定
+ * （目录路径刻意不传，否则被限流的账号会把整个目录拖空）。
+ */
+export function isModelscopeSlotCoolingDown(
+  modelRateLimits: Readonly<Record<string, number>> | undefined,
+  modelId: string | undefined,
+  now: number = Date.now(),
+): boolean {
+  if (modelId === undefined || modelId.length === 0) return false
+  const resetAt = modelRateLimits?.[modelId]
+  return typeof resetAt === 'number' && resetAt > now
+}
+
+/**
  * 从 `LlmError` 还原成语义化分类。
  *
  * ⚠️ 事实挂在 `error.failure` 上（`LlmFailure` 契约），**不是**展开在 error
@@ -1025,8 +1098,8 @@ export function classifyModelscopeFailure(error: unknown): ModelscopeErrorInfo {
     && Number.isFinite(failure.failure.providerRetryAfterMs)
     ? failure.failure.providerRetryAfterMs
     : undefined
-  const message = error instanceof Error ? error.message : String(error)
-  const info = classifyModelscopeError(status, message)
+  // 有未截断的上游报文就用全文分类（展示用的 message 只有 300 字符）。
+  const info = classifyModelscopeError(status, upstreamBodyOf(error))
   return providerRetryAfterMs === undefined
     ? info
     : { ...info, retryAfterMs: info.retryAfterMs ?? providerRetryAfterMs }

@@ -12,7 +12,7 @@ import type { AttachmentBridge, ImageLimits } from './images.js'
 import { applyGatewayContextWindows, collectGatewayCatalogSnapshot, toGatewayModelIds, toOpenAiModels } from './models.js'
 import { effortResolutions } from './effort-view.js'
 import { CANONICAL_REASONING_EFFORTS } from '../reasoning-ladder.js'
-import { findCaseInsensitiveSuggestion, looksLikeMissingModel } from './model-errors.js'
+import { findCaseInsensitiveSuggestion, looksLikeMissingModel, upstreamStatusOrFallback } from './model-errors.js'
 import { resolveGatewayModelId } from './model-id.js'
 import {
   collectResponsesResult,
@@ -27,7 +27,7 @@ import { collectOpenAiCompletion, failureToOpenAiError, toOpenAiSse } from './st
 // 魔搭的限流、无服务商等错误常发生于首帧前。若已发送 SSE 200，
 // 只解析 choices 的客户端会把错误当成空回答。两个入口共用同一迭代器，
 // 只预读一帧，后续错误仍交给各自的流式协议处理。
-async function primeModelscopeStream(stream: AsyncIterable<StreamChunk>): Promise<AsyncIterable<StreamChunk>> {
+export async function primeModelscopeStream(stream: AsyncIterable<StreamChunk>): Promise<AsyncIterable<StreamChunk>> {
   const iterator = stream[Symbol.asyncIterator]()
   const first = await iterator.next()
   if (first.done) throw new OpenAiGatewayError('modelscope: 上游没有返回数据', 502, 'server_error', 'empty_response')
@@ -35,7 +35,14 @@ async function primeModelscopeStream(stream: AsyncIterable<StreamChunk>): Promis
   if (chunk.type === 'finish' && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) {
     await iterator.return?.()
     const { message, status, code } = chunk.reason.failure
-    throw new OpenAiGatewayError(message, status ?? 502, 'server_error', code)
+    // 上游 status 不能直接当网关 HTTP 状态：200/110 这类非错误码会造出
+    // 「HTTP 200 + error body」，非法值也不该透出。统一走 400–599 归一，
+    // 之外的退 502。401/403 在这里是**魔搭凭据失效**（网关自己的 key 已验过），
+    // 原样返回会被客户端误读成「网关 API Key 无效」、引导用户去改错的配置，
+    // 故归为 502（server_error）—— 与 5xx 一样属可重试的上游失败。
+    const normalized = upstreamStatusOrFallback(status)
+    const httpStatus = normalized === 401 || normalized === 403 ? 502 : normalized
+    throw new OpenAiGatewayError(message, httpStatus, 'server_error', code)
   }
   return (async function* () {
     try {

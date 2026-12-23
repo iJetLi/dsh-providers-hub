@@ -211,7 +211,7 @@ import type { AstudioCredential } from './astudio.js'
 // ⚠️ **本 fork 独有**的 provider（上游 rc.11 仍无 modelscope）。
 // 见 `docs/agent-notes/providers-modelscope.md` 与 `src/modelscope-product.ts` 模块头的逐条出处表。
 import { ModelscopeAuth } from './modelscope-auth.js'
-import { ModelscopeAdapter, registerModelscopeLlm } from './modelscope-adapter.js'
+import { isModelscopeSlotCoolingDown, ModelscopeAdapter, registerModelscopeLlm } from './modelscope-adapter.js'
 import { MODELSCOPE, type ModelscopeRegion } from './modelscope-product.js'
 import { modelscopeModelsUrl, modelscopeHeaders, type ModelscopeCredential } from './modelscope.js'
 // 腾讯 Marvis（2026-11-09）。OpenAI 兼容 + OAuth 授权码（QQ / 微信），
@@ -5485,10 +5485,8 @@ export function apply(ctx: Context): void {
         if (!entry.enabled) return undefined
         // ⚠️ 模型级限流标记：`modelId` 缺省时**不查**（目录路径刻意不传，
         //    见适配器的模块头说明 —— 传了会让被限流的账号把整个目录拖空）。
-        if (modelId !== undefined && modelId.length > 0) {
-          const resetAt = entry.modelRateLimits?.[modelId]
-          if (typeof resetAt === 'number' && resetAt > Date.now()) return undefined
-        }
+        //    判据抽到 isModelscopeSlotCoolingDown（假时钟可测）—— 15 分钟窗口的两侧边界由单测钉住。
+        if (isModelscopeSlotCoolingDown(entry.modelRateLimits, modelId)) return undefined
         const resolved = await ctx.credentials.resolve(credentialRef(entry.credentialRef))
         if (!resolved) return undefined
         try {

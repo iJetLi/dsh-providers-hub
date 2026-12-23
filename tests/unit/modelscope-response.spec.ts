@@ -1,3 +1,4 @@
+import { createServer, type Server } from 'node:http'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ModelscopeAdapter } from '../../src/modelscope-adapter.js'
 import { MODELSCOPE } from '../../src/modelscope-product.js'
@@ -112,5 +113,139 @@ describe('魔搭当前没有服务商与限流', () => {
     const adapter = new ModelscopeAdapter({ slots: async model => model ? [] : [{ id: 'a', apiKey: 'test' }] })
     const stream = adapter.stream({ model: 'Org/Model', messages: [] } as never)
     await expect(stream[Symbol.asyncIterator]().next()).rejects.toMatchObject({ failure: { status: 429 } })
+  })
+})
+
+describe('魔搭混合站点失败优先级', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.clearAllMocks()
+    vi.useRealTimers()
+  })
+  it('国内两槽无供给 + 国际站 429：耗尽后保留 429，不被 503 掩盖', async () => {
+    vi.useFakeTimers()
+    const mock = vi.fn(async (url: string) => String(url).includes('modelscope.ai/')
+      ? new Response('too many requests', { status: 429, headers: { 'retry-after': '30' } })
+      : new Response('{"message":"Model id : Org/Model , has no provider supported"}', { status: 400 }))
+    vi.stubGlobal('fetch', mock)
+    const adapter = new ModelscopeAdapter({
+      slots: async () => [
+        { id: 'cn-a', apiKey: 'test' },
+        { id: 'cn-b', apiKey: 'test' },
+        { id: 'intl-c', apiKey: 'test', region: 'intl' },
+      ],
+      markLimited,
+    })
+    const err = await (async () => {
+      for await (const _ of adapter.stream({ model: 'Org/Model', messages: [] } as never)) { /* drain */ }
+    })().catch(e => e)
+    expect(err.failure.status).toBe(429)
+    expect(err.code).toBe('QUOTA_EXCEEDED')
+    expect(mock).toHaveBeenCalledTimes(2)
+    expect(markLimited.mock.calls).toEqual([
+      ['cn-a', 'Org/Model', Date.now() + 900_000],
+      ['cn-b', 'Org/Model', Date.now() + 900_000],
+      ['intl-c', 'Org/Model', Date.now() + 30_000],
+    ])
+  })
+  it('国际站先 429、国内站随后无供给：仍保留真实 429 而不是 503', async () => {
+    vi.useFakeTimers()
+    const mock = vi.fn(async (url: string) => String(url).includes('modelscope.ai/')
+      ? new Response('too many requests', { status: 429, headers: { 'retry-after': '30' } })
+      : new Response('{"message":"Model id : Org/Model , has no provider supported"}', { status: 400 }))
+    vi.stubGlobal('fetch', mock)
+    const adapter = new ModelscopeAdapter({
+      slots: async () => [
+        { id: 'intl-c', apiKey: 'test', region: 'intl' },
+        { id: 'cn-a', apiKey: 'test' },
+        { id: 'cn-b', apiKey: 'test' },
+      ],
+      markLimited,
+    })
+    const err = await (async () => {
+      for await (const _ of adapter.stream({ model: 'Org/Model', messages: [] } as never)) { /* drain */ }
+    })().catch(e => e)
+    expect(err.failure.status).toBe(429)
+    expect(err.code).toBe('QUOTA_EXCEEDED')
+    expect(mock).toHaveBeenCalledTimes(2)
+  })
+  it('无供给判据读未截断的响应体：300 字符前缀后仍识别并冷却', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(`${'x'.repeat(400)} has no provider supported`, { status: 400 })))
+    const adapter = new ModelscopeAdapter({
+      slots: async () => [{ id: 'slot', apiKey: 'test' }],
+      markLimited,
+    })
+    const err = await (async () => {
+      for await (const _ of adapter.stream({ model: 'Org/Model', messages: [] } as never)) { /* drain */ }
+    })().catch(e => e)
+    expect(markLimited).toHaveBeenCalledWith('slot', 'Org/Model', Date.now() + 900_000)
+    expect(err.failure.status).toBe(503)
+  })
+  it('只有 400 才走无供给冷却：422 带同样文案仍按请求错误上抛', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('has no provider supported', { status: 422 })))
+    const err = await run().catch(e => e)
+    expect(err.code).toBe('BAD_REQUEST')
+    expect(err.failure.status).toBe(422)
+    expect(markLimited).not.toHaveBeenCalled()
+  })
+})
+
+describe('魔搭读取响应体的超时', () => {
+  let server: Server | undefined
+  afterEach(async () => {
+    vi.unstubAllGlobals()
+    vi.clearAllMocks()
+    if (server !== undefined) {
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => server!.close(() => resolve()))
+      server = undefined
+    }
+  })
+  /** 真实 HTTP 上游：立刻发响应头与一段体，但永不结束。 */
+  function hanging(status: number, headers: Record<string, string>): Promise<string> {
+    return new Promise((resolve) => {
+      const srv = createServer((_request, response) => {
+        response.writeHead(status, { 'content-type': 'application/json', ...headers })
+        response.write('{"message":"started')
+      })
+      server = srv
+      srv.listen(0, '127.0.0.1', () => {
+        const address = srv.address()
+        resolve(`http://127.0.0.1:${typeof address === 'object' && address !== null ? address.port : 0}/`)
+      })
+    })
+  }
+  function adapterFor(url: string): ModelscopeAdapter {
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', (_input: string, init: RequestInit) => realFetch(url, init))
+    return new ModelscopeAdapter({
+      product: { ...MODELSCOPE, chatHeaderTimeoutMs: 120 },
+      slots: async () => [{ id: 'slot', apiKey: 'test' }],
+      markLimited,
+    })
+  }
+  async function drain(adapter: ModelscopeAdapter): Promise<unknown> {
+    try {
+      for await (const _ of adapter.stream({ model: 'Qwen/Qwen3.5-27B', messages: [] } as never)) { /* drain */ }
+      return undefined
+    } catch (error) {
+      return error
+    }
+  }
+  it('429 响应头 + 永不结束的错误体：按超时中止而不是永远 pending', async () => {
+    const url = await hanging(429, { 'retry-after': '30' })
+    const started = Date.now()
+    const err = await drain(adapterFor(url))
+    expect(Date.now() - started).toBeLessThan(5000)
+    expect(err).toMatchObject({ code: 'TIMEOUT', failure: { status: 504 } })
+    expect(markLimited).not.toHaveBeenCalled()
+  })
+  it('200 + 非 SSE content-type + 永不结束的探测体：读取同样超时', async () => {
+    const url = await hanging(200, { 'content-type': 'text/html' })
+    const started = Date.now()
+    const err = await drain(adapterFor(url))
+    expect(Date.now() - started).toBeLessThan(5000)
+    expect(err).toMatchObject({ code: 'TIMEOUT', failure: { status: 504 }, message: expect.stringContaining('读取上游响应体超时') })
   })
 })

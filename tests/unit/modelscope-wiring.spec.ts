@@ -34,12 +34,12 @@
  * `undefined` / `null` / `{}`。
  */
 
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { ModelscopeAdapter } from '../../src/modelscope-adapter.js'
 import { MODELSCOPE, MODELSCOPE_FALLBACK_MODELS } from '../../src/modelscope-product.js'
-import { MODELSCOPE_RETIRED_MODEL_IDS } from '../../src/modelscope-adapter.js'
+import { isModelscopeSlotCoolingDown, MODELSCOPE_RETIRED_MODEL_IDS } from '../../src/modelscope-adapter.js'
 
 const REPO = fileURLToPath(new URL('../..', import.meta.url))
 
@@ -131,5 +131,57 @@ describe('★ ModelScope 接线完整性（迁移后：黑名单走账号池）'
     const ids = (await adapter.listModels(MODELSCOPE.id)).map((m) => m.id)
     expect(ids, '不给池时应列出全部兜底模型 —— 否则第 ① 条的「红」来源可疑')
       .toContain(second!.id)
+  })
+})
+
+
+describe('★ ModelScope 目录活模型与模型级冷却窗口守卫', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('目录必须包含仍在服务的 ZhipuAI/GLM-5.2（防止误列退役名单）', async () => {
+    expect(MODELSCOPE_RETIRED_MODEL_IDS.has('ZhipuAI/GLM-5.2')).toBe(false)
+    const adapter = new ModelscopeAdapter({
+      slots: async () => [{ id: 'a1', apiKey: 'ms-0123456789abcdefghij' }],
+      product: MODELSCOPE,
+      // 不给 fetchRemoteCatalog ⇒ 走兜底表；活模型必须留在目录里。
+    } as never)
+    const ids = (await adapter.listModels(MODELSCOPE.id)).map((m) => m.id)
+    expect(ids).toContain('ZhipuAI/GLM-5.2')
+  })
+
+  it('15 分钟冷却读端：未到期跳过该模型槽，到 until（T+900000）恢复', () => {
+    vi.useFakeTimers()
+    const T = 1_800_000_000_000
+    vi.setSystemTime(T)
+    const until = T + 900_000
+    const limits = { 'Org/Model': until }
+    expect(isModelscopeSlotCoolingDown(limits, 'Org/Model')).toBe(true)
+    vi.setSystemTime(until - 1)
+    expect(isModelscopeSlotCoolingDown(limits, 'Org/Model')).toBe(true)
+    vi.setSystemTime(until)
+    expect(isModelscopeSlotCoolingDown(limits, 'Org/Model')).toBe(false)
+    // 其它模型不受影响；目录路径（modelId 缺省/空串）刻意不判定。
+    expect(isModelscopeSlotCoolingDown(limits, 'Org/Other')).toBe(false)
+    expect(isModelscopeSlotCoolingDown(limits, undefined)).toBe(false)
+    expect(isModelscopeSlotCoolingDown(limits, '')).toBe(false)
+    expect(isModelscopeSlotCoolingDown(undefined, 'Org/Model')).toBe(false)
+  })
+
+  it('★ index.ts 的 modelscope slots 必须真的调用冷却过滤谓词（只写不读会静默失效）', () => {
+    const source = readFileSync(REPO + 'src/index.ts', 'utf8')
+    const code = source
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .filter((line) => !/^\s*\/\//.test(line))
+      .join('\n')
+    const at = code.indexOf('registerModelscopeLlm(')
+    expect(at).toBeGreaterThan(-1)
+    const tail = code.slice(at, at + 4000)
+    const end = tail.indexOf('\n  })')
+    const call = end > 0 ? tail.slice(0, end) : tail
+    expect(call, 'modelscope slots() 没有调用 isModelscopeSlotCoolingDown ⇒ 冷却标记写了也没人读')
+      .toMatch(/isModelscopeSlotCoolingDown\([^)]*entry\.modelRateLimits[^)]*modelId[^)]*\)/)
   })
 })

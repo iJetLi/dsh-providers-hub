@@ -1,6 +1,7 @@
 import { request, createServer } from 'node:http'
 import { describe, expect, it } from 'vitest'
-import { BODY_LIMIT, createOpenAiGateway } from '../../src/openai-gateway/server.js'
+import type { StreamChunk } from '@deepseek-ai/dsh-llm'
+import { BODY_LIMIT, createOpenAiGateway, primeModelscopeStream } from '../../src/openai-gateway/server.js'
 import { DEFAULT_IMAGE_LIMITS } from '../../src/openai-gateway/images.js'
 
 async function freePort(): Promise<number> {
@@ -1199,5 +1200,182 @@ describe('请求体上限与超限行为（Issue IKKUBJ）', () => {
     expect(BODY_LIMIT).toBeGreaterThanOrEqual(base64Bytes(DEFAULT_IMAGE_LIMITS.maxMessageImageBytes))
     // 单张声明也必须在门内：图片从来不独占请求体，还要与文本、tools 共处。
     expect(BODY_LIMIT).toBeGreaterThan(base64Bytes(DEFAULT_IMAGE_LIMITS.maxImageBytes))
+  })
+})
+
+
+function msStream(chunks: readonly StreamChunk[], onClose?: () => void): AsyncIterable<StreamChunk> {
+  return (async function* () {
+    try {
+      for (const chunk of chunks) yield chunk
+    } finally {
+      onClose?.()
+    }
+  })()
+}
+
+const msText = (text: string): StreamChunk => ({ type: 'text-delta', index: 0, text })
+const msFinishError = (failure: Record<string, unknown>): StreamChunk => ({
+  type: 'finish',
+  reason: { kind: 'error', failure } as never,
+})
+
+describe('魔搭流式预读 primeModelscopeStream（首帧守卫）', () => {
+  it('空流：502 empty_response，type=server_error', async () => {
+    await expect(primeModelscopeStream(msStream([]))).rejects.toMatchObject({
+      status: 502, type: 'server_error', code: 'empty_response',
+    })
+  })
+
+  it('首帧 finish(error) 透传 message/code，type 恒为 server_error，并收尾底层迭代器', async () => {
+    let closed = 0
+    const stream = msStream([msFinishError({ message: 'rate limited', code: 'QUOTA_EXCEEDED', status: 429 })], () => { closed++ })
+    await expect(primeModelscopeStream(stream)).rejects.toMatchObject({
+      message: 'rate limited', code: 'QUOTA_EXCEEDED', status: 429, type: 'server_error',
+    })
+    expect(closed).toBe(1)
+  })
+
+  it('首帧 finish(error) 的上游 status 统一归一：非法/非 4xx-5xx → 502，401/403 → 502', async () => {
+    const cases: readonly (readonly [unknown, number])[] = [
+      [undefined, 502], [200, 502], [110, 502], [401, 502], [403, 502], [99, 502], [600, 502],
+      [400, 400], [422, 422], [429, 429], [500, 500], [503, 503], [599, 599],
+    ]
+    for (const [upstream, expected] of cases) {
+      const failure = { message: 'm', code: 'upstream_custom', ...upstream === undefined ? {} : { status: upstream } }
+      await expect(primeModelscopeStream(msStream([msFinishError(failure)]))).rejects.toMatchObject({
+        message: 'm', code: 'upstream_custom', status: expected, type: 'server_error',
+      })
+    }
+  })
+
+  it('首帧 finish(aborted) 同样在发 SSE 头之前抛错，并收尾底层迭代器', async () => {
+    let closed = 0
+    const aborted = { type: 'finish', reason: { kind: 'aborted', failure: { message: 'stopped', code: 'ABORTED' } } } as StreamChunk
+    await expect(primeModelscopeStream(msStream([aborted], () => { closed++ }))).rejects.toMatchObject({
+      message: 'stopped', code: 'ABORTED', status: 502, type: 'server_error',
+    })
+    expect(closed).toBe(1)
+  })
+
+  it('多帧按原顺序逐帧只产出一次，读完收尾一次', async () => {
+    let closed = 0
+    const chunks: StreamChunk[] = [msText('first'), msText('second'), msText('third'), { type: 'finish', reason: { kind: 'stop' } }]
+    const out: StreamChunk[] = []
+    for await (const chunk of await primeModelscopeStream(msStream(chunks, () => { closed++ }))) out.push(chunk)
+    expect(out).toHaveLength(chunks.length)
+    out.forEach((chunk, i) => expect(chunk).toBe(chunks[i]))
+    expect(closed).toBe(1)
+  })
+
+  it('消费方提前 break 会回到底层 iterator.return', async () => {
+    let closed = 0
+    const primed = await primeModelscopeStream(msStream([msText('a'), msText('b'), msText('c')], () => { closed++ }))
+    const seen: StreamChunk[] = []
+    for await (const chunk of primed) {
+      seen.push(chunk)
+      if (seen.length === 2) break
+    }
+    expect(seen).toHaveLength(2)
+    expect(closed).toBe(1)
+  })
+
+  it('首帧之后的错误帧原样交给下游 SSE（预读只拦首帧前/首帧即终态的失败）', async () => {
+    const chunks: StreamChunk[] = [msText('first'), msFinishError({ message: 'late failure', code: 'QUOTA_EXCEEDED', status: 429 })]
+    const out: StreamChunk[] = []
+    for await (const chunk of await primeModelscopeStream(msStream(chunks))) out.push(chunk)
+    expect(out).toHaveLength(2)
+    out.forEach((chunk, i) => expect(chunk).toBe(chunks[i]))
+  })
+})
+
+describe('魔搭流式入口的预读守卫（HTTP 行为）', () => {
+  async function withModelscopeGateway(
+    stream: (options: { model: string }) => AsyncIterable<StreamChunk>,
+    run: (port: number) => Promise<void>,
+  ): Promise<void> {
+    const port = await freePort()
+    const gateway = createOpenAiGateway({ env: ENV(port), llm: {
+      listProviders: () => [{ id: 'modelscope' }],
+      listModels: async () => [],
+      resolveModelInfo: async () => ({}),
+      stream: options => stream(options),
+    } })
+    await gateway.start()
+    try { await run(port) } finally { await gateway.close() }
+  }
+  const paths = ['/v1/chat/completions', '/v1/responses'] as const
+  const bodyFor = (path: string, model: string) => ({
+    model: 'modelscope/' + model, stream: true,
+    ...path === '/v1/responses' ? { input: 'hello' } : { messages: [{ role: 'user', content: 'hello' }] },
+  })
+  const post = (port: number, path: string, model: string) => call(port, path, {
+    method: 'POST', key: 'test-key', body: bodyFor(path, model),
+  })
+
+  it('空流在 chat 与 responses 两个入口都返回 502 empty_response', async () => {
+    await withModelscopeGateway(async function* () { /* 空流 */ }, async (port) => {
+      for (const path of paths) {
+        const result = await post(port, path, 'Org/Empty')
+        expect(result.status, result.body).toBe(502)
+        expect(JSON.parse(result.body).error).toMatchObject({ code: 'empty_response', type: 'server_error' })
+      }
+    })
+  })
+
+  it('首帧即错误：缺 status → 502、status 200 → 502、401/403 → 502，code 与 type 正确', async () => {
+    const failureOf = (model: string): Record<string, unknown> => {
+      if (model === 'Org/NoStatus') return { message: 'no status', code: 'CUSTOM_CODE' }
+      if (model === 'Org/Status200') return { message: 'weird 200', code: 'CUSTOM_CODE', status: 200 }
+      if (model === 'Org/Status401') return { message: 'bad key', code: 'AUTH', status: 401 }
+      return { message: 'bad key', code: 'AUTH', status: 403 }
+    }
+    await withModelscopeGateway(async function* (options) {
+      yield msFinishError(failureOf(options.model))
+    }, async (port) => {
+      for (const path of paths) {
+        for (const model of ['Org/NoStatus', 'Org/Status200', 'Org/Status401', 'Org/Status403']) {
+          const result = await post(port, path, model)
+          expect(result.status, result.body).toBe(502)
+          const error = JSON.parse(result.body).error
+          expect(error.type).toBe('server_error')
+          expect(error.code).toBe(model === 'Org/NoStatus' || model === 'Org/Status200' ? 'CUSTOM_CODE' : 'AUTH')
+        }
+      }
+    })
+  })
+
+  it('正常多帧：两个入口每个 delta 恰好出现一次（不丢不重）', async () => {
+    await withModelscopeGateway(async function* () {
+      yield msText('first')
+      yield msText('second')
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }, async (port) => {
+      for (const path of paths) {
+        const result = await post(port, path, 'Org/Multi')
+        expect(result.status, result.body).toBe(200)
+        // 只数真正的文本增量帧：responses 的 done/completed 事件会带回全文（正常协议行为）。
+        const delta = (text: string) => path === '/v1/responses' ? `"delta":"${text}"` : `"content":"${text}"`
+        expect(result.body.split(delta('first')).length - 1, result.body).toBe(1)
+        expect(result.body.split(delta('second')).length - 1, result.body).toBe(1)
+        expect(result.body.indexOf(delta('first'))).toBeLessThan(result.body.indexOf(delta('second')))
+      }
+    })
+  })
+
+  it('首帧已输出后发生错误仍走 SSE（HTTP 200 + 错误事件），不退回 JSON', async () => {
+    await withModelscopeGateway(async function* () {
+      yield msText('first')
+      yield msFinishError({ message: 'late failure', code: 'QUOTA_EXCEEDED', status: 429 })
+    }, async (port) => {
+      for (const path of paths) {
+        const result = await post(port, path, 'Org/Late')
+        expect(result.status, result.body).toBe(200)
+        expect(result.body).toContain('first')
+        expect(result.body).toContain('late failure')
+        if (path === '/v1/responses') expect(result.body).toContain('response.failed')
+        else expect(result.body).toContain('data: [DONE]')
+      }
+    })
   })
 })
