@@ -1038,6 +1038,7 @@ cmd /c mklink /J "D:\...\wt-a1\node_modules" "D:\...\主工作区\node_modules"
 | `docs/agent-notes/providers-opencode.md` | `opencode` | Key 放行 `oc_sk_` 及合法 ref 防撞、同源 `proxyFetch`、models.dev `provider.api` 权威可达性、`src/models-dev-cache.ts` 白名单三级缓存 |
 | `docs/agent-notes/providers-qiniu.md` | `qiniu` | 无余额/无 refresh、模型 id 原样透传、非空静态快照防误判已关闭、UTC+8 自然日 250 额度冷却、超限映射 `CONTEXT_WINDOW_EXCEEDED_CODE`、`QINIU` ref 哈希后缀 |
 | `docs/agent-notes/providers-qoder.md` | `qoder` / `qodercn` | WASM 签名与 `COSY_VERSION` 门槛、`chat ∪ app` 场景去重、`QoderAuth.fetchModels(pool)`、企业版 `orgResourcePackage` 与 `expiryUnknown`、出口代理三域修复、业务码 `110` 链 |
+| `docs/agent-notes/providers-qwenwork.md` | `qwenwork` / `qwenworkintl` | T1→T2 两层令牌与动态 `base_url` 禁写死、四协议分流、钱包 `valid_to` 精确临期折算、任务中心只领 `REWARD_CLAIM` 不刷 `EXECUTION` |
 | `docs/agent-notes/trae-agent-task.md` | `trae`（`create_agent_task` 主对话协议） | AES-256-GCM pin/at 加密、设备头复用 `traeSOLOHeaders` 避开字面量守卫、`thought` 事件正文在 `d.thought`、工具结果末尾尾注防重调、图片先传 TOS 拿 `image_id`（按 uid 缓存）、无 code 断流抛 `SERVER` 不伪造 4011 |
 | `docs/agent-notes/providers-trae.md` | `trae` | `Cloud-IDE-JWT` 与多身份头、多通道合并档位保护、`code=4006` 映射 `CONTEXT_WINDOW_EXCEEDED` 防 5 次大包重发、`ScreenName` 脱敏与倍率字段解析 |
 | `docs/agent-notes/providers-workbuddy-intl-checkin.md` | `workbuddy` 国际版 | 签到端点与国内版同形、`41000`/`40901` 归 `inactive`、`userId` 必填激活 `/v2/report` 连登、`DSH_WORKBUDDY_INTL_WEB_SESSION` 防污染会话 |
