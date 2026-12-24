@@ -667,6 +667,137 @@ describe('Responses API 请求转换', () => {
       }, abort())).rejects.toThrow(/no usable message/)
     })
   })
+
+  // ⚠️⚠️ **真实缺陷回归**（Issue IKLRTX）：Codex 在 `view_image` 的工具结果之后会
+  // 注入一条 `developer` 消息（`<image_resize_notice>`，内容是「图片被缩放到多少
+  // 像素」的提示）。它**恰好落在工具调用与其结果之间** ⇒ 网关把 `developer` 转成
+  // system 消息后，wire 上出现「未配对的 tool-call → system → 它的结果」⇒
+  // 腾讯系上游直接回 **400 / 11148**（`displayMsg.zh`=「工具记录不完整，请新建任务」，
+  // 英文 `tool calls and tool results do not match`），Codex 侧显示为
+  // 「stream disconnected before completion」。
+  //
+  // ⚠️ **报错文案在骗人**：实测同一份失败会话里 `function_call` 与
+  // `function_call_output` 数量相等、无孤儿、无重复 id ⇒ 配对根本没坏。
+  //
+  // ⚠️ **判据是「有没有未配对的 tool-call 悬在前面」**（真机单变量对照）：
+  // `call → system → result` 触发；`call → result → assistant → system` 不触发；
+  // `call → assistant → system`（调用未配对）触发；同位置改挂 `user` 不触发；
+  // 同位置同角色只换普通文本内容**仍触发** ⇒ 与文案、与 notice 内容都无关。
+  describe('★ system/developer 不得插在未配对的 tool-call 与其结果之间（Issue IKLRTX）', () => {
+    /** 真机形态：Codex 注入的「图片被缩放」提示（developer 角色）。 */
+    const resizeNotice = {
+      type: 'message',
+      role: 'developer',
+      content: '<image_resize_notice>\nImage 1 of 1 in the preceding tool output was resized from 1179x2556 to 945x2048 pixels.\n</image_resize_notice>',
+    }
+
+    it('system 夹在调用与结果之间时，被推迟到结果之后（内容一字不改）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'system', content: 'You are a coding agent.' },
+          { type: 'message', role: 'user', content: '看这张图' },
+          { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{"path":"/tmp/1.png"}' },
+          { type: 'message', role: 'system', content: '中间的 system' },
+          { type: 'function_call_output', call_id: 'c1', output: '图片内容' },
+        ],
+      }, abort())
+
+      // ⚠️ **核心不变式**：wire 上不得出现「tool-call → system → tool 结果」。
+      // 断言的是**顺序**，不是数量 —— 数量对但顺序错，上游照样拒。
+      const roles = options.messages.map(message => message.role)
+      const toolIndex = roles.indexOf('tool')
+      const systemIndex = roles.indexOf('system', roles.indexOf('system') + 1)
+      expect(toolIndex).toBeGreaterThanOrEqual(0)
+      expect(systemIndex).toBeGreaterThan(toolIndex)
+      // 内容一字不改（位置调整，不是丢弃，也不是改写）。
+      const systems = options.messages.filter(message => message.role === 'system')
+      expect(systems.map(message => message.content[0])).toEqual([
+        { type: 'text', text: 'You are a coding agent.' },
+        { type: 'text', text: '中间的 system' },
+      ])
+    })
+
+    it('developer 角色同样被推迟（真机形态：image_resize_notice）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'system', content: 'You are a coding agent.' },
+          { type: 'message', role: 'user', content: '看这张图' },
+          { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{"path":"/tmp/1.png"}' },
+          resizeNotice,
+          { type: 'function_call_output', call_id: 'c1', output: '图片内容' },
+        ],
+      }, abort())
+
+      const roles = options.messages.map(message => message.role)
+      // system（developer 转来的）在 tool 结果**之后**。
+      expect(roles.indexOf('system', roles.indexOf('system') + 1)).toBeGreaterThan(roles.indexOf('tool'))
+      // notice 内容**保留**（不能丢：模型要靠它知道图片被缩放过）。
+      const systems = options.messages.filter(message => message.role === 'system')
+      expect(systems.some(message => JSON.stringify(message.content).includes('image_resize_notice'))).toBe(true)
+    })
+
+    it('调用已配对时，system 的位置不变（不被无故挪动）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'system', content: 'You are a coding agent.' },
+          { type: 'message', role: 'user', content: '看这张图' },
+          { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{"path":"/tmp/1.png"}' },
+          { type: 'function_call_output', call_id: 'c1', output: '图片内容' },
+          { type: 'message', role: 'system', content: '调用之后的 system' },
+        ],
+      }, abort())
+
+      const roles = options.messages.map(message => message.role)
+      // 两条 system 都在 tool 结果之后（第二条本来就该在那儿）。
+      expect(roles.filter(role => role === 'system')).toHaveLength(2)
+      expect(roles.indexOf('system', roles.indexOf('system') + 1)).toBeGreaterThan(roles.indexOf('tool'))
+    })
+
+    it('多个未配对调用时，system 一律等到**全部**配对完成后才插入', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'system', content: 'You are a coding agent.' },
+          { type: 'message', role: 'user', content: '看这几张图' },
+          { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{"path":"/tmp/1.png"}' },
+          { type: 'function_call', call_id: 'c2', name: 'view_image', arguments: '{"path":"/tmp/2.png"}' },
+          { type: 'message', role: 'system', content: '中间的 system' },
+          { type: 'function_call_output', call_id: 'c1', output: '图一' },
+          { type: 'function_call_output', call_id: 'c2', output: '图二' },
+        ],
+      }, abort())
+
+      const roles = options.messages.map(message => message.role)
+      // 两个 tool 结果都在中间那条 system **之前**（否则它仍夹在未配对的调用旁）。
+      const lastTool = roles.lastIndexOf('tool')
+      expect(roles.indexOf('system', roles.indexOf('system') + 1)).toBeGreaterThan(lastTool)
+    })
+
+    // ⚠️ **反向边界**：历史**本来就残缺**（调用没有结果可配对）时，暂存的 system
+    // 不能被整条丢掉 —— 模型仍要读到它（图片缩放说明是有用的上下文）。
+    // ⚠️ 这条路径下 wire 上仍是「调用 → system」，那是历史残缺导致的、上游如实
+    // 报错即可；本用例只保证**内容不丢**。
+    it('调用始终未配对时，system 落到末尾而不是被丢掉', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'system', content: 'You are a coding agent.' },
+          { type: 'message', role: 'user', content: '看这张图' },
+          { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{"path":"/tmp/1.png"}' },
+          { type: 'message', role: 'system', content: '末尾的 system' },
+        ],
+      }, abort())
+
+      const systems = options.messages.filter(message => message.role === 'system')
+      expect(systems.map(message => message.content[0])).toEqual([
+        { type: 'text', text: 'You are a coding agent.' },
+        { type: 'text', text: '末尾的 system' },
+      ])
+    })
+  })
 })
 
 describe('Responses API 输出（非流式）', () => {

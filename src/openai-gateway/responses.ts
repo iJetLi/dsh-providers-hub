@@ -521,6 +521,62 @@ async function toMessages(
   const emptyAvailability = { dropped: new Set<string>(), kept: new Set<string>() }
   const callIds = typeof input === 'string' ? emptyAvailability : callIdAvailability(list as unknown[])
 
+  // ⚠️⚠️ **system/developer 消息不得插在「未配对的 tool-call」与它的结果之间**
+  // （Issue IKLRTX）。
+  //
+  // 真实形态（Codex 桌面端 26.1218 真机取证）：Codex 在 `view_image` 的工具结果
+  // 之后会注入一条 `developer` 消息（`<image_resize_notice>`，内容是「图片被缩放
+  // 到多少像素」的提示），而它**恰好落在工具调用与其结果之间**：
+  //
+  //   … → function_call → developer(notice) → function_call_output → …
+  //
+  // 本函数把 `developer` 与 `system` 归到**同一分支**、都转成 **system** 消息
+  // （见下面 `raw.role === 'system' || raw.role === 'developer'`），于是 wire 上
+  // 出现「**未配对的 tool-call → system → 它的结果**」⇒ 腾讯系上游对这种形态
+  // 直接回 **400 / 11148**（`displayMsg.zh`=「工具记录不完整，请新建任务」，
+  // 英文 `tool calls and tool results do not match`）。
+  //
+  // ⚠️ **报错文案在骗人**：那不是工具配对坏了 —— 实测同一份失败会话里
+  // `function_call` 与 `function_call_output` 数量相等、无孤儿、无重复 id。
+  //
+  // ⚠️ **判据是「有没有未配对的 tool-call 悬在前面」**，不是「夹在两个结果之间」。
+  // 真机单变量对照（buddy/kimi-k3.2-flash，502 ⇄ 200）：
+  //
+  // | 形态 | 结果 |
+  // |---|---|
+  // | `call → system → result`（system 在调用与结果之间） | **502** |
+  // | `call → result → assistant(纯文本) → system`（调用已配对） | 200 |
+  // | `call → assistant(纯文本) → system`（调用**未**配对） | **502** |
+  // | `call×2 → result → result → system`（全部配对完） | 200 |
+  // | `call → system → result`，但 system 改挂 `user` 角色 | 200 |
+  // | `call → system → result`，system 内容换成普通文本（仍是 system） | **502** |
+  //
+  // ⇒ 与那段文案无关，与 notice 的内容也无关；只与「system 落在未配对的 tool-call
+  // 之后」有关。
+  //
+  // ⇒ **修法**：把 system/developer 消息**推迟**到「当前没有未配对的 tool-call」
+  // 时才插入 ⇒ 它永远不落在调用与其结果之间。**内容一字不改**，只换位置。
+  //
+  // ⚠️ 为什么不用「改挂成 user」：那是**语义变更**（system 是指令、user 是叙述），
+  // 而位置调整不改变语义 —— 提示照样被模型读到，只是不再插在调用与结果之间。
+  //
+  // ⚠️ 为什么不用「直接丢弃」：这类提示（图片缩放说明等）对模型是有用的上下文，
+  // 丢掉会让模型误以为图片没被处理。位置调整保留了信息，只消除上游拒绝的形态。
+  //
+  // ⚠️ **只在 Responses 路径修**：Chat 路径（`messages.ts` 的 `convertMessage`）
+  // 没有 `developer` 分支，也没有这个交错形态 ⇒ 两端无需统一判据。
+  const pendingSystemMessages: Message[] = []
+  /** 已经发出、但尚未拿到结果的 tool-call id（用于判定「有没有未配对的调用」）。 */
+  const pendingToolCallIds = new Set<string>()
+  const flushPendingSystemMessages = (): void => {
+    // ⚠️ 只在**没有未配对的 tool-call**时才插 ⇒ system 永远不会落进
+    // 「调用 → system → 结果」那个被上游拒绝的形态。
+    if (pendingSystemMessages.length === 0) return
+    if (pendingToolCallIds.size > 0) return
+    messages.push(...pendingSystemMessages)
+    pendingSystemMessages.length = 0
+  }
+
   for (const raw of list as unknown[]) {
     if (!isObject(raw)) throw new OpenAiGatewayError('input entries must be objects')
     const type = raw.type
@@ -542,10 +598,15 @@ async function toMessages(
       if (raw.role === 'system' || raw.role === 'developer') {
         // ⚠️ 腾讯系内容级风控的改写点之一 —— **必须与 Chat 路径同一判据**，
         // 否则同一份提示词在 `/v1/responses` 上被拦、在 `/v1/chat/completions` 上放行。
-        messages.push(createGatewayMessage('system', [{
+        //
+        // ⚠️ **这里不直接 push**：见上方 {@link pendingSystemMessages} 的说明 ——
+        // 落在未配对的 tool-call 与其结果之间会被腾讯系上游以 400/11148 拒绝
+        // （Issue IKLRTX），故先暂存、等调用配对完成后再插入。
+        pendingSystemMessages.push(createGatewayMessage('system', [{
           type: 'text',
           text: rewriteTencentContentFingerprints(textFromContent(content), provider),
         }], { kind: GATEWAY_SOURCE_KIND }))
+        flushPendingSystemMessages()
         continue
       }
       throw new OpenAiGatewayError(`unsupported message role: ${String(raw.role)}`)
@@ -581,6 +642,9 @@ async function toMessages(
         throw new OpenAiGatewayError('function_call requires call_id, name and string arguments')
       }
       pushAssistant([{ type: 'tool-call', id: callId as never, name, arguments: raw.arguments }])
+      // ⚠️ 登记为「未配对」：system/developer 消息在它配对完成之前不得插入
+      // （见上方 {@link pendingSystemMessages}，Issue IKLRTX）。
+      pendingToolCallIds.add(callId)
       continue
     }
     if (type === 'function_call_output') {
@@ -611,6 +675,9 @@ async function toMessages(
       // {@link callIdAvailability}。
       if (!callIds.kept.has(callId) && callIds.dropped.has(callId)) continue
       messages.push(createGatewayToolResultMessage(callId, await outputParts(raw.output, bridge, limits)))
+      // ⚠️ 该调用配对完成 ⇒ 可以插入被暂存的 system/developer 消息了。
+      pendingToolCallIds.delete(callId)
+      flushPendingSystemMessages()
       continue
     }
     if (type === 'reasoning') {
@@ -623,6 +690,16 @@ async function toMessages(
       throw unsupported('item_reference 需要服务端保存过该 item；本网关无状态，无法解析引用')
     }
     throw unsupported(`input item type ${String(type)} is not supported`)
+  }
+  // ⚠️ 收尾：若仍有未配对的 tool-call 悬着（历史被截断的形态），被暂存的
+  // system/developer 消息就**永远等不到配对** ⇒ 必须在这里落到末尾，
+  // 否则这些提示会被整条丢掉（模型读不到图片缩放说明）。
+  // ⚠️ 这条路径下「调用 → system」仍然是上游拒绝的形态 —— 但那是**历史本身就
+  // 残缺**导致的（调用没有结果可配对），不是本 issue 要修的那一类；此处只保证
+  // **内容不丢**，形态问题由上游如实报错。
+  if (pendingSystemMessages.length > 0) {
+    messages.push(...pendingSystemMessages)
+    pendingSystemMessages.length = 0
   }
   if (messages.length === 0) throw new OpenAiGatewayError('input contains no usable message')
   return messages
