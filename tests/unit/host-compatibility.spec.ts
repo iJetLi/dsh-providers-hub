@@ -46,12 +46,13 @@ const manifest = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf
 /**
  * 本插件**声称支持**的宿主版本（= peer union 必须让每一个都 `satisfies`）。
  *
- * ⚠️ 这不是「历史上跑过」的清单，而是**持续承诺**：`0.2.2-rc.5` 是本机 web profile
- * 正在跑的宿主，`0.3.0-rc.1` 是 desktop 升级后的宿主，两个 profile **共用同一个
- * `link:` 检出**（宿主 README：linked packages use that checkout's dependencies and peers）
- * ⇒ 同一个产物必须同时满足两者，删任一条都是把另一个 profile 判死。
+ * ⚠️ 这不是「历史上跑过」的清单，而是**持续承诺**：`0.2.2-rc.5` / `0.3.0-rc.1` 是既有
+ * 用户 profile 正在跑的宿主，`0.3.0-rc.4` 是当前 npm `latest` 正式版，`0.4.0-alpha.1`
+ * 是新增支持的首个 `0.4.0` alpha 开发版。它们**共用同一个产物**（宿主 README：
+ * linked packages use that checkout's dependencies and peers）
+ * ⇒ 同一个产物必须同时满足以上全部版本，删任一条都是把另一类 profile 判死。
  */
-const SUPPORTED_RUNTIMES = ['0.2.2-rc.5', '0.3.0-rc.1'] as const
+const SUPPORTED_RUNTIMES = ['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.4', '0.4.0-alpha.1'] as const
 
 /** 宿主判据的最小接口（只声明本用例用到的两个成员）。 */
 interface HostCompatibilityCriterion {
@@ -120,6 +121,25 @@ describe.skipIf(hostModules === null)('宿主兼容性判据（读宿主自己�
    * 改成只读 `engines.dsh` 等），上面那几条会**全部恒真**地通过 —— 这条用例用一份
    * 「只到 0.2.2」的旧声明去撞 0.3.0，要求它**必须**被判不兼容。
    */
+  /**
+   * 控负（0.4.0-alpha.1）：只声明到 0.3.0 的旧 peer 必须被 0.4.0-alpha.1 判为不兼容。
+   * 本条直接锁死「本次修复前」的状态：基线 `814f27dd` 的 peer 并集正是只到 `^0.3.0-rc.1`，
+   * 拿它撞 0.4.0-alpha.1 必须返回 unmet requirements。
+   */
+  it('控负：只声明到 0.3.0 的旧 peer 必须被 0.4.0-alpha.1 判为不兼容', async () => {
+    const criterion = await loadCriterion(hostModules as string)
+    const legacy = {
+      ...manifest,
+      peerDependencies: {
+        ...(manifest as { peerDependencies?: Record<string, string> }).peerDependencies,
+        '@deepseek-ai/dsh-llm': '^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.3.0-rc.1',
+      },
+    }
+    const issue = criterion.evaluatePluginCompatibility(legacy, {}, '0.4.0-alpha.1')
+    expect(issue, '判据对未追加 0.4.0 的旧范围必须报不兼容').toBeDefined()
+    expect(issue?.requirements, '必须点名 dsh-llm 这一个 peer').toHaveProperty('@deepseek-ai/dsh-llm')
+  })
+
   it('控负：只声明到 0.2.2 的旧 peer 必须被 0.3.0-rc.1 判为不兼容（判据不是恒真）', async () => {
     const criterion = await loadCriterion(hostModules as string)
     const legacy = {
