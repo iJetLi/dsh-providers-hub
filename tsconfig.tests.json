@@ -158,5 +158,7 @@
     //    那是独立任务；在此之前它的守卫力靠「真渲染断言」而不是编译器。
       // issue #292：403 access_rejected 分类与快速失败的行为级守卫（替身均带显式类型，零 TS 诊断）。
     "tests/unit/trae-access-rejected.spec.ts",
+    // issue #295：DevEco QuotaExhausted 分类 / resetAt / 写标记 + 换号 + 重取会话。
+    "tests/unit/deveco-quota-rotation.spec.ts",
 ]
 }

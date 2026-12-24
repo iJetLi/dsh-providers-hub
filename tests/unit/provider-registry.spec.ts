@@ -341,7 +341,7 @@ describe('从 registry 派生的能力表与既有断言逐条相等', () => {
     ])
   })
 
-  it('rateLimit === false 恰好是 11 家（magicrewintl 2026-11-01 加入；codely 2026-10-20 接线后退出；deveco 2026-12-12 加入）', () => {
+  it('rateLimit === false 恰好是 10 家（magicrewintl 2026-11-01 加入；codely 2026-10-20 接线后退出；deveco 2026-12-24 接线后退出）', () => {
     const off = PROVIDER_REGISTRY.filter((d) => d.rateLimit === false)
       .map((d) => d.id).sort()
     // ⚠️ **理由各不相同**（见 registry 里各自的字段注释）：
@@ -381,12 +381,12 @@ describe('从 registry 派生的能力表与既有断言逐条相等', () => {
     // - magicrew（2026-10-29）：**与 astudio 同族** —— 零 `updateModelRateLimit` 写点、
   //   也不在 `probeById` 里 ⇒「重测 / 重置」两个按钮点下去是**零请求、零清除**
   //   （`account.retest` 走 `adapterForProbe` 会抛「magicrew 没有探测适配器」）。
-  // - deveco（2026-12-12）：**与 astudio / magicrew 同型同因** —— `deveco-adapter.ts`
-  //   零 `markLimited` / `updateModelRateLimit` 写点、也不在 `probeById` 里。
-  //   本家的限流是「新建上游会话」闸门（≈5 次/分钟），已由会话池
-  //   （`DEVECO.sessionTtlMs` / `newSessionMinGapMs`）与错误上的
-  //   `providerRetryAfterMs` 处理，不落池标记 ⇒ 两个按钮是零请求、零清除。
-  expect(off).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'deveco', 'doubao', 'gemini', 'loomy', 'magicrew', 'magicrewintl', 'modelscope', 'officeace'])
+  // ⚠️ **deveco 曾在这里，2026-12-24 因 GitHub #295 退出**：`QuotaExhausted`
+  //    （账号 free quota 用尽）写 `modelRateLimits` 并换号 ⇒ 真的需要
+  //    「重测 / 重置」入口；已接上 `probeById.deveco` 与
+  //    `WRITES_RATE_LIMIT_PROVIDERS`（三处同改）。
+  //    ⚠️ `UserSessionLimitExceeded`（新会话闸）仍然不写、不换号（同码不同动作）。
+  expect(off).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'doubao', 'gemini', 'loomy', 'magicrew', 'magicrewintl', 'modelscope', 'officeace'])
   })
 
   it('accountTest === true 恰好是 gemini', () => {

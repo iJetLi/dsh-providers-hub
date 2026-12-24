@@ -342,6 +342,11 @@ export const WRITES_RATE_LIMIT_PROVIDERS: readonly string[] = Object.freeze([
   //    UTC+8 次日零点）。漏登记 = 标记写进去却在 `probeById` 里查不到
   //    ⇒「重测 / 重置」清不掉（qiniu / baizhi 同型同因）。
   'qurwork',
+  // ⚠️ DevEco Code（2026-12-24，GitHub #295）：`QuotaExhausted`（账号 free quota
+  //    用尽）写「账号×模型」`modelRateLimits` 并换号 ⇒ 必须进 `probeById`
+  //    （`probeById.deveco` 已登记），否则标记写进去却永远清不掉。
+  //    ⚠️ `UserSessionLimitExceeded`（新会话闸）仍不写、不换号 —— 两型同码不同动作。
+  'deveco',
   ])
 
 /** **期望**注册进 `probeById` 的 provider id（会写标记 − {@link PROBE_EXEMPT}）。 */

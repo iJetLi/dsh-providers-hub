@@ -16,7 +16,7 @@
  * |---|---|
  * | 凭据形状、URL、上游 ID、请求头、目录解析、错误归一、思维链切分、预算夹取、枚举白名单 | `deveco.ts` / `deveco-product.ts`（**核心层，本文件只调用**） |
  * | 请求体与消息序列化 | `deveco-messages.ts` |
- * | **本文件**：会话池、白名单前置校验、SSE 逐帧消费、错误分类与 AUTH 重试、图片模态准入、空回复判定、适配器注册 | `deveco-adapter.ts` |
+ * | **本文件**：会话池、白名单前置校验、SSE 逐帧消费、错误分类与 AUTH 重试、配额换号、图片模态准入、空回复判定、适配器注册 | `deveco-adapter.ts` |
  *
  * ## 本渠道的三条「生死线」（不看这三条就不要动本文件）
  *
@@ -33,15 +33,20 @@
  *    200 + 流内 `InvalidModel`。但这仍是**事后**报错，且错误文案不含可选列表
  *    ⇒ 请求前按目录白名单挡一次，把「未知模型」变成可读的 `INVALID_REQUEST`。
  *
- * ## 本适配器**不**写 `modelRateLimits`（刻意的，接线层据此登记 `rateLimit: false`）
+ * ## 两型 `QUOTA_EXCEEDED`：会话闸**不**换号，配额用尽**要**换号（GitHub #295）
  *
- * 本渠道的限流是**「新建上游会话」的闸门**，不是「账号/模型维度」的额度：
- * - 【实测】同一 `Session-Id` 连发 12 次、并发 6 次全 200 ⇒ 限流与模型无关；
- * - 【实测】撞闸后冷却约 40–60 s，且**换账号也救不了**（限制按账号的新会话数算，
- *   但真正该做的是「别再新建会话」，本适配器的会话池已经做了）；
- * - 若把 `UserSessionLimitExceeded` 登记成账号级模型限流，只会让**另一个账号**
- *   在 60 s 内被无谓地排除（甚至触发换号），而真正的问题（会话池失效/进程重启）
- *   被掩盖。⇒ 只把 60 s 冷却经 `LlmError.providerRetryAfterMs` 冒泡给宿主/UI。
+ * 1. **`UserSessionLimitExceeded`（新建上游会话的闸门）** 是**按账号的新会话数**算的，
+ *    与模型无关（【实测】同一 `Session-Id` 连发 12 次、并发 6 次全 200；撞闸后冷却
+ *    约 40–60 s）：**换账号也救不了**，正确动作是「别再新建会话」（会话池已经在做）
+ *    + 60 s 退避。⇒ **不写** `modelRateLimits`、**不换号**；若把它登记成账号级模型
+ *    限流，只会让另一个账号被无谓排除，而真正的问题被掩盖。
+ * 2. **`QuotaExhausted`（账号 free quota 用尽，HTTP 403 + `type:"QuotaExhausted"`）**
+ *    是**账号×模型**维度的额度：换号有效。⇒ 写 `modelRateLimits[当前账号][模型]`
+ *    （重置时刻按 UTC+8 解析）并换到池里的下一个号（`tried` 排除，全会话快速失败）。
+ *    接线层因此登记 `rateLimit: true` 并接入 `probeById`（「重测/重置」可清标记）。
+ *
+ * 两种 type 都被映射成同一个宿主失败码 `QUOTA_EXCEEDED`，**区分不靠 message 正则**：
+ * `QuotaExhausted` 的 `LlmError.cause` 挂 `DevecoQuotaExhaustedError`（结构化标记）。
  *
  * ## 刻意**不**复用 `consumeOpenAiSse`
  *
@@ -52,7 +57,8 @@
  * 2. 它把「没有 `[DONE]`」归成 `max-tokens` 的正常收尾，而本渠道的要求是
  *    **传输中断必须报错**（`[DONE]` 是实测的正常收尾标志）；
  * 3. 它的错误分支只认通用 OpenAI 形态，不做 DevEco 的
- *    `UserSessionLimitExceeded → QUOTA_EXCEEDED` / `InvalidModel → INVALID_REQUEST`
+ *    `UserSessionLimitExceeded → QUOTA_EXCEEDED`（不换号）/ `QuotaExhausted →
+ *    QUOTA_EXCEEDED`（写标记+换号）/ `InvalidModel → INVALID_REQUEST`
  *    / 裸 `errorCode:4016 → AUTH` 映射（`normalizeDevecoError` 才是唯一判据）。
  *
  * 但**逐帧原语全部复用** `sse.ts`：`readWithIdleTimeout`（空闲超时 + abort）、
@@ -136,6 +142,7 @@ import {
 import { LlmError } from './llm-error-compat.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
 import { createModelCatalog, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
+import { nextUtc8DayStartMs } from './model-queue.js'
 import { collectImages, errorMessage } from './openai-compat.js'
 import type { AccountPool } from './account-pool.js'
 import {
@@ -382,12 +389,17 @@ function devecoReasoningInfo(
  * 1. `UserSessionLimitExceeded` → `QUOTA_EXCEEDED`。它的 `code` 是字符串 `"403"`
  *    （【实测】），**先按 type 判**；按 code 会落到 403，进而被当成认证失败/无权限，
  *    触发换号甚至重登 —— 而真相只是「新会话建太快」，退避即可。
- * 2. 认证类（裸 `errorCode:4016` / `invalid accessToken` / code 401）→ `AUTH`，
+ * 2. `QuotaExhausted` → `QUOTA_EXCEEDED`（同码、**不同动作**：写 modelRateLimits + 换号）。
+ *    同样**先按 type 判**：HTTP 403 的 `code:"403"` 只是额度类型的载体，按 code 会落到
+ *    `SERVER`（`devecoErrorStatus` 的 403 不在 RATE_LIMIT 里），于是不记账也不换号
+ *    —— GitHub #295 的根因。两种 type 的区分**不靠 message 正则**，靠
+ *    {@link DevecoQuotaExhaustedError} 这个挂在 `LlmError.cause` 上的结构化标记。
+ * 3. 认证类（裸 `errorCode:4016` / `invalid accessToken` / code 401）→ `AUTH`，
  *    由调用方的 `refresh` 回调续期一次后重试。
- * 3. 上下文超限（宿主共享判据 `isContextWindowExceededError`）→
+ * 4. 上下文超限（宿主共享判据 `isContextWindowExceededError`）→
  *    `CONTEXT_WINDOW_EXCEEDED`（用宿主常量，不写字面量）。
- * 4. `InvalidModel` / `BadRequest` → `INVALID_REQUEST`（请求侧错误，换什么都不该重试）。
- * 5. `ModelServiceError` 与 5xx → 服务器类。
+ * 5. `InvalidModel` / `BadRequest` → `INVALID_REQUEST`（请求侧错误，换什么都不该重试）。
+ * 6. `ModelServiceError` 与 5xx → 服务器类。
  *
  * ⚠️ `403` **本身不代表认证失败**：本上游用 `code:"403"` 承载限流与未知模型
  *（`devecoErrorStatus` 的注释里有完整理由），故认证判据只认 `isDevecoAuthError`。
@@ -395,6 +407,7 @@ function devecoReasoningInfo(
 export function classifyDevecoFailureCode(error: DevecoUpstreamError | undefined): string {
   if (error === undefined) return 'SERVER'
   if (error.type === 'UserSessionLimitExceeded') return 'QUOTA_EXCEEDED'
+  if (error.type === 'QuotaExhausted') return 'QUOTA_EXCEEDED'
   if (isDevecoAuthError(error)) return 'AUTH'
   const detail = [error.type, error.code, error.message]
     .filter((part): part is string => typeof part === 'string' && part.length > 0)
@@ -406,6 +419,111 @@ export function classifyDevecoFailureCode(error: DevecoUpstreamError | undefined
   if (status === 429) return 'RATE_LIMIT'
   if (status === 400 || status === 422) return 'INVALID_REQUEST'
   return 'SERVER'
+}
+
+/**
+ * `QuotaExhausted` 的结构化判据（**只放在 `LlmError.cause` 上**，不塞进 `failure`）。
+ *
+ * ## 为什么必须结构化
+ *
+ * `QuotaExhausted` 与 `UserSessionLimitExceeded` 由 {@link classifyDevecoFailureCode}
+ * 映射到**同一个**宿主失败码 `QUOTA_EXCEEDED`（宿主只有这一个额度类），但动作相反：
+ *
+ * | | `UserSessionLimitExceeded`（新会话闸） | `QuotaExhausted`（账号 free quota 用尽） |
+ * |---|---|---|
+ * | 写 `modelRateLimits` | **不写**（换号救不了这个闸） | **写**（account + model） |
+ * | 换号重试 | **不换号** | **换号**（只在尚未 yield 任何 chunk 时） |
+ * | 退避 | `providerRetryAfterMs = 60s` | 由换号消耗；全池耗尽时按 resetAt |
+ *
+ * `LlmErrorOptions` 只允许 `status` / `providerRetryAfterMs` / `requestId` /
+ * `offloadImages` / `cause`（见宿主声明；塞未声明字段也进不了 frozen 的 `failure`）。
+ * ⇒ 用标准 `ErrorOptions.cause` 带一个可 `instanceof` 的标记对象。**不要**从
+ * `message` 正则反推类型：两型的文案都可能改，且模型正文里的普通文字会被误伤。
+ */
+export class DevecoQuotaExhaustedError extends Error {
+  readonly type = 'QuotaExhausted'
+  /** 该账号配额的重置时刻（UTC 毫秒；已按 UTC+8 解释并做过「已过去 → 兜底」处理）。 */
+  readonly resetAtMs: number
+
+  constructor(detail: string, resetAtMs: number) {
+    super(detail)
+    this.name = 'DevecoQuotaExhaustedError'
+    this.resetAtMs = resetAtMs
+  }
+}
+
+/** 这条错误是否由 `QuotaExhausted` 产生（= 应当写标记并换号的那一型）。 */
+export function isDevecoQuotaExhausted(error: unknown): boolean {
+  return typeof error === 'object' && error !== null
+    && (error as { cause?: unknown }).cause instanceof DevecoQuotaExhaustedError
+}
+
+/** `QuotaExhausted` 错误上的重置时刻（UTC 毫秒）；不是这一型时返回 `undefined`。 */
+export function devecoQuotaResetAtOf(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const cause = (error as { cause?: unknown }).cause
+  return cause instanceof DevecoQuotaExhaustedError ? cause.resetAtMs : undefined
+}
+
+/** 上游配额重置时刻的时区：报文里的 `YYYY-MM-DD HH:mm:ss` **没有时区后缀**，是 UTC+8 本地时间。 */
+const DEVECO_QUOTA_UTC_OFFSET_MS = 8 * 60 * 60 * 1000
+
+/**
+ * 从 `QuotaExhausted` 文案里取 `reset at <本地时间>`。
+ *
+ * 实测原文（GitHub #295）：
+ * `You have used up your free quota for the current cycle (used 100257104 tokens).`
+ * `Your quota will automatically reset at 2026-12-25 00:00:00. For a higher quota, ...`
+ *
+ * ⚠️ 那个时刻是 **UTC+8 本地时间**（华为账号服务器的时间口径，与
+ * `nextUtc8DayStartMs` 的 UTC+8 零点一致）—— 按 UTC 解释会早 8 小时，把
+ * 「今天早已重置过」的过期时刻写进 `modelRateLimits`，该账号马上又被选中。
+ */
+const DEVECO_QUOTA_RESET_PATTERN = /reset\s+at\s+(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?/iu
+
+/**
+ * 计算某条 `QuotaExhausted` 应有的 `resetAt`（UTC 毫秒）。
+ *
+ * - 文案里有**合法且在将来**的 `reset at YYYY-MM-DD HH:mm[:ss]` ⇒ 按 **UTC+8**
+ *   解释成 UTC 毫秒（`Date.UTC(…, h, m, s) - 8h`）。
+ * - 文案里没有、日期非法（`Date.UTC` 会把 2 月 30 日**滚动**成 3 月 2 日，必须回读
+ *   校验）、或解析出的时刻**已过去/等于现在** ⇒ 兜底到「**下一个 UTC+8 当日 24:00**」
+ *   （共享 helper `nextUtc8DayStartMs`，绝不写一个过去的标记 —— 那等于没标记）。
+ */
+export function devecoQuotaResetAtMs(
+  error: Pick<DevecoUpstreamError, 'message'> | undefined,
+  nowMs: number = Date.now(),
+): number {
+  const fallback = nextUtc8DayStartMs(nowMs)
+  const message = error?.message ?? ''
+  const match = DEVECO_QUOTA_RESET_PATTERN.exec(message)
+  if (match === null) return fallback
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const hour = Number(match[4])
+  const minute = Number(match[5])
+  const second = match[6] === undefined ? 0 : Number(match[6])
+  const localMs = Date.UTC(year, month - 1, day, hour, minute, second)
+  // `Date.UTC` 对越界字段会滚动（2026-02-30 → 2026-03-02），回读逐字段比对才挡得住。
+  const check = new Date(localMs)
+  if (check.getUTCFullYear() !== year
+    || check.getUTCMonth() !== month - 1
+    || check.getUTCDate() !== day
+    || check.getUTCHours() !== hour
+    || check.getUTCMinutes() !== minute
+    || check.getUTCSeconds() !== second) {
+    return fallback
+  }
+  const utcMs = localMs - DEVECO_QUOTA_UTC_OFFSET_MS
+  if (!Number.isFinite(utcMs) || utcMs <= nowMs) return fallback
+  return utcMs
+}
+
+/** 把重置时刻格式化成 **UTC+8** 的可读串（`YYYY-MM-DD HH:mm:ss（UTC+8）`，错误文案用）。 */
+export function formatDevecoQuotaResetAt(resetAtMs: number): string {
+  const shifted = new Date(resetAtMs + DEVECO_QUOTA_UTC_OFFSET_MS)
+  return `${shifted.toISOString().slice(0, 19).replace('T', ' ')}（UTC+8）`
 }
 
 /**
@@ -539,9 +657,17 @@ export interface DevecoAdapterOptions {
    *
    * 返回 `undefined` 表示「没有已登录账号」⇒ `stream()` 抛 `MISSING_CREDENTIAL`；
    * `listModels` / `resolveModel` 则回退兜底目录（**目录读取永不因没账号而抛错**）。
+   *
+   * ⚠️ `modelId` 必须由适配器传下来（`options.model`）并原样交给
+   * `pool.getAvailableAccount(id, modelId ?? '')`：它是**模型级**限流过滤的判据。
+   * 传空串会让池的 `modelRateLimits[modelId]` 过滤整体短路（`account-pool.ts` 的
+   * `if (modelId.length === 0) return true`）⇒ 刚写下的配额标记下次选号看不到，
+   * 该账号会立刻又被选中（GitHub #295 的第二处根因）。
    */
   readonly resolveCredential: (request: {
     readonly provider: string
+    /** 本次推理的模型 id；**目录路径不传**（目录读取与模型无关，也不该因此消耗限流状态）。 */
+    readonly modelId?: string
     readonly signal?: AbortSignal
   }) => Promise<DevecoCredential | undefined>
   /**
@@ -783,10 +909,12 @@ export class DevecoAdapter extends LlmAdapter {
   private async tryResolveCredential(
     provider: string,
     signal?: AbortSignal,
+    modelId?: string,
   ): Promise<DevecoCredential | undefined> {
     try {
       return await this.options.resolveCredential({
         provider,
+        ...modelId === undefined ? {} : { modelId },
         ...signal === undefined ? {} : { signal },
       })
     } catch {
@@ -794,12 +922,23 @@ export class DevecoAdapter extends LlmAdapter {
     }
   }
 
-  /** 取凭据，缺失即抛 `MISSING_CREDENTIAL`（推理路径用）。 */
-  private async requireCredential(provider: string, signal?: AbortSignal): Promise<DevecoCredential> {
+  /**
+   * 取凭据，缺失即抛 `MISSING_CREDENTIAL`（推理路径用）。
+   *
+   * ⚠️ `modelId` **必须**是本次请求的模型：它决定池按 `modelRateLimits[modelId]`
+   * 过滤候选（见 {@link DevecoAdapterOptions.resolveCredential}）。AUTH 之后重新
+   * 取号也一样传 —— 中途可能已有别的并发请求写下了该模型的限流标记。
+   */
+  private async requireCredential(
+    provider: string,
+    signal?: AbortSignal,
+    modelId?: string,
+  ): Promise<DevecoCredential> {
     let credential: DevecoCredential | undefined
     try {
       credential = await this.options.resolveCredential({
         provider,
+        ...modelId === undefined ? {} : { modelId },
         ...signal === undefined ? {} : { signal },
       })
     } catch (error) {
@@ -830,14 +969,40 @@ export class DevecoAdapter extends LlmAdapter {
    * 3. 图片模态准入（非多模态模型带图，上游会**整条请求**拒掉）；
    * 4. 从会话池取上游 `Session-Id` / `Chat-Id`（见模块头「生死线 1」）；
    * 5. 构造请求体（`deveco-messages.ts`），决定是否开结构化思考；
-   * 6. 发请求 → 消费 SSE；AUTH 类错误刷新一次后重试（**只在还没发出任何 chunk 时**）。
+   * 6. 发请求 → 消费 SSE；AUTH 类错误刷新一次后重试（**只在还没发出任何 chunk 时**）；
+   * 7. `QuotaExhausted`（账号 free quota 用尽，GitHub #295）⇒ 写 `modelRateLimits`
+   *    并**换号**重试（同样只在还没发出任何 chunk 时）。
+   *
+   * ## 两型 `QUOTA_EXCEEDED` 的动作必须分开（不能合流）
+   *
+   * | 上游 type | 写 modelRateLimits | 换号 | 说明 |
+   * |---|---|---|---|
+   * | `UserSessionLimitExceeded` | **不写** | **不换** | 新建会话闸；换号救不了该闸（§3/§4） |
+   * | `QuotaExhausted` | **写**（account+model） | **换** | 账号 free quota 用尽（§4）；只在 !delivered 时 |
+   *
+   * 区分靠 `LlmError.cause` 上 `DevecoQuotaExhaustedError` 这个结构化标记
+   *（见 `isDevecoQuotaExhausted` / `devecoQuotaResetAtOf`），**不靠 message 正则**。
+   *
+   * ## 换号的边界（逐条都有实测依据）
+   *
+   * - `tried` 是**本轮已试过的账号 id 集合**（跨迭代保留，只增不减）：传给
+   *   `pool.getAvailableAccount(id, model, tried)` 做排除，池里没有未试过的号就
+   *   立刻抛「所有账号额度已用尽」—— **绝不无限循环**。每号最多试一次。
+   * - 每次换号后**重新 `acquireSession`**：`Session-Id` 的闸按账号算，且会话键
+   *   现在含账号身份（见 {@link acquireSession}）⇒ 不会拿 A 号的 `Session-Id`
+   *   配 B 号的 token。
+   * - `updateModelRateLimit` 的写盘失败**绝不掐断换号**（先记账、再换号；记账
+   *   失败只 warn）：记账是「下次别选它」，换号是「本次还能不能成」。
+   * - 已 yield 任何 chunk 之后出错 ⇒ **不换号、不重放**（同 AUTH 的 `delivered` 纪律）。
    */
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const provider = typeof options.provider === 'string' && options.provider.length > 0
       ? options.provider
       : this.product.id
     const requestedModel = options.model.trim()
-    let credential = await this.requireCredential(provider, options.signal)
+    // ⚠️ 初次取号就必须把模型传下去：模型级限流（modelRateLimits）是「账号×模型」的；
+    //    `pool.getAvailableAccount(id, '')` 会让过滤短路 ⇒ 被标记的号又被选回来。
+    let credential = await this.requireCredential(provider, options.signal, requestedModel)
 
     // 复用**同一份**凭据取目录（见 `catalogFor` 的说明：不能重新取号）。
     const catalog = await this.catalogFor(credential, options.signal)
@@ -858,7 +1023,8 @@ export class DevecoAdapter extends LlmAdapter {
       options.messages as readonly { role: string, content: unknown }[],
       imageUrls,
     )
-    const session = await this.acquireSession(credential, options.sessionId)
+    // ⚠️ `let`：换号（QuotaExhausted）与 AUTH 重取号后都必须重新取会话（见 catch）。
+    let session = await this.acquireSession(credential, options.sessionId)
     // ⚠️ 预算夹取在这里先算一次：思考开关的判据是「本次真实输出预算 ≥ 512」，
     // 用未夹取的请求值判会误开思考（用户给 100000 而目录想 32000 时，夹取后仍 ≥512，
     // 这个方向无害；真正有害的是反过来：用户给 200 却因为目录上限大而误判）。
@@ -887,6 +1053,39 @@ export class DevecoAdapter extends LlmAdapter {
     })
 
     let refreshed = false
+    /**
+     * 本轮请求**已试过的账号 id**（`tried`）—— 换号时传给
+     * `pool.getAvailableAccount(…, tried)` 排除。
+     *
+     * ⚠️ 必须**跨迭代保留、只增不减**：每次迭代新建会让池在两个号之间来回
+     * 无限循环（qoder 踩过）；换到的下一号马上 `add`，否则池可能把它再给一次。
+     */
+    const tried = new Set<string>()
+    /**
+     * 当前凭据对应的账号 id（写 `modelRateLimits` 用）。
+     *
+     * `resolveCredential` 只返回凭据、不带 id ⇒ 初次用
+     * `pool.findAccountIdByCredential(id, credential.access_token)` 反查
+     * （非 codearts 的 provider 比对 `access_token`，本渠道凭据字段名正因此
+     * 必须是 `access_token`，见 `deveco.ts` 的 `DevecoCredential` 头注）。
+     * 换号时直接用 `next.entry.id`（**比再反查更可靠**：那正是池刚交给我们的号）。
+     * 反查为空（例如回退到默认单凭据 ref / 账号被停用）⇒ 不知道记给谁，
+     * 这一轮**只换号、不记账**（见下方）。
+     */
+    let currentAccountId = ''
+    if (this.options.accountPool !== undefined) {
+      try {
+        currentAccountId = await this.options.accountPool.findAccountIdByCredential(
+          this.product.id, credential.access_token,
+        )
+      } catch { /* 反查失败不影响请求：只是这一轮不能写限流标记 */ }
+    }
+    if (currentAccountId.length > 0) tried.add(currentAccountId)
+    /**
+     * 本轮见过的 `QuotaExhausted` 重置时刻（取**最早**的那个给「全池耗尽」的
+     * 错误用：所有账号都满额时，最早解禁的号决定用户何时该再试）。
+     */
+    let earliestQuotaResetAtMs: number | undefined
     for (;;) {
       let delivered = false
       try {
@@ -921,11 +1120,97 @@ export class DevecoAdapter extends LlmAdapter {
             throw error
           }
           try {
-            credential = await this.requireCredential(provider, options.signal)
+            credential = await this.requireCredential(provider, options.signal, requestedModel)
+            // ⚠️ AUTH 重取号可能拿到**另一个**账号（resolveCredential 是池的
+            //    「下一个可用号」）⇒ 会话必须跟着走（键含账号身份，见 acquireSession）。
+            session = await this.acquireSession(credential, options.sessionId)
+            /**
+             * ⚠️ 顺手把 `currentAccountId` 也对齐到新凭据（同初始取号的反查）。
+             * 不对齐的后果：之后真撞 `QuotaExhausted` 会把标记记到**旧账号**头上
+             * （错账），且 `tried` 漏掉新号 ⇒ 池可能把新号再给一次。
+             * 反查为空 ⇒ 清空（不能留着旧 id 继续用错账）；这一轮就不记账。
+             */
+            currentAccountId = ''
+            if (this.options.accountPool !== undefined) {
+              try {
+                currentAccountId = await this.options.accountPool.findAccountIdByCredential(
+                  this.product.id, credential.access_token,
+                )
+              } catch { /* 反查失败不影响请求：只是这一轮不能写限流标记 */ }
+            }
+            if (currentAccountId.length > 0) tried.add(currentAccountId)
           } catch {
             throw error
           }
           continue
+        }
+        /**
+         * `QuotaExhausted`（账号 free quota 用尽）：与 `UserSessionLimitExceeded`
+         * 同码 `QUOTA_EXCEEDED`，但**要写标记 + 换号**。只认结构化 cause，
+         * 绝不让 `UserSessionLimitExceeded` 落进这一段（它的 `cause` 是 undefined）。
+         */
+        const quotaResetAtMs = devecoQuotaResetAtOf(error)
+        if (quotaResetAtMs !== undefined) {
+          if (earliestQuotaResetAtMs === undefined || quotaResetAtMs < earliestQuotaResetAtMs) {
+            earliestQuotaResetAtMs = quotaResetAtMs
+          }
+          if (currentAccountId.length > 0 && this.options.accountPool !== undefined) {
+            /**
+             * ⚠️ 用 **`requestedModel`（已 trim）**而不是原始 `options.model`：
+             * `updateModelRateLimit` 落库前会 trim，而 `getAvailableAccount` 的
+             * `modelRateLimits[modelId]` 过滤是**精确匹配** ⇒ 带空格的模型 id
+             * 会写出一个永不命中的键（`account-pool.ts` 的脏键事故同型）。
+             */
+            try {
+              await this.options.accountPool.updateModelRateLimit(
+                currentAccountId, requestedModel, quotaResetAtMs,
+              )
+            } catch (markError) {
+              // 记账失败**绝不能掐断换号**（accio 对抗审计 P2-1 同型）。
+              this.options.warn?.(
+                `[deveco] 写入限流标记失败（账号 ${currentAccountId} / 模型 ${requestedModel}），`
+                + `仍继续换号：${errorMessage(markError)}`,
+              )
+            }
+          }
+          /**
+           * ⚠️ 只有**还没 yield 任何 chunk** 才换号重试：已流出去的内容不能重放
+           *（会造成「同一段回答出现两遍 + 工具调用可能被执行两次」）。
+           * 此时只记下标记（若账号 id 可知），原错误照常上抛。
+           */
+          if (!delivered && this.options.accountPool !== undefined) {
+            // 先把自己（本轮刚失败的那个号）放进排除集，再去池里取下一号。
+            if (currentAccountId.length > 0) tried.add(currentAccountId)
+            let next: { entry: { id: string }, credential: DevecoCredential } | null = null
+            try {
+              next = await this.options.accountPool.getAvailableAccount<DevecoCredential>(
+                this.product.id, requestedModel, tried,
+              )
+            } catch (poolError) {
+              // 池读盘失败 ⇒ 降级为「无下一号」，保留 QUOTA_EXCEEDED 语义（别冒裸 Error）。
+              this.options.warn?.(`[deveco] 从账号池取下一个账号失败：${errorMessage(poolError)}`)
+              next = null
+            }
+            /**
+             * 终止判据（防无限循环）：
+             * ① 池说没有候选（所有未试账号都受限/停用/不存在）；
+             * ② 池返回的 id 已在 `tried` 里（池没尊重 exclude 的坏实现）；
+             * ③ `currentAccountId` 未知时，池把**同一份凭据**又递回来（它没被
+             *    限流标记过滤掉，因为这一轮根本没法记账）。
+             */
+            if (next === null
+              || tried.has(next.entry.id)
+              || (currentAccountId.length === 0
+                && next.credential.access_token === credential.access_token)) {
+              throw this.quotaExhaustedError(earliestQuotaResetAtMs)
+            }
+            tried.add(next.entry.id)
+            currentAccountId = next.entry.id
+            credential = next.credential
+            // ⚠️ 会话与账号绑定：必须重新取（键含账号身份，不会复用旧号的 Session-Id）。
+            session = await this.acquireSession(credential, options.sessionId)
+            continue
+          }
         }
         throw error
       }
@@ -1349,8 +1634,15 @@ export class DevecoAdapter extends LlmAdapter {
    * 从会话池取上游会话。
    *
    * 键的语义（对应笔记 §3 的「1 Session-Id : 1 Chat-Id : N x-deveco-request」）：
-   * - 有 DSH `sessionId` ⇒ **按 DSH 会话**归键（同一会话内所有请求共享上游会话）；
-   * - 没有 ⇒ **账号级单会话**（按 `user_id` 归键；续期不会改变 `user_id`）。
+   * - 有 DSH `sessionId` ⇒ **按 DSH 会话 × 账号**归键（同一会话内所有请求共享上游会话）；
+   * - 没有 ⇒ **账号级单会话**（按账号身份归键）。
+   *
+   * ⚠️ **键必须含账号身份**（GitHub #295 顺手补的已知缺口，旧实现
+   * `session:${dshSessionId}` 不含账号）：`Session-Id` 的新建闸是**按账号**算的，
+   * 换号后拿 A 号的 `Session-Id` 配 B 号的 token 会让 B 号继续落在 A 号的会话上
+   * —— 既是 A 号的新会话额度被白白占用，也可能在 B 号上触发上游的跨账号校验。
+   * 账号身份取 `user_id`（续期不改变它；同号 refresh 后仍复用同一上游会话）；
+   * 缺 `user_id` 时退回 `access_token`（至少不会跨号复用 —— token 全串不同）。
    *
    * TTL = `DEVECO.sessionTtlMs`：过期才轮换，避免「每请求新会话」撞 ≈5 次/分钟闸门。
    */
@@ -1358,9 +1650,12 @@ export class DevecoAdapter extends LlmAdapter {
     credential: DevecoCredential,
     dshSessionId: unknown,
   ): Promise<DevecoSessionSlot> {
+    const accountIdentity = credential.user_id !== undefined && credential.user_id.length > 0
+      ? `user:${credential.user_id}`
+      : `token:${credential.access_token}`
     const sessionKey = typeof dshSessionId === 'string' && dshSessionId.length > 0
-      ? `session:${dshSessionId}`
-      : `account:${credential.user_id !== undefined && credential.user_id.length > 0 ? credential.user_id : 'default'}`
+      ? `session:${dshSessionId}|${accountIdentity}`
+      : `account|${accountIdentity}`
     const now = this.nowMs()
     const cached = this.sessions.get(sessionKey)
     if (cached !== undefined && now - cached.at < this.product.sessionTtlMs) {
@@ -1474,22 +1769,56 @@ export class DevecoAdapter extends LlmAdapter {
     const detail = normalized?.message !== undefined && normalized.message.length > 0
       ? normalized.message
       : text.trim().length > 0 ? text.trim().slice(0, 300) : `HTTP ${httpStatus}`
-    return this.toLlmError(detail, classifyDevecoFailureCode(normalized), httpStatus)
+    return this.toLlmError(detail, classifyDevecoFailureCode(normalized), httpStatus, normalized)
   }
 
   /** SSE 帧内错误 → `LlmError`（与 {@link upstreamError} 共用同一个组装点）。 */
   private upstreamErrorFromFrame(error: DevecoUpstreamError, httpStatus: number): LlmError {
-    return this.toLlmError(error.message, classifyDevecoFailureCode(error), httpStatus)
+    return this.toLlmError(error.message, classifyDevecoFailureCode(error), httpStatus, error)
   }
 
-  /** `LlmError` 的唯一组装点（`status` / `providerRetryAfterMs` 的口径只写在这里）。 */
-  private toLlmError(detail: string, code: string, httpStatus: number): LlmError {
+  /**
+   * `LlmError` 的唯一组装点（`status` / `providerRetryAfterMs` / `cause` 的口径只写在这里）。
+   *
+   * ⚠️ `QuotaExhausted` 时把 `{resetAtMs}` 放进 `cause`（标准的 `ErrorOptions.cause`）：
+   * `LlmErrorOptions` **没有**可放业务 marker 的字段（只有 status / providerRetryAfterMs /
+   * requestId / offloadImages / cause），而两种 `QUOTA_EXCEEDED` 的动作相反 ⇒
+   * stream 的 catch 靠 `devecoQuotaResetAtOf(error)` 认这一型（见
+   * {@link DevecoQuotaExhaustedError}）。
+   */
+  private toLlmError(
+    detail: string,
+    code: string,
+    httpStatus: number,
+    upstream?: DevecoUpstreamError,
+  ): LlmError {
+    const quotaExhausted = upstream?.type === 'QuotaExhausted'
+    const resetAtMs = quotaExhausted === true ? devecoQuotaResetAtMs(upstream, this.nowMs()) : undefined
     return new LlmError(`deveco: ${detail}`, code, {
       // ⚠️ 上游常用 200 藏错误（形态 C）⇒ 只有真正的 HTTP 错误码才作为 status 上报。
       ...httpStatus >= 400 && httpStatus <= 599 ? { status: httpStatus } : {},
       // 限流：给宿主一个明确的退避时长（60 s），别让它 15 秒内重试 5 次全部命中外。
       ...code === 'QUOTA_EXCEEDED' ? { providerRetryAfterMs: DEVECO_RATE_LIMIT_COOLDOWN_MS } : {},
+      // 仅 `QuotaExhausted` 带这个结构化标记（`UserSessionLimitExceeded` 刻意不带）。
+      ...resetAtMs === undefined ? {} : {
+        cause: new DevecoQuotaExhaustedError(detail, resetAtMs),
+      },
     })
+  }
+
+  /**
+   * 「所有账号额度已用尽」的清晰错误（快速失败，不再无限重试）。
+   *
+   * `providerRetryAfterMs` = 距最早重置时刻的毫秒数（至少 1；resetAt 必在未来）——
+   * 让宿主在配额真正重置之前别再立刻重试，而不是按 `QUOTA_EXCEEDED` 的 60 s 冷却。
+   */
+  private quotaExhaustedError(resetAtMs: number): LlmError {
+    const now = this.nowMs()
+    return new LlmError(
+      `deveco: 所有账号额度已用尽（配额将在 ${formatDevecoQuotaResetAt(resetAtMs)} 重置）`,
+      'QUOTA_EXCEEDED',
+      { providerRetryAfterMs: Math.max(1, resetAtMs - now) },
+    )
   }
 
   private nowMs(): number {

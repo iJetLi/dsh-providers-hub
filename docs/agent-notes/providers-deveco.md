@@ -78,43 +78,102 @@
   表现为「200 但空回复」。
 - 会话生命周期：默认 30 分钟 TTL 轮换；新建会话要有互斥 + 最小间隔（12 s），
   账号池换号时会话必须跟着换（`Session-Id` 的闸是**按账号**算的）。
-  ⚠️ **现状缺口**（2026-12-15 记录，本次未修）：会话键取 `session:${dshSessionId}` 时
-  **不含账号身份** ⇒ 多账号下换号后可能拿 A 号的 `Session-Id` 配 B 号的 token；
-  只有 `dshSessionId` 缺失时才按 `account:<user_id>` 分桶（见 §4 末「AUTH 重试的边界」）。
+  ✅ **会话键已含账号身份**（2026-12-24，GitHub #295 顺手补的 2026-12-15 缺口）：
+  `session:<dshSessionId>|<账号身份>`；无 `dshSessionId` 时 `account|<账号身份>`。
+  身份取 `user_id`（续期不改变它 ⇒ 同号 refresh 后仍复用同一上游会话），缺 `user_id`
+  时退回 `access_token`（至少绝不会跨号复用）。**换号 / AUTH 重取号后必须重新
+  `acquireSession`**（已在 `stream()` 的 catch 两处做到）—— 不能拿 A 号的
+  `Session-Id` 配 B 号的 token。
 - 撞闸后的冷却约 **40–60 s**【实测】：冷却期内再新建会话仍然得到同一个
   `UserSessionLimitExceeded` 帧。⇒ 本渠道把它冒泡成 `providerRetryAfterMs = 60 s`
   （取上界：宁可比上游多等一会儿，也不要让宿主在 15 秒内重试 5 次全部再撞一次）。
   ⚠️ **换账号救不了这个闸**（闸按账号的新会话数算，但根因是「又新建了会话」）⇒ 不要把它
-  登记成账号级限流、也不要靠换号绕过，正确动作是不再新建（会话池已经在做）。
+  登记成账号级限流（`modelRateLimits`）、也不要靠换号绕过，正确动作是不再新建
+  （会话池已经在做）。⚠️ 与它**同码不同动作**的 `QuotaExhausted`（账号 free quota
+  用尽）**要**写标记 + 换号 —— 见 §4.1。
 - **上游 ID 的形状复刻官方 CLI**【实测 + 代码】：`Session-Id` = `ses_` + 26 位主体
   （12 位 48 bit 时间戳 hex + 14 位 base62）= 30 字符，时间戳**降序**；`x-deveco-request` =
   `msg_` + 同形主体，时间戳**升序**；`Chat-Id` = 32 位小写 hex。上游对这几个头只校验
   **存在性**（`Chat-Id` 给 8 个字符也能过），但形状不对会被日志/风控当成非官方客户端
   ⇒ 仍按官方形状生成。
 
-## 4. 失败的「类别 → 动作」表（**本渠道不做请求级轮换**）
+## 4. 失败的「类别 → 动作」表（2026-12-24 GitHub #295 修订）
 
-> ⚠️ **本表 2026-12-15 合并审计（PR #246）按实现整体重写。** 旧表写满了「换号」与
-> 「写冷却标记」，而实现里**两者都不存在** —— 照旧表去加轮换的人会直接落进
-> AGENTS.md §5.1 记的那格真实事故（2026-10-06：认证类写冷却 ⇒ 上游对全池回 401 时
-> 一个请求内把 6 个号各封 24 h，整个 provider 死一天）。
+> ⚠️ **本表 2026-12-24 按 GitHub #295（DevEco 多账号额度耗尽不自动换号）重写。**
+> 旧版写「本渠道不做请求级轮换、没有 quota 这一类、`rateLimit:false`」—— 现在
+> 只有 `UserSessionLimitExceeded` 仍保持「**不写标记、不换号**」；`QuotaExhausted`
+> 走 **写 `modelRateLimits` + 换号**。
+>
+> ⚠️ **认证类仍然绝不能写冷却标记**（AGENTS.md §5.1，2026-10-06 真实事故：上游对
+> 全池回 401 时一个请求内把 6 个号各封 24 h）。认证类**只换号、不记账**。
 
-**本渠道不做请求级轮换**：`DevecoAdapter.stream()` 只用 `resolveCredential` 取到的
-**那一个**账号凭据跑完，代码里**没有** `tried` 集合、也没有
-`getAvailableAccount(exclude)` 循环。这与两件事自洽：
+### 4.1 两类 `QUOTA_EXCEEDED`：同码、动作相反（判据只看 `type`）
 
-- §3 的结论 —— 真正会拦人的闸是「新建上游会话」，且**换号救不了**
-  （闸按账号的新会话数算，根因是「又新建了会话」）；
-- `src/provider-registry.ts` 登记 `rateLimit: false` —— 适配器全文**不写**
-  `modelRateLimits`（连撞闸冷却也只经 `LlmError.providerRetryAfterMs` 冒泡给宿主），
-  故客户端「重测 / 重置」两个按钮点下去是**零请求、零清除**。
+| 上游 `type` | 实测报文形态 | 抛什么 | 写 `modelRateLimits`？ | 换号？ |
+|---|---|---|---|---|
+| `UserSessionLimitExceeded`（新会话闸） | HTTP 200 + SSE error，`code:"403"` | `QUOTA_EXCEEDED` + `providerRetryAfterMs = 60 s`（实测冷却 40–60 s，取上界） | **不写** | **不换** |
+| `QuotaExhausted`（账号 free quota 用尽） | **HTTP 403 application/json**（或 200 + 流内 error），`code:"403"` | `QUOTA_EXCEEDED`；写 `modelRateLimits[account][model] = resetAt`；换下一号 | **写**（account+model） | **换**（只在尚未 yield 任何 chunk 时） |
 
-⇒ 下表每一行的「换号」「写状态标记」都是**否**；唯一的自动动作是 AUTH 的
-**同请求内续期一次**（边界见下方小节）。
+- 两型映射到**同一个**宿主失败码 `QUOTA_EXCEEDED`（宿主只有这一个额度类）⇒ 区分
+  **不靠 message 正则**：`toLlmError` 对 `QuotaExhausted` 把
+  `DevecoQuotaExhaustedError{resetAtMs}` 挂到标准 `LlmError.cause` 上
+  （`LlmErrorOptions` 只有 `status` / `providerRetryAfterMs` / `requestId` /
+  `offloadImages` / `cause`，没有可塞业务 marker 的字段）；`stream()` 的 catch 用
+  `devecoQuotaResetAtOf(error)` 识别。`UserSessionLimitExceeded` 的 `cause` 是
+  `undefined` ⇒ **永远不进换号分支**。另导出 `isDevecoQuotaExhausted` 供测试/诊断。
+- `QuotaExhausted` 实测原文（报障者 @bcyw 2026-12-24 16:50 提供并核实，
+  `POST /sse/codeGenie/maas/v2/chat/completions`，带 Bearer + Chat-Id/Session-Id/x-deveco-*）：
+
+  ```json
+  {"error":{"message":"You have used up your free quota for the current cycle (used 100257104 tokens). Your quota will automatically reset at 2026-12-25 00:00:00. For a higher quota, please complete real-name verification.","type":"QuotaExhausted","code":"403"}}
+  ```
+
+  配额接口 `/sse/codeGenie/queryUsageQuota` 该账号 `userHourly: total=100000000
+  used=100257104 remaining=-257104 nextResetTime="2026-12-25 00:00:00"`；另一账号
+  `remaining=58971092`。`/codeGenie/credit/query` 仍 401 124002 ⇒ 走配额回退。
+- **resetAt**：从 message 的 `reset at YYYY-MM-DD HH:mm[:ss]` 解析；**那是 UTC+8
+  本地时间**（按 UTC 解释会早 8 小时 ⇒ 写下一个已过去的标记，等于没标记）⇒
+  `Date.UTC(y, m-1, d, h, mi, s) - 8h`。解析不到 / 日期非法（`Date.UTC` 会把
+  2026-02-30 滚成 3 月，必须回读校验）/ 解析时刻 `<= now` ⇒ 兜底
+  **`nextUtc8DayStartMs(now)`**（下一个 UTC+8 当日 24:00，与 zcode / codely 等额度类
+  同口径）。唯一实现是 `devecoQuotaResetAtMs`（`deveco-adapter.ts`）。
+- **换号循环（`stream()`）**：`tried` = 本轮已试账号 id（**跨迭代只增不减**）+ 当前
+  `accountId`：
+  - 初次 `accountId`：`pool.findAccountIdByCredential(DEVECO.id, credential.access_token)`
+    反查（非 codearts 的 provider 比对 `access_token`；本渠道凭据字段必须叫
+    `access_token` 的原因之一）。反查为空（回退默认 ref / 停用账号）⇒ 这一轮
+    **不记账、只换号**。
+  - 遇 `QuotaExhausted`：`await pool.updateModelRateLimit(currentAccountId,
+    requestedModel, resetAt)`（**写盘失败只 warn，绝不掐断换号**）→
+    `tried.add(currentAccountId)` → `pool.getAvailableAccount<DevecoCredential>(DEVECO.id,
+    requestedModel, tried)` → 有下一号则 `tried.add(next.entry.id)`、换 `credential`、
+    **重新 `acquireSession`** → `continue`；没有（或 `next.entry.id` 已在 `tried`，
+    或 `accountId` 未知且池递回同一 `access_token`）⇒ 抛
+    `deveco: 所有账号额度已用尽（配额将在 YYYY-MM-DD HH:mm:ss（UTC+8） 重置）`，
+    `providerRetryAfterMs` = 距**最早** `resetAt` 的毫秒数（≥1）。**每号最多试一次、
+    绝不无限循环**。
+  - **已经 yield 了任何 chunk 之后出错 ⇒ 不换号、不重放**（同 AUTH 的 `delivered`
+    纪律）；这一格仍可写标记（账号确实尽额），原错误原样上抛（60 s 冷却）。
+  - 换号 / AUTH 重取号后都**重新 `acquireSession`** —— 会话键**已含账号身份**
+    （§3；`session:<dshSessionId>|<user_id>`，缺 `user_id` 用 access_token），
+    不会拿 A 号 `Session-Id` 配 B 号 token。
+- **初次取号必须传 `options.model`**：`DevecoAdapterOptions.resolveCredential` 的
+  请求形状是 `{provider, modelId?, signal?}`；`stream()` 在初次取号（及 AUTH 重取号）
+  传 `requestedModel`，`index.ts` 的接线再按 `pool.getAvailableAccount(DEVECO.id,
+  modelId ?? '')` 透传。**目录路径不传 `modelId`**（与模型无关）。传空串会让池的
+  `modelRateLimits` 过滤整体短路（`if (modelId.length === 0) return true`）⇒ 刚写下的
+  标记下次选号看不到（#295 的第二处根因；trae 的「modelId 漏传」教训同型）。
+- **能力登记三处同改**（#295）：`provider-registry.ts` 的 `deveco.rateLimit` 去掉
+  `false`（恢复默认 true —— 现在真会写标记，必须保留「重测 / 重置」入口）；
+  `probeById.deveco`（单凭据，**不传 `accountPool` / `refresh` / `readImage`** ⇒
+  探测不写标记、不换号；传远端目录以覆盖不在兜底表的 `modelRateLimits` 键）；
+  `tests/helpers/provider-sets.ts` 的 `WRITES_RATE_LIMIT_PROVIDERS` 加 `deveco`。
+  ⚠️ 漏任一处 ⇒ 标记写进去却永远清不掉。
+
+### 4.2 其余类别（不加换号、不写标记；与旧表一致）
 
 | 类别 | 判据（本渠道专属，**按 `classifyDevecoFailureCode` 的判定顺序**） | 抛什么 | 续期并重试？ | 写状态标记？ |
 |---|---|---|---|---|
-| `rate_limit`（新会话闸） | `error.type === "UserSessionLimitExceeded"` —— **先判 type**：它的 `code` 是字符串 `"403"`，按 code 判会落到 403，进而被当成认证失败/无权限 | `QUOTA_EXCEEDED` + `providerRetryAfterMs = 60 s`（实测冷却 40–60 s，取上界） | 否 | **不写** |
 | `auth` | `isDevecoAuthError`：`errorCode:4016` / `code:"401"` / 文案 `invalid accessToken` / `type` 含 `auth` 字样。⚠️ **`403` 本身不算认证失败**（本上游用 `code:"403"` 承载限流与未知模型） | `AUTH` | **是，一次**（见下方「AUTH 重试的边界」） | **不写**（AGENTS.md §5.1：认证类写冷却 = 把网关故障放大成全池不可用） |
 | `context_window` | 宿主共享判据 `isContextWindowExceededError`（吃 `type` + `code` + `message` 的拼串） | `CONTEXT_WINDOW_EXCEEDED` | 否 | 不写 |
 | `invalid_model` | `error.type === "InvalidModel"` | `INVALID_REQUEST`（模型不在目录白名单时**请求前**就抛，文案带可选列表） | 否 | 不写 |
@@ -126,8 +185,9 @@
 | `transport` | 见过 `data:` 帧但**没有 `[DONE]`** = 传输中断；读流失败；首帧 60 s / 帧间 300 s 空闲超时 | `TRANSPORT` | 否 | 不写 |
 | `empty` | 一个 `data:` 帧都没有（网关直接回了 HTML/JSON），错误里带原文片段 | `SERVER` | 否 | 不写 |
 
-⚠️ **没有 `quota` 这一类**：旧表那一行臆测了一个上游业务类型（`Free…Exception` 形态），
-而代码里**零命中**（全仓 grep 无此符号名）—— 那是二手材料里的臆测类型，别照它去加分支。
+⚠️ **旧版「没有 `quota` 这一类」的说法已被 2026-12-24 实测推翻**：`QuotaExhausted`
+是真实存在的上游 `type`（HTTP 403 application/json，见 4.1）。旧表里那个
+`Free…Exception` 形态仍是臆测（代码零命中），**不要**照它加分支；只认 `type`。
 
 ⚠️ `WaitingInLine` 也**不是**错误类别：它只作为**首帧空闲超时**的依据（60 s，
 避免把「排队」误报成超时），没有任何分支按它分类。
@@ -161,13 +221,19 @@ if (code === 'AUTH' && !refreshed && !delivered && this.options.refresh !== unde
 - **只在尚未吐出任何 chunk 时**（`delivered`）：已经流出去的内容不能重放 ——
   重试会造成「同一段回答出现两遍 + 工具调用可能被执行两次」；
 - 续期**失败**不吞掉原始 AUTH 错误（只记一条 warn）：用户要看到的是「凭据失效」；
-- 重试**重新取号**（`resolveCredential`，池内可用账号优先），**没有** `tried` 集合、
-  也不为同一个请求逐个试账号 ⇒ 多账号场景下这一次可能落到另一个号上。
-  ⚠️ 与会话键 `session:${dshSessionId}`（不含账号身份）叠在一起，就存在
-  「A 号的 `Session-Id` 配 B 号的 token」这一缺口 —— **已知、本次未改**
-  （trigger 面窄：只有 AUTH 且尚未出 chunk 才走到这里）。
+- 重试**重新取号**（`resolveCredential`，池内可用账号优先；传 `requestedModel`），
+  可能落到另一个号上；**AUTH 不是配额类 ⇒ 不写 `modelRateLimits`**（认证类写冷却
+  会把网关故障放大成全池不可用）。它与 `QuotaExhausted` 共用同一个 `tried` 集合
+  （AUTH 换到的号也会被加入），所以一轮里不会被同一个号反复重放。
+- **AUTH 重取号后同样重新 `acquireSession`**：会话键已含账号身份（
+  `session:${dshSessionId}|<user_id>` / `account|<user_id>`，缺 `user_id` 回退
+  access_token）⇒ 不会「A 号的 `Session-Id` 配 B 号的 token」（§3 记录的缺口已于
+  #295 顺手补上）。
+- ⚠️ `AUTH` 与 `QuotaExhausted` 的 `delivered` 纪律相同：**已经 yield 任何 chunk
+  之后只上抛，不重试**（避免内容重放 / 工具调用重复执行）。
 
-⚠️ 将来若真要给本渠道加请求级轮换，**认证类仍然绝不能写冷却标记** —— 见 AGENTS.md §5.1。
+⚠️ 本渠道的请求级轮换**只对 `QuotaExhausted` 开着**（写标记 + 换号）；认证类即使
+换号也**绝不能写冷却标记** —— 见 AGENTS.md §5.1。
 
 ## 5. 目录与模型白名单
 

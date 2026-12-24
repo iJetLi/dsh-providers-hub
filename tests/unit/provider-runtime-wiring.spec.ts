@@ -622,12 +622,12 @@ describe('★ index.ts 的 probe 域接线（Task 8 复审补齐：此前零守�
     // `rateLimit: false`，与 officeace / astudio 同形。留空是**被验证的声明**
     // （下面那条「登记为不写标记的确实没有写点」会真跑源码确认）。
     ['doubao-adapter.ts', []],
-    // ⚠️ DevEco Code（2026-12-12）**不写** `modelRateLimits`：本家的限流是
-    //    「新建上游会话」闸门（≈5 次/分钟），由会话池（`DEVECO.sessionTtlMs` /
-    //    `newSessionMinGapMs`）与错误上的 `providerRetryAfterMs` 处理，**不落
-    //    池标记** ⇒ registry 里 `rateLimit: false`、不在 `probeById` 里。
-    //    留空是**被验证的声明**（下面那条「登记为不写标记的确实没有写点」会真跑）。
-    ['deveco-adapter.ts', []],
+    // ⚠️ DevEco Code（2026-12-24，GitHub #295）**会写** `modelRateLimits`：
+    //    `QuotaExhausted`（账号 free quota 用尽）写「账号×模型」标记并换号
+    //    ⇒ registry 里 `rateLimit` 省略（= true）、必须同时进 `probeById`
+    //    与 `WRITES_RATE_LIMIT_PROVIDERS`（否则标记写进去却永远清不掉）。
+    //    ⚠️ `UserSessionLimitExceeded`（新会话闸）仍然不写标记、不换号。
+    ['deveco-adapter.ts', ['deveco']],
   ]
 
   /**

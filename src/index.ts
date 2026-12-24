@@ -283,7 +283,7 @@ import { qurworkHeaders, qurworkModelsUrl, type QurworkCredential } from './qurw
 // accessToken）+ 长期 JWT 续期 + 自研 SSE ⇒ 独立适配器，不共用实现
 //（`AGENTS.md` 的「编排可抽象，协议不抽象」）。
 import { DevecoAuth } from './deveco-auth.js'
-import { registerDevecoLlm } from './deveco-adapter.js'
+import { DevecoAdapter, registerDevecoLlm } from './deveco-adapter.js'
 import { DEVECO } from './deveco-product.js'
 import {
   devecoAuthHeaders,
@@ -1312,6 +1312,31 @@ export const probeById: Record<string, NonNullable<ProviderRuntime['probe']>> = 
   codely: {
     createProbeAdapter: (_ref, credential) => new CodelyAdapter({
       credentialProvider: async () => credential as CodelyCredential | undefined,
+    }),
+  },
+  // DevEco Code（华为）→ GitHub #295（2026-12-24）起**会写** `modelRateLimits`：
+  // `QuotaExhausted`（账号 free quota 用尽）写「账号×模型」标记（重置时刻按
+  // message 的 UTC+8 本地时间解析）并换号。⇒ 与 accio / codely 同型：必须登记
+  // 探测适配器，否则标记写进去却永远清不掉（「重测 / 重置」查不到工厂）。
+  //
+  // 探测只喂**这一份**凭据（`resolveCredential` 恒返回它）；刻意**不传**
+  // `accountPool` / `refresh` / `readImage`：
+  // - 没有池 ⇒ `findAccountIdByCredential` 那条腿不存在 ⇒ 探测**不会写任何标记**、
+  //   也不会在探测里换号（「重测 A 账号」不会变成污染池的副作用）；
+  // - `refresh` 设为 no-op：凭据真过期就让它如实 AUTH 失败，不触发全局续期；
+  // - 目录：`modelRateLimits` 的键可能不在内置兜底表里 ⇒ 与主接线共用同一个
+  //   远端目录（不这样做，探测一个较新的模型会直接 `INVALID_REQUEST`）。
+  deveco: {
+    createProbeAdapter: (ref, credential) => new DevecoAdapter({
+      credentialRef: credentialRef(ref),
+      resolveCredential: async () => credential as DevecoCredential,
+      refresh: async () => {},
+      product: DEVECO,
+      fetchRemoteCatalog: (accessToken: string, signal?: AbortSignal) =>
+        fetch(devecoModelConfigUrl(DEVECO), {
+          headers: devecoAuthHeaders({ access_token: accessToken }),
+          signal: signal ?? AbortSignal.timeout(10_000),
+        }),
     }),
   },
 }
@@ -5902,11 +5927,17 @@ export function apply(ctx: Context): void {
   const devecoAdapter = registerDevecoLlm(ctx, {
     credentialRef: credentialRef(DEVECO.defaultCredentialRef),
     // 取号：池内「可用」账号优先（`getAvailableAccount` 已按 enabled / 封禁 /
-    // 模型级限流过滤；空 modelId = 不做限流过滤），没有池条目时回退默认单凭据 ref。
+    // 模型级限流过滤），没有池条目时回退默认单凭据 ref。
+    //
+    // ⚠️ **必须把适配器传来的 `modelId` 透传给 `getAvailableAccount`**（GitHub #295）：
+    // 适配器在初次取号 / AUTH 重取号时传 `options.model`；`QuotaExhausted` 换号后
+    // 写下的 `modelRateLimits[account][model]` 只有在下次选号传了同一个 modelId
+    // 时才会被过滤（传空串 = 不做限流过滤，刚标记的号立刻又被选中）。
+    // 目录路径不传 modelId（`modelId === undefined` ⇒ 空串，不做模型过滤）。
     // ⚠️ 形状不对的凭据必须返回 `undefined`（**不能**把残缺 JSON 当凭据发出去）：
     //    适配器据此报 `MISSING_CREDENTIAL`，而不是带病请求上游。
-    resolveCredential: async () => {
-      const picked = await pool.getAvailableAccount<DevecoCredential>(DEVECO.id, '')
+    resolveCredential: async ({ modelId }) => {
+      const picked = await pool.getAvailableAccount<DevecoCredential>(DEVECO.id, modelId ?? '')
       if (picked !== null && isDevecoCredential(picked.credential)) return picked.credential
       const resolved = await ctx.credentials
         .resolve(credentialRef(DEVECO.defaultCredentialRef))

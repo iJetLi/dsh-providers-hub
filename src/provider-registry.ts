@@ -1338,11 +1338,14 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
      *   保守解析，异常/未知结构必须回可读失败，不能伪造成 0。依据登记在
      *   `docs/agent-notes/providers-deveco.md` §7。
      * - `dailyCheckin: false` —— 未发现第一方签到能力，不推测签到端点。
-     * - `rateLimit: false` —— 依据：`src/deveco-adapter.ts` **不写** `modelRateLimits`
-     *   （429 不落池标记）。本家的限流是「新建上游会话」闸门，已由会话池
-     *   （`DEVECO.sessionTtlMs` / `newSessionMinGapMs`）与错误上的
-     *   `providerRetryAfterMs` 处理 ⇒ 客户端「重测 / 重置」两个按钮点下去是
-     *   **零请求、零清除**，故显式关入口（与 astudio / magicrew 同型同因）。
+     * - `rateLimit` **省略（= true）** —— GitHub #295（2026-12-24）起
+     *   `src/deveco-adapter.ts` **确实会写** `modelRateLimits`：`QuotaExhausted`
+     *   （账号 free quota 用尽，HTTP 403 + `type:"QuotaExhausted"`）写「账号×模型」
+     *   标记（重置时刻按 UTC+8 解析）并换号 ⇒ 必须保留客户端「重测 / 重置」入口
+     *   让用户能清掉标记。与 `probeById.deveco` / `WRITES_RATE_LIMIT_PROVIDERS`
+     *   **三处同改**（漏一处 ⇒ 标记写进去却永远清不掉）。
+     *   ⚠️ `UserSessionLimitExceeded`（新建上游会话闸）仍然**不写**标记、**不换号**
+     *   （由会话池 + `providerRetryAfterMs = 60s` 处理）—— 两型同码不同动作。
      * - `accountTest` 省略：探活要真发一次推理（消耗额度），且本家有独立限流闸门。
      * - `creditPackages` / `permanentLock` / `usesExpiryWindow` 省略：配额窗口虽有
      *   窗口级重置时刻（`nextResetTime`，映射为包的 cycleEndTime），但**没有逐包
@@ -1361,7 +1364,6 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     displayName: 'DevEco Code',
     logoClass: 'deveco',
     credits: { balance: true, dailyCheckin: false },
-    rateLimit: false,
     channel: true,
   },
   {
