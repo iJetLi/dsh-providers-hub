@@ -51,6 +51,8 @@ export interface VirtualModel {
 export interface CatalogModel {
   id: string
   name?: string
+  /** 目录下发的免费标记（可选；与 id 字面免费标识取并集，用于免费/付费分池）。 */
+  isFree?: boolean
 }
 
 /**
@@ -72,7 +74,12 @@ export function buildVirtualModels(
       // 警告过这个失效形态）。真实目录给空白的概率极低，但代价是全局的。
       if (typeof model?.id !== 'string' || model.id.trim().length === 0) continue
       const realName = typeof model.name === 'string' && model.name.length > 0 ? model.name : model.id
-      const mapped = canonicalKeyFor(provider, model.id, realName)
+      const mapped = canonicalKeyFor(
+        provider,
+        model.id,
+        realName,
+        model.isFree === true ? { isFree: true } : undefined,
+      )
       if (mapped === undefined) continue
       const entry: CandidateEntry = {
         provider,

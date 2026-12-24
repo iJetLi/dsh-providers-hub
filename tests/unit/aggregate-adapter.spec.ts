@@ -2085,7 +2085,7 @@ describe('★ 未接入临期折算的渠道：模型**仍然可见**（用户 2
     //    它**仍在聚合面板**里（`describeCatalog` 不受本过滤影响），
     //    用户在那里展开、逐条打开后它就回到选择器。
     const adapter = new AggregateAdapter(
-      makeCtx({ cline: [{ id: 'cline-free/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }] }),
+      makeCtx({ cline: [{ id: 'cline-pass/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }] }),
       { accountPool: pool, expiryProbe: async () => 100 },
     )
     await warmCatalog(adapter)
@@ -2107,11 +2107,11 @@ describe('★ 未接入临期折算的渠道：模型**仍然可见**（用户 2
     // ⚠️ 这条与上一条构成**一对**：只测「没打开时不显示」会让「打开后也不显示」
     //    的缺陷全绿（那是本仓库反复出现的「只测一个方向」形态）。
     const adapter = new AggregateAdapter(
-      makeCtx({ cline: [{ id: 'cline-free/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }] }),
+      makeCtx({ cline: [{ id: 'cline-pass/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }] }),
       {
         accountPool: pool,
         expiryProbe: async () => 100,
-        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'cline-free/deepseek-v4.1-flash': true } } }),
+        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'cline-pass/deepseek-v4.1-flash': true } } }),
       },
     )
     await warmCatalog(adapter)
@@ -2173,7 +2173,7 @@ describe('★ 未接入临期折算的渠道：模型**仍然可见**（用户 2
     const adapter = new AggregateAdapter(
       makeCtx({
         buddy: [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }],
-        cline: [{ id: 'cline-free/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }],
+        cline: [{ id: 'cline-pass/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }],
       }),
       { accountPool: pool, expiryProbe: async () => 100 },
     )
@@ -2196,12 +2196,12 @@ describe('★ 未接入临期折算的渠道：模型**仍然可见**（用户 2
     const adapter = new AggregateAdapter(
       makeCtx({
         buddy: [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash · x0.15' }],
-        cline: [{ id: 'cline-free/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash · x0.01' }],
+        cline: [{ id: 'cline-pass/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash · x0.01' }],
       }),
       {
         accountPool: pool,
         expiryProbe: async () => 100,
-        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'cline-free/deepseek-v4.1-flash': true } } }),
+        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'cline-pass/deepseek-v4.1-flash': true } } }),
       },
     )
     const catalog = await adapter.describeCatalog()

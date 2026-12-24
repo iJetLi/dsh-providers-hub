@@ -4929,7 +4929,10 @@ export class BuddyAdapter extends LlmAdapter {
             toolArgsInvalidBlocks(invalidArgBlocks),
           ) }
       : finishReason === 'length'
-        || finishReason === undefined && toolOrder.length > 0
+        // ⚠️ 断流判据必须看「连接结束的方式」，不能绑 `toolOrder.length > 0`
+        // （与 `openai-compat.ts` 的 `truncatedStream` 同口径）：正文段被掐断、
+        // 尚无工具调用时若报 `stop`，harness 以为模型正常答完，任务无报错中断。
+        || finishReason === undefined && !streamEnded
         || argsTruncated
         || proseCutByStopString
         || droppedUnnamedCalls && toolOrder.length === 0

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { LlmError } from '@deepseek-ai/dsh-llm'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { mergeLoomyRemoteCatalogs, LoomyAdapter, classifyLoomyFailure, loomyCooldownResetAtMs, parseLoomyRemoteModels, reasoningFromEfforts, recordsLoomyRateLimit, rotatesLoomyAccount, shouldRotateLoomyAccount } from '../../src/loomy-adapter.js'
 import { classifyRaccoonFailure } from '../../src/raccoon-adapter.js'
@@ -2283,5 +2284,34 @@ describe('Loomy 上游静默改写模型的告警（issue #249 问题 2）', () 
       status: 200, headers: { 'content-type': 'text/event-stream' },
     }))
     expect(warns).toHaveLength(1)
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 无账号池时 5xx 上游故障必须仍报 UPSTREAM（不得退化成宿主的 SERVER 重试）
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Loomy 上游 5xx 故障的错误码（无账号池路径）', () => {
+  const UPSTREAM_503 = JSON.stringify({
+    error: { message: '该模型服务暂时不可用，请切换其他模型试试', code: 503 },
+  })
+
+  it('★ 无 accountPool：5xx 上游故障报 UPSTREAM，而非 SERVER（避免宿主白重试 5 次）', async () => {
+    const adapter = makeAdapter({
+      fetchImpl: (async () => new Response(UPSTREAM_503, {
+        status: 503, headers: { 'content-type': 'application/json' },
+      })) as unknown as typeof fetch,
+    })
+    let caught: unknown
+    try {
+      for await (const _chunk of adapter.stream({
+        provider: 'loomy', model: 'spark-x2.6-low', messages: [{ role: 'user', content: 'hi' }],
+      } as never)) {
+        // 只为把请求跑完
+      }
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(LlmError)
+    expect((caught as LlmError).failure.code).toBe('UPSTREAM')
   })
 })

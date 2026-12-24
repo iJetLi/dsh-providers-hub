@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { RACCOON, RACCOON_TEXT_ONLY_MODELS, raccoonSupportsImageWith } from '../../src/raccoon-product.js'
 import { resetRaccoonIamConfirmCacheForTest } from '../../src/raccoon-iam-confirm.js'
-import { RACCOON_MAX_OUTPUT_TOKENS, RaccoonAdapter, clampRaccoonMaxTokens, classifyRaccoonFailure, registerRaccoonLlm } from '../../src/raccoon-adapter.js'
+import { RACCOON_MAX_OUTPUT_TOKENS, RaccoonAdapter, clampRaccoonMaxTokens, classifyRaccoonFailure, isRaccoonAccountPolicyBlock, recordsRaccoonRateLimit, registerRaccoonLlm, rotatesRaccoonAccount } from '../../src/raccoon-adapter.js'
 import type { RaccoonRemoteModel } from '../../src/raccoon-adapter.js'
 import type { RaccoonCredential } from '../../src/raccoon.js'
 import { raccoonDisplayName } from '../../src/raccoon.js'
@@ -1269,5 +1269,62 @@ describe('★ IAM 业务会话确认的接线（issue #147）', () => {
     const chatIndex = seen.findIndex((u) => u.includes('/chat/completions'))
     expect(confirmIndex, '对话入口必须先确认').toBeGreaterThanOrEqual(0)
     expect(confirmIndex).toBeLessThan(chatIndex)
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 账号级「异常调用行为 [200109]」（2026-12-24 真机取证：RaccoonMason 全模型受限）
+// ─────────────────────────────────────────────────────────────────────────────
+describe('raccoon 账号级异常调用限制 [200109]', () => {
+  const BODY_200109 = JSON.stringify({
+    code: 200109,
+    message: '检测到异常调用行为，当前账号已被临时限制使用 [200109]',
+  })
+
+  it('★ 识别 200109 业务码与文案双通道', () => {
+    expect(isRaccoonAccountPolicyBlock(BODY_200109)).toBe(true)
+    expect(isRaccoonAccountPolicyBlock('{"code":"200109","msg":"..."}')).toBe(true)
+    expect(isRaccoonAccountPolicyBlock('raccoon: 检测到异常调用行为，当前账号已被临时限制使用 [200109]')).toBe(true)
+    expect(isRaccoonAccountPolicyBlock('{"code":2001090}')).toBe(false)
+  })
+
+  it('★ 分类为 policy：可换号，但**绝不写逐模型冷却**（否则会写成 9 条 modelRateLimits）', () => {
+    expect(classifyRaccoonFailure(BODY_200109, 400)).toBe('policy')
+    expect(classifyRaccoonFailure(BODY_200109, 429)).toBe('policy')
+    expect(rotatesRaccoonAccount('policy')).toBe(true)
+    expect(recordsRaccoonRateLimit('policy')).toBe(false)
+  })
+
+  it('★ 撞 200109 时写账号级封禁标记，且不写 modelRateLimits', async () => {
+    const markBlocked = vi.fn(async () => undefined)
+    const updateRateLimit = vi.fn(async () => undefined)
+    const accountPool = {
+      markAccountPolicyBlocked: markBlocked,
+      updateModelRateLimit: updateRateLimit,
+      getAvailableAccount: async () => undefined,
+      findAccountIdByCredential: async () => 'acc-1',
+    } as unknown as AccountPool
+    const fetcher = (async (url: string) => {
+      if (url.includes('/iam/confirm')) return new Response('{}', { status: 200 })
+      return new Response(BODY_200109, { status: 400, headers: { 'content-type': 'application/json' } })
+    }) as unknown as typeof fetch
+    const adapter = new RaccoonAdapter({
+      credentialRef: 'RACCOON_ACCOUNT_1' as never,
+      resolveCredential: async () => ({ access_token: 'tok-200109-a', refresh_token: 'r' }),
+      refresh: async () => undefined,
+      fetchRemoteModels: async () => [],
+      fetchImpl: fetcher,
+      accountPool,
+    })
+    services.push(adapter as unknown as { [Symbol.dispose]?: () => void })
+    let caught: unknown
+    try {
+      await collect(adapter, { model: 'sn-sensenova-6-8-flash-lite' })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeDefined()
+    expect(markBlocked).toHaveBeenCalledWith('acc-1', expect.stringContaining('异常调用'))
+    expect(updateRateLimit).not.toHaveBeenCalled()
   })
 })

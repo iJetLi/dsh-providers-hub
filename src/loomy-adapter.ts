@@ -1714,6 +1714,29 @@ export class LoomyAdapter extends LlmAdapter {
        *   池的手动顺序就是最合理的次序。
        */
       let failureClass = classifyLoomyFailure(errorText, status)
+      /**
+       * ⚠️ **上游故障必须在换号门禁之前判定**（用户报障「讯飞有时候上游请求失败」）。
+       *
+       * `classifyLoomyFailure` 把「5xx + 上游网关故障文案」归成 `upstream`，而它的
+       * 处置是**不换号、不写冷却、抛 `UPSTREAM`**（宿主的可重试集合里没有
+       * `UPSTREAM`，故不会用同一个号退避重试 5 次）。
+       *
+       * 但原实现把这一层**放在** `if (accountPool && rotatesLoomyAccount(failureClass))`
+       * 里面：`rotatesLoomyAccount('upstream')` 恒为 `false` ⇒ 有池时整个块被跳过、
+       * 直接落到块尾那条 `failureClass === 'upstream' ? 'UPSTREAM'`；**没有账号池时
+       * 块根本不进入**，兜底出口用的是 `httpErrorCode(503)` = `SERVER` ⇒ 宿主按可重试
+       * 码退避重试 5 次（实测单会话多次触发，报文是纯 HTML 503 网关页）。
+       *
+       * ⇒ 把这一格提到 `rotatesLoomyAccount` 之前：上游故障一律不轮换、不写冷却、
+       *   直接以 `UPSTREAM` 抛，与是否有池无关。
+       */
+      if (failureClass === 'upstream') {
+        throw new LlmError(
+          `loomy: ${errorDetail(errorText)}${loomyRateLimitHint(errorText, status)}${loomyTraceHeadersOf(response.headers)}`,
+          'UPSTREAM',
+          { status },
+        )
+      }
       const accountPool = this.options.accountPool
       if (accountPool && rotatesLoomyAccount(failureClass)) {
         const tried = new Set<string>()

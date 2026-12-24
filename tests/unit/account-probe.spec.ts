@@ -145,6 +145,51 @@ describe('retestAccount', () => {
   })
 
   /**
+   * 账号级封禁（raccoon [200109] / buddy 11140）**不写** `modelRateLimits`，
+   * 若只遍历 `modelIds`，`tested === 0` 会直接短路 ⇒ 永远不调
+   * `clearAccountPolicyBlocked`，重测变成死路。补测模型由 RPC 层注入，
+   * 只探测、不写 `modelRateLimits`，且全部通过才清账号级封禁。
+   */
+  it('账号级封禁且无模型冷却时，用注入的补测模型探测、全部通过才清封禁且不写 modelRateLimits', async () => {
+    const pool = makePool([makeEntry({
+      modelRateLimits: undefined,
+      policyBlockedAtMs: Date.now() - 60_000,
+      policyBlockedMessage: '检测到异常调用行为，当前账号已被临时限制使用 [200109]',
+    })])
+    const probe = vi.fn(async (_entry: ProviderAccountEntry, modelId: string) => ({ modelId, ok: true }))
+    const result = await retestAccount(pool, 'buddy-1', {
+      probe,
+      blockedFallbackModels: ['m1', 'm2', 'm1'],
+    })
+
+    expect(result.tested).toBe(2)
+    expect(result.cleared).toEqual(['m1', 'm2'])
+    expect(probe).toHaveBeenCalledTimes(2)
+    expect(pool.policyCleared).toEqual(['buddy-1'])
+    expect(pool.cleared).toEqual([])
+    expect(pool.get('buddy-1')?.modelRateLimits).toBeUndefined()
+  })
+
+  it('账号级封禁补测只要有一个模型仍受限，就保留封禁标记', async () => {
+    const pool = makePool([makeEntry({
+      modelRateLimits: undefined,
+      policyBlockedAtMs: Date.now() - 60_000,
+    })])
+    const probe = vi.fn(async (_entry: ProviderAccountEntry, modelId: string) => (
+      modelId === 'm2' ? { modelId, ok: false, message: '仍受限' } : { modelId, ok: true }
+    ))
+    const result = await retestAccount(pool, 'buddy-1', {
+      probe,
+      blockedFallbackModels: ['m1', 'm2'],
+    })
+
+    expect(result.cleared).toEqual(['m1'])
+    expect(result.stillLimited).toEqual([{ modelId: 'm2', ok: false, message: '仍受限' }])
+    expect(pool.policyCleared).toEqual([])
+    expect(pool.get('buddy-1')?.policyBlockedAtMs).toEqual(expect.any(Number))
+  })
+
+  /**
    * 回归：限流是**滚动窗口**，上游每次都会把重置时刻往后推。若重测只报「仍受限」
    * 而不把新时刻写回，存储会一直停在第一次的旧值 —— 旧值一旦过期，
    * UI 的 `modelRateLimits[v] > Date.now()` 判为过期而**不再渲染「限额重置」**，

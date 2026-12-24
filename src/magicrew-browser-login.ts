@@ -778,6 +778,14 @@ export async function ensureMagicrewLoginPage(
 
 /** {@link createChromiumMagicrewLogin} 的依赖（生产缺省全接线；单测逐个注入）。 */
 export interface ChromiumMagicrewLoginDeps {
+  /**
+   * 会话工厂（**单测隔离关键**）：注入后不再启动真实 Chromium。
+   *
+   * ⚠️ 历史事故（2026-12-24 取证）：测试里写了 `sessionFactory` 并用 `as never` 绕过
+   * 类型检查，但本接口原先没有该字段 ⇒ 被静默忽略 ⇒ 单测真的拉起 `https://www.letsmagic.cn`
+   * 浏览器窗口，且测试故意断言「导航失败不得 dispose」⇒ 4 个测试窗口永远留在桌面上。
+   */
+  sessionFactory?: () => Promise<ChromiumSession>
   /** 产品常量（只用于诊断文案）。 */
   product?: MagicrewProduct
   /**
@@ -876,68 +884,45 @@ export async function createChromiumMagicrewLogin(
   }
   /** 两种站点写法（`www.` 前后），CDP 与磁盘两条腿共用同一口径。 */
   const hostnames = siteHostnames(hostname)
-  const executable = deps.executablePath ?? (deps.resolveBrowser ?? findBrowserExecutable)()
-  if (executable === undefined || executable.length === 0) {
-    /**
-     * ⚠️⚠️ 文案**必须**由 {@link browserNotFoundMessage} 生成（不自己编）：
-     * 它按平台说人话（macOS 上没有 scoop、`chrome.exe` 也不是那个文件名），
-     * 并回显「本进程看到的候选清单」——那是用户唯一能自查的东西。
-     *
-     * ⚠️ `tried` 只列**真的会被尝试**的候选（绝对路径 + 非空）：`findBrowserExecutable`
-     * 会跳过相对路径（空环境变量会拼出 `Google\Chrome\Application\chrome.exe`），
-     * 而 `browserCandidates()` 原样返回它们 ⇒ 不过滤就会宣称「已尝试 N 条」
-     * 而其中有几条根本没试过（该纪律的取证见 `chromium-session.ts` 同名注释）。
-     *
-     * ⚠️ 环境变量名用宿主共享的那个（`ZCODE_CHROME_PATH`）：`browserCandidates`
-     * **只读它**，换一个名字写文案等于骗用户去设一个不会被读的变量。
-     */
-    throw new BrowserDeploymentError(
-      '超级麦吉: 找不到可用的浏览器（网页版登录需要本机有一个 Chromium 内核浏览器）。'
-        + browserNotFoundMessage(deps.platform ?? process.platform, 'ZCODE_CHROME_PATH', {
-          tried: browserCandidates({ platform: deps.platform })
-            .filter((candidate) => candidate.length > 0 && isAbsolute(candidate)),
-          overrideValue: process.env.ZCODE_CHROME_PATH,
-        }),
-      'browser-not-found',
-    )
-  }
+  const createSession = deps.sessionFactory ?? (async (): Promise<ChromiumSession> => {
+    const executable = deps.executablePath ?? (deps.resolveBrowser ?? findBrowserExecutable)()
+    if (executable === undefined || executable.length === 0) {
+      throw new BrowserDeploymentError(
+        '超级麦吉: 找不到可用的浏览器（网页版登录需要本机有一个 Chromium 内核浏览器）。'
+          + browserNotFoundMessage(deps.platform ?? process.platform, 'ZCODE_CHROME_PATH', {
+            tried: browserCandidates({ platform: deps.platform })
+              .filter((candidate) => candidate.length > 0 && isAbsolute(candidate)),
+            overrideValue: process.env.ZCODE_CHROME_PATH,
+          }),
+        'browser-not-found',
+      )
+    }
 
-  const session = new ChromiumSession({
-    executablePath: executable,
-    /**
-     * ⚠️⚠️ **窗口必须可见**（`hideWindow: false`）：用户要在这个窗口里自己登录。
-     * 缺省是 `true`（把窗口移出屏幕 / 进不了任务栏）—— 那是给 captcha 用的，
-     * 用在这里等于「点了没反应」。
-     */
-    hideWindow: false,
-    windowSize: '1024,800',
-    // 每次登录一个**一次性** profile（理由见文件头）。
-    profilePrefix: 'magicrew-login-',
-    initialUrl: url,
-    ...deps.readyTimeoutMs === undefined ? {} : { readyTimeoutMs: deps.readyTimeoutMs },
-    label: '超级麦吉',
-    notFoundHint: '（网页版登录需要本机有一个 Chromium 内核浏览器）',
-    ...deps.log === undefined ? {} : { log: deps.log },
+    const session = new ChromiumSession({
+      executablePath: executable,
+      // ⚠️⚠️ 登录窗口必须可见（`hideWindow: false`），用户要亲手操作。
+      hideWindow: false,
+      windowSize: '1024,800',
+      profilePrefix: 'magicrew-login-',
+      initialUrl: url,
+      ...deps.readyTimeoutMs === undefined ? {} : { readyTimeoutMs: deps.readyTimeoutMs },
+      label: '超级麦吉',
+      notFoundHint: '（网页版登录需要本机有一个 Chromium 内核浏览器）',
+      ...deps.log === undefined ? {} : { log: deps.log },
+    })
+    return session
   })
+  const session = await createSession()
   try {
     await session.start()
     // ⚠️⚠️ **导航失败不阻断登录**（2026-10-30 四路审计 P1 D-06 修）：
-    // 旧实现在这里抛错 ⇒ catch ⇒ dispose ⇒ `loginViaBrowser` 抛 ⇒ RPC 层
-    // `failLogin` ⇒ **占位账号被删**；而此时**窗口还开着**、用户完全可以
-    // 自己登录 ⇒ 用户看到「登录失败」却明明有个窗口在。
-    // ⇒ `ensureMagicrewLoginPage` 现在**自己**吞掉导航失败（只记 warn），
-    //    这里只保留一个**兜底 try**（防未来实现变回抛错时又删号）。
+    // 失败时**不关窗**（用户仍可手动登录），只记 warn。
     try {
       await (deps.ensureLoginPage ?? ensureMagicrewLoginPage)(session, url, deps.log)
     } catch (error) {
       deps.log?.(`[magicrew] 登录页未自动打开，窗口仍开着可手动操作：${String(error)}`)
     }
   } catch (error) {
-    /**
-     * ⚠️ 起不来时**必须** dispose：`launch()` 失败路径只 `kill()` 进程树，
-     * 临时 profile 目录由 `dispose()` 才删（它内部有退避重试）。
-     * 不调就会在 `%TEMP%` 里留下一个 `magicrew-login-*` 目录（每次失败一个）。
-     */
     session.dispose()
     throw error
   }

@@ -335,7 +335,7 @@ const RACCOON_RATE_LIMIT_COOLDOWN_MS = 3_600_000
  * 认证失败是**账号态**（凭据失效），不是「该模型冷却」；写标记会让池把无辜
  * 账号长期排除，且把网关侧故障放大成全池不可用。
  */
-export type RaccoonFailureClass = 'quota' | 'rate' | 'auth' | 'upstream' | 'other'
+export type RaccoonFailureClass = 'quota' | 'rate' | 'auth' | 'policy' | 'upstream' | 'other'
 
 /**
  * 判定失败类别（文案 + 状态码双通道，与 `isRateLimited` 同构）。
@@ -360,7 +360,32 @@ export type RaccoonFailureClass = 'quota' | 'rate' | 'auth' | 'upstream' | 'othe
  * 改动任一侧都必须同步另一侧，并跑 `tests/unit/loomy-adapter.spec.ts` 的
  * 「与 raccoon 对拍」段（同一批真实报文喂两个分类器，分叉即红）。
  */
+/**
+ * 商汤账号级「异常调用行为 / 临时限制使用」的结构化码（2026-12-24 真机取证）。
+ *
+ * 用户重测 RaccoonMason (3683) 时，全部 9 个模型都报
+ * `raccoon: 检测到异常调用行为，当前账号已被临时限制使用 [200109]`。
+ * 这是**账号级**风控（与 buddy 的 11140 同型），不是某个模型的限流或额度耗尽。
+ *
+ * ⚠️ 旧实现零识别 `200109` / 「异常调用行为」，于是走了 `isRateLimited` 的
+ * 「重置」文案兜底 ⇒ 给**每个模型**各写一条 `modelRateLimits` 冷却（实测 9 条），
+ * 既让账号在选号侧被逐模型筛空、又让用户看到「仍受限」却找不到恢复路径。
+ *
+ * 与 `auth` 同格处置：**换号、绝不写逐模型冷却**；
+ * 另外由 {@link isRaccoonAccountPolicyBlock} 单独标记账号级封禁。
+ */
+export const RACCOON_ABNORMAL_CALL_CODE = 200109
+
+/** 该报文是否是商汤账号级「异常调用行为」限制（结构化码 + 文案双通道）。 */
+export function isRaccoonAccountPolicyBlock(body: string): boolean {
+  if (body.length === 0) return false
+  if (/"code"\s*:\s*"?200109(?!\d)/.test(body) || /\[200109\]/.test(body)) return true
+  return /检测到异常调用行为|异常调用行为|已被临时限制使用/.test(body)
+}
+
 export function classifyRaccoonFailure(errorText: string, status: number): RaccoonFailureClass {
+  // 账号级异常调用限制优先于额度/限流文案判据（与 401/403 同格：只换号、不写冷却）。
+  if (isRaccoonAccountPolicyBlock(errorText)) return 'policy'
   // 认证类先判：403 可能只是权限/授权问题，绝不能落到 quota 而被写 24h 冷却。
   if (status === 401 || status === 403) return 'auth'
   const lower = errorText.toLowerCase()
@@ -404,7 +429,7 @@ export function classifyRaccoonFailure(errorText: string, status: number): Racco
  * 换谁都会失败；按原错误抛，避免吞成「均不可用」。
  */
 export function shouldRotateRaccoonAccount(errorText: string, status: number): boolean {
-  return classifyRaccoonFailure(errorText, status) !== 'other'
+  return rotatesRaccoonAccount(classifyRaccoonFailure(errorText, status))
 }
 
 /**
@@ -1049,6 +1074,15 @@ export class RaccoonAdapter extends LlmAdapter {
        */
       let failureClass = classifyRaccoonFailure(errorText, status)
       const accountPool = this.options.accountPool
+      // 账号级「异常调用行为 [200109]」：与 buddy 11140 同型，写**账号级封禁标记**
+      // （整账号排除选号、面板红条），绝不能走逐模型冷却（那会把 9 个模型
+      // 各写一条，误报成「该模型限流」且每轮都重新撞墙）。
+      if (accountPool && activeAccountId && isRaccoonAccountPolicyBlock(errorText)) {
+        await accountPool.markAccountPolicyBlocked?.(
+          activeAccountId,
+          errorDetail(errorText).slice(0, 200),
+        )
+      }
       if (accountPool && rotatesRaccoonAccount(failureClass)) {
         const tried = new Set<string>()
         if (activeAccountId) tried.add(activeAccountId)
@@ -1092,6 +1126,12 @@ export class RaccoonAdapter extends LlmAdapter {
           errorText = await response.text().catch(() => '')
           status = response.status
           failureClass = classifyRaccoonFailure(errorText, status)
+          if (isRaccoonAccountPolicyBlock(errorText)) {
+            await accountPool.markAccountPolicyBlocked?.(
+              activeAccountId,
+              errorDetail(errorText).slice(0, 200),
+            )
+          }
           await markCurrentAccount()
           if (failureClass === 'other') {
             // 新账号失败但不是可换号类别：按原错误分类抛出（buddy 同款）。
@@ -1101,7 +1141,7 @@ export class RaccoonAdapter extends LlmAdapter {
         throw new LlmError(
           `raccoon: 模型 ${options.model} 所有账号均不可用（${errorDetail(errorText)}）`,
           failureClass === 'rate' ? 'RATE_LIMIT'
-            : failureClass === 'auth' ? 'AUTH'
+            : failureClass === 'auth' || failureClass === 'policy' ? 'AUTH'
               // ⚠️ 上游故障用 UPSTREAM（不在宿主可重试集合里 ⇒ 不被白重试 5 次；
               //    也不是假原因 QUOTA_EXCEEDED）。详细理由见 loomy 同位置的注释。
               : failureClass === 'upstream' ? 'UPSTREAM'

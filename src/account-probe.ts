@@ -161,6 +161,14 @@ export interface ProbeDeps {
   probe?: (entry: ProviderAccountEntry, modelId: string) => Promise<ProbeModelResult>
   /** 单次探测超时；默认 {@link PROBE_TIMEOUT_MS}。 */
   timeoutMs?: number
+  /**
+   * 「账号只有 `policyBlockedAtMs`、没有 `modelRateLimits` 标记」时，
+   * **仅本次探测**补测的模型列表（不写入 `modelRateLimits`）。
+   *
+   * 由 RPC 层用目录模型注入（纯函数层零网络、不猜模型）。只有**全部通过**
+   * 才允许 `clearAccountPolicyBlocked` —— 与既有「证据强度足够」纪律一致。
+   */
+  blockedFallbackModels?: readonly string[]
 }
 
 /**
@@ -459,24 +467,38 @@ export async function retestAccount(
   }
 
   const modelIds = Object.keys(entry.modelRateLimits ?? {})
+  // ⚠️ 账号级封禁（如 raccoon [200109]、buddy 11140）**不写** `modelRateLimits`。
+  //    若只遍历 `modelIds`，`length === 0` 会提前返回 ⇒ 「重测」一发都不发、
+  //    也永远不会调 `clearAccountPolicyBlocked`，账号级封禁变成只能手动重置。
+  //    由调用方注入 `blockedFallbackModels` 补测（**只探测、不写入 `modelRateLimits`**），
+  //    且只有全部通过才走下方 `clearAccountPolicyBlocked`。
+  const blockedWithoutModels = modelIds.length === 0
+    && typeof entry.policyBlockedAtMs === 'number'
+    && entry.policyBlockedAtMs > 0
+  const probeOnlyIds = blockedWithoutModels
+    ? (deps.blockedFallbackModels ?? []).filter((id) => typeof id === 'string' && id.length > 0)
+    : []
+  const targetModels = modelIds.length > 0 ? modelIds : [...new Set(probeOnlyIds)]
   const result: ProbeAccountResult = {
     accountId,
     nickname: entry.nickname,
-    tested: modelIds.length,
+    tested: targetModels.length,
     cleared: [],
     stillLimited: [],
   }
-  if (modelIds.length === 0) return result
+  if (targetModels.length === 0) return result
 
   const probe = deps.probe ?? makeDefaultProbe(pool, deps.timeoutMs ?? PROBE_TIMEOUT_MS)
-  for (const modelId of modelIds) {
+  for (const modelId of targetModels) {
     const outcome = await probe(entry, modelId)
     if (outcome.ok) result.cleared.push(modelId)
     else result.stillLimited.push(outcome)
   }
 
   // 只有实测通过的模型才清除标记；仍受限/无法确认的一律保留。
-  if (result.cleared.length > 0) {
+  // ⚠️ 账号级封禁补测路径（`probeOnlyIds`）**刻意不清** `modelRateLimits`：
+  //    那条路径本来就不写模型冷却，`cleared` 里的模型名只是探测样本，清池会误删旧冷却。
+  if (modelIds.length > 0 && result.cleared.length > 0) {
     await pool.clearModelRateLimits(accountId, result.cleared)
   }
   // [patch-codearts-probe-ratelimit] 对「仍受限且上游给出了新重置时刻」的模型，

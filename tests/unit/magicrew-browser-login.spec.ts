@@ -424,18 +424,38 @@ describe('ensureMagicrewLoginPage', () => {
     const fakeSession = {
       start: async () => {},
       dispose: () => { disposed += 1 },
+      exited: false,
+      cdp: undefined,
       userDataDir: undefined,
-      waitForCredential: async () => undefined,
-      close: () => {},
-    } as unknown as Parameters<typeof createChromiumMagicrewLogin>[1] & object
+    } as unknown as import('../../src/chromium-session.js').ChromiumSession
     const created = await createChromiumMagicrewLogin(ORIGIN_CN, {
       sessionFactory: async () => fakeSession,
       ensureLoginPage: async () => { throw new Error('导航炸了') },
       log: (m) => logs.push(m),
-    } as never)
+    })
     expect(created, '导航失败不得冒泡（否则 RPC 层 failLogin 会删占位账号）').toBeDefined()
     expect(disposed, '导航失败**不得**关窗（用户还要手动登录）').toBe(0)
     expect(logs.join('\n')).toContain('导航炸了')
+    created.close()
+  })
+
+  it('★★ 注入 sessionFactory 时绝不允许调用浏览器探测（防 2026-12-24 测试漏开真窗口）', async () => {
+    const resolveBrowser = vi.fn(() => '/usr/bin/false')
+    const fakeSession = {
+      start: vi.fn(async () => {}),
+      dispose: vi.fn(),
+      exited: false,
+      cdp: undefined,
+      userDataDir: undefined,
+    } as unknown as import('../../src/chromium-session.js').ChromiumSession
+    const created = await createChromiumMagicrewLogin(ORIGIN_CN, {
+      sessionFactory: async () => fakeSession,
+      resolveBrowser,
+    })
+    expect(resolveBrowser).not.toHaveBeenCalled()
+    expect(fakeSession.start).toHaveBeenCalledTimes(1)
+    created.close()
+    expect(fakeSession.dispose).toHaveBeenCalledTimes(1)
   })
 })
 
