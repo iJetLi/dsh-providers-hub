@@ -1809,7 +1809,7 @@ token；该脚本是本地草稿、未入库）：
 
 - M16/M19 的原「重装 Response」经查是**死代码**（该响应在未命中端点拒绝后会随 refresh 重发被覆盖，失败路径只读 `response.status`）⇒ 按简化方案**删除**，不再有可变异点；保留 P9 锁「401 → refresh → resolveCredential 为空 ⇒ 抛 AUTH 且 `failure.status` 仍是 401」。
 - 未纳入本轮（记录为后续）：401/403 预读 `response.text()` 没有空闲超时/大小上限（P8：body 永不结束时会在预读处挂住）；`{"message":"not access_rejected"}` 仍因子串命中（否定句未收紧，word boundary 也解决不了否定）。
-- PR2（`create_agent_task` 主通道）在此之上把主对话切到官方客户端协议 `/api/agent/v3/create_agent_task`；PR1 合入后即使回退旧通道也能立刻给出真实原因而不是假 `AUTH` 和 60s 冷却。
+- PR2（`create_agent_task` 主通道）在此之上把主对话切到官方客户端协议 `/api/agent/v3/create_agent_task`；PR1 合入后即使回退旧通道也能立刻给出真实原因而不是假 `AUTH` 和 60s 冷却。**两个 PR 均已合入 master**（#293 → `c5f87062`，#294 → `1844c277`）：默认走新通道，`DSH_TRAE_CHAT_TRANSPORT=legacy` 可回退。
 
 ## `create_agent_task` 默认对话通道与回退开关（2026-12-24，issue #292 PR2）
 

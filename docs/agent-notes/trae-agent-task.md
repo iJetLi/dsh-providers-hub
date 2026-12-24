@@ -73,7 +73,7 @@
     - 若遇到**无结构化 code** 且属于空回答 / 未收到 `turn_completion` 提前断流 → 返回 HTTP 200 空 SSE 流，交 `consumeSse` 触发同账号一次空响应重试（不换号、不写冷却）；
     - 若遇到**无结构化 code** 的显式错误 → **直接抛 `LlmError(..., "SERVER")`**，**绝不伪造 4011**（伪造 4011 会把无辜账号写进 60s 冷却并触发无效换号）。
   - 一旦已经产出可见内容后流中断：带 code 的发 SOLO `event: error`（`consumeSse` 在 `gotAnyContent` 后不重放），无 code 的直接 `controller.error` 抛 `SERVER`，**绝不重放请求**（防重复扣费与重复正文拼接）。
-  - 上游 HTTP 非 2xx：保留原 HTTP status 与 body 返回，交 `stream()` 既有 `!response.ok` 路径处理（若合并了 PR1 的 `access-rejected` 分类，端点拒绝会自动走快速失败；未合并 PR1 时 `llm_utils_chat` 已非默认路径，不会打给它）。
+  - 上游 HTTP 非 2xx：保留原 HTTP status 与 body 返回，交 `stream()` 既有 `!response.ok` 路径处理（PR1 #293 的 `access-rejected` 分类已合入：端点拒绝会自动走快速失败）。
 - `token_usage` 映射成 SOLO 的**平铺** `prompt_tokens` / `completion_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens` / `reasoning_tokens`（`reasoning_tokens` 兼容从 `completion_tokens_details.reasoning_tokens` 取值），因为 `traeUsageFromTokenUsage` 只读平铺字段。
 
 ## 8. 开关与回退

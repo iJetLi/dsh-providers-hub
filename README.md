@@ -539,7 +539,7 @@ dsh
 **注意（腾讯 Marvis）**：其 `uskey` / `qimei36` 由插件纯 JS 现签；每个聊天请求前会向
 `snowflake.qq.com` 发一条 qimei36 申请请求（独立 8 秒超时、随机 MAC、伪设备字段），会带来额外的
 网络请求、失败面、隐私面与 ToS 风险；该实现依赖逆向常量，随上游客户端升级可能需要维护，
-并存在账号风控风险。相关合规/产品裁定仍待用户/维护者明确（见 `docs/agent-notes/providers-marvis.md`）。
+并存在账号风控风险。该路线已获用户 2026-12-23 批准（记录见 `docs/agent-notes/providers-marvis.md`）。
 
 ### 3.3 重点渠道能力与限制详解
 
