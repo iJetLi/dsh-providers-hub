@@ -102,6 +102,35 @@ export function deriveAgentTaskConversationId(sessionId: string | undefined): st
 }
 
 /**
+ * 为 `create_agent_task` 生成一个新的 `session_id`（GitHub issue #298）。
+ *
+ * ## 为什么必须换（真机实测，2026-12-24）
+ *
+ * TRAE CN 把 `create_agent_task` 的调用按 `session_id` 归到一个 `[+] project` 行下，
+ * 同一个 `session_id` **只接受 3 次无状态轮次**；第 4 次起上游返回流内
+ * `event:error {code:4000105,message:"missing history count exceeded for session <id>"}`。
+ * 请求体是自包含的（`history_id_list: []`，每轮历史全拍平进 `query` / `render_context`），
+ * 不依赖服务端历史 ⇒ 换一个新 `session_id` 就能继续。
+ *
+ * 实测对照（本机 4 个 TRAE 账号，`kimi-k3.2-flash`，2026-12-24）：
+ * - 同一 `session_id` 连续 4 轮：1-3 轮 200 出字，第 4 轮 `4000105`；
+ * - 第 5 轮换新 `session_id`（`conversation_id` 保持不变）⇒ 立刻恢复 200；
+ * - 只换 `conversation_id`、不换 `session_id` ⇒ 仍然 `4000105`。
+ * ⇒ 上游的计数器只认 `session_id`。
+ *
+ * ## 为什么是随机而不是「会话 id + 代次」的哈希
+ *
+ * 进程内的轮换计数（{@link TraeAdapter} 里）会随重启清零。若新 id 由
+ * `hash(dshSessionId, generation)` 确定性派生，重启后第一发会用回**旧的**第 0 代
+ * （= DSH 会话 id 原值）—— 若该会话重启前已用过 ≥3 轮，它就又撞 `4000105`，
+ * 而被重发的新 id 也可能早已用过 ⇒ 自愈失败。**随机一个新 id 一定没用过**，
+ * 重启后照样一次恢复。（同 v3 请求体默认的 `randomBytes(12).toString('hex')` 同形。）
+ */
+export function newAgentTaskSessionId(): string {
+  return randomBytes(12).toString('hex')
+}
+
+/**
  * 构造 `create_agent_task` 请求头。
  *
  * 设备号与机器指纹直接沿用 `traeSOLOHeaders`（内部已用 `resolveSoloDeviceId` 产出 uid 派生的
@@ -605,6 +634,12 @@ export interface BuildAgentTaskBodyOptions {
   temperature?: number
   stop?: readonly string[]
   sessionId?: string
+  /**
+   * 本次线上真正下发的 `session_id`（GitHub #298 的轮换值）。
+   * 缺省 = `sessionId`；轮换后传新 id 时，`conversation_id` 仍从原 DSH `sessionId` 派生
+   * （实测：只换 `session_id`、保持 `conversation_id` 不变即可恢复 200）。
+   */
+  taskSessionId?: string
   machineIdGeneration?: number
   signal?: AbortSignal
   maxImageBytes?: number
@@ -751,7 +786,8 @@ export async function buildAgentTaskRequest(
       rcFinal.variables = JSON.stringify(vars)
     } catch { /* ignore */ }
   }
-  if (opts.sessionId && opts.sessionId.trim()) bodyObj.session_id = opts.sessionId
+  const wireSessionId = opts.taskSessionId && opts.taskSessionId.trim() ? opts.taskSessionId : opts.sessionId
+  if (wireSessionId && wireSessionId.trim()) bodyObj.session_id = wireSessionId
 
   const sealed = seal(JSON.stringify(bodyObj))
   const headers = buildAgentTaskHeaders(credential, product, sealed, machineGen)

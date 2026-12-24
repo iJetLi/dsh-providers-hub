@@ -113,3 +113,58 @@
 - 路线说明：本实现按官方桌面客户端协议（AES-256-GCM 加密体 + `TraeClient/TTNet` 3.4.38 身份头）纯 JS 复刻 `create_agent_task` 对话；
   风险（封号史、逆向常量随客户端升级需维护、可能违反 ToS）由使用者承担。
 - **2026-12-24 用户就此路线表态后合入**（先按上述要求改掉明文密钥，再合入）。
+
+## 11. `session_id` 无状态轮次上限与每 3 轮轮换（GitHub #298，2026-12-25）
+
+### 现象
+
+默认 `create_agent_task` 通道下，**同一 DSH 会话第 4 轮**必报流内错误（HTTP 仍是 200）：
+
+```
+event: error {"code":4000105,"message":"missing history count exceeded for session <id>"}
+```
+
+且 4000105 不在 `TRAE_STREAM_ERROR_KINDS`，`streamErrorCode` 兜底成 `SERVER` ⇒ DSH 用**同一个 `session_id`** 重试 5 次（约 18s），每次都同样失败。
+
+### 真机实测（本机 4 个 TRAE 账号 × `kimi-k3.2-flash`，2026-12-24）
+
+| 轮次 | session_id | conversation_id | 结果 |
+|---|---|---|---|
+| 1-3 | 原 DSH 会话 id | 派生（稳定） | 200 出字 |
+| 4 | 原 DSH 会话 id | 派生（稳定） | **4000105** missing history count exceeded |
+| 5 | **新 id** | 保持派生值 | **200 恢复** |
+| 6 | 原 DSH 会话 id | **新 UUID** | 仍 4000105 |
+
+⇒ 上游的计数器**只认 `session_id`**（保持 `conversation_id` 不变、仅换 `session_id` 即可恢复）。
+请求体是自包含的（`history_id_list: []`，每轮历史全拍平进 `query` / `render_context`），不依赖服务端历史。
+TRAE CN 把无状态调用按 `session_id` 归到同一个 `[+] project` 行下，**最多 3 轮**。
+
+### 修法（`src/trae-adapter.ts` / `src/trae-agent-task.ts`）
+
+- 按 DSH 会话 id 记账 `{current, uses}`（Map，上限 256，**Map 插入序 FIFO** 淘汰 —— 不是 LRU）：
+  - 首代 `current = DSH 会话 id 原值`（**前 3 轮逐字节同旧行为**）；
+  - 每满 3 次 `send`（`TRAE_AGENT_TASK_SESSION_MAX_USES = 3`）换一个**随机** 24 位 hex
+    （`newAgentTaskSessionId()` = `randomBytes(12).toString('hex')`，与 v3Body 默认同形）；
+  - 计数口径是「wire send」：401 刷新重发 / 空响应重试 / 换号重发都会多计（只多不少 ⇒ 恒安全，每 id 最多出现 3 次）。
+- 收到流内 `4000105` 且**尚未产出任何内容**（`!gotAnyContent`）⇒ 内部哨兵
+  `TRAE_AGENT_TASK_SESSION_EXHAUSTED` ⇒ 外层**同账号** `forceNextAgentTaskSession` 换新 id
+  **重发一次**（不写冷却、不换号、不 refresh），用 `sessionExhaustedRetried`（**per-stream** Set）限一次；
+  换新仍 4000105 ⇒ 抛 `INVALID_REQUEST`（保留原文与 code，非 DSH 可重试码）。
+  **已产出正文后**遇到 4000105 不重放（防重复计费），同样 `INVALID_REQUEST`。
+- `BuildAgentTaskBodyOptions.taskSessionId`：线上下发的 `session_id`；**`conversation_id` 仍从原 DSH `sessionId` 派生**
+  （不能跟着换 —— 实测只换 `session_id` 就恢复）。
+- DSH 没传 `sessionId` ⇒ 不轮换（v3Body 每次 `randomBytes(12)`，本来就不受这条限制）。
+- **进程重启**：Map 归零 ⇒ 首轮用回原 DSH 会话 id；若它此前已耗尽，会得到一次零产出 4000105，
+  然后被「收到即换新重发」透明自愈（多 1 次必败请求）。**这就是新 id 必须随机、不能用 `hash(sessionId, gen)`
+  确定性派生**的原因 —— 重启后确定的「新一代 id」可能早已用过。
+- 上限 256 淘汰的会话等同「重启」：下次会用回原 id，由 4000105 兜底自愈。
+
+### 验证
+
+- 真机：同一 DSH `sessionId` 连续 **8 轮全 200**（修前第 4 轮必 4000105）。
+- 单测：`tests/unit/trae-agent-task.spec.ts` 新增 10 条（前 3 轮原值 / 第 4 轮换新且 conversation_id 不变 / 每 3 轮轮换 /
+  4000105 同账号重发成功不写冷却不换号 / 换新仍失败 ⇒ INVALID_REQUEST 只重发一次 / 已产出后不重放 /
+  无 sessionId 不轮换 / 两会话独立计数 / 同 adapter 第二个 stream 仍能自愈 / forceNext 重置 uses / 256 上限）。
+- 变异：去掉轮换 → 4 failed；去掉 4000105 哨兵 → 2 failed；删 INVALID_REQUEST 分支 → 1 failed；
+  per-stream→实例字段 → 1 failed；forceNext 不重置 uses → 1 failed；删上限淘汰 → 1 failed。
+- 残余风险：只验了 1 个模型 / 4 账号 / CN 端点；若上游以后改成也按 `conversation_id` 计，本修法需相应调整。

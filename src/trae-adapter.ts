@@ -68,7 +68,7 @@ import {
 } from './llm-register-compat.js'
 import { reportLedgerAccount } from './token-ledger.js'
 import { planSessionTitleThinking } from './session-title.js'
-import { isTraeAgentTaskChatEnabled, openAgentTaskStreamResponse } from './trae-agent-task.js'
+import { isTraeAgentTaskChatEnabled, newAgentTaskSessionId, openAgentTaskStreamResponse } from './trae-agent-task.js'
 // ⚠️ `detail` 那条腿**只留一份实现**（`openai-compat.ts`）：本仓库 6 份同义的
 // `errorDetail` 各写一条判据必然漂移（IKLBSH A1）。
 import { carriesOffloadedImage, detailFieldText, OFFLOADED_IMAGE_TEXT } from './openai-compat.js'
@@ -207,6 +207,26 @@ const TRAE_MAX_ROTATE = 3
 const TRAE_ROTATABLE_STREAM_ERROR = 'TRAE_ROTATABLE_STREAM_ERROR'
 
 /**
+ * `create_agent_task` 同一 `session_id` 的无状态轮次上限（GitHub issue #298 真机：3 轮）。
+ *
+ * 上游按 `session_id` 把无状态调用归到同一个 `[+] project` 行下，第 4 轮起返回流内
+ * `event:error {code:4000105, "missing history count exceeded for session <id>"}`。
+ * 请求体自包含（`history_id_list: []`）⇒ 每用完上限就换新一代 `session_id`（见
+ * {@link newAgentTaskSessionId}）；真机实测换新 `session_id` 立刻恢复 200，
+ * 只换 `conversation_id` 则仍然 4000105。
+ */
+const TRAE_AGENT_TASK_SESSION_MAX_USES = 3
+/** 按 DSH 会话跟踪代次的表上限（Map 插入序 FIFO 淘汰 —— 不是 LRU；防止长驻进程无限增长）。 */
+const TRAE_AGENT_TASK_SESSION_TRACK_LIMIT = 256
+
+/**
+ * 流内 `4000105`（同一 `session_id` 第 4 轮起）的**内部哨兵码**：
+ * 外层捕获后**换新一代 session_id 重发一次**（同账号、不写冷却、不换号），
+ * 重发仍报同一错才按终态 `INVALID_REQUEST` 抛出。绝不漏给 DSH。
+ */
+const TRAE_AGENT_TASK_SESSION_EXHAUSTED = 'TRAE_AGENT_TASK_SESSION_EXHAUSTED'
+
+/**
  * 哨兵错误的**结构化随行物**（2026-10-05 加）。
  *
  * 为什么不用 `LlmErrorOptions` 的自由字段：那是 dsh-llm 的**官方校验契约**
@@ -281,6 +301,13 @@ function streamErrorCode(code: number): string {
    * 是把**请求级故障放大成账号级风险**。
    */
   if (code === 4027) return 'INVALID_REQUEST'
+  /**
+   * `4000105` = 同一 `session_id` 的无状态轮次耗尽（GitHub #298）—— **确定性失败**，
+   * 重试必然同样失败；正常路径会在外层换新一代 `session_id` 重发（见
+   * {@link TRAE_AGENT_TASK_SESSION_EXHAUSTED}）。已产生产出后才遇到、或换新仍失败时
+   * 走这里：**不得**兜底成 `SERVER`（那会被 DSH 用同一个 session_id 再白重试 5 次）。
+   */
+  if (code === 4000105) return 'INVALID_REQUEST'
   return 'SERVER'
 }
 
@@ -892,6 +919,18 @@ export class TraeAdapter extends LlmAdapter {
    * {@link TraeAdapter.machineIdGeneration}）。
    */
   private sendCount = 0
+  /**
+   * `create_agent_task` 的 `session_id` 轮换状态（GitHub issue #298）。
+   *
+   * 上游按 `session_id` 计数：同一个最多 3 次无状态轮次，第 4 次起流内 `4000105`。
+   * 键 = DSH 会话 id（`GenerateOptions.sessionId`）；值 = `{ current, uses }`：
+   * `current` 是本代实际发出的 `session_id`（初始 = DSH 会话 id 原值 ⇒ **前 3 轮逐字节
+   * 同旧行为**），`uses` 是它已发出的请求数；到
+   * {@link TRAE_AGENT_TASK_SESSION_MAX_USES} 就换成 `newAgentTaskSessionId()`（**随机**，
+   * 不靠会话 id 派生 —— 进程重启后计数器清零时随机 id 一定没用过，见该函数注释）。
+   * 无 `sessionId`（DSH 没传）时**不轮换** —— v3Body 本来就给随机 id。
+   */
+  private readonly agentTaskSessions = new Map<string, { current: string, uses: number }>()
 
   constructor(private readonly options: TraeAdapterOptions) {
     super()
@@ -1686,6 +1725,8 @@ export class TraeAdapter extends LlmAdapter {
     // 空 SSE 的「同账号重试一次」必须**按账号**记，不能用循环 attempt 计数：
     // HTTP 429 换号也会让 attempt 递增，否则换号后的空 SSE 会被直接吃掉。
     const emptyRetried = new Set<string>()
+    /** GitHub #298：每个 DSH 会话在一次 `stream()` 里最多为「轮次耗尽」重发一次。 */
+    const sessionExhaustedRetried = new Set<string>()
     for (;;) {
       if (!response.ok) {
         const text = await response.text().catch(() => '')
@@ -1715,6 +1756,21 @@ export class TraeAdapter extends LlmAdapter {
         yield* this.consumeSse(response, options)
         return
       } catch (error) {
+        // ③ GitHub #298：`4000105` = 同一 session_id 的无状态轮次耗尽 ⇒ 换新一代
+        // session_id **同账号**重发一次（不写冷却、不换号、不 refresh）。只重试一次 ——
+        // 换新仍失败就如实抛 `INVALID_REQUEST`（非可重试码，DSH 不会拿同一个 session_id
+        // 再白重试 5 次）。`options.sessionId` 缺席时不轮换（上游每次用随机 id）。
+        if (error instanceof LlmError && error.code === TRAE_AGENT_TASK_SESSION_EXHAUSTED) {
+          const dshSession = typeof options.sessionId === 'string' && options.sessionId.trim() !== ''
+            ? options.sessionId : undefined
+          if (dshSession !== undefined && !sessionExhaustedRetried.has(dshSession)) {
+            sessionExhaustedRetried.add(dshSession)
+            this.forceNextAgentTaskSession(dshSession)
+            response = await this.send(credential, openaiBody, options)
+            continue
+          }
+          throw new LlmError(error.message, 'INVALID_REQUEST')
+        }
         // ② 流内可换号错误 → 标记当前账号 + 取下一个账号重发。
         if (error instanceof LlmError && error.code === TRAE_ROTATABLE_STREAM_ERROR) {
           // 无账号池 → 无从换号，如实抛出（去掉哨兵码，换真实语义）。
@@ -1808,7 +1864,10 @@ export class TraeAdapter extends LlmAdapter {
           maxContextWindow: remoteMeta?.maxContextWindow,
           maxModeOutputTokens: remoteMeta?.maxModeOutputTokens,
           maxMode: this.maxModeFor(options.model),
+          // GitHub #298：上游对同一 `session_id` 只接受 3 次无状态轮次 ⇒ 每满 3 轮换新一代。
+          // `conversation_id` 仍从原 DSH `sessionId` 派生（传入 sessionId 不动）。
           sessionId: options.sessionId,
+          taskSessionId: this.nextAgentTaskSession(options.sessionId),
           machineIdGeneration: machineGeneration,
           signal: options.signal,
         })
@@ -1869,6 +1928,50 @@ export class TraeAdapter extends LlmAdapter {
       }
       throw error
     }
+  }
+
+  /**
+   * 本轮 `create_agent_task` 该用哪个 `session_id`，并登记一次使用（GitHub #298）。
+   *
+   * - 没传 `sessionId` ⇒ 返回 `undefined`（调用方回落 v3Body 的随机 id，逐字节同旧行为）；
+   * - 首代 = DSH 会话 id 原值（**旧行为逐字节不变**，前 3 轮完全照旧）；
+   * - 每满 {@link TRAE_AGENT_TASK_SESSION_MAX_USES} 轮换一个随机新 id
+   *   （{@link newAgentTaskSessionId}）⇒ 第 4 轮起不再撞 `4000105`；
+   * - 收到 `4000105` 时外层调 {@link forceNextAgentTaskSession} 立刻换新（不等计数）。
+   *
+   * 表容量有上限（{@link TRAE_AGENT_TASK_SESSION_TRACK_LIMIT}）：插入新键时若已满，
+   * 淘汰最旧的一条（Map 插入序 FIFO；`get` 不刷新序）。被淘汰的会话等同「重启」：
+   * 下次会用回原 DSH 会话 id，若该原值已耗尽则由 4000105 兜底重发自愈（多 1 次零产出请求）。
+   */
+  private nextAgentTaskSession(sessionId: string | undefined): string | undefined {
+    if (typeof sessionId !== 'string' || sessionId.trim() === '') return undefined
+    let state = this.agentTaskSessions.get(sessionId)
+    if (state === undefined) {
+      state = { current: sessionId, uses: 0 }
+      if (this.agentTaskSessions.size >= TRAE_AGENT_TASK_SESSION_TRACK_LIMIT) {
+        const oldest = this.agentTaskSessions.keys().next()
+        if (!oldest.done) this.agentTaskSessions.delete(oldest.value)
+      }
+      this.agentTaskSessions.set(sessionId, state)
+    }
+    if (state.uses >= TRAE_AGENT_TASK_SESSION_MAX_USES) {
+      state.current = newAgentTaskSessionId()
+      state.uses = 0
+    }
+    state.uses += 1
+    return state.current
+  }
+
+  /** 上游已明确回 `4000105`：不管本轮计数，立刻换一个随机新 `session_id`（同账号重发用）。 */
+  private forceNextAgentTaskSession(sessionId: string | undefined): void {
+    if (typeof sessionId !== 'string' || sessionId.trim() === '') return
+    const existing = this.agentTaskSessions.get(sessionId)
+    const next = { current: newAgentTaskSessionId(), uses: 0 }
+    if (existing === undefined && this.agentTaskSessions.size >= TRAE_AGENT_TASK_SESSION_TRACK_LIMIT) {
+      const oldest = this.agentTaskSessions.keys().next()
+      if (!oldest.done) this.agentTaskSessions.delete(oldest.value)
+    }
+    this.agentTaskSessions.set(sessionId, next)
   }
 
   /**
@@ -2201,6 +2304,12 @@ export class TraeAdapter extends LlmAdapter {
                   // 已有输出则如实抛真实错误码（绝不重放，防重复计费）。
                   if (ev.errorCode !== undefined && ev.errorMessage !== undefined) {
                     const message = traeStreamErrorMessage(ev.errorCode, ev.errorMessage, options.model)
+                    // GitHub #298：`4000105` = 同一 `session_id` 的无状态轮次耗尽。尚未产出任何
+                    // 内容时抛哨兵，外层换新一代 `session_id` **同账号**重发一次（不写冷却、
+                    // 不换号）；已产出内容后不重放（防重复计费），走下面的 INVALID_REQUEST。
+                    if (ev.errorCode === 4000105 && !gotAnyContent) {
+                      throw new LlmError(message, TRAE_AGENT_TASK_SESSION_EXHAUSTED)
+                    }
                     if (isRotatableTraeStreamCode(ev.errorCode) && !gotAnyContent) {
                       // ⚠️ **errorCode 必须随哨兵带出**（2026-10-05 修）：外层标记
                       // 冷却时长按类别取（quota 24h / hard-plan 12h / soft 60s）。`LlmErrorOptions`

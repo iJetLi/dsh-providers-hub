@@ -1637,3 +1637,156 @@ describe('审查补守卫：M21a 出字后中断不重放不伪造 4011 / 默认
     expect(producedFrames).toBeLessThan(totalFrames)
   })
 })
+
+describe('GitHub #298：同一 session_id 无状态轮次上限（4000105）⇒ 每 3 轮换新 + 收到即换一次', () => {
+  const SESSION = 'dsh-session-298'
+  // GenerateOptions.sessionId 是品牌类型 SessionId；用例里按测试惯例断言成它。
+  const asSession = (v: string) => v as unknown as GenerateOptions['sessionId']
+  const S4000105 = () => agentSse([['error', { code: 4000105, message: 'missing history count exceeded for session ' + SESSION }]], false)
+
+  it('同一 DSH sessionId 连续 4 轮：前 3 轮 body.session_id 仍是原值（旧行为不变），第 4 轮换成新的 24 位 hex；conversation_id 仍稳定派生', async () => {
+    const { adapter, fetcher } = makeHarness({ responses: [textReplyEvents('a'), textReplyEvents('b'), textReplyEvents('c'), textReplyEvents('d')].map(e => agentSse(e)) })
+    for (let i = 1; i <= 4; i++) await drain(adapter, { sessionId: asSession(SESSION) })
+    expect(fetcher).toHaveBeenCalledTimes(4)
+    const bodies = [0, 1, 2, 3].map(i => decodeLastAgentRequest(fetcher.mock.calls[i]![1] as RequestInit).body)
+    expect(bodies[0]!.session_id).toBe(SESSION)
+    expect(bodies[1]!.session_id).toBe(SESSION)
+    expect(bodies[2]!.session_id).toBe(SESSION)
+    expect(bodies[3]!.session_id).not.toBe(SESSION)
+    expect(bodies[3]!.session_id).toMatch(/^[0-9a-f]{24}$/)
+    // conversation_id 仍从原 DSH 会话 id 派生、四轮一致（上游计数器只认 session_id）
+    for (const b of bodies) expect(b.conversation_id).toBe(deriveAgentTaskConversationId(SESSION))
+  })
+
+  it('第 4 轮起自动换新后不再撞 4000105：第 4 轮拿到新 session_id', async () => {
+    const { adapter, fetcher } = makeHarness({ responses: [textReplyEvents('a'), textReplyEvents('b'), textReplyEvents('c'), textReplyEvents('d'), textReplyEvents('e'), textReplyEvents('f'), textReplyEvents('g')].map(e => agentSse(e)) })
+    for (let i = 1; i <= 7; i++) await drain(adapter, { sessionId: asSession(SESSION) })
+    const ids = [0, 1, 2, 3, 4, 5, 6].map(i => decodeLastAgentRequest(fetcher.mock.calls[i]![1] as RequestInit).body.session_id)
+    expect(ids[3]).toBe(ids[4]); expect(ids[4]).toBe(ids[5])
+    expect(ids[6]).not.toBe(ids[3])
+    expect(new Set([ids[0], ids[3], ids[6]]).size).toBe(3)
+  })
+
+  it('★ 上游回 4000105（零产出）：同账号、换新 session_id 重发一次即成功 —— 不写冷却、不换号、不 refresh', async () => {
+    const { adapter, fetcher, pool, refresh } = makeHarness({
+      withPool: true,
+      responses: [S4000105(), agentSse(textReplyEvents('重发成功'))],
+    })
+    const chunks = await drain(adapter, { sessionId: asSession(SESSION) })
+    expect(joinedText(chunks)).toBe('重发成功')
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    const b1 = decodeLastAgentRequest(fetcher.mock.calls[0]![1] as RequestInit).body
+    const b2 = decodeLastAgentRequest(fetcher.mock.calls[1]![1] as RequestInit).body
+    expect(b1.session_id).toBe(SESSION)
+    expect(b2.session_id).not.toBe(SESSION)
+    expect(b2.conversation_id).toBe(b1.conversation_id)
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+    expect(pool.getAvailableAccount).not.toHaveBeenCalled()
+    expect(refresh).not.toHaveBeenCalled()
+  })
+
+  it('★ 换新后仍 4000105 ⇒ 抛 INVALID_REQUEST（不再兜底 SERVER），只重发一次', async () => {
+    const { adapter, fetcher, pool } = makeHarness({ withPool: true, responses: [S4000105(), S4000105()] })
+    let err: any
+    try { await drain(adapter, { sessionId: asSession(SESSION) }) } catch (e) { err = e }
+    expect(err).toBeTruthy()
+    expect(err.code).toBe('INVALID_REQUEST')
+    expect(String(err.message)).toContain('4000105')
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+    expect(pool.getAvailableAccount).not.toHaveBeenCalled()
+  })
+
+  it('已产出正文后才遇 4000105：不重放（防重复计费），直接 INVALID_REQUEST', async () => {
+    const raw = [
+      'event: thought\ndata: {"thought":"已产出前半句"}\n\n',
+      'event: error\ndata: {"code":4000105,"message":"missing history count exceeded for session ' + SESSION + '"}\n\n',
+    ].join('')
+    const { adapter, fetcher } = makeHarness({ responses: [new Response(raw, { status: 200, headers: { 'content-type': 'text/event-stream' } })] })
+    const seen: StreamChunk[] = []
+    let err: any
+    try {
+      for await (const ch of adapter.stream({ model: 'deepseek-v4.1-flash-1214', messages: [{ role: 'user', content: 'hi' }], sessionId: asSession(SESSION) } as unknown as GenerateOptions)) seen.push(ch)
+    } catch (e) { err = e }
+    expect(joinedText(seen)).toBe('已产出前半句')
+    expect(err?.code).toBe('INVALID_REQUEST')
+    expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
+  it('DSH 没传 sessionId ⇒ 不轮换（body.session_id 仍是每次随机的 24 位 hex，逐次不同）', async () => {
+    const { adapter, fetcher } = makeHarness({ responses: [agentSse(textReplyEvents('a')), agentSse(textReplyEvents('b'))] })
+    await drain(adapter); await drain(adapter)
+    const b1 = decodeLastAgentRequest(fetcher.mock.calls[0]![1] as RequestInit).body
+    const b2 = decodeLastAgentRequest(fetcher.mock.calls[1]![1] as RequestInit).body
+    expect(b1.session_id).toMatch(/^[0-9a-f]{24}$/)
+    expect(b2.session_id).toMatch(/^[0-9a-f]{24}$/)
+    expect(b1.session_id).not.toBe(b2.session_id)
+  })
+
+  it('两个不同 DSH 会话各自独立计数：A 用 3 轮后 A 换新，不影响 B 的第 1 轮仍用 B 原值', async () => {
+    const { adapter, fetcher } = makeHarness({ responses: [textReplyEvents('1'), textReplyEvents('2'), textReplyEvents('3'), textReplyEvents('4'), textReplyEvents('5')].map(e => agentSse(e)) })
+    for (let i = 0; i < 3; i++) await drain(adapter, { sessionId: asSession('sess-A') })
+    await drain(adapter, { sessionId: asSession('sess-A') })
+    await drain(adapter, { sessionId: asSession('sess-B') })
+    const ids = [0, 1, 2, 3, 4].map(i => decodeLastAgentRequest(fetcher.mock.calls[i]![1] as RequestInit).body.session_id)
+    expect(ids[0]).toBe('sess-A'); expect(ids[1]).toBe('sess-A'); expect(ids[2]).toBe('sess-A')
+    expect(ids[3]).not.toBe('sess-A')
+    expect(ids[4]).toBe('sess-B')
+  })
+})
+
+describe('GitHub #298 补守卫：per-stream 只重发一次 / forceNext 重置 uses / 256 上限淘汰', () => {
+  const SESSION = 'dsh-session-298b'
+  const S = (s: string) => s as unknown as GenerateOptions['sessionId']
+  const E4000105 = () => agentSse([['error', { code: 4000105, message: 'missing history count exceeded for session ' + SESSION }]], false)
+
+  it('同一 adapter 同一 sessionId 的第二个 stream 遇 4000105 仍能重发一次并成功（M10：sessionExhaustedRetried 必须是 per-stream，不能变成实例字段）', async () => {
+    const { adapter, fetcher } = makeHarness({
+      responses: [E4000105(), E4000105(), E4000105(), agentSse(textReplyEvents('第二个 stream 恢复'))],
+    })
+    // 第一个 stream：orig → 4000105 → 换新 → 又 4000105 → 抛 INVALID_REQUEST（共 2 fetch）
+    let e1: any
+    try { await drain(adapter, { sessionId: S(SESSION) }) } catch (e) { e1 = e }
+    expect(e1?.code).toBe('INVALID_REQUEST')
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    // 第二个 stream（同 adapter、同 sessionId）必须还能再换新重发一次并成功（fetch 3、4）
+    const chunks = await drain(adapter, { sessionId: S(SESSION) })
+    expect(joinedText(chunks)).toBe('第二个 stream 恢复')
+    expect(fetcher).toHaveBeenCalledTimes(4)
+  })
+
+  it('forceNext 之后 uses 从 0 重新计：新 session_id 能再用满 3 次（序列 orig → 新×3 → 再新）', async () => {
+    const { adapter, fetcher } = makeHarness({
+      responses: [E4000105(), ...Array.from({ length: 5 }, () => agentSse(textReplyEvents('ok')))],
+    })
+    // 第 1 次：orig 立即 4000105 → forceNext 换 A → 同 stream 重发成功（A 用 1 次）
+    await drain(adapter, { sessionId: S(SESSION) })
+    // 再 4 次：A 还有 2 次（第 2、3 次），第 4 次起换 B
+    for (let i = 0; i < 4; i++) await drain(adapter, { sessionId: S(SESSION) })
+    const ids = Array.from({ length: 6 }, (_, i) => decodeLastAgentRequest(fetcher.mock.calls[i]![1] as RequestInit).body.session_id)
+    expect(ids[0]).toBe(SESSION)
+    const A = ids[1]
+    expect(A).not.toBe(SESSION)
+    expect(ids[2]).toBe(A); expect(ids[3]).toBe(A)   // A 共 3 次（重发那次算 1）
+    expect(ids[4]).not.toBe(A)
+    expect(ids[4]).toBe(ids[5])
+  })
+
+  it('agentTaskSessions 上限 256：插入第 257 个会话时淘汰最旧的一条（Map 插入序 FIFO），forceNext 对未知键同样受上限约束', async () => {
+    const { adapter, fetcher } = makeHarness({
+      responses: Array.from({ length: 300 }, () => agentSse(textReplyEvents('ok'))),
+    })
+    for (let i = 0; i < 256; i++) await drain(adapter, { sessionId: S('s-298-' + i) })
+    const map = (adapter as any).agentTaskSessions as Map<string, unknown>
+    expect(map.size).toBe(256)
+    expect(map.has('s-298-0')).toBe(true)
+    await drain(adapter, { sessionId: S('s-298-256') })
+    expect(map.size).toBe(256)
+    expect(map.has('s-298-0')).toBe(false)
+    expect(map.has('s-298-256')).toBe(true)
+    // forceNext 对未知键：也走上限淘汰，不越界
+    ;(adapter as any).forceNextAgentTaskSession('s-298-256')
+    expect(map.size).toBe(256)
+    expect(fetcher.mock.calls.length).toBeGreaterThanOrEqual(257)
+  })
+})
