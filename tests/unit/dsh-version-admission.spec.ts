@@ -117,6 +117,26 @@ function declaredDshRequirements(): Array<{ field: string; name: string; range: 
   return out
 }
 
+/** `peerDependencies` 里已声明的最高 DSH minor（只看 peer；devDependencies 是开发基线不是承诺）。 */
+function highestDeclaredPeerMinor(): { major: number; minor: number } {
+  let major = -1
+  let minor = -1
+  for (const { field, range } of declaredDshRequirements()) {
+    if (field !== 'peerDependencies') continue
+    for (const part of range.split('||')) {
+      const m = part.trim().match(/^(?:\^|~|=)?(\d+)\.(\d+)\.\d+/)
+      if (m === null) continue
+      const maj = Number(m[1])
+      const min = Number(m[2])
+      if (maj > major || (maj === major && min > minor)) {
+        major = maj
+        minor = min
+      }
+    }
+  }
+  return { major, minor }
+}
+
 /** 某个包**实际安装**的版本（装不上就是 `undefined`，由用例如实报告）。 */
 function installedVersion(name: string): string | undefined {
   try {
@@ -249,27 +269,56 @@ describe.skipIf(host === undefined)(
    */
   it('★ 区间必须有上界（由运行时与声明区间派生，不写死）：最高已声明 minor + 2 必须被拒', () => {
     const [, runtimeMajor, runtimeMinor] = runtime.match(/^(\d+)\.(\d+)\./)!
-    let maxMajor = Number(runtimeMajor)
-    let maxMinor = Number(runtimeMinor)
-    for (const { field, range } of declaredDshRequirements()) {
-      if (field !== 'peerDependencies') continue
-      for (const part of range.split('||')) {
-        const m = part.trim().match(/^(?:\^|~|=)?(\d+)\.(\d+)\.\d+/)
-        if (m === null) continue
-        const maj = Number(m[1])
-        const min = Number(m[2])
-        if (maj > maxMajor || (maj === maxMajor && min > maxMinor)) {
-          maxMajor = maj
-          maxMinor = min
-        }
-      }
-    }
+    const declared = highestDeclaredPeerMinor()
+    const declaredIsHigher = declared.major > Number(runtimeMajor)
+      || (declared.major === Number(runtimeMajor) && declared.minor > Number(runtimeMinor))
+    const maxMajor = declaredIsHigher ? declared.major : Number(runtimeMajor)
+    const maxMinor = declaredIsHigher ? declared.minor : Number(runtimeMinor)
     const tooFar = `${maxMajor}.${maxMinor + 2}.0`
     const issue = evaluate(MANIFEST as unknown as object, {}, tooFar)
     expect(
       issue,
       `区间连 ${tooFar} 都接受 ⇒ 上界形同虚设，下一个未适配的大版本会被无条件放进来。`,
     ).toBeDefined()
+  })
+
+  /**
+   * ★ over-claim 闸门：上界锚点不能由声明自己抬。
+   *
+   * 上一条的 `tooFar = max(运行时, 声明最高 minor) + 2` 是**自指**的：往 peer 里追加
+   * `|| ^0.5.0` 会让 `tooFar` 从 0.6.0 一起抬到 0.7.0，其余断言全绿 —— 但 0.5.0
+   * 从未适配（M5a 实测）。声明的上界必须有**不由声明派生**的锚点：
+   * `peerDependencies` 已声明的最高 minor ≤ **实际安装运行时**的 minor + 2。
+   * 当前声明到 0.4（minor 4）≤ 运行时 0.2.2 的 minor 2 + 2 ⇒ 通过；
+   * 追加 `|| ^0.5.0` ⇒ 5 > 4 红；追加 0.5/0.6/0.7 ⇒ 7 > 4 红（M14）。
+   * 要适配更高的 minor，先升开发基线（devDependencies 的 dsh-app-boot）让运行时锚点先动，
+   * 不许只改声明。
+   */
+  it('★ peer 声明的最高 minor 不得超过实际安装运行时 +2（防声明自抬上界）', () => {
+    const [, rtMajor, rtMinor] = runtime.match(/^(\d+)\.(\d+)\./)!
+    const declared = highestDeclaredPeerMinor()
+    const ceilingMajor = Number(rtMajor)
+    const ceilingMinor = Number(rtMinor) + 2
+    const over = declared.major > ceilingMajor
+      || (declared.major === ceilingMajor && declared.minor > ceilingMinor)
+    expect(
+      over,
+      `peerDependencies 最高声明到 ${declared.major}.${declared.minor}，超出运行时 ${runtime} 的 +2 锚点 ${ceilingMajor}.${ceilingMinor}（over-claim）`,
+    ).toBe(false)
+  })
+
+  /**
+   * ★ 显式钉住「下一个未适配 minor」：运行时 minor +3 的 x.0.0 与其 alpha 预发布必被拒。
+   * 与上一条互补：上一条管声明别越界；这条直接验证宿主 gate 对越界版本真的返回 unmet。
+   * 版本由运行时派生（当前 0.2.2 ⇒ 0.5.0 / 0.5.0-alpha.1），不写死字面量。
+   */
+  it('★ 运行时 minor +3 的下一档必须被拒（0.5.0 与 0.5.0-alpha.1 均 unmet）', () => {
+    const [, rtMajor, rtMinor] = runtime.match(/^(\d+)\.(\d+)\./)!
+    const next = `${rtMajor}.${Number(rtMinor) + 3}`
+    for (const version of [`${next}.0`, `${next}.0-alpha.1`]) {
+      const issue = evaluate(MANIFEST as unknown as object, {}, version)
+      expect(issue, `区间接受了未适配的 ${version} ⇒ over-claim`).toBeDefined()
+    }
   })
 
   it('★ 区间禁止写成通配或裸 `>=`（防止绕过并集枚举把未适配版本放进来）', () => {
