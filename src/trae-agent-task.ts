@@ -1,24 +1,46 @@
 /**
  * TRAE 官方客户端对话主通道：`POST /api/agent/v3/create_agent_task` 桥接。
  *
- * 把 adapter 已序列化好的 OpenAI 风格请求（`rawOpenaiBody`）转成官方客户端 agent 任务请求
+ * 把 adapter 已序列化好的 OpenAI 风格请求转成官方客户端 agent 任务请求
  * （AES-256-GCM 加密体、官方 3.4.x 请求头、MCP 工具挂载与图片资源上传），并把上游返回的
- * agent 任务 SSE 实时翻译回 SOLO 事件（`output` / `token_usage` / `done` / `error`）字节流，
- * 包装成 HTTP 200 `Response` 交回 `TraeAdapter.consumeSse` —— 复用其全部思考抑制、DSML 归一化、
+ * agent 任务 SSE 实时翻译回 SOLO 事件（output / token_usage / done / error）字节流，
+ * 包装成 HTTP 200 Response 交回 TraeAdapter.consumeSse —— 复用其全部思考抑制、DSML 归一化、
  * 死循环守卫、工具参数完整性检查、换号冷却与空响应策略。
  *
- * 协议参考：magpie-community/plugins（MIT）与 shuishuipingan/trae2api-hub（MIT，图片上传流程）。
- * 报文编解码见 `./trae-agent-task-wire.js`（含完整 MIT 许可声明）。
+ * 协议参考：magpie-community/plugins（MIT，见 ./trae-agent-task-wire.js 头部许可声明）与
+ * shuishuipingan/trae2api-hub（MIT，图片上传与当前轮图片选择流程，许可声明如下）：
+ *
+ * MIT License
+ * 
+ * Copyright (c) 2026 Trae2API-Hub contributors
+ * 
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ * 
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ * 
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
  */
-
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { LlmError } from './llm-error-compat.js'
 import { sanitizeToolSchema } from './buddy-adapter.js'
 import { readWithIdleTimeout } from './sse.js'
 import type { TraeCredential } from './trae.js'
-import { resolveSoloDeviceId, traeSOLOHeaders } from './trae.js'
+import { resolveSoloDeviceId, traeMaxModeFields, traeSOLOHeaders, TRAE_MAX_CONTEXT_TOKENS } from './trae.js'
 import type { TraeProduct } from './trae-product.js'
 import {
+  offeredOf,
   seal,
   toolNote,
   toolsOf,
@@ -37,6 +59,20 @@ export const LEGACY_CHAT_PATH = '/api/agent/v3/llm_utils_chat'
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024
 const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024
 const DEFAULT_IDLE_TIMEOUT_MS = 120_000
+const IMAGE_UPLOAD_TIMEOUT_MS = 60_000
+export const HISTORICAL_IMAGE_PLACEHOLDER = '[历史图片（早前轮次已发过，本轮未重新附上）]'
+const TOOL_RESULT_IMAGE_TEXT = 'Attached image(s) from tool result:'
+
+/** 图片参数/格式校验失败（属客户端输入问题，映射为 INVALID_REQUEST，不触发换号或冷却）。 */
+class ImageValidationError extends Error {}
+
+/** 图片上传链路的上游 HTTP/协议故障（保持原始状态码语义，交给外层 HTTP 分类与换号策略）。 */
+export class ImageUploadHttpError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message)
+    this.name = 'ImageUploadHttpError'
+  }
+}
 
 /**
  * 历史含 `role: 'tool'` 结果时追加在 prompt **末尾**的续跑提示。
@@ -155,9 +191,48 @@ function partTextOf(part: unknown): string {
   return ''
 }
 
-/** 支持图片占位的消息拍平（`[Image #N]` 编号与上传后 `image_id` 顺序严格一一对应）。 */
+function hasOnlyToolResultCarrierText(content: unknown): boolean {
+  if (typeof content === 'string') return content.trim() === '' || content.trim() === TOOL_RESULT_IMAGE_TEXT
+  if (!Array.isArray(content)) return content == null
+  for (const p of content) {
+    if (isImagePart(p)) continue
+    const t = partTextOf(p).trim()
+    if (t && t !== TOOL_RESULT_IMAGE_TEXT) return false
+  }
+  return true
+}
+
+/**
+ * 当前是否处于「刚收到工具结果、等待模型继续作答」的轮次。
+ * 只看末尾连续的工具结果段（含 serializeTraeMessages 为工具结果内嵌图追加的载体 user 消息），
+ * 不会因为历史更早轮次曾调用过工具而在后续每个新用户提问里都追加续跑提示。
+ */
+export function hasCurrentToolResults(messages: unknown): boolean {
+  if (!Array.isArray(messages) || !messages.length) return false
+  let i = messages.length - 1
+  if (i >= 1 && isRecord(messages[i]) && String(messages[i].role ?? '').toLowerCase() === 'user'
+    && hasOnlyToolResultCarrierText(messages[i].content)
+    && isRecord(messages[i - 1]) && ['tool', 'function'].includes(String(messages[i - 1].role ?? '').toLowerCase())) {
+    i--
+  }
+  if (i < 0 || !isRecord(messages[i])) return false
+  return ['tool', 'function'].includes(String(messages[i].role ?? '').toLowerCase())
+}
+
+/**
+ * 支持图片占位的消息拍平。
+ * 只收集并编号**当前轮**（末尾连续 role=user 段）的图片为 [Image #N]，
+ * 历史轮次与工具结果里的图片一律替换为文字占位、不上传（避免每轮重复上传历史图片、也避免触发累计上限）。
+ * [Image #N] 编号与上传后写入 user_input.messages 的 image_id 顺序严格一一对应。
+ */
 export function flattenMessagesWithImages(messages: unknown): { prompt: string, system: string, imageUrls: string[] } | null {
   if (!Array.isArray(messages)) return null
+  let turnStart = messages.length
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (isRecord(m) && String(m.role ?? 'user').toLowerCase() === 'user') turnStart = i
+    else break
+  }
   const names = new Map<string, string>()
   for (const m of messages) {
     const calls = isRecord(m) && Array.isArray(m.tool_calls) ? m.tool_calls : []
@@ -170,15 +245,18 @@ export function flattenMessagesWithImages(messages: unknown): { prompt: string, 
   const blocks: string[] = []
   const system: string[] = []
   const imageUrls: string[] = []
-  const renderContent = (content: unknown): string => {
+  const renderContent = (content: unknown, isCurrentTurnUser: boolean): string => {
     const arr: unknown[] = content == null ? [] : typeof content === 'string' ? [content] : Array.isArray(content) ? content : [content]
     const pieces: string[] = []
     for (const p of arr) {
       if (isImagePart(p)) {
         const url = imageUrlOf(p)
-        if (url) {
+        if (!url) continue
+        if (isCurrentTurnUser) {
           imageUrls.push(url)
-          pieces.push(`[Image #${imageUrls.length}]`)
+          pieces.push('[Image #' + imageUrls.length + ']')
+        } else {
+          pieces.push(HISTORICAL_IMAGE_PLACEHOLDER)
         }
       } else {
         const t = partTextOf(p)
@@ -187,18 +265,19 @@ export function flattenMessagesWithImages(messages: unknown): { prompt: string, 
     }
     return pieces.join('\n').trim()
   }
-  for (const m of messages) {
+  for (let idx = 0; idx < messages.length; idx++) {
+    const m = messages[idx]
     if (!isRecord(m)) continue
     const role = String(m.role ?? 'user').toLowerCase()
     if (role === 'system' || role === 'developer') {
-      const t = renderContent(m.content)
+      const t = renderContent(m.content, false)
       if (t) system.push(t)
       continue
     }
     if (role === 'user') {
-      blocks.push('User: ' + renderContent(m.content))
+      blocks.push('User: ' + renderContent(m.content, idx >= turnStart))
     } else if (role === 'assistant') {
-      const t = renderContent(m.content)
+      const t = renderContent(m.content, false)
       let out = t ? 'Assistant: ' + t : 'Assistant:'
       const calls = Array.isArray(m.tool_calls) ? m.tool_calls : []
       for (const c of calls) {
@@ -207,15 +286,15 @@ export function flattenMessagesWithImages(messages: unknown): { prompt: string, 
         const name = String(fn.name ?? c.name ?? '').trim()
         let args: unknown = fn.arguments
         if (args && typeof args === 'object') args = JSON.stringify(args)
-        out += `\n[Assistant called tool ${name} (call_id=${String(c.id ?? '')}) with arguments: ${args === undefined ? '' : String(args)}]`
+        out += '\n[Assistant called tool ' + name + ' (call_id=' + String(c.id ?? '') + ') with arguments: ' + (args === undefined ? '' : String(args)) + ']'
       }
       blocks.push(out)
     } else if (role === 'tool' || role === 'function') {
       const id = String(m.tool_call_id ?? '')
       const name = String(m.name ?? names.get(id) ?? '').trim()
-      blocks.push(`Tool result (call_id=${id}${name ? ', name=' + name : ''}):\n` + renderContent(m.content))
+      blocks.push('Tool result (call_id=' + id + (name ? ', name=' + name : '') + '):\n' + renderContent(m.content, false))
     } else {
-      blocks.push(`${role}: ${renderContent(m.content)}`)
+      blocks.push(role + ': ' + renderContent(m.content, false))
     }
   }
   if (!blocks.length) return null
@@ -241,32 +320,19 @@ export function crc32Hex(buf: Uint8Array): string {
 
 const MIME_EXT: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' }
 
-function parseDataUrl(url: string): { buf: Buffer, mime: string, ext: string } | null {
+function loadImageData(url: string, maxSingle: number): { buf: Buffer, mime: string, ext: string } {
   const m = /^data:([^;,]+);base64,([\s\S]*)$/i.exec(url)
-  if (!m) return null
+  if (!m) {
+    throw new ImageValidationError('仅支持内联 data:image/(png|jpeg|webp|gif);base64 图片（不接受远程 URL 拉取）')
+  }
   const mime = m[1].trim().toLowerCase()
+  const ext = MIME_EXT[mime]
+  if (!ext) throw new ImageValidationError('不支持的图片格式：' + mime)
   const buf = Buffer.from(m[2], 'base64')
-  if (!buf.length) throw new Error('图片数据为空')
-  return { buf, mime, ext: MIME_EXT[mime] ?? 'png' }
+  if (!buf.length) throw new ImageValidationError('图片数据为空')
+  if (buf.length > maxSingle) throw new ImageValidationError('单张图片超过大小上限（' + buf.length + ' > ' + maxSingle + '）')
+  return { buf, mime, ext }
 }
-
-async function loadImageData(fetchImpl: typeof fetch, url: string, maxSingle: number): Promise<{ buf: Buffer, mime: string, ext: string }> {
-  const inline = parseDataUrl(url)
-  if (inline) {
-    if (inline.buf.length > maxSingle) throw new Error(`单张图片超过大小上限（${inline.buf.length} > ${maxSingle}）`)
-    return inline
-  }
-  if (/^https?:\/\//i.test(url)) {
-    const res = await fetchImpl(url, { method: 'GET' })
-    if (!res.ok) throw new Error(`拉取图片失败 HTTP ${res.status}`)
-    const mime = (res.headers.get('content-type') ?? 'image/png').split(';')[0].trim().toLowerCase()
-    const buf = Buffer.from(await res.arrayBuffer())
-    if (!buf.length || buf.length > maxSingle) throw new Error(`远程图片大小不合法（${buf.length}）`)
-    return { buf, mime, ext: MIME_EXT[mime] ?? 'png' }
-  }
-  throw new Error('不支持的图片 URL 格式（需 data:image/... 或 http(s) URL）')
-}
-
 function unwrapEnvelope(obj: unknown): Dict {
   if (!isRecord(obj)) return {}
   for (const k of ['Result', 'result', 'data', 'Data']) {
@@ -324,6 +390,23 @@ function cachePutImage(key: string, imageId: string): void {
   }
 }
 
+function withUploadTimeout(signal: AbortSignal | undefined): AbortSignal {
+  const timeout = AbortSignal.timeout(IMAGE_UPLOAD_TIMEOUT_MS)
+  return signal ? AbortSignal.any([signal, timeout]) : timeout
+}
+
+function normalizeUploadError(error: unknown, signal: AbortSignal | undefined): unknown {
+  if (signal?.aborted) return error
+  if (error instanceof ImageUploadHttpError) return error
+  if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+    return new ImageUploadHttpError(504, '图片上传请求超时：' + error.message)
+  }
+  if (error instanceof TypeError) {
+    return new ImageUploadHttpError(502, '图片上传网络错误：' + error.message)
+  }
+  return new ImageUploadHttpError(502, '图片上传响应解析失败：' + (error instanceof Error ? error.message : String(error)))
+}
+
 async function uploadImageBytes(
   fetchImpl: typeof fetch,
   agentHost: string,
@@ -334,58 +417,61 @@ async function uploadImageBytes(
   mime: string,
   ext: string,
   signal?: AbortSignal,
-): Promise<string> {
-  const cacheKey = `${credential.uid}:${createHash('sha256').update(buf).digest('hex')}`
+): Promise<{ imageId: string, fromCache: boolean }> {
+  const cacheKey = String(credential.uid) + ':' + createHash('sha256').update(buf).digest('hex')
   const cached = cacheGetImage(cacheKey)
-  if (cached !== undefined) return cached
+  if (cached !== undefined) return { imageId: cached, fromCache: true }
+  const uploadSignal = withUploadTimeout(signal)
   const base = agentHost.replace(/\/+$/, '')
-  const filename = `${randomUUID()}.${ext}`
-  const r1 = await fetchImpl(`${base}/api/ide/v1/get_resource_upload_url`, {
-    method: 'POST',
-    headers: plainApiHeaders(credential, product, machineIdGeneration),
-    signal,
-    body: JSON.stringify({ targets: [filename], biz_type: 'image' }),
-  })
-  const t1 = await r1.text().catch(() => '')
-  if (!r1.ok) throw new Error(`get_resource_upload_url HTTP ${r1.status}: ${t1.slice(0, 160)}`)
-  const info = unwrapEnvelope(JSON.parse(t1))
-  const store = Array.isArray(info.store_infos) && isRecord(info.store_infos[0]) ? info.store_infos[0] as Dict : {}
-  const storeUri = String(store.store_uri ?? store.storeUri ?? '').trim()
-  const auth = String(store.auth ?? '').trim()
-  const sessionKey = String(info.session_key ?? info.sessionKey ?? '').trim()
-  let override = String(store.override_resource_id ?? store.overrideResourceId ?? findOverrideId(info) ?? '').trim()
-  let host = firstUploadHost(info.upload_hosts ?? info.uploadHosts)
-  if (!storeUri) throw new Error('get_resource_upload_url 未返回 store_uri')
-  let putUrl = storeUri
-  if (!/^https?:\/\//i.test(putUrl)) {
-    if (!host) throw new Error('get_resource_upload_url 未返回 upload_hosts')
-    if (!host.includes('://')) host = 'https://' + host
-    putUrl = host.replace(/\/+$/, '') + '/' + storeUri.replace(/^\/+/, '')
-  }
-  const putRes = await fetchImpl(putUrl, {
-    method: 'PUT',
-    headers: { Authorization: auth, 'Content-CRC32': crc32Hex(buf), 'Content-Type': mime },
-    body: new Uint8Array(buf),
-    signal,
-  })
-  if (!putRes.ok) {
-    const pt = await putRes.text().catch(() => '')
-    throw new Error(`图片上传失败 HTTP ${putRes.status}: ${pt.slice(0, 160)}`)
-  }
+  const filename = randomUUID() + '.' + ext
   try {
-    const r3 = await fetchImpl(`${base}/api/ide/v1/commit_resource_upload_result`, {
+    const r1 = await fetchImpl(base + '/api/ide/v1/get_resource_upload_url', {
       method: 'POST',
       headers: plainApiHeaders(credential, product, machineIdGeneration),
-      signal,
-      body: JSON.stringify({ oids: [storeUri], success_oids: [storeUri], session_key: sessionKey, biz_type: 'image' }),
+      signal: uploadSignal,
+      body: JSON.stringify({ targets: [filename], biz_type: 'image' }),
     })
-    if (r3.ok) override = findOverrideId(JSON.parse(await r3.text())) || override
-  } catch { /* commit 回执失败不影响已上传成功的对象 */ }
-  const imageId = override || storeUri
-  cachePutImage(cacheKey, imageId)
-  return imageId
+    const t1 = await r1.text().catch(() => '')
+    if (!r1.ok) throw new ImageUploadHttpError(r1.status, 'get_resource_upload_url HTTP ' + r1.status)
+    let parsed1: unknown
+    try { parsed1 = JSON.parse(t1) } catch { throw new ImageUploadHttpError(502, 'get_resource_upload_url 返回非 JSON') }
+    const info = unwrapEnvelope(parsed1)
+    const store = Array.isArray(info.store_infos) && isRecord(info.store_infos[0]) ? info.store_infos[0] as Dict : {}
+    const storeUri = String(store.store_uri ?? store.storeUri ?? '').trim()
+    const auth = String(store.auth ?? '').trim()
+    const sessionKey = String(info.session_key ?? info.sessionKey ?? '').trim()
+    let override = String(store.override_resource_id ?? store.overrideResourceId ?? findOverrideId(info) ?? '').trim()
+    let host = firstUploadHost(info.upload_hosts ?? info.uploadHosts)
+    if (!storeUri) throw new ImageUploadHttpError(502, 'get_resource_upload_url 未返回 store_uri')
+    let putUrl = storeUri
+    if (!/^https?:\/\//i.test(putUrl)) {
+      if (!host) throw new ImageUploadHttpError(502, 'get_resource_upload_url 未返回 upload_hosts')
+      if (!host.includes('://')) host = 'https://' + host
+      putUrl = host.replace(/\/+$/, '') + '/' + storeUri.replace(/^\/+/, '')
+    }
+    const putRes = await fetchImpl(putUrl, {
+      method: 'PUT',
+      headers: { Authorization: auth, 'Content-CRC32': crc32Hex(buf), 'Content-Type': mime },
+      body: new Uint8Array(buf),
+      signal: uploadSignal,
+    })
+    if (!putRes.ok) throw new ImageUploadHttpError(putRes.status, '图片对象存储上传失败 HTTP ' + putRes.status)
+    try {
+      const r3 = await fetchImpl(base + '/api/ide/v1/commit_resource_upload_result', {
+        method: 'POST',
+        headers: plainApiHeaders(credential, product, machineIdGeneration),
+        signal: uploadSignal,
+        body: JSON.stringify({ oids: [storeUri], success_oids: [storeUri], session_key: sessionKey, biz_type: 'image' }),
+      })
+      if (r3.ok) override = findOverrideId(JSON.parse(await r3.text())) || override
+    } catch { /* commit 回执失败不影响已上传成功的对象 */ }
+    const imageId = override || storeUri
+    cachePutImage(cacheKey, imageId)
+    return { imageId, fromCache: false }
+  } catch (error) {
+    throw normalizeUploadError(error, signal)
+  }
 }
-
 /** 把 prompt 尾注（或图片 `image_id` 列表）同步写回 `query` / `user_input` / `render_context.variables` 四处。 */
 function writePromptAndImages(bodyObj: Dict, prompt: string, imageIds: readonly string[], extraNote: string): void {
   const fullPrompt = extraNote ? `${prompt}\n\n${extraNote}` : prompt
@@ -408,6 +494,10 @@ function writePromptAndImages(bodyObj: Dict, prompt: string, imageIds: readonly 
       const vars = JSON.parse(rc.variables) as Dict
       vars.input = finalText
       vars.raw_input = finalText
+      const rules = Array.isArray(bodyObj.raw_rules) ? bodyObj.raw_rules : []
+      const sys = rules.map(r => (isRecord(r) ? String(r.content ?? '') : '')).filter(Boolean).join('\n\n')
+      vars.custom_agent_prompt = sys || null
+      vars.agent_type = String(bodyObj.agent_type ?? 'solo_agent')
       rc.variables = JSON.stringify(vars)
     } catch { /* variables 非 JSON 时保持原样 */ }
   }
@@ -477,6 +567,10 @@ export interface BuildAgentTaskBodyOptions {
   toolChoice?: unknown
   reasoningEffort?: string
   maxMode?: boolean
+  channel?: string
+  maxTokens?: number
+  maxContextWindow?: number
+  maxModeOutputTokens?: number
   sessionId?: string
   machineIdGeneration?: number
   signal?: AbortSignal
@@ -484,9 +578,22 @@ export interface BuildAgentTaskBodyOptions {
   maxTotalImageBytes?: number
 }
 
+/** 由目录通道映射 agent_type：目前仅 code_reviewer 支持同名 agent 类型，其余统一走 solo_agent（function 仍保留目录原值）。 */
+function agentTypeForChannel(channel: string): string {
+  return channel === 'code_reviewer' ? 'code_reviewer' : 'solo_agent'
+}
+
+function maxTokensBudgetNote(maxTokens: number | undefined): string {
+  if (typeof maxTokens !== 'number' || !Number.isFinite(maxTokens) || maxTokens <= 0) return ''
+  const budget = Math.max(1, Math.floor(maxTokens))
+  return '[System] Keep your final answer concise (target output budget: ~' + budget + ' tokens) unless the user explicitly asks for more detail.'
+}
+
 /**
- * 构造并加密 `create_agent_task` 请求（含图片上传、工具声明与工具结果续跑尾注）。
- * 请求体或图片不合法时抛 `LlmError(..., 'INVALID_REQUEST')`，网络错误原样上抛给 `send` 统一归类。
+ * 构造并加密 create_agent_task 请求（含当前轮图片上传、工具声明、预算提示与工具结果续跑尾注）。
+ * - 参数/图片格式不合法：抛 LlmError(..., 'INVALID_REQUEST', { status: 422 })（不换号、不写限流冷却）；
+ * - 图片上传上游 HTTP/网络/超时故障：抛 ImageUploadHttpError（由 openAgentTaskStreamResponse 转成对应状态码响应交外层分类换号）；
+ * - 其它未预期错误原样上抛。
  */
 export async function buildAgentTaskRequest(
   credential: TraeCredential,
@@ -505,26 +612,32 @@ export async function buildAgentTaskRequest(
   const conv = deriveAgentTaskConversationId(opts.sessionId)
   const messages = Array.isArray(opts.messages) ? opts.messages : []
   const hasImages = messages.some(m => isRecord(m) && Array.isArray(m.content) && m.content.some(isImagePart))
-  const hasToolResults = messages.some(m => isRecord(m) && (m.role === 'tool' || m.role === 'function'))
-  const followupNote = hasToolResults ? TOOL_RESULT_FOLLOWUP_NOTE : ''
+  const followupNote = hasCurrentToolResults(messages) ? TOOL_RESULT_FOLLOWUP_NOTE : ''
+  const budgetNote = maxTokensBudgetNote(opts.maxTokens)
+  const tailNotes = [followupNote, budgetNote].filter(Boolean).join('\n\n')
 
   const normTools = normalizeAgentTools(opts.tools)
   const normChoice = normalizeAgentToolChoice(opts.toolChoice)
   const normEffort = normalizeAgentEffort(opts.reasoningEffort)
+  const fnChannel = (typeof opts.channel === 'string' && opts.channel.trim()) ? opts.channel.trim() : 'solo_agent'
+  const agentType = agentTypeForChannel(fnChannel)
   let bodyObj: Dict | null = null
   try {
     if (hasImages) {
       const flat = flattenMessagesWithImages(messages)
-      if (!flat) throw new Error('消息内容为空，无法构造 agent 任务')
+      if (!flat) throw new ImageValidationError('消息内容为空，无法构造 agent 任务')
       const maxSingle = opts.maxImageBytes ?? MAX_IMAGE_BYTES
       const maxTotal = opts.maxTotalImageBytes ?? MAX_TOTAL_IMAGE_BYTES
       const imageIds: string[] = []
       let totalBytes = 0
       for (const url of flat.imageUrls) {
-        const { buf, mime, ext } = await loadImageData(fetchImpl, url, maxSingle)
-        totalBytes += buf.length
-        if (totalBytes > maxTotal) throw new Error(`图片总大小超过上限（${totalBytes} > ${maxTotal}）`)
-        imageIds.push(await uploadImageBytes(fetchImpl, product.agentHost, credential, product, machineGen, buf, mime, ext, opts.signal))
+        const { buf, mime, ext } = loadImageData(url, maxSingle)
+        const uploaded = await uploadImageBytes(fetchImpl, product.agentHost, credential, product, machineGen, buf, mime, ext, opts.signal)
+        if (!uploaded.fromCache) {
+          totalBytes += buf.length
+          if (totalBytes > maxTotal) throw new ImageValidationError('当前轮新上传图片总大小超过上限（' + totalBytes + ' > ' + maxTotal + '）')
+        }
+        imageIds.push(uploaded.imageId)
       }
       const tSpec = toolsOf({ tools: normTools, tool_choice: normChoice })
       const prompt = [flat.prompt, toolNote(tSpec.names.client)].filter(Boolean).join('\n\n')
@@ -532,30 +645,50 @@ export async function buildAgentTaskRequest(
         conv,
         effort: normEffort,
       })
-      if (!built) throw new Error('带图消息构造 agent 任务请求体失败')
-      bodyObj = built
+      if (!built) throw new ImageValidationError('带图消息构造 agent 任务请求体失败')
+      bodyObj = built as Dict
       bodyObj.raw_rules = flat.system ? [{ file_path: 'SYSTEM_INSTRUCTIONS.md', content: flat.system, rule_type: 'always_apply' }] : []
-      writePromptAndImages(bodyObj, prompt, imageIds, followupNote)
+      writePromptAndImages(bodyObj, prompt, imageIds, tailNotes)
     } else {
       bodyObj = v3Body({ messages, tools: normTools, tool_choice: normChoice }, account, baseModel, {
         conv,
         effort: normEffort,
-      })
-      if (bodyObj && followupNote) {
-        writePromptAndImages(bodyObj, promptFromBody(bodyObj), [], followupNote)
+      }) as Dict | null
+      if (bodyObj && tailNotes) {
+        writePromptAndImages(bodyObj, promptFromBody(bodyObj), [], tailNotes)
       }
     }
   } catch (error) {
     if (opts.signal?.aborted) throw error
-    const msg = error instanceof Error ? error.message : String(error)
-    throw new LlmError(`trae: agent task 请求准备失败：${msg}`, 'INVALID_REQUEST')
+    if (error instanceof ImageUploadHttpError) throw error
+    if (error instanceof LlmError) throw error
+    if (error instanceof ImageValidationError) {
+      const msg = error instanceof Error ? error.message : String(error)
+      throw new LlmError('trae: 图片或请求参数不合法：' + msg, 'INVALID_REQUEST', { status: 422 })
+    }
+    throw error
   }
-  if (!bodyObj) throw new LlmError('trae: agent task 请求体构造失败（消息为空）', 'INVALID_REQUEST')
+  if (!bodyObj) throw new LlmError('trae: agent task 请求体构造失败（消息为空）', 'INVALID_REQUEST', { status: 422 })
 
+  bodyObj.function = fnChannel
+  bodyObj.agent_type = agentType
   if (opts.maxMode) {
-    bodyObj.model_selection_strategy = 'max'
-    bodyObj.mode_type = 1
-    bodyObj.model_auto_selection = { strategy: 'max', fallback_to_advance_model: null, entitlement_id: null }
+    Object.assign(bodyObj, traeMaxModeFields(opts.maxContextWindow ?? TRAE_MAX_CONTEXT_TOKENS, opts.maxModeOutputTokens))
+  } else {
+    // 非 Max 模式显式 mode_type=0，避免服务端按 __max 变体策略选模型而报 4001。
+    bodyObj.mode_type = 0
+    delete bodyObj.model_auto_selection
+    delete bodyObj.model_selection_strategy
+    if (typeof opts.maxTokens === 'number' && opts.maxTokens > 0) bodyObj.max_tokens = Math.floor(opts.maxTokens)
+  }
+  const rcFinal = isRecord(bodyObj.render_context) ? bodyObj.render_context : undefined
+  if (rcFinal && typeof rcFinal.variables === 'string') {
+    try {
+      const vars = JSON.parse(rcFinal.variables) as Dict
+      vars.agent_type = agentType
+      if (vars.custom_agent_prompt === undefined || vars.custom_agent_prompt === '') vars.custom_agent_prompt = null
+      rcFinal.variables = JSON.stringify(vars)
+    } catch { /* ignore */ }
   }
   if (opts.sessionId && opts.sessionId.trim()) bodyObj.session_id = opts.sessionId
 
@@ -572,26 +705,55 @@ function encodeSoloEvent(event: string, data: Dict): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 }
 
-/** 把上游 `token_usage` 事件转成 SOLO 同名字段（保留平铺 `reasoning_tokens` 供 `traeUsageFromTokenUsage` 读取）。 */
-function toSoloUsage(raw: unknown): Dict | null {
+function firstNonNeg(...vals: unknown[]): number {
+  for (const v of vals) {
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return Math.trunc(v)
+  }
+  return 0
+}
+
+/**
+ * 归一化上游 token_usage（兼容别名 input_tokens/output_tokens/cached_tokens/prompt_cache_hit_tokens），
+ * 保留 completion_tokens_details.reasoning_tokens 供 turnUsage 在多次模型调用间正确累加 reasoning。
+ */
+function normalizeTaskUsage(raw: unknown): Dict | null {
   if (!isRecord(raw)) return null
-  const n = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : 0)
-  const prompt = n(raw.prompt_tokens)
-  const completion = n(raw.completion_tokens)
-  const cacheRead = n(raw.cache_read_input_tokens)
-  const cacheWrite = n(raw.cache_creation_input_tokens)
-  const details = isRecord(raw.completion_tokens_details) ? raw.completion_tokens_details : undefined
-  const reasoning = n(raw.reasoning_tokens) || n(details?.reasoning_tokens)
-  if (!prompt && !completion && !raw.total_tokens) return null
+  const prompt = firstNonNeg(raw.prompt_tokens, raw.input_tokens)
+  const completion = firstNonNeg(raw.completion_tokens, raw.output_tokens)
+  const cacheRead = firstNonNeg(
+    raw.cache_read_input_tokens,
+    raw.cached_tokens,
+    raw.prompt_cache_hit_tokens,
+    isRecord(raw.prompt_tokens_details) ? raw.prompt_tokens_details.cached_tokens : undefined,
+  )
+  const cacheWrite = firstNonNeg(raw.cache_creation_input_tokens, raw.cache_write_input_tokens)
+  const details = isRecord(raw.completion_tokens_details) ? raw.completion_tokens_details : {}
+  const reasoning = firstNonNeg(details.reasoning_tokens, raw.reasoning_tokens)
+  if (!prompt && !completion && !cacheRead && !cacheWrite && !raw.total_tokens) return null
   return {
+    ...raw,
     prompt_tokens: prompt,
     completion_tokens: completion,
     cache_read_input_tokens: cacheRead,
     cache_creation_input_tokens: cacheWrite,
-    ...(reasoning > 0 ? { reasoning_tokens: reasoning } : {}),
+    completion_tokens_details: { ...details, reasoning_tokens: reasoning },
   }
 }
 
+/** 把合并后的 usage 转成 SOLO 平铺字段（traeUsageFromTokenUsage 读平铺 reasoning_tokens）。 */
+function toSoloUsage(raw: unknown): Dict | null {
+  const norm = normalizeTaskUsage(raw)
+  if (!norm) return null
+  const details = isRecord(norm.completion_tokens_details) ? norm.completion_tokens_details : undefined
+  const reasoning = firstNonNeg(norm.reasoning_tokens, details?.reasoning_tokens)
+  return {
+    prompt_tokens: firstNonNeg(norm.prompt_tokens),
+    completion_tokens: firstNonNeg(norm.completion_tokens),
+    cache_read_input_tokens: firstNonNeg(norm.cache_read_input_tokens),
+    cache_creation_input_tokens: firstNonNeg(norm.cache_creation_input_tokens),
+    ...(reasoning > 0 ? { reasoning_tokens: reasoning } : {}),
+  }
+}
 function parseSseFrameBlock(block: string): { event: string, data: unknown } | null {
   let event = ''
   let data = ''
@@ -629,7 +791,8 @@ export interface OpenAgentTaskStreamOptions extends BuildAgentTaskBodyOptions {
  * - 首个可见产出（正文 / 非空白思考 / 工具调用）之前遇到错误：
  *   · 上游给了结构化数字 code（4011 / 4008 / 1005 / 4006 等）→ 发 SOLO `event: error`，
  *     交 `consumeSse` 既有 `isRotatableTraeStreamCode` / `streamErrorCode` 分类（换号或精确报错）；
- *   · 无结构化 code（提前断流、空回答）→ 直接抛 `SERVER` 的 `LlmError`，**绝不伪造 4011 去写 60s 冷却**；
+ *   · 无结构化 code 且属于空回答 / 未收到 turn_completion 提前断流 → 返回空 SSE 流，交 consumeSse 触发同账号一次空响应重试；
+ *   · 无结构化 code 的其它错误（如上游显式 error 无 code）→ 抛 SERVER 的 LlmError，不重放、不写冷却；
  * - 已有可见产出之后遇到错误：若带结构化 code 则发 `event: error`（`consumeSse` 在 `gotAnyContent` 后不重放），
  *   否则直接 `controller.error` 抛 `SERVER`（同样不重放）。
  */
@@ -639,7 +802,20 @@ export async function openAgentTaskStreamResponse(
   options: OpenAgentTaskStreamOptions,
 ): Promise<Response> {
   const fetchImpl = options.fetchImpl ?? fetch
-  const req = await buildAgentTaskRequest(credential, product, options)
+  let req: { url: string, headers: Record<string, string>, body: string }
+  try {
+    req = await buildAgentTaskRequest(credential, product, options)
+  } catch (error) {
+    if (error instanceof ImageUploadHttpError) {
+      // 保持上传失败的真实 HTTP 语义（5xx/429/超时等），body 不带原始上游文本以免误触错误码关键词。
+      const status = error.status >= 400 && error.status <= 599 ? error.status : 502
+      return new Response(JSON.stringify({ message: 'trae: image upload upstream failed (HTTP ' + status + ')' }), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    throw error
+  }
   const upstream = await fetchImpl(req.url, {
     method: 'POST',
     headers: new Headers(req.headers),
@@ -689,9 +865,11 @@ export async function openAgentTaskStreamResponse(
   }
 
   const tools = normalizeAgentTools(options.tools) ?? []
+  const normChoice = normalizeAgentToolChoice(options.toolChoice)
   const parts = v3Parts(rawEvents(), tools, {
-    tokensOf: toSoloUsage,
+    tokensOf: normalizeTaskUsage,
     callId: () => 'call_' + randomUUID().replace(/-/g, '').slice(0, 20),
+    offered: offeredOf({ tools, tool_choice: normChoice }),
   })
 
   const buffered: AgentTaskPart[] = []
@@ -717,7 +895,16 @@ export async function openAgentTaskStreamResponse(
     const msg = String(earlyError.error || '上游 agent 任务失败')
     const code = isStructuredErrorCode(earlyError.code)
     if (code === null) {
-      throw new LlmError(`trae: agent task 未完成：${msg}`, 'SERVER')
+      if (earlyError.empty === true) {
+        // 空回答 / 未收到 turn_completion 提前断流：返回 0 字节空 SSE，让 consumeSse 抛
+        // upstream returned no events 并触发 stream() 既有的同账号空响应只重试一次策略（不换号、不写冷却）。
+        return new Response(new ReadableStream<Uint8Array>({ start(c) { c.close() } }), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+        })
+      }
+      // 上游明确报错但无数字 code：抛 SERVER，不重放、不写 60s soft-rate 冷却。
+      throw new LlmError('trae: agent task 未完成：' + msg, 'SERVER')
     }
     return new Response(encodeSoloEvent('error', { code, message: msg }), {
       status: 200,
@@ -743,7 +930,10 @@ export async function openAgentTaskStreamResponse(
           }],
         }))
       }
-      if (p.usage) out.push(encodeSoloEvent('token_usage', p.usage))
+      if (p.usage) {
+        const su = toSoloUsage(p.usage)
+        if (su) out.push(encodeSoloEvent('token_usage', su))
+      }
       if (p.finish) out.push(encodeSoloEvent('done', { finish_reason: p.finish }))
       return out
     }

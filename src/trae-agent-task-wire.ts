@@ -84,6 +84,8 @@ export interface AgentTaskPart {
   finish?: string
   error?: string
   code?: unknown
+  /** 未产出任何可见正文/工具调用的空回答或提前断流（供上层走同账号一次空响应重试）。 */
+  empty?: boolean
 }
 
 export interface SealOptions {
@@ -447,6 +449,19 @@ export function declaredCall(call: { name: string, args: Dict }, declared: Reado
   return (name === 'task' && freshAgent(call.args, offered)) || call
 }
 
+function isKeyByKeyPieces(pieces: unknown[]): boolean {
+  if (pieces.length < 2) return false
+  return pieces.every((p) => {
+    if (isRecord(p)) return true
+    if (typeof p !== 'string') return false
+    try {
+      return isRecord(JSON.parse(p))
+    } catch {
+      return false
+    }
+  })
+}
+
 const FINISH: Record<string, string> = { end_turn: 'stop', tool_use: 'tool_calls', max_tokens: 'length', stop: 'stop', tool_calls: 'tool_calls', length: 'length', content_filter: 'content_filter' }
 
 /** 合并多轮模型调用的 token_usage（prompt 取首轮，completion / reasoning 累加）。 */
@@ -512,7 +527,7 @@ export async function* v3Parts(
       continue
     }
     if (event === 'tool_call') {
-      const id = String(d.toolcall_id ?? d.tool_call_id ?? d.toolCallId ?? '').trim()
+      const id = String(d.toolcall_id ?? d.tool_call_id ?? d.toolCallId ?? d.id ?? '').trim()
       const name = String(d.tool_name ?? d.name ?? '').trim()
       if (!id && !name) continue
       const key = id || 'name:' + name
@@ -538,18 +553,30 @@ export async function* v3Parts(
   }
 
   if (!done) {
-    yield { error: '上游 agent 任务在 turn 完成前结束（未收到 turn_completion）', code: null }
+    yield { error: '上游 agent 任务在 turn 完成前结束（未收到 turn_completion）', code: null, empty: true }
     return
   }
   const out: Array<{ id: string, name: string, arguments: string }> = []
   for (const c of calls.values()) {
-    const u = declaredCall(unwrapCall(c.name, mergeArgs(c.pieces), declared), declared, offered)
+    const whole = c.pieces.map(p => typeof p === 'string' ? p : JSON.stringify(p)).join('').trim()
+    let wholeObj: Dict | null = null
+    try {
+      const parsed: unknown = whole ? JSON.parse(whole) : null
+      if (isRecord(parsed)) wholeObj = parsed
+    } catch { /* 半截 JSON 或闭合但非法的 JSON */ }
+    if (wholeObj === null && whole && !isKeyByKeyPieces(c.pieces)) {
+      // 原始文本流里的半截/非法 JSON 必须原样透传给上层参数校验，不能被 mergeArgs 吞成空对象 "{}"。
+      if (c.name) out.push({ id: c.id, name: c.name, arguments: c.pieces.map(p => typeof p === 'string' ? p : JSON.stringify(p)).join('') })
+      continue
+    }
+    const u = declaredCall(unwrapCall(c.name, wholeObj ?? mergeArgs(c.pieces), declared), declared, offered)
     if (u.name) out.push({ id: c.id, name: u.name, arguments: JSON.stringify(u.args) })
   }
-  if (!out.length && !text) {
+  if (!out.length && !text && finish !== 'length') {
     yield {
       error: completed === false ? '上游 agent 任务未完成且未给出任何回答' : '上游 agent 任务返回空回答',
       code: null,
+      empty: true,
     }
     return
   }

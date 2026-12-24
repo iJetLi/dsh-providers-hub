@@ -1586,26 +1586,12 @@ export class TraeAdapter extends LlmAdapter {
     // 都在下方 `TRAE 历史闸门（已删除）` 那段注释里；改动前务必先读它。
     // 序列化之后不再对 `openaiBody.messages` 做任何长度相关的删改。
 
-    // 一次性完成 OpenAI → SOLO 转换（含 messages 规范化、tools 序列化、
-    // tool_choice 归一化、config_name 注入），并**按模型路由通道** ——
-    // 同一模型只在列出它的通道里可调用（发错通道会得到流内 4001）。
-    // 保留未转换的 OpenAI 请求快照给 `create_agent_task` 桥接：
-    // `transformToSOLOBody` 会把 `tools[].function.parameters` 原地序列化为字符串、
-    // 并把 `tool_calls.function` 改名为 `function_call`，桥接需要原始结构。
-    const rawOpenaiBody: Record<string, unknown> = structuredClone(openaiBody)
-
-    // ★ 第四参传 DSH 的会话 id（issue #218 ①：促销模型要求 **body** 里有 session_id）
-    const bodyObj = transformToSOLOBody(
-      openaiBody,
-      undefined,
-      this.channelFor(options.model),
-      options.sessionId,
-    )
-
-    const body = JSON.stringify(bodyObj)
+    // OpenAI 请求体原样交给 send：默认 create_agent_task 通道不需要 SOLO 转换或深拷贝（避免
+    // 长上下文/大工具 schema 的 structuredClone 死开销）；旧 llm_utils_chat 通道在 send 内部
+    // 现场执行 transformToSOLOBody（会对 tools/messages 做浅拷贝以防原地改写共享 schema）。
 
     // 4. 发送请求（401/403 时刷新一次凭据后重试）
-    let response = await this.send(credential, body, options, rawOpenaiBody)
+    let response = await this.send(credential, openaiBody, options)
     if (!response.ok && (response.status === 401 || response.status === 403)) {
       await this.options.refresh()
       // 与主路径一致：按本模型选号（跳过正在限流的账号）。
@@ -1615,7 +1601,7 @@ export class TraeAdapter extends LlmAdapter {
       }
       credential = refreshed
       await identifyAccount(credential)
-      response = await this.send(credential, body, options, rawOpenaiBody)
+      response = await this.send(credential, openaiBody, options)
     }
     // 5. 消费 SSE 流（SOLO → OpenAI 转换）
     //
@@ -1655,7 +1641,7 @@ export class TraeAdapter extends LlmAdapter {
       credential = next.credential
       currentAccountId = next.entry.id
       reportLedgerAccount(this.product.id, currentAccountId)
-      response = await this.send(credential, body, options, rawOpenaiBody)
+      response = await this.send(credential, openaiBody, options)
       return true
     }
 
@@ -1743,7 +1729,7 @@ export class TraeAdapter extends LlmAdapter {
         if (!empty || emptyRetried.has(currentAccountId)) throw error
         if (options.signal?.aborted) throw error
         emptyRetried.add(currentAccountId)
-        response = await this.send(credential, body, options, rawOpenaiBody)
+        response = await this.send(credential, openaiBody, options)
       }
     }
   }
@@ -1758,21 +1744,25 @@ export class TraeAdapter extends LlmAdapter {
   /** 发起一次 chat 请求；网络失败映射为可重试的 TRANSPORT 错误。 */
   private async send(
     credential: TraeCredential,
-    body: string,
+    openaiBody: Record<string, unknown>,
     options: GenerateOptions,
-    rawOpenaiBody?: Record<string, unknown>,
   ): Promise<Response> {
     this.sendCount += 1
     const machineGeneration = this.machineIdGeneration()
-    if (rawOpenaiBody && this.useAgentTaskTransport()) {
+    if (this.useAgentTaskTransport()) {
+      const remoteMeta = this.remoteMeta.get(options.model)
       try {
         return await openAgentTaskStreamResponse(credential, this.product, {
           fetchImpl: this.fetchImpl,
           model: options.model,
-          messages: rawOpenaiBody.messages,
-          tools: rawOpenaiBody.tools as Parameters<typeof openAgentTaskStreamResponse>[2]['tools'],
-          toolChoice: rawOpenaiBody.tool_choice,
-          reasoningEffort: typeof rawOpenaiBody.reasoning_effort === 'string' ? rawOpenaiBody.reasoning_effort : undefined,
+          messages: openaiBody.messages,
+          tools: openaiBody.tools as Parameters<typeof openAgentTaskStreamResponse>[2]['tools'],
+          toolChoice: openaiBody.tool_choice,
+          reasoningEffort: typeof openaiBody.reasoning_effort === 'string' ? openaiBody.reasoning_effort : undefined,
+          maxTokens: typeof openaiBody.max_tokens === 'number' ? openaiBody.max_tokens : undefined,
+          channel: this.channelFor(options.model),
+          maxContextWindow: remoteMeta?.maxContextWindow,
+          maxModeOutputTokens: remoteMeta?.maxModeOutputTokens,
           maxMode: this.maxModeFor(options.model),
           sessionId: options.sessionId,
           machineIdGeneration: machineGeneration,
@@ -1786,6 +1776,21 @@ export class TraeAdapter extends LlmAdapter {
         throw error
       }
     }
+    // 旧通道现场做 OpenAI → SOLO 转换（tools/messages 浅拷贝，避免 normalizeTools 原地序列化共享 parameters）。
+    // ★ 第四参传 DSH 的会话 id（issue #218 ①：促销模型要求 body 里有 session_id）
+    const legacyTools = Array.isArray(openaiBody.tools)
+      ? (openaiBody.tools as Array<Record<string, unknown>>).map(t => ({
+          ...t,
+          function: t && typeof t.function === 'object' && t.function !== null ? { ...(t.function as Record<string, unknown>) } : t.function,
+        }))
+      : undefined
+    const bodyObj = transformToSOLOBody(
+      { ...openaiBody, ...(legacyTools ? { tools: legacyTools } : {}) },
+      undefined,
+      this.channelFor(options.model),
+      options.sessionId,
+    )
+    const body = JSON.stringify(bodyObj)
     const headers = new Headers(
       traeSOLOHeaders(credential, this.product, true, machineGeneration),
     )
