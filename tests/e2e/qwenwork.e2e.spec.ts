@@ -4,8 +4,8 @@
  * ## 双闸门（默认绝不触发任何真实网络请求）
  *
  * - 国内站：`DSH_QWENWORK_E2E === '1'` **且** `DSH_QWENWORK_E2E_CONFIRM === 'yes'`
- * - 国际站：在上述双闸门基础上，额外要求 `DSH_QWENWORK_INTL_E2E === '1'` 且提供
- *   `QWENWORK_INTL_PAT`（运行时环境变量注入，绝不硬编码任何 token）。
+ * - 国际站：`DSH_QWENWORKINTL_E2E === '1'` **且** `DSH_QWENWORKINTL_E2E_CONFIRM === 'yes'`，凭据取
+ *   `DSH_QWENWORKINTL_TOKEN` 或 `QWENWORK_INTL_PAT`（运行时环境变量注入，绝不硬编码任何 token）。
  *
  * ## 安全约束
  *
@@ -29,7 +29,7 @@ const E2E_TIMEOUT_MS = 60_000
 const FETCH_TIMEOUT_MS = 25_000
 
 const CN_GATE_OPEN = process.env.DSH_QWENWORK_E2E === '1' && process.env.DSH_QWENWORK_E2E_CONFIRM === 'yes'
-const INTL_GATE_OPEN = CN_GATE_OPEN && process.env.DSH_QWENWORK_INTL_E2E === '1'
+const INTL_GATE_OPEN = process.env.DSH_QWENWORKINTL_E2E === '1' && process.env.DSH_QWENWORKINTL_E2E_CONFIRM === 'yes'
 
 const VALID_PROTOCOLS: readonly QwenworkProtocol[] = [
   'openai/chat-completions',
@@ -84,6 +84,8 @@ const desktopCache = new Map<string, Promise<LoadedCredential>>()
 
 function loadCnDesktopCredential(): Promise<LoadedCredential> {
   if (!CN_GATE_OPEN) return Promise.resolve({ credential: null, skipReason: '未开启 DSH_QWENWORK_E2E 双闸门' })
+  const envToken = process.env.DSH_QWENWORK_TOKEN?.trim()
+  if (envToken) return { credential: { access_token: envToken, refresh_token: '', expires_at: Date.now() + 3600_000, client_id: QWENWORK.clientId, redirect_uri: QWENWORK.redirectUri, site: QWENWORK.site } as QwenworkCredential }
   let cached = desktopCache.get('cn')
   if (!cached) {
     cached = (async () => {
@@ -103,9 +105,9 @@ function loadCnDesktopCredential(): Promise<LoadedCredential> {
 }
 
 function loadIntlCredential(): LoadedCredential {
-  if (!INTL_GATE_OPEN) return { credential: null, skipReason: '未开启 DSH_QWENWORK_INTL_E2E 闸门' }
-  const token = process.env.QWENWORK_INTL_PAT?.trim()
-  if (!token) return { credential: null, skipReason: '未设置 QWENWORK_INTL_PAT' }
+  if (!INTL_GATE_OPEN) return { credential: null, skipReason: '未开启 DSH_QWENWORKINTL_E2E 双闸门' }
+  const token = (process.env.DSH_QWENWORKINTL_TOKEN ?? process.env.QWENWORK_INTL_PAT)?.trim()
+  if (!token) return { credential: null, skipReason: '未设置 DSH_QWENWORKINTL_TOKEN 或 QWENWORK_INTL_PAT' }
   return {
     credential: {
       access_token: token,
@@ -274,7 +276,7 @@ describe.skipIf(!CN_GATE_OPEN)('QwenWork 国内站真机 E2E（DSH_QWENWORK_E2E 
   }, 90_000)
 })
 
-describe.skipIf(!INTL_GATE_OPEN)('QwenWork 国际站真机 E2E（额外要求 DSH_QWENWORK_INTL_E2E 与 QWENWORK_INTL_PAT）', () => {
+describe.skipIf(!INTL_GATE_OPEN)('QwenWork 国际站真机 E2E（DSH_QWENWORKINTL_E2E + CONFIRM 双闸门）', () => {
   it('chat-modes 与 wallets：国际站目录协议与积分可用', async () => {
     const { credential, skipReason } = loadIntlCredential()
     if (!credential) {

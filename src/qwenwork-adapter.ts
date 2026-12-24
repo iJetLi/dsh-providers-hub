@@ -201,9 +201,9 @@ export class QwenworkAdapter extends LlmAdapter {
   /** 池模式按 accountId 缓存的 broker（getHostToken 从 currentTokens 动态读）。 */
   private readonly accountBrokers = new Map<string, QwenworkMaasSessionBroker>()
 
-  private catalogCache: QwenworkCatalogModel[] | undefined
-  private catalogExpiresAt = 0
-  private catalogInflight: Promise<QwenworkCatalogModel[]> | undefined
+  /** 目录缓存按账号分桶（key = 当前账号 id / accountKey），防止多号切换时串目录。 */
+  private readonly catalogCacheByBucket = new Map<string, { models: QwenworkCatalogModel[]; expiresAt: number }>()
+  private readonly catalogInflightByBucket = new Map<string, Promise<QwenworkCatalogModel[]>>()
 
   constructor(options: QwenworkAdapterOptions) {
     super()
@@ -223,15 +223,18 @@ export class QwenworkAdapter extends LlmAdapter {
       {
         product: this.product,
         loadCatalog: async () => (await this.loadCatalog()).map((m) => this.toSharedCatalogEntry(m)),
-        syncCatalog: () => this.catalogCache?.length
-          ? this.catalogCache.map((m) => this.toSharedCatalogEntry(m))
-          : (this.product.fallbackModels ?? []).map((m) => ({
-            id: m.id,
-            name: m.name ?? m.id,
-            bareName: m.name ?? m.id,
-            inputModalities: m.supportsImage ? ['text', 'image'] : ['text'],
-            ...(m.supportsReasoning ? { reasoning: { efforts: DEFAULT_REASONING_EFFORTS.map((id) => ({ id: ReasoningEffortId(id), name: EFFORT_NAMES[id] ?? id })), defaultEffort: ReasoningEffortId('high') } } : {}),
-          } as CatalogEntry)),
+        syncCatalog: () => {
+          const hit = this.catalogCacheByBucket.get(this.catalogBucket())
+          return hit !== undefined && hit.models.length > 0
+            ? hit.models.map((m) => this.toSharedCatalogEntry(m))
+            : (this.product.fallbackModels ?? []).map((m) => ({
+              id: m.id,
+              name: m.name ?? m.id,
+              bareName: m.name ?? m.id,
+              inputModalities: m.supportsImage ? ['text', 'image'] : ['text'],
+              ...(m.supportsReasoning ? { reasoning: { efforts: DEFAULT_REASONING_EFFORTS.map((id) => ({ id: ReasoningEffortId(id), name: EFFORT_NAMES[id] ?? id })), defaultEffort: ReasoningEffortId('high') } } : {}),
+            } as CatalogEntry))
+        },
         unknownModelInputModalities: () => ['text'],
       },
     )
@@ -253,9 +256,9 @@ export class QwenworkAdapter extends LlmAdapter {
   }
   /** 面板与 modelAdapters 用的同步全量目录快照（不套用户黑名单，不发网络请求）。 */
   listAllModels(): Array<{ id: string; name: string; description?: string }> {
-    const cached = this.catalogCache
-    if (cached !== undefined && cached.length > 0) {
-      return cached.map((m) => ({ id: m.id, name: m.displayName }))
+    const hit = this.catalogCacheByBucket.get(this.catalogBucket())
+    if (hit !== undefined && hit.models.length > 0) {
+      return hit.models.map((m) => ({ id: m.id, name: m.displayName }))
     }
     return (this.product.fallbackModels ?? []).map((m) => ({ id: m.id, name: m.name ?? m.id }))
   }
@@ -307,11 +310,19 @@ export class QwenworkAdapter extends LlmAdapter {
     return globalThis.fetch.bind(globalThis)
   }
 
+  /** 当前目录分桶键：账号 id 优先，否则 accountKey。 */
+  private catalogBucket(): string {
+    return this.options.accountIdOverride ?? this.options.currentAccountId?.() ?? this.accountKey
+  }
+
   private async loadCatalog(signal?: AbortSignal): Promise<QwenworkCatalogModel[]> {
-    if (this.catalogCache !== undefined && Date.now() < this.catalogExpiresAt) {
-      return Promise.resolve(this.catalogCache)
+    const bucket = this.catalogBucket()
+    const cached = this.catalogCacheByBucket.get(bucket)
+    if (cached !== undefined && Date.now() < cached.expiresAt) {
+      return Promise.resolve(cached.models)
     }
-    if (this.catalogInflight) return this.catalogInflight
+    const inflight = this.catalogInflightByBucket.get(bucket)
+    if (inflight) return inflight
 
     const task = (async (): Promise<QwenworkCatalogModel[]> => {
       try {
@@ -328,8 +339,7 @@ export class QwenworkAdapter extends LlmAdapter {
           const fetcher = this.fetchForAccount(this.options.accountIdOverride ?? this.options.currentAccountId?.() ?? this.accountKey)
           const remote = await fetchQwenworkCatalog(this.product, credential, fetcher, signal)
           if (remote.length > 0) {
-            this.catalogCache = remote
-            this.catalogExpiresAt = Date.now() + CATALOG_TTL_MS
+            this.catalogCacheByBucket.set(bucket, { models: remote, expiresAt: Date.now() + CATALOG_TTL_MS })
             try { this.options.onCatalogLoaded?.() } catch { /* 通知失败不影响目录 */ }
             return remote
           }
@@ -348,9 +358,9 @@ export class QwenworkAdapter extends LlmAdapter {
       }))
     })()
 
-    this.catalogInflight = task
+    this.catalogInflightByBucket.set(bucket, task)
     void task.finally(() => {
-      if (this.catalogInflight === task) this.catalogInflight = undefined
+      if (this.catalogInflightByBucket.get(bucket) === task) this.catalogInflightByBucket.delete(bucket)
     }).catch(() => {})
     return task
   }
@@ -717,10 +727,10 @@ export class QwenworkAdapter extends LlmAdapter {
       return consumeAnthropicSse(response.body, { label, model: modelId, signal: options.signal, idleTimeoutMs: OPENAI_TIMEOUT_MS })
     }
     if (protocol === 'openai/responses') {
-      return consumeQwenworkResponsesSse(response, { signal: options.signal, label })
+      return consumeQwenworkResponsesSse(response, { signal: options.signal, label, idleTimeoutMs: OPENAI_TIMEOUT_MS })
     }
     if (protocol === 'gemini') {
-      return consumeQwenworkGeminiSse(response, { signal: options.signal, label })
+      return consumeQwenworkGeminiSse(response, { signal: options.signal, label, idleTimeoutMs: OPENAI_TIMEOUT_MS })
     }
     return consumeOpenAiSse(response, { signal: options.signal }, { label, firstTokenTimeoutMs: OPENAI_TIMEOUT_MS, chunkTimeoutMs: OPENAI_TIMEOUT_MS })
   }
@@ -763,7 +773,7 @@ export class QwenworkAdapter extends LlmAdapter {
     let response = await doFetch()
 
     // 内层单账号 401 自愈：同账号 invalidate 重铸 T2 一次（可附带一次 refresh），不跨号。
-    if (response.status === 401) {
+    if (response.status === 401 || response.status === 403) {
       await response.body?.cancel().catch(() => {})
       broker.invalidate(sessionId, t2Used)
       if (params.allowRefresh && this.options.refresh !== undefined && !params.poolMode) {

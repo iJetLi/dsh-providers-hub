@@ -46,6 +46,11 @@ const DEFAULT_TTL_MS = 3_600_000
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** 带 HTTP 状态码的错误，便于上层识别 401/403 触发重试。 */
+/** 错误消息里只保留 origin + pathname（去掉 query/hash 与可能的长参数）。 */
+function safeUrlForLog(raw: string): string {
+  try { const u = new URL(raw); return `${u.origin}${u.pathname}` } catch { return '<invalid-url>' }
+}
+
 export class QwenworkMaasHttpError extends Error {
   readonly status: number
   readonly body: string
@@ -316,7 +321,7 @@ export class QwenworkMaasSessionBroker {
     })
     const text = await res.text()
     if (res.status !== 200 && res.status !== 201) {
-      throw new QwenworkMaasHttpError(`QwenWork MaaS request failed (HTTP ${res.status}) at ${url}`, res.status, text)
+      throw new QwenworkMaasHttpError(`QwenWork MaaS request failed (HTTP ${res.status}) at ${safeUrlForLog(url)}`, res.status, text)
     }
     try {
       return JSON.parse(text) as unknown

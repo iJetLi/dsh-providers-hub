@@ -3,7 +3,7 @@
  * @module src/qwenwork.ts
  */
 
-import { QWENWORK, type QwenworkProduct, type QwenworkProtocol } from './qwenwork-product.js'
+import { QWENWORK, type QwenworkProduct, type QwenworkProtocol, QWENWORKINTL } from './qwenwork-product.js'
 
 export type { QwenworkProtocol } from './qwenwork-product.js'
 
@@ -97,7 +97,7 @@ export function parseQwenworkCredential(raw: string | undefined): QwenworkCreden
       refresh_token: typeof o['refresh_token'] === 'string' ? o['refresh_token'] : '',
       expires_at: expiresAt,
       client_id: typeof o['client_id'] === 'string' && o['client_id'] !== '' ? o['client_id'] : QWENWORK.clientId,
-      redirect_uri: typeof o['redirect_uri'] === 'string' && o['redirect_uri'] !== '' ? o['redirect_uri'] : (site === 'intl' ? 'qwenwork://' : QWENWORK.redirectUri),
+      redirect_uri: typeof o['redirect_uri'] === 'string' && o['redirect_uri'] !== '' ? o['redirect_uri'] : (site === 'intl' ? QWENWORKINTL.redirectUri : QWENWORK.redirectUri),
       site,
     }
     const rtExp = normalizeExpiresAtMs(o['refresh_token_expires_at'])
@@ -163,7 +163,7 @@ function readContextTiers(cfg: Record<string, unknown>): unknown[] {
 }
 
 function contextWindowOf(entry: Record<string, unknown>): number {
-  // 与参考实现 chat-modes-v2.ts:321-323 对齐：default_context_window/defaultContextWindow 优先
+  // 与参考实现 chat-modes-v2.ts 的 contextWindowOf 对齐：default_context_window/defaultContextWindow 优先
   const explicit = positiveNumber(entry['default_context_window'] ?? entry['defaultContextWindow'])
   if (explicit !== undefined) return explicit
   const cfg = isRecord(entry['context_config']) ? entry['context_config'] : (isRecord(entry['contextConfig']) ? entry['contextConfig'] : undefined)

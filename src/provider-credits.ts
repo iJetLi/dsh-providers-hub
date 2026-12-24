@@ -1511,7 +1511,8 @@ export function createProviderCredits(
         )
         return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
       },
-    },    agnescode: {
+    },
+    agnescode: {
       fetchBalanceDetailed: async (credential, call) =>
         fetchAgnescodeBalanceDetailed(
           AGNESCODE,

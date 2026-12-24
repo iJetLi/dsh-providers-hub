@@ -6,10 +6,11 @@
 
 import { execFileSync, spawn } from 'node:child_process'
 import { createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
-import { hostname, userInfo } from 'node:os'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir, hostname, userInfo } from 'node:os'
 import { join } from 'node:path'
 import type { QwenworkProduct } from './qwenwork-product.js'
+import { RefreshFailureError, refreshFailureFromResponse } from './refresh-failure.js'
 import { decodeJwtPayload, normalizeExpiresAtMs, type QwenworkCredential } from './qwenwork.js'
 
 export type QwenworkStoredCredential = QwenworkCredential & {
@@ -115,7 +116,7 @@ function buildCredentialFromSources(
   const orgId = asNonEmptyString(firstSource['biz_org_id']) ?? asNonEmptyString(claims['biz_org_id'])
     ?? asNonEmptyString(firstSource['org_id']) ?? asNonEmptyString(claims['org_id'])
   const teamId = asNonEmptyString(firstSource['team_id']) ?? asNonEmptyString(claims['team_id'])
-  // 对齐 ref-qwenwork/src/protocol/auth/credentials.ts:197-206：
+  // 对齐 ref-qwenwork/src/protocol/auth/credentials.ts 的 credentialFromPollPayload：
   // 显式 target/accountTarget 优先，否则 biz_org_id / org_id / team_id 非空判为 'biz'，其余为 'c'。
   const explicitTarget = firstSource['target'] === 'biz' || firstSource['target'] === 'c'
     ? firstSource['target']
@@ -167,6 +168,21 @@ let cachedMachineId: string | undefined
 
 function getOrCreateQwenworkMachineId(): string {
   if (cachedMachineId) return cachedMachineId
+  // Task 3 要求持久化 UUID（参考实现 ~/.dsh/qwenwork-machine-id）；失败退回确定性派生。
+  try {
+    const machineIdPath = join(homedir(), '.dsh', 'qwenwork-machine-id')
+    if (existsSync(machineIdPath)) {
+      const existing = readFileSync(machineIdPath, 'utf8').trim()
+      if (existing.length > 0) { cachedMachineId = existing; return existing }
+    }
+    const created = randomUUID()
+    try {
+      mkdirSync(join(homedir(), '.dsh'), { recursive: true })
+      writeFileSync(machineIdPath, created, 'utf8')
+    } catch { /* 写入失败仍返回本次 UUID */ }
+    cachedMachineId = created
+    return created
+  } catch { /* 落入确定性派生兜底 */ }
   let userName = 'unknown-user'
   try {
     userName = userInfo().username || userName
@@ -441,7 +457,10 @@ export async function refreshQwenworkCredential(
     signal: combineAbortSignals([], SINGLE_REQUEST_TIMEOUT_MS),
   })
   if (!response.ok) {
-    throw new Error(`千问办公令牌续期失败（HTTP ${response.status}）`)
+    // 结构化续期失败（走 src/refresh-failure.ts 共享判据，禁 message 正则判终态）
+    let body: unknown
+    try { body = await response.json() } catch { body = undefined }
+    throw refreshFailureFromResponse('千问办公令牌续期失败', response.status, body)
   }
   const root: unknown = await response.json()
   const record = isRecord(root) ? root : {}
@@ -592,7 +611,7 @@ export async function importQwenworkDesktopCredential(
       const cipherBlob = rawKeyBlob.subarray(0, 5).toString('ascii') === 'DPAPI' ? rawKeyBlob.subarray(5) : rawKeyBlob
       aesKey = dpapiUnprotectToBase64(cipherBlob.toString('base64'))
     } catch (dpErr) {
-      return { ok: false, reason: `DPAPI 解密密钥失败: ${dpErr instanceof Error ? dpErr.message : String(dpErr)}` }
+      return { ok: false, reason: 'DPAPI 解密密钥失败' }
     }
   }
 

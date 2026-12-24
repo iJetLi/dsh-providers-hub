@@ -15,6 +15,7 @@ import { credentialRef, type CredentialRef } from '@deepseek-ai/dsh-credentials'
 import type { AccountPool } from './account-pool.js'
 import { shouldRefreshNow } from './expiry-sync.js'
 import { ownAccountPool, resolveServiceName } from './service-name.js'
+import { isTerminalRefreshFailure } from './refresh-failure.js'
 import { QWENWORK, type QwenworkProduct } from './qwenwork-product.js'
 import {
   fetchQwenworkCatalog,
@@ -99,7 +100,7 @@ function identityOf(cred: QwenworkCredential | undefined): string | undefined {
   return id || undefined
 }
 
-function toAccountPoolEntryPatchSafeMessage(error: unknown): string {
+function toQwenworkErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
@@ -317,7 +318,7 @@ export class QwenworkAuth extends Service {
           })
         }
       } catch (error) {
-        const message = `千问办公登录凭据已落库（${refName}），但更新账号池失败：${toAccountPoolEntryPatchSafeMessage(error)}`
+        const message = `千问办公登录凭据已落库（${refName}），但更新账号池失败：${toQwenworkErrorMessage(error)}`
         this.warn(`[qwenwork] ${message}`)
         throw new Error(message)
       }
@@ -434,7 +435,7 @@ export class QwenworkAuth extends Service {
           try {
             await t.pool.updateAccount(t.accountId, { expiresAt })
           } catch (error) {
-            this.warn(`[qwenwork] 更新账号 ${t.accountId} expiresAt 失败：${toAccountPoolEntryPatchSafeMessage(error)}`)
+            this.warn(`[qwenwork] 更新账号 ${t.accountId} expiresAt 失败：${toQwenworkErrorMessage(error)}`)
           }
         }
       })
@@ -494,15 +495,16 @@ export class QwenworkAuth extends Service {
       if (latest && latest.refresh_token !== originalRefreshToken && isUsableQwenworkCredential(latest)) {
         return undefined
       }
-      const message = toAccountPoolEntryPatchSafeMessage(error)
-      // 401 判定凭据失效：标记池条目 refreshable:false（refreshAll 仍不按 refreshable 过滤），但绝不删库。
-      if (/\b401\b/.test(message)) {
+      const message = toQwenworkErrorMessage(error)
+      // 终态判据走共享结构化实现（禁 message 正则；401/403/5xx/429 一律非终态）。
+      if (isTerminalRefreshFailure(error)) {
         for (const t of flight.targets.values()) {
           if (!t.pool || t.accountId === undefined) continue
           try {
             await t.pool.updateAccount(t.accountId, { refreshable: false })
-          } catch {
-            // 池更新失败不掩盖原始续期错误
+          } catch (poolErr) {
+            // 池更新失败不掩盖原始续期错误，但记录以便排查
+            this.warn(`[qwenwork] 标记 refreshable:false 失败：${toQwenworkErrorMessage(poolErr)}`)
           }
         }
       }
@@ -520,12 +522,13 @@ export class QwenworkAuth extends Service {
     this.lastSeenPool = pool
     const accounts = pool.listAccountsByProvider(this.product.id) as unknown as MinimalPoolAccount[]
     for (const account of accounts) {
+      if (this.stopped || !this.active) return
       const refName = account.credentialRef
       if (typeof refName !== 'string' || refName.length === 0) continue
       try {
         await this.refreshAccount(refName, pool, account.id, false)
       } catch (error) {
-        this.warn(`[qwenwork] 批量续期账号 ${account.id} 异常：${toAccountPoolEntryPatchSafeMessage(error)}`)
+        this.warn(`[qwenwork] 批量续期账号 ${account.id} 异常：${toQwenworkErrorMessage(error)}`)
       }
     }
   }
@@ -569,7 +572,7 @@ export class QwenworkAuth extends Service {
   }
 
   private async runScheduledRefresh(): Promise<void> {
-    const pool = (this.ctx.get?.('accountPool') as AccountPool | undefined)
+    const pool = ownAccountPool<AccountPool>(this.ctx)
     if (pool) await this.refreshAll(pool)
     else await this.refresh()
   }
@@ -648,7 +651,7 @@ export class QwenworkAuth extends Service {
       if (remote.length > 0) return remote
       this.warn(`[qwenwork] 远端目录为空，回退离线目录`)
     } catch (error) {
-      this.warn(`[qwenwork] 拉取远端模型目录失败，回退离线目录：${toAccountPoolEntryPatchSafeMessage(error)}`)
+      this.warn(`[qwenwork] 拉取远端模型目录失败，回退离线目录：${toQwenworkErrorMessage(error)}`)
     }
     return this.fallbackCatalog()
   }
@@ -680,7 +683,7 @@ export class QwenworkAuth extends Service {
   async resolveMaasSession(sessionId?: string, accountId?: string): Promise<MaasSessionCredential> {
     let refName = this.credentialRefName
     if (accountId !== undefined) {
-      const pool = this.lastSeenPool ?? (this.ctx.get?.('accountPool') as AccountPool | undefined)
+      const pool = this.lastSeenPool ?? ownAccountPool<AccountPool>(this.ctx)
       const entry = pool?.listAccountsByProvider(this.product.id).find(a => a.id === accountId)
       if (entry?.credentialRef) refName = entry.credentialRef
     }

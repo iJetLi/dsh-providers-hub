@@ -162,6 +162,7 @@
     "tests/unit/deveco-quota-rotation.spec.ts",
     // 千问办公（QwenWork 国内/国际）新增模块单测：替身均带显式类型，严格检查零诊断。
     "tests/unit/qwenwork-models.spec.ts",
+    "tests/unit/qwenwork-wiring.spec.ts",
     "tests/unit/qwenwork-maas.spec.ts",
     "tests/unit/qwenwork-oauth.spec.ts",
     "tests/unit/qwenwork-auth.spec.ts",

@@ -624,7 +624,7 @@ function extractErrorMessage(parsed: Record<string, unknown>, fallback: string):
 
 export async function* consumeQwenworkResponsesSse(
   response: Response,
-  opts: { signal?: AbortSignal; label: string },
+  opts: { signal?: AbortSignal; label: string; idleTimeoutMs?: number },
 ): AsyncIterable<StreamChunk> {
   const { label } = opts
   const precheck = await precheckResponse(response, label, opts.signal)
@@ -687,7 +687,7 @@ export async function* consumeQwenworkResponsesSse(
     }
   }
 
-  for await (const frame of iterateSseFrames(body, { signal: opts.signal, label })) {
+  for await (const frame of iterateSseFrames(body, { signal: opts.signal, label, idleTimeoutMs: opts.idleTimeoutMs })) {
     if (opts.signal?.aborted) throw new LlmError(`${label}: request aborted`, 'ABORTED')
     const raw = frame.data.trim()
     if (raw === '') continue
@@ -1056,7 +1056,7 @@ function parseGeminiUsage(raw: unknown): TokenUsage | undefined {
 
 export async function* consumeQwenworkGeminiSse(
   response: Response,
-  opts: { signal?: AbortSignal; label: string },
+  opts: { signal?: AbortSignal; label: string; idleTimeoutMs?: number },
 ): AsyncIterable<StreamChunk> {
   const { label } = opts
   const precheck = await precheckResponse(response, label, opts.signal)
@@ -1097,7 +1097,7 @@ export async function* consumeQwenworkGeminiSse(
     }
   }
 
-  for await (const frame of iterateSseFrames(body, { signal: opts.signal, label })) {
+  for await (const frame of iterateSseFrames(body, { signal: opts.signal, label, idleTimeoutMs: opts.idleTimeoutMs })) {
     if (opts.signal?.aborted) throw new LlmError(`${label}: request aborted`, 'ABORTED')
     const raw = frame.data.trim()
     if (raw === '') continue

@@ -6319,7 +6319,7 @@ function ProviderPanel({
         && (res.claimed.length === 0)
         && (res.earned === 0 || res.total === 0);
       if (qwenworkNoClaimable) {
-        parts.push('当前暂无可直接领取的奖励（需在客户端完成的任务请前往千问办公客户端）');
+        parts.push('千问办公无每日签到；当前暂无可直接领取的奖励（需在客户端完成的任务请前往千问办公客户端）');
       }
       setOnboardingNotice({
         tone: manual.length > 0 || (Array.isArray(res.errors) && res.errors.length > 0)

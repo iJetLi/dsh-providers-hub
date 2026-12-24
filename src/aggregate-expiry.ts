@@ -85,6 +85,9 @@ import type { BaizhiCredential } from './baizhi.js'
 // ⚠️ AStudio（讯飞 AstronStudio）：三池各带 `*NextExpireTime` ⇒ 可精确折算
 //    （2026-10-20 新增）。判据链与 autoclaw 同形，只是时间字段确实存在。
 import { fetchAstudioBalanceDetailed } from './astudio-credits.js'
+import { fetchQwenworkBalanceDetailed } from './qwenwork-credits.js'
+import { QWENWORK, QWENWORKINTL, type QwenworkProduct } from './qwenwork-product.js'
+import type { QwenworkCredential } from './qwenwork.js'
 import { ASTUDIO } from './astudio-product.js'
 import type { AstudioCredential } from './astudio.js'
 import type { OfficeAceCredential } from './officeace-auth.js'
@@ -1891,6 +1894,26 @@ export async function astudioExpiry(
       const result = await fetchAstudioBalanceDetailed(credential, { product })
       // ⚠️ 同 autoclaw：`fetchBalanceDetailed` 的失败形态是 `balance: null + error`，
       //    `sharedPackageExpiry` 认「`null` ⇒ UNUSABLE」⇒ 只取 `balance`。
+      return result.balance
+    },
+  ))
+}
+
+/**
+ * 千问办公（QwenWork，国内站 / 国际站共用本原语，只换 product）：
+ * 三档积分钱包里的每个钱包带精确 `valid_to` ⇒ `deductionEndTime`，直接复用 `sharedPackageExpiry`（取最早到期）。
+ */
+export async function qwenworkExpiry(
+  credential: QwenworkCredential,
+  product: QwenworkProduct,
+  cached?: () => Promise<CreditBalance | null | undefined>,
+  fetcher?: typeof fetch,
+): Promise<number> {
+  return sharedPackageExpiry(() => fetchBalanceWithCache(
+    cached,
+    async () => {
+      const result = await fetchQwenworkBalanceDetailed(product, credential, fetcher)
+      // 同 astudio：fetchBalanceDetailed 失败形态是 `balance: null + error`，只取 balance。
       return result.balance
     },
   ))

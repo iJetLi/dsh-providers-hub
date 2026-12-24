@@ -30,6 +30,9 @@ interface RawTask {
 
 /** 归一化后的任务视图（内部使用）。 */
 interface NormalizedTask {
+  /** 上游原始 task_id（claim-reward URL 用）。 */
+  readonly taskId: string
+  /** 展示/进度字典 key（可读标题，重名附序号）。 */
   readonly key: string
   readonly title: string
   readonly points: number
@@ -83,7 +86,20 @@ function normalizeTask(raw: unknown): NormalizedTask | undefined {
   const completed = raw.status === 'COMPLETED' || raw.task_status === 'COMPLETED'
   const enabled = raw.task_status === undefined || raw.task_status === 'ENABLED'
   const claimable = !completed && enabled && raw.can_execute === true && raw.sold_out !== true
-  return { key: rawId, title, points: extractPoints(raw), completed, claimable }
+  return { taskId: rawId, key: rawId, title, points: extractPoints(raw), completed, claimable }
+}
+
+
+/** 把任务列表的 key 改为可读标题（截断 24 字，重名附序号），claim 仍用 taskId。 */
+function assignReadableKeys(tasks: NormalizedTask[]): NormalizedTask[] {
+  const seen = new Map<string, number>()
+  return tasks.map((t) => {
+    const base = truncateTitle(t.title || t.taskId) || t.taskId
+    const n = (seen.get(base) ?? 0) + 1
+    seen.set(base, n)
+    const key = n === 1 ? base : `${base} #${n}`
+    return { ...t, key }
+  })
 }
 
 function extractTaskList(body: unknown): unknown[] {
@@ -165,11 +181,12 @@ export async function claimQwenworkTaskCenter(
 }> {
   const rawList = await fetchQwenworkTaskCenter(product, credential, fetcher, accountId)
   const doFetch = fetcher ?? getChannelFetcher(product.id, accountId)
-  const rewardTasks: NormalizedTask[] = []
+  const normalized: NormalizedTask[] = []
   for (const raw of rawList) {
     const task = normalizeTask(raw)
-    if (task !== undefined) rewardTasks.push(task)
+    if (task !== undefined) normalized.push(task)
   }
+  const rewardTasks = assignReadableKeys(normalized)
 
   const claimed: { key: string; title: string; points: number }[] = []
   const skipped: string[] = []
@@ -192,7 +209,7 @@ export async function claimQwenworkTaskCenter(
 
     // 与官方 H5 ref-tasks.js 一致：json: true, body: null → JSON.stringify({}) 即 "{}"。
     const response = await doFetch(
-      `${product.origin}/api/marketing/v1/tasks/${encodeURIComponent(task.key)}/claim-reward`,
+      `${product.origin}/api/marketing/v1/tasks/${encodeURIComponent(task.taskId)}/claim-reward`,
       {
         method: 'POST',
         headers: {
@@ -207,7 +224,7 @@ export async function claimQwenworkTaskCenter(
       },
     )
     if (response.status === 401) {
-      throw new QwenworkHttpError(401, `千问办公领取奖励鉴权失效（HTTP 401，任务 ${task.key}），请重新登录`)
+      throw new QwenworkHttpError(401, `千问办公领取奖励鉴权失效（HTTP 401，任务 ${task.taskId}），请重新登录`)
     }
     if (!response.ok) {
       const errBody = await readResponseBody(response)
@@ -216,13 +233,13 @@ export async function claimQwenworkTaskCenter(
             ? errBody.code
             : (typeof errBody.message === 'string' ? errBody.message : ''))
         : ''
-      errors.push(`${task.key}: HTTP ${response.status}${reason !== '' ? `: ${reason}` : ''}`)
+      errors.push(`${task.title}: HTTP ${response.status}${reason !== '' ? `: ${reason}` : ''}`)
       continue
     }
     const body = await readResponseBody(response)
     // H5 若显式返回非 COMPLETED 的 status，视为未领取成功。
     if (isRecord(body) && typeof body.status === 'string' && body.status !== 'COMPLETED') {
-      errors.push(`${task.key}: status=${body.status}`)
+      errors.push(`${task.title}: status=${body.status}`)
       continue
     }
     claimed.push({ key: task.key, title: task.title, points: task.points })
@@ -254,9 +271,12 @@ export function createQwenworkOnboarding(
       const points: Record<string, number> = {}
       let earned = 0
       let total = 0
+      const normalized: NormalizedTask[] = []
       for (const raw of rawList) {
         const task = normalizeTask(raw)
-        if (task === undefined) continue
+        if (task !== undefined) normalized.push(task)
+      }
+      for (const task of assignReadableKeys(normalized)) {
         tasks[task.key] = task.completed
         titles[task.key] = task.title
         points[task.key] = task.points

@@ -147,6 +147,9 @@ const STYLES = `
    主题下都保持同一块「白砖」外观、与相邻行一致。
    ⚠️ 本文件的样式整体是一个模板字符串 —— 注释里不能出现反引号（会提前终止）。 */
 .dim-jh-providerIcon.deveco { background: white; }
+/* 千问办公（国内 / 国际共用同一图标）：内联 SVG 自带蓝紫渐变圆角底 + Q 与星芒，
+   本身即完整图形，容器保持透明（与 zcode / officeace / codely 同因）。 */
+.dim-jh-providerIcon.qwenwork { background: transparent; }
 
 /* provider 文案：align dsh-im .dim-channelCopy */
 .dim-jh-providerLabel { min-width: 0; display: grid; }

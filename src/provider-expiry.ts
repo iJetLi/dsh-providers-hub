@@ -78,6 +78,7 @@ import {
   qoderExpiry,
   // ⚠️ AStudio（讯飞 AstronStudio，2026-10-20 新增）
   astudioExpiry,
+  qwenworkExpiry,
   // ⚠️ MiniMax Code（中国版 / 国际版共用，2026-10-20 新增）
   minimaxExpiry,
   zcodeExpiry,
@@ -150,6 +151,9 @@ import type { ProviderRuntime } from './provider-runtime.js'
 // ⚠️ 只导入**类型**（`CreditBalance` 是取数原语的返回形状）：本表只是「选哪个原语」，
 //    不解释余额内容（那个判据在 `aggregate-expiry.ts` 的各家原语里）。
 import type { CreditBalance } from './credits.js'
+import { QWENWORK, QWENWORKINTL, type QwenworkProduct } from './qwenwork-product.js'
+import { fetchQwenworkBalanceDetailed } from './qwenwork-credits.js'
+import type { QwenworkCredential } from './qwenwork.js'
 
 /** 一个渠道的临期折算实现（`ProviderRuntime.expiry` 的非空形态）。 */
 export type ProviderExpiry = NonNullable<ProviderRuntime['expiry']>
@@ -246,38 +250,31 @@ function buddyFamilyExpiry(product: BuddyProduct): ProviderExpiry {
   }
 }
 
+/** 千问办公双站临期折算工厂：只换 product，折算原语复用 aggregate-expiry 的 qwenworkExpiry。 */
+function qwenworkFamilyExpiry(product: QwenworkProduct, deps: ProviderExpiryDeps): ProviderExpiry {
+  return {
+    credentialExpiry: (c, context) => qwenworkExpiry(
+      c as QwenworkCredential,
+      product,
+      context?.cachedBalance === undefined
+        ? undefined
+        : async () => (await context.cachedBalance!(context.accountId)) as CreditBalance | null | undefined,
+      getChannelFetcher(product.id, context?.accountId ?? ''),
+    ),
+  }
+}
+
 /**
  * 构造「id → 临期折算」的表。
  *
  * ⚠️ 返回**新对象**（不是模块级单例）：调用方（`index.ts` 与单测）各自持有一份，
  * 互不影响；表本身是**无状态**的（每个值只是一层转发闭包），故无共享状态风险。
  */
-import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
-import { fetchQwenworkBalanceDetailed } from './qwenwork-credits.js'
-import type { QwenworkCredential } from './qwenwork.js'
-
 export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Record<string, ProviderExpiry>> {
   return {
-    qwenwork: {
-      credentialExpiry: (c, context) => sharedPackageExpiry(async () => {
-        if (context?.cachedBalance !== undefined) {
-          const shared = await context.cachedBalance(context.accountId)
-          if (shared !== undefined) return shared as CreditBalance | null
-        }
-        const r = await fetchQwenworkBalanceDetailed(QWENWORK, c as QwenworkCredential, getChannelFetcher(QWENWORK.id, context?.accountId ?? ''), context?.accountId)
-        return r.balance
-      }),
-    },
-    qwenworkintl: {
-      credentialExpiry: (c, context) => sharedPackageExpiry(async () => {
-        if (context?.cachedBalance !== undefined) {
-          const shared = await context.cachedBalance(context.accountId)
-          if (shared !== undefined) return shared as CreditBalance | null
-        }
-        const r = await fetchQwenworkBalanceDetailed(QWENWORKINTL, c as QwenworkCredential, getChannelFetcher(QWENWORKINTL.id, context?.accountId ?? ''), context?.accountId)
-        return r.balance
-      }),
-    },
+    // 千问办公两站共用同一折算原语（qwenworkExpiry），只换 product 与通道 fetcher。
+    qwenwork: qwenworkFamilyExpiry(QWENWORK, deps),
+    qwenworkintl: qwenworkFamilyExpiry(QWENWORKINTL, deps),
     // ⚠️ 两个 buddy 系产品：原语相同、product 不同（`CODEBUDDY` / `WORKBUDDY`）。
     buddy: buddyFamilyExpiry(CODEBUDDY),
     workbuddy: buddyFamilyExpiry(WORKBUDDY),

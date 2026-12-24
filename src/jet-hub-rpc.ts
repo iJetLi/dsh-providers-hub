@@ -6116,7 +6116,12 @@ function registerJetHubEndpoints(
                 if (!resolved) continue
                 const parsed = JSON.parse(resolved.value) as QwenworkCredential
                 if (typeof parsed?.access_token === 'string' && ((parsed.user_id ?? parsed.sub ?? '').trim() === uid)) return item
-              } catch { /* 跳过损坏凭据 */ }
+              } catch (parseErr) {
+                // 跳过损坏凭据，但记录以便排查（不输出凭据原文）
+                if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+                  console.warn(`[qwenwork] 跳过无法解析的账号凭据 ${item.id}:`, parseErr instanceof Error ? parseErr.message : String(parseErr))
+                }
+              }
             }
             return undefined
           }

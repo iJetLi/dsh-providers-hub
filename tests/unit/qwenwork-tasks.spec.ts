@@ -81,16 +81,17 @@ describe('createQwenworkOnboarding', () => {
     const onboarding = createQwenworkOnboarding(product, spy as unknown as typeof fetch)
 
     const st = await onboarding.status!(credential, {} as never)
-    expect(st.tasks).toEqual({ rc_done: true, rc_ok: false, rc_cannot: false })
-    expect(st.titles?.rc_ok).toBe('可领取奖励')
-    expect(st.points).toEqual({ rc_done: 30, rc_ok: 40, rc_cannot: 20 })
+    // key 为可读标题（重名附序号）：rc_done 与 rc_cannot 默认同名 → 第二个为「领取测试奖励 #2」
+    expect(st.tasks).toEqual({ '领取测试奖励': true, '可领取奖励': false, '领取测试奖励 #2': false })
+    expect(st.titles?.['可领取奖励']).toBe('可领取奖励')
+    expect(st.points).toEqual({ '领取测试奖励': 30, '可领取奖励': 40, '领取测试奖励 #2': 20 })
     expect(st.earned).toBe(30)
     expect(st.total).toBe(90)
 
     const res = await onboarding.claim!(credential, {} as never)
-    expect(res.claimed).toEqual([{ key: 'rc_ok', title: '可领取奖励', points: 40 }])
+    expect(res.claimed).toEqual([{ key: '可领取奖励', title: '可领取奖励', points: 40 }])
     // skipped 严格只放「此前已完成」：不可领的 rc_cannot 不进 skipped（避免前端误报「此前已完成」）
-    expect(res.skipped).toEqual(['rc_done'])
+    expect(res.skipped).toEqual(['领取测试奖励'])
     // earned 为累计已领口径：30(此前已完成) + 40(本次领到)
     expect(res.earned).toBe(70)
     expect(res.total).toBe(90)
@@ -120,11 +121,13 @@ describe('createQwenworkOnboarding', () => {
     const spy = vi.fn().mockResolvedValue(jsonResponse(payload))
     const onboarding = createQwenworkOnboarding(product, spy as unknown as typeof fetch)
     const st = await onboarding.status!(credential, {} as never)
-    expect(st.tasks).toEqual({ wrapped_a: false, wrapped_b: false })
-    expect(st.titles?.wrapped_a).toBe('包裹任务A')
-    expect(st.titles?.wrapped_b).toHaveLength(24)
-    expect(st.points?.wrapped_a).toBe(0)
-    expect(st.points?.wrapped_b).toBe(20)
+    const keyA = '包裹任务A'
+    const keyB = Array.from('包裹任务B标题超长截断测试一二三四五六七八九十十一十二十三').slice(0, 24).join('')
+    expect(st.tasks).toEqual({ [keyA]: false, [keyB]: false })
+    expect(st.titles?.[keyA]).toBe('包裹任务A')
+    expect(st.titles?.[keyB]).toHaveLength(24)
+    expect(st.points?.[keyA]).toBe(0)
+    expect(st.points?.[keyB]).toBe(20)
     expect(st.total).toBe(20)
   })
 
@@ -152,12 +155,12 @@ describe('createQwenworkOnboarding', () => {
       `${product.origin}/api/marketing/v1/tasks/rc_started/claim-reward`,
       `${product.origin}/api/marketing/v1/tasks/rc_ok/claim-reward`,
     ])
-    expect(res.claimed).toEqual([{ key: 'rc_ok', title: '正常任务', points: 60 }])
+    expect(res.claimed).toEqual([{ key: '正常任务', title: '正常任务', points: 60 }])
     expect(res.skipped).toEqual([])
     expect(res.errors).toEqual([
-      'rc_409: HTTP 409: sold_out',
-      'rc_400: HTTP 400: task_phone_required',
-      'rc_started: status=STARTED',
+      '冲突任务: HTTP 409: sold_out',
+      '错误请求任务: HTTP 400: task_phone_required',
+      '未完成状态任务: status=STARTED',
     ])
     expect(res.earned).toBe(60)
     expect(res.total).toBe(210)
@@ -182,11 +185,11 @@ describe('createQwenworkOnboarding', () => {
     })
     const onboarding = createQwenworkOnboarding(product, spy as unknown as typeof fetch)
     const st = await onboarding.status!(credential, {} as never)
-    expect(st.tasks).toEqual({ rc_exec_done_claim_pending: false, rc_disabled: false })
+    expect(st.tasks).toEqual({ '执行完成待领奖': false, '领取测试奖励': false })
     expect(st.earned).toBe(0)
 
     const res = await onboarding.claim!(credential, {} as never)
-    expect(res.claimed).toEqual([{ key: 'rc_exec_done_claim_pending', title: '执行完成待领奖', points: 45 }])
+    expect(res.claimed).toEqual([{ key: '执行完成待领奖', title: '执行完成待领奖', points: 45 }])
     expect(res.skipped).toEqual([])
     expect(res.earned).toBe(45)
   })
@@ -240,7 +243,8 @@ describe('createQwenworkOnboarding', () => {
     })
     const onboarding = createQwenworkOnboarding(product, spy as unknown as typeof fetch)
     const res = await onboarding.claim!(credential, {} as never)
-    expect(res.claimed.map((c) => c.key)).toEqual(['rc space/1'])
+    // 两个任务默认同名 → 第二个 key 为「领取测试奖励 #2」；claim URL 仍用原始 task_id
+    expect(res.claimed.map((c) => c.key)).toEqual(['领取测试奖励 #2'])
     expect(res.skipped).toEqual([])
     expect(res.errors).toBeUndefined()
     const posts = spy.mock.calls.filter((c) => ((c[1] as RequestInit | undefined)?.method ?? 'GET') === 'POST')

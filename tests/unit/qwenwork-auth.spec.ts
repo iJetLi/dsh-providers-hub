@@ -482,7 +482,7 @@ describe('QwenworkAuth 定时调度、目录与 MaaS 会话', () => {
 })
 
 describe('QwenworkAuth Fix Round 1 契约守卫', () => {
-  it('19. refreshAccount 遇 401 且库内未换新 token 时 rejects（不伪造成功），并标 refreshable:false', async () => {
+  it('19. refreshAccount 遇 401 且库内未换新 token 时 rejects（不伪造成功），但不误标 refreshable:false（401 非终态）', async () => {
     const old = makeCred({ refresh_token: 'rt-dead', expires_at: Date.now() + 60_000 })
     const ref = QWENWORK.defaultCredentialRef
     const { ctx, store } = makeCtx({ [ref]: old })
@@ -493,6 +493,23 @@ describe('QwenworkAuth Fix Round 1 契约守卫', () => {
     cleanups.push(() => auth.stop())
 
     await expect(auth.refreshAccountCredential(ref, pool, 'acc-dead')).rejects.toThrow(/401/)
+    expect(store.unset).not.toHaveBeenCalled()
+    // 401 属非终态（AGENTS.md 续期终态判据走 src/refresh-failure.ts）：不标 refreshable:false，避免把健康账号误标不可续期
+    expect(updateAccount).not.toHaveBeenCalledWith('acc-dead', { refreshable: false })
+    expect(warnImpl).toHaveBeenCalled()
+  })
+
+  it('19b. refreshAccount 遇 400 invalid_grant（终态）时标 refreshable:false，且不删库', async () => {
+    const old = makeCred({ refresh_token: 'rt-dead', expires_at: Date.now() + 60_000 })
+    const ref = QWENWORK.defaultCredentialRef
+    const { ctx, store } = makeCtx({ [ref]: old })
+    const { pool, updateAccount } = makePool([{ id: 'acc-dead', credentialRef: ref }])
+    const fetchImpl = vi.fn(async () => jsonRes({ error: 'invalid_grant' }, 400))
+    const warnImpl = vi.fn()
+    const auth = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: fetchImpl as unknown as typeof fetch, warnImpl })
+    cleanups.push(() => auth.stop())
+
+    await expect(auth.refreshAccountCredential(ref, pool, 'acc-dead')).rejects.toThrow(/400/)
     expect(store.unset).not.toHaveBeenCalled()
     expect(updateAccount).toHaveBeenCalledWith('acc-dead', { refreshable: false })
     expect(warnImpl).toHaveBeenCalled()

@@ -1342,7 +1342,8 @@ export const probeById: Record<string, NonNullable<ProviderRuntime['probe']>> = 
           signal: signal ?? AbortSignal.timeout(10_000),
         }),
     }),
-  },  // 千问办公（国内 / 国际）：探测只喂目标凭据，绝不传 accountPool（不污染池内模型限流标记）。
+  },
+  // 千问办公（国内 / 国际）：探测只喂目标凭据，绝不传 accountPool（不污染池内模型限流标记）。
   qwenwork: {
     createProbeAdapter: (ref, credential) => new QwenworkAdapter({
       product: QWENWORK,
@@ -7558,11 +7559,11 @@ async function fetchBalanceReading(
   let activeQwenworkAccountId = ''
   let activeQwenworkIntlAccountId = ''
   const qwenworkResolveCredential = createCredentialResolver<QwenworkCredential>(
-    { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { activeQwenworkAccountId = id ?? '' } },
+    { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { activeQwenworkAccountId = id ?? ''; if (id !== undefined) reportLedgerAccount(QWENWORK.id, id) } },
     { product: QWENWORK, readCredential: (refName) => qwenworkAuth.currentCredential(refName), fallback: { kind: 'ref', refName: QWENWORK.defaultCredentialRef }, throwIfAllRateLimited: throwIfAllAccountsRateLimited },
   )
   const qwenworkintlResolveCredential = createCredentialResolver<QwenworkCredential>(
-    { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { activeQwenworkIntlAccountId = id ?? '' } },
+    { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { activeQwenworkIntlAccountId = id ?? ''; if (id !== undefined) reportLedgerAccount(QWENWORKINTL.id, id) } },
     { product: QWENWORKINTL, readCredential: (refName) => qwenworkintlAuth.currentCredential(refName), fallback: { kind: 'ref', refName: QWENWORKINTL.defaultCredentialRef }, throwIfAllRateLimited: throwIfAllAccountsRateLimited },
   )
   const qwenworkAdapter = registerQwenworkLlm(ctx, {
@@ -7572,6 +7573,14 @@ async function fetchBalanceReading(
     accountPool: pool,
     getAccessToken: async () => (await qwenworkAuth.currentCredential())?.access_token ?? '',
     fetchFor: (accountId) => getChannelFetcher(QWENWORK.id, accountId),
+    refresh: async (forCredential) => {
+      const accountId = activeQwenworkAccountId
+      if (accountId !== '') {
+        const entry = pool.listAccountsByProvider(QWENWORK.id).find((a) => a.id === accountId)
+        if (entry) { await qwenworkAuth.refreshAccountCredential(entry.credentialRef, pool, entry.id); return }
+      }
+      if (forCredential?.refresh_token) await qwenworkAuth.refreshAccountCredential(QWENWORK.defaultCredentialRef)
+    },
     currentAccountId: () => activeQwenworkAccountId,
     readImage: makeReadImage(ctx),
   })
@@ -7582,6 +7591,14 @@ async function fetchBalanceReading(
     accountPool: pool,
     getAccessToken: async () => (await qwenworkintlAuth.currentCredential())?.access_token ?? '',
     fetchFor: (accountId) => getChannelFetcher(QWENWORKINTL.id, accountId),
+    refresh: async (forCredential) => {
+      const accountId = activeQwenworkIntlAccountId
+      if (accountId !== '') {
+        const entry = pool.listAccountsByProvider(QWENWORKINTL.id).find((a) => a.id === accountId)
+        if (entry) { await qwenworkintlAuth.refreshAccountCredential(entry.credentialRef, pool, entry.id); return }
+      }
+      if (forCredential?.refresh_token) await qwenworkintlAuth.refreshAccountCredential(QWENWORKINTL.defaultCredentialRef)
+    },
     currentAccountId: () => activeQwenworkIntlAccountId,
     readImage: makeReadImage(ctx),
   })
