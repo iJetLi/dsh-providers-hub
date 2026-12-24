@@ -473,8 +473,10 @@ function callIdAvailability(list: readonly unknown[]): { dropped: Set<string>; k
  * ⚠️ **配对的 `function_call_output` 必须一并剔除**：只剔调用会留下孤儿工具结果，
  * 上游照样拒（`resolveToolPairing` 两侧都管，同因）。
  *
- * ⚠️ `call_id` 缺失、`arguments` 不是字符串**仍报错**：那是真·形状错误，无 id 也
- * 就无从在两侧配对。判据只放宽「名字」这一格 —— 正是客户端反复重放的那个字段。
+ * ⚠️ **上述「仍报错」只对 `function_call` 成立**：`function_call` 的 `call_id` 缺失、
+ * `arguments` 不是字符串**仍报错** —— 那是真·形状错误，无 id 也就无从在两侧配对。
+ * `function_call_output` 的 `call_id` 缺失**已改为剔除**（见下）。
+ * 本函数共放宽两格：`function_call` 的名字，与 `function_call_output` 缺 `call_id`。
  *
  * ## ⚠️ 缺 `call_id` 的 `function_call_output` 是**剔除**，不是 400（Issue IKLRSH）
  *

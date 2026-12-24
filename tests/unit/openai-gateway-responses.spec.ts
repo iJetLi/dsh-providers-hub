@@ -537,6 +537,10 @@ describe('Responses API 请求转换', () => {
       expect(options.messages[0].role).toBe('user')
       // 剔除后不得残留任何工具结果（孤儿结果上游照样拒）。
       expect(options.messages.filter(message => message.role === 'tool')).toHaveLength(0)
+      // ⚠️ 只断言条数/role 不够（对抗补测 X2）：若把目标文本并进上一条 user 的
+      // content，条数仍是 1、role 仍是 user，模型却照样看得到它 ——
+      // 探针实测这种变异下原断言仍全绿。必须直接断言目标文本不在任何消息内容里。
+      expect(JSON.stringify(options.messages)).not.toContain(goalObjectiveItem.output)
     })
 
     it('剔除**按条**进行：同批其它工具调用与结果不受影响', async () => {
@@ -586,6 +590,72 @@ describe('Responses API 请求转换', () => {
 
       expect(options.messages.filter(message => message.role === 'tool').map(message => message.toolCallId))
         .toEqual(['call_unpaired'])
+    })
+
+    // ⚠️ 对抗补测（X1）：上面 5 条共用同一条真机形状（带 id / name / namespace）。
+    // 若判据被特化成「只剔 goal_objective 这条」，别的缺失形状就漏网。
+    // 这里补**只有 type + output** 的最小缺失形状（无 id / name / namespace）：
+    // 它同样没有 call_id，必须一并剔除。
+    it('第二种缺失形状：只有 type + output（无 id/name/namespace）同样剔除', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'minimax/MiniMax-M3.1-Flash',
+        input: [
+          { type: 'message', role: 'user', content: '继续任务' },
+          { type: 'function_call_output', output: '无 id 的孤儿结果文本' },
+        ],
+      }, abort())
+
+      expect(options.messages).toHaveLength(1)
+      expect(options.messages[0].role).toBe('user')
+      expect(options.messages.filter(message => message.role === 'tool')).toHaveLength(0)
+      expect(JSON.stringify(options.messages)).not.toContain('无 id 的孤儿结果文本')
+    })
+
+    // ⚠️ 对抗补测（M10c）：把 `if (callId === undefined) continue` 写成
+    // `if (raw.call_id === undefined) continue` 也能全绿 —— 空串 / null / 数字 /
+    // false / 对象 / 数组 会绕过 `nonEmptyString` 的判据，变成 toolCallId 为
+    // undefined（或被强转）的 tool 消息。判据必须落在**归一化结果**上：
+    // 只有非空字符串才算 id，其余一律剔除。
+    const badCallIds: Array<[string, unknown]> = [
+      ['空串', ''],
+      ['null', null],
+      ['数字', 123],
+      ['false', false],
+      ['对象', { id: 'x' }],
+      ['数组', []],
+    ]
+    it.each(badCallIds)('call_id 为 %s 的 function_call_output 也被剔除（只有非空字符串才算 id）',
+      async (_label, callId) => {
+        const options = await toResponsesGenerateOptions({
+          model: 'minimax/MiniMax-M3.1-Flash',
+          input: [
+            { type: 'message', role: 'user', content: '继续任务' },
+            { type: 'function_call_output', call_id: callId, output: 'nope' },
+          ],
+        }, abort())
+
+        expect(options.messages).toHaveLength(1)
+        expect(options.messages[0].role).toBe('user')
+        expect(options.messages.filter(message => message.role === 'tool')).toHaveLength(0)
+      })
+
+    // ⚠️ 对抗补测（M10b）：把判据改成 `callId.trim() === ''` 也全绿，但那会**改变**
+    // 既有行为 —— `nonEmptyString` 不 trim，纯空白 `call_id` 在改前改后都是
+    // 「有效 id」（只是配对不上任何调用，按既有「孤儿结果仍保留」规则照常保留）。
+    // 本 PR 只放宽「缺 call_id」这一格，**不改**空白 id 的现状 ⇒ 用用例锁死它。
+    it('call_id 为纯空白仍是有效 id：按既有「孤儿结果保留」规则保留（不改现状）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'minimax/MiniMax-M3.1-Flash',
+        input: [
+          { type: 'message', role: 'user', content: '继续任务' },
+          { type: 'function_call_output', call_id: '   ', output: 'kept' },
+        ],
+      }, abort())
+
+      const tools = options.messages.filter(message => message.role === 'tool')
+      expect(tools).toHaveLength(1)
+      expect(tools[0].toolCallId).toBe('   ')
+      expect(tools[0].content).toEqual([{ type: 'text', text: 'kept' }])
     })
 
     // ⚠️ 剔除到最后一条不剩时，必须报**原有的**「没有可用消息」错误，
