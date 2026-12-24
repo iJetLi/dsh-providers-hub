@@ -8727,3 +8727,330 @@ describe('★★ 自动签到后的余额强刷（审计 P2）', () => {
     )
   })
 })
+
+/**
+ * ★★ `account.retestAll` 的目录模型注入（D 变异点）。
+ *
+ * 纯 policy 账号（有 `policyBlockedAtMs`、**没有** `modelRateLimits`，如 raccoon
+ * [200109]）若不在 RPC 侧注入目录模型，`retestAccount` 会直接短路：
+ * tested=0、一发都不发、封禁永远清不掉。
+ *
+ * ⚠️ 判据打在**行为**上：真跑 RPC → 真发探测请求 → 全通过后池里的
+ * `policyBlockedAtMs` 被清掉，且 `clearedCount` 不把探测样本算成「清除的限流」。
+ */
+describe('★★ account.retestAll：纯 policy 账号必须用目录模型补测', () => {
+  type Handler = (request: Request) => Promise<Response>
+  const GEMINI_CREDENTIAL = JSON.stringify({
+    access_token: 'AT-gemini', refresh_token: 'RT-gemini',
+    expiry: '2099-01-01T00:00:00Z', email: 'user@example.com',
+  })
+
+  function setup(options: {
+    accounts: Array<Record<string, unknown>>
+    catalog: Array<{ id: string; name: string }>
+    probeOk?: boolean
+  }) {
+    let stored: Record<string, unknown> = { accounts: options.accounts }
+    let handler: Handler | undefined
+    let listModelsCalls = 0
+    let adapterCalls = 0
+    const pool = new AccountPool({
+      get: (key: string) => key === 'settings'
+        ? {
+            register: () => ({
+              get: () => stored,
+              replace: async (value: Record<string, unknown>) => { stored = value },
+            }),
+          }
+        : undefined,
+      logger: { warn: () => {}, info: () => {} },
+      credentials: {
+        describe: async () => ({ configured: true, writable: true }),
+        resolve: async () => ({ value: GEMINI_CREDENTIAL }),
+        set: async () => {},
+        unset: async () => {},
+      },
+    } as never)
+    const ctx = {
+      get: (key: string) => {
+        if (key === 'connection') {
+          return { fetch: { register: (config: { path: string; fetch: Handler }) => { if (config.path === JET_HUB_API_PATH) handler = config.fetch } } }
+        }
+        if (key === 'llm') {
+          return {
+            listModels: async (provider: string) => {
+              listModelsCalls += 1
+              return options.catalog.map((m) => ({ ...m, provider }))
+            },
+          }
+        }
+        return undefined
+      },
+      inject: (_deps: string[], callback: (ctx: unknown) => void) => { callback(ctx) },
+      logger: { warn: () => {}, info: () => {} },
+      credentials: { resolve: async () => undefined },
+    }
+    const adapter = {
+      listAllModels: () => { adapterCalls += 1; return options.catalog },
+    }
+    registerJetHubRpc(ctx as never, pool, authsStub(), { gemini: adapter } as never)
+    if (handler === undefined) throw new Error('endpoint handler was not registered')
+    const call = async (method: string, payload: unknown) => {
+      const response = await handler!(new Request('http://localhost/api/jet-hub', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          type: 'client-request', rpcId: 'rpc-1', method: 'jet-hub',
+          payload: { method, payload },
+        }),
+      }))
+      return (await response.json() as { result: { ok: boolean; value?: unknown; error?: { message: string } } }).result
+    }
+    registerProbeRuntimesForTests()
+    return {
+      call, pool,
+      account: (id: string) => (stored.accounts as Array<Record<string, unknown>>).find((a) => a.id === id),
+      listModelsCalls: () => listModelsCalls,
+      adapterCalls: () => adapterCalls,
+    }
+  }
+
+  function stubGemini(ok: boolean): string[] {
+    const calls: string[] = []
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      calls.push(String(input))
+      if (!ok) {
+        return new Response('{"error":{"code":429,"message":"rate limit exceeded"}}', {
+          status: 429, headers: { 'content-type': 'application/json' },
+        })
+      }
+      const frame = JSON.stringify({
+        response: {
+          candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+          usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 1, totalTokenCount: 4 },
+        },
+      })
+      return new Response(`data: ${frame}\n\ndata: [DONE]\n\n`, {
+        status: 200, headers: { 'content-type': 'text/event-stream' },
+      })
+    })
+    return calls
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    return import('../../src/provider-runtime.js').then(({ clearProviderRuntimes }) => { clearProviderRuntimes() })
+  })
+
+  it('★★ 仅 policyBlockedAtMs、无 modelRateLimits：补测目录前 3 个模型，全通过才清封禁', async () => {
+    const calls = stubGemini(true)
+    const blockedAt = Date.now() - 60_000
+    const { call, account, listModelsCalls } = setup({
+      accounts: [{
+        id: 'gemini-1', provider: 'gemini', nickname: '纯 policy 账号', enabled: true,
+        credentialRef: 'GEMINI_ACCOUNT_TEST', createdAt: 1, refreshable: true,
+        policyBlockedAtMs: blockedAt,
+        policyBlockedMessage: '检测到异常调用行为，当前账号已被临时限制使用 [200109]',
+      }],
+      // ⚠️ gemini 只有一条真实模型（gemini-3.8-flash），另外三个 md 用**档位后缀**
+      //    的 id（适配器会归一化到同一个裸模型并通过目录校验），这样「前 3 个」的
+      //    截断才是真的可观察的：第 4 个不得被探测。
+      catalog: [
+        { id: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash · low' },
+        { id: 'gemini-3.8-flash-medium', name: 'Gemini 3.8 Flash · medium' },
+        { id: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash · high' },
+        { id: 'gemini-3.8-flash-tiered', name: 'Gemini 3.8 Flash · tiered' },
+      ],
+    })
+
+    const result = await call('account.retestAll', { provider: 'gemini' })
+    expect(result.ok).toBe(true)
+    const value = result.value as {
+      accounts: Array<{ accountId: string; tested: number; cleared: string[]; stillLimited: unknown[]; probeOnly?: boolean }>
+      clearedCount: number
+    }
+    const row = value.accounts[0]!
+    expect(row.accountId).toBe('gemini-1')
+    expect(row.tested, '纯 policy 账号必须用目录模型补测（不注入则 tested=0）').toBe(3)
+    expect(row.probeOnly).toBe(true)
+    // 真的发了 3 次探测（目录前 3 个，第 4 个不得打到上游）。
+    expect(calls).toHaveLength(3)
+    // 全部通过 ⇒ 账号级封禁被清。
+    expect(account('gemini-1')?.policyBlockedAtMs, '全通过必须清账号级封禁').toBeUndefined()
+    // 没有任何 modelRateLimits（补测路径绝不写逐模型冷却）。
+    expect(account('gemini-1')?.modelRateLimits).toBeUndefined()
+    // 清除数是「清掉的模型限流标记数」：纯 policy 账号没有任何模型标记被清 ⇒ 0。
+    expect(value.clearedCount, '探测样本不是清除的限流标记').toBe(0)
+    // 目录只读一次（同 provider 的纯 policy 账号复用同一份样本）。
+    expect(listModelsCalls()).toBe(1)
+  })
+
+  it('★ 仍受限（429）：保留封禁标记、不写 modelRateLimits、不虚报清除', async () => {
+    stubGemini(false)
+    const blockedAt = Date.now() - 60_000
+    const { call, account } = setup({
+      accounts: [{
+        id: 'gemini-1', provider: 'gemini', nickname: '纯 policy 账号', enabled: true,
+        credentialRef: 'GEMINI_ACCOUNT_TEST', createdAt: 1, refreshable: true,
+        policyBlockedAtMs: blockedAt,
+      }],
+      catalog: [
+        { id: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash · low' },
+        { id: 'gemini-3.8-flash-medium', name: 'Gemini 3.8 Flash · medium' },
+        { id: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash · high' },
+      ],
+    })
+    const result = await call('account.retestAll', { provider: 'gemini' })
+    expect(result.ok).toBe(true)
+    const value = result.value as {
+      accounts: Array<{ tested: number; cleared: string[]; stillLimited: unknown[] }>
+      clearedCount: number
+    }
+    expect(value.accounts[0]!.tested).toBe(3)
+    expect(value.accounts[0]!.stillLimited).toHaveLength(3)
+    expect(account('gemini-1')?.policyBlockedAtMs, '未全通过不得洗白账号级封禁').toBe(blockedAt)
+    expect(account('gemini-1')?.modelRateLimits, '补测不得往纯 policy 账号写逐模型冷却').toBeUndefined()
+    expect(value.clearedCount).toBe(0)
+  })
+
+  it('★ 有 modelRateLimits 的普通账号：只测标记里的模型，不读目录', async () => {
+    stubGemini(true)
+    const { call, listModelsCalls, account } = setup({
+      accounts: [{
+        id: 'gemini-1', provider: 'gemini', nickname: '普通限流号', enabled: true,
+        credentialRef: 'GEMINI_ACCOUNT_TEST', createdAt: 1, refreshable: true,
+        modelRateLimits: { 'gemini-3.8-flash': Date.now() + 3_600_000 },
+      }],
+      catalog: [{ id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' }],
+    })
+    const result = await call('account.retestAll', { provider: 'gemini' })
+    expect(result.ok).toBe(true)
+    const value = result.value as {
+      accounts: Array<{ tested: number; probeOnly?: boolean }>
+      clearedCount: number
+    }
+    expect(value.accounts[0]!.tested).toBe(1)
+    expect(value.accounts[0]!.probeOnly).toBeUndefined()
+    expect(value.clearedCount, '真有模型限流标记被清 ⇒ 计 1').toBe(1)
+    expect(listModelsCalls(), '普通重测不得白等目录 I/O').toBe(0)
+    // 池的 clearModelRateLimits 把清空的字段整个删掉（不是留下 `{}`）。
+    expect(account('gemini-1')?.modelRateLimits).toBeUndefined()
+  })
+})
+
+/**
+ * ★★ `account.retest`（单账号）的目录注入：纯 policy 账号必须补测、权限检查。
+ *
+ * 判据两点：① 注入的是**该账号自己 provider** 的目录前 3 个模型（注入错家会
+ * 拿别家的模型名去发请求，必然 404 并永不洗白）；② 没有 `modelRateLimits` 的
+ * policy 账号不注入就一发都不发（tested=0）。
+ */
+describe('★★ account.retest（单账号）：纯 policy 账号必须用本 provider 目录补测', () => {
+  type Handler = (request: Request) => Promise<Response>
+  const GEMINI_CREDENTIAL = JSON.stringify({
+    access_token: 'AT-gemini', refresh_token: 'RT-gemini',
+    expiry: '2099-01-01T00:00:00Z', email: 'user@example.com',
+  })
+  function setup(options: { accounts: Array<Record<string, unknown>>; catalog: Array<{ id: string; name: string }> }) {
+    let stored: Record<string, unknown> = { accounts: options.accounts }
+    let handler: Handler | undefined
+    const providersAsked: string[] = []
+    const pool = new AccountPool({
+      get: (key: string) => key === 'settings'
+        ? { register: () => ({ get: () => stored, replace: async (v: Record<string, unknown>) => { stored = v } }) }
+        : undefined,
+      logger: { warn: () => {}, info: () => {} },
+      credentials: {
+        describe: async () => ({ configured: true, writable: true }),
+        resolve: async () => ({ value: GEMINI_CREDENTIAL }),
+        set: async () => {}, unset: async () => {},
+      },
+    } as never)
+    const ctx = {
+      get: (key: string) => {
+        if (key === 'connection') {
+          return { fetch: { register: (c: { path: string; fetch: Handler }) => { if (c.path === JET_HUB_API_PATH) handler = c.fetch } } }
+        }
+        if (key === 'llm') {
+          return {
+            listModels: async (provider: string) => {
+              providersAsked.push(provider)
+              return options.catalog.map((m) => ({ ...m, provider }))
+            },
+          }
+        }
+        return undefined
+      },
+      inject: (_deps: string[], cb: (ctx: unknown) => void) => { cb(ctx) },
+      logger: { warn: () => {}, info: () => {} },
+      credentials: { resolve: async () => undefined },
+    }
+    registerJetHubRpc(ctx as never, pool, authsStub(), { gemini: { listAllModels: () => options.catalog } } as never)
+    if (handler === undefined) throw new Error('endpoint handler was not registered')
+    const call = async (method: string, payload: unknown) => {
+      const response = await handler!(new Request('http://localhost/api/jet-hub', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'client-request', rpcId: 'rpc-1', method: 'jet-hub', payload: { method, payload } }),
+      }))
+      return (await response.json() as { result: { ok: boolean; value?: unknown; error?: { message: string } } }).result
+    }
+    registerProbeRuntimesForTests()
+    return { call, account: (id: string) => (stored.accounts as Array<Record<string, unknown>>).find((a) => a.id === id), providersAsked }
+  }
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    return import('../../src/provider-runtime.js').then(({ clearProviderRuntimes }) => { clearProviderRuntimes() })
+  })
+  it('★★ 纯 policy 账号：注入本 provider 的目录前 3 个模型；全通过才清封禁、clearedCount=0', async () => {
+    const calls: string[] = []
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      calls.push(String(input))
+      const frame = JSON.stringify({
+        response: { candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 1, totalTokenCount: 4 } },
+      })
+      return new Response(`data: ${frame}\n\ndata: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    })
+    const blockedAt = Date.now() - 60_000
+    const { call, account, providersAsked } = setup({
+      accounts: [
+        { id: 'gemini-1', provider: 'gemini', nickname: '纯 policy 账号', enabled: true, credentialRef: 'GEMINI_ACCOUNT_TEST', createdAt: 1, refreshable: true, policyBlockedAtMs: blockedAt },
+        // 同一 provider 的第二个账号：不得因为读目录而被重复列两次
+        { id: 'gemini-2', provider: 'gemini', nickname: '另一个', enabled: true, credentialRef: 'GEMINI_ACCOUNT_TEST2', createdAt: 2, refreshable: true, policyBlockedAtMs: blockedAt },
+      ],
+      catalog: [
+        { id: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash · low' },
+        { id: 'gemini-3.8-flash-medium', name: 'Gemini 3.8 Flash · medium' },
+        { id: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash · high' },
+        { id: 'gemini-3.8-flash-tiered', name: 'Gemini 3.8 Flash · tiered' },
+      ],
+    })
+    const result = await call('account.retest', { accountId: 'gemini-1' })
+    expect(result.ok).toBe(true)
+    const value = result.value as { accounts: Array<{ accountId: string; tested: number; cleared: string[]; stillLimited: unknown[]; probeOnly?: boolean }>; clearedCount: number }
+    expect(value.accounts).toHaveLength(1)
+    expect(value.accounts[0]!.accountId).toBe('gemini-1')
+    expect(value.accounts[0]!.tested, '纯 policy 账号必须补测（不注入则 tested=0）').toBe(3)
+    expect(value.accounts[0]!.probeOnly).toBe(true)
+    expect(value.accounts[0]!.stillLimited).toEqual([])
+    expect(calls, '只打补测的 3 个模型（第 4 个不得打）').toHaveLength(3)
+    expect(providersAsked, '目录必须问账号自己的 provider（问错家 = 拿别家模型名发请求）').toEqual(['gemini'])
+    expect(account('gemini-1')?.policyBlockedAtMs, '全通过才清账号级封禁').toBeUndefined()
+    expect(account('gemini-1')?.modelRateLimits, '补测不得写逐模型冷却').toBeUndefined()
+    expect(account('gemini-2')?.policyBlockedAtMs, '只重测指定账号，别号不受影响').toBe(blockedAt)
+    expect(value.clearedCount, '探测样本不是清除的模型限流标记').toBe(0)
+  })
+
+  it('★ 有 modelRateLimits 的账号：不读目录、只测标记模型、clearedCount 照实计', async () => {
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: { code: 429, message: 'rate limit exceeded' } }), { status: 429, headers: { 'content-type': 'application/json' } }))
+    const { call, providersAsked } = setup({
+      accounts: [{ id: 'gemini-1', provider: 'gemini', nickname: '普通号', enabled: true, credentialRef: 'GEMINI_ACCOUNT_TEST', createdAt: 1, refreshable: true, modelRateLimits: { 'gemini-3.8-flash-low': Date.now() + 3_600_000 } }],
+      catalog: [{ id: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash · low' }, { id: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash · high' }],
+    })
+    const result = await call('account.retest', { accountId: 'gemini-1' })
+    expect(result.ok).toBe(true)
+    const value = result.value as { accounts: Array<{ tested: number; probeOnly?: boolean }>; clearedCount: number }
+    expect(value.accounts[0]!.tested).toBe(1)
+    expect(value.accounts[0]!.probeOnly).toBeUndefined()
+    expect(value.clearedCount).toBe(0)
+    expect(providersAsked, '普通账号重测不得读目录').toEqual([])
+  })
+})

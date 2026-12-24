@@ -48,7 +48,7 @@ import type { AggregateAllowedMap, AggregateOrderMap, AggregateRejectionMap } fr
 import { sourceKey, type AggregateAliases, type GroupAction } from './aggregate-aliases.js'
 import type { RpcAggregateCatalogResponse } from './types.js'
 import { clearGatewayCatalogCache } from './openai-gateway/models.js'
-import { applyModelAliases, buildVirtualModels, type VirtualModel } from './aggregate-catalog.js'
+import { applyModelAliases, buildVirtualModels, type CatalogModel, type VirtualModel } from './aggregate-catalog.js'
 import { bindAggregateDispatch } from './aggregate-dispatch-context.js'
 // ⚠️ `NEVER` / `UNUSABLE` **必须**从这里导入（Task 3 的共享底座）。它们从不在
 // `auto-adapter.ts` 里 `export` —— 从那里导入会编译失败（Task 3 复审已确认）。
@@ -472,6 +472,24 @@ export interface AggregateAdapterOptions {
    * ⚠️ 省略时视为 `'expiry'`（升级前行为）。
    */
   orderMode?: () => 'expiry' | 'manual'
+  /**
+   * 取某渠道**适配器自己的**目录（同步、零网络），用于并回宿主 `listModels` 丢掉的
+   * 扩展字段（目前只需 `isFree`）。
+   *
+   * ## ⚠️ 为什么必须有它
+   *
+   * 宿主 `LlmRuntime.listModels(provider)` 不是透传，而是按白名单逐条**重建**对象
+   * （只保留 provider/id/name/description/inputModalities/badge）⇒ 各适配器在
+   * `listModels` 条目上带的 `isFree` **到不了这里**。而免费/付费分池只认
+   * `isFree === true`（或 id 字面免费标识）；qoder 的 `qmodel_38max` / `qfmodel`
+   * 与 opencode 的 `big-pickle` 的 id 里没有免费字样 ⇒ 没有这次并回，它们会落进
+   * 付费池，`-free` 池永远空着。
+   *
+   * 由装配层注入（`index.ts` 的 `modelAdapters` 晚于本适配器构造，故用可变引用）。
+   * 读数只按 id 对齐、只取 `isFree === true`（`false`/缺失一律不动，绝不编造）。
+   * 省略或抛错 ⇒ 按宿主给出的原始目录处理（不阻断目录刷新）。
+   */
+  catalogModels?: (provider: string) => readonly Pick<CatalogModel, 'id' | 'isFree'>[] | undefined
 }
 
 /** 聚合适配器。 */
@@ -480,7 +498,7 @@ export class AggregateAdapter extends LlmAdapter {
   private catalog: VirtualModel[] = []
   private baseCatalog: VirtualModel[] = []
   // 保存路由目录（已过滤账号权限和手动开关），以便只替换点了刷新的渠道。
-  private providerCatalogs: Record<string, readonly { id: string; name?: string }[]> = {}
+  private providerCatalogs: Record<string, readonly CatalogModel[]> = {}
   private readonly manualVersions = new Map<string, number>()
   private readonly baseGroups = new Map<string, VirtualModel>()
   private aliasRevision = 0
@@ -1247,13 +1265,13 @@ export class AggregateAdapter extends LlmAdapter {
 
     const versions = new Map(this.manualVersions)
     const providers = this.providerIds()
-    const catalogs: Record<string, readonly { id: string; name?: string }[]> = {}
+    const catalogs: Record<string, readonly CatalogModel[]> = {}
     for (const provider of providers) {
       try {
         // ⚠️ `LlmRuntime.listModels(provider)` 只接受一个参数、**没有 signal 通道**
         //   （`dsh-llm/lib/index.js:1471`），故无法把 signal 透传下去；中止靠
         //    下面 catch 里的 `isAbortLike` 与循环开头的 `throwIfAborted` 兜住。
-        catalogs[provider] = await this.ctx.llm.listModels(provider)
+        catalogs[provider] = this.mergeDirectoryFreeFlags(provider, await this.ctx.llm.listModels(provider))
       } catch (error) {
         // ⚠️ **中止不得被吞成 warn**（本函数此前正是这样：把「用户取消」记成
         //    「读目录失败」并继续，且把截断结果缓存 60 秒）。
@@ -1310,10 +1328,34 @@ export class AggregateAdapter extends LlmAdapter {
     this.resetRoutingAfterRefresh()
   }
 
+  /**
+   * 把适配器目录里的 `isFree: true` 按 id 并回宿主重建过的条目。
+   *
+   * ⚠️ 必须同时在 `refreshCatalog`（`ctx.llm.listModels`）与 `updateProviderCatalog`
+   * （手动刷新，RPC 传的也是 `llm.listModels` 的结果）两处调用：只并一处会让
+   * 「手动刷新后免费模型掉回付费池」。
+   */
+  private mergeDirectoryFreeFlags<T extends { id: string }>(provider: string, models: readonly T[]): (T & { isFree?: boolean })[] {
+    let raw: readonly Pick<CatalogModel, 'id' | 'isFree'>[] | undefined
+    try {
+      raw = this.options.catalogModels?.(provider)
+    } catch (error) {
+      this.ctx.logger?.warn?.(`[aggregate] 读取 ${provider} 适配器目录失败（按宿主目录处理）：${String(error)}`)
+      raw = undefined
+    }
+    if (!Array.isArray(raw) || raw.length === 0) return [...models]
+    const freeIds = new Set<string>()
+    for (const item of raw) {
+      if (item?.isFree === true && typeof item.id === 'string' && item.id.length > 0) freeIds.add(item.id)
+    }
+    if (freeIds.size === 0) return [...models]
+    return models.map((model) => (freeIds.has(model.id) ? { ...model, isFree: true } : model))
+  }
+
   async updateProviderCatalog(provider: string, models: readonly { id: string; name?: string }[]): Promise<void> {
     if (!this.providerIds().includes(provider)) return
     this.manualVersions.set(provider, (this.manualVersions.get(provider) ?? 0) + 1)
-    this.providerCatalogs[provider] = models
+    this.providerCatalogs[provider] = this.mergeDirectoryFreeFlags(provider, models)
     if (this.catalogAt !== 0) {
       this.baseCatalog = buildVirtualModels(this.providerCatalogs)
       await this.applyCatalog(this.catalogAt)

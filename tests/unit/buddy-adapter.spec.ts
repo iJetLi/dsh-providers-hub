@@ -7375,6 +7375,27 @@ describe('BuddyAdapter 工具参数写坏（TOOL_ARGS_INVALID）', () => {
     expect(reason.kind).toBe('max-tokens')
   })
 
+  it('★★ 合法收尾（[DONE]、无 finish_reason）下的坏 JSON ⇒ TOOL_ARGS_INVALID，不得误报 max-tokens', async () => {
+    // ⚠️ 截断判据必须看「连接结束方式」：这里连接**正常结束**，不是断流。
+    //    若把 upstreamTruncated 写成 `toolOrder.length > 0`，本格的坏参数会被
+    //    当成「上游截断」而退化成 max-tokens（UI 说「已达到输出 token 上限」）。
+    const reason = await finishFor([
+      frame({ reasoning_content: '先看文件' }),
+      toolFrame('compress', REAL_BAD_ARGS),
+      'data: [DONE]\n\n',
+    ])
+    expect(reason.kind).toBe('error')
+    expect(reason.failure.code).toBe('TOOL_ARGS_INVALID')
+  })
+
+  it('★ 不回归：同样没有 finish_reason 但连接被掐断（无 [DONE]）⇒ max-tokens', async () => {
+    const reason = await finishFor([
+      frame({ reasoning_content: '先看文件' }),
+      toolFrame('compress', REAL_BAD_ARGS),
+    ])
+    expect(reason.kind).toBe('max-tokens')
+  })
+
   it('★ 无名块的坏参数不得被报成 TOOL_ARGS_INVALID（真病因是缺 name）', async () => {
     // 无名块本来就会被丢弃（`droppedUnnamedCalls`），把它的 JSON 问题报成
     // 「模型写坏参数」会把「缺 name」这个真实病因盖掉。

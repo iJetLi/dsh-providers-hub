@@ -603,6 +603,19 @@ describe('PR #89 对抗审计 D 域：补丁查找必须与排除集同口径（
     expect(canonicalKeyFor('workbuddy', 'auto:free', 'Auto')).toBeUndefined()
   })
 
+  it('★★ 不传 isFree 时，仅凭 id 字面免费标识（cline-free/ 命名空间）也必须分到 -free 池', () => {
+    // ⚠️ 下游（部分调用方 / 旧数据）不会带 isFree；分池不能只靠选项那一路。
+    expect(canonicalKeyFor('cline', 'cline-free/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key)
+      .toBe('deepseek-v4-1-flash-free')
+    // 对照：付费命名空间 + 不传 isFree ⇒ 送进付费池（不能把整家 cline 都当免费）。
+    expect(canonicalKeyFor('cline', 'cline-pass/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key)
+      .toBe('deepseek-v4-1-flash')
+    expect(canonicalKeyFor('opencode', 'deepseek-v4.1-flash-free', 'DeepSeek V4.1 Flash Free')?.key)
+      .toBe('deepseek-v4-1-flash-free')
+    expect(canonicalKeyFor('buddy', 'deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key)
+      .toBe('deepseek-v4-1-flash')
+  })
+
   it('★★★ 免费与付费分池：免费池只收免费候选、付费池只收付费候选（2026-12-24 用户定案）', () => {
     const virtuals = buildVirtualModels({
       cline: [

@@ -376,15 +376,25 @@ export type RaccoonFailureClass = 'quota' | 'rate' | 'auth' | 'policy' | 'upstre
  */
 export const RACCOON_ABNORMAL_CALL_CODE = 200109
 
-/** 该报文是否是商汤账号级「异常调用行为」限制（结构化码 + 文案双通道）。 */
+/**
+ * 该报文是否是商汤账号级「异常调用行为」限制（结构化码 + 强措辞双通道）。
+ *
+ * ⚠️ 文案腿必须**两段强措辞共现**（「检测到异常调用行为」+「已被（临时）限制使用」），
+ * 不能只认 `异常调用行为` 四个字：普通错误说明、否定句（「未检测到异常调用行为」）
+ * 里也会出现它 ⇒ 把一次普通失败误判成账号级封禁，整号被排除选号。
+ * 结构化 `200109` 是强证据，单独出现即认（JSON 的 code 键或报文里的 `[200109]`）。
+ */
 export function isRaccoonAccountPolicyBlock(body: string): boolean {
   if (body.length === 0) return false
   if (/"code"\s*:\s*"?200109(?!\d)/.test(body) || /\[200109\]/.test(body)) return true
-  return /检测到异常调用行为|异常调用行为|已被临时限制使用/.test(body)
+  if (/未检测到异常调用行为|没有(?:检测到)?异常调用行为|不存在异常调用行为|未被(?:临时)?限制/.test(body)) return false
+  return /检测到异常调用行为/.test(body) && /已被?(?:临时)?限制使用/.test(body)
 }
 
 export function classifyRaccoonFailure(errorText: string, status: number): RaccoonFailureClass {
-  // 账号级异常调用限制优先于额度/限流文案判据（与 401/403 同格：只换号、不写冷却）。
+  // 账号级异常调用限制优先于 401/403 与额度/限流文案判据：
+  // 报文同时带 200109 与 401/403 时，若先判状态码会归 auth ⇒ 只记成认证失败，
+  // 账号级封禁标记不会被写到「换号前」的路径。只换号、不写冷却。
   if (isRaccoonAccountPolicyBlock(errorText)) return 'policy'
   // 认证类先判：403 可能只是权限/授权问题，绝不能落到 quota 而被写 24h 冷却。
   if (status === 401 || status === 403) return 'auth'
@@ -427,6 +437,9 @@ export function classifyRaccoonFailure(errorText: string, status: number): Racco
  * 可换：额度耗尽、限流、认证（另一号的 token 可能有效）。
  * 不可换：其余 4xx（400 参数错、404 路由错等）——换号无益，请求本身有问题，
  * 换谁都会失败；按原错误抛，避免吞成「均不可用」。
+ *
+ * ⚠️ 目前全仓没有调用点（请求路径用 {@link rotatesRaccoonAccount} 判类别）。
+ * 保留它是为了对外语义完整与既有测试；不要因为「没被调用」就删掉。
  */
 export function shouldRotateRaccoonAccount(errorText: string, status: number): boolean {
   return rotatesRaccoonAccount(classifyRaccoonFailure(errorText, status))
@@ -1141,7 +1154,11 @@ export class RaccoonAdapter extends LlmAdapter {
         throw new LlmError(
           `raccoon: 模型 ${options.model} 所有账号均不可用（${errorDetail(errorText)}）`,
           failureClass === 'rate' ? 'RATE_LIMIT'
-            : failureClass === 'auth' || failureClass === 'policy' ? 'AUTH'
+            // ⚠️ 账号级 policy 封禁取 `PERMISSION_DENIED`，**绝不取 AUTH**：
+            // 宿主对 AUTH 有特殊处理（会替换成自己的登录指引文案），上游原文
+            // 「检测到异常调用行为…[200109]」会被丢掉；且它与凭据失效是两回事
+            // （重新登录解决不了）。status/message 原文原样保留。
+            : failureClass === 'auth' || failureClass === 'policy' ? 'PERMISSION_DENIED'
               // ⚠️ 上游故障用 UPSTREAM（不在宿主可重试集合里 ⇒ 不被白重试 5 次；
               //    也不是假原因 QUOTA_EXCEEDED）。详细理由见 loomy 同位置的注释。
               : failureClass === 'upstream' ? 'UPSTREAM'

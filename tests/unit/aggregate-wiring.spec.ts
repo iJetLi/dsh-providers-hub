@@ -260,3 +260,30 @@ describe('★★ 聚合关闭后不得被动态目录长大重新打开', () => 
     expect(pool.listDisabledModels('aggregate'), '已打开 ⇒ 不得再补写').toEqual({})
   })
 })
+
+/**
+ * ★★ 免费标记并回的**装配层**接线（A 的「真实链路」的另一半）。
+ *
+ * `AggregateAdapter` 单测已证明「给了 `catalogModels` 就能把 isFree 并回」；
+ * 这里锁的是 `src/index.ts` 真的把它接上了 —— 生产里宿主
+ * `LlmRuntime.listModels()` 会剥掉 `isFree`，若装配层漏传 `catalogModels`，
+ * 聚合侧再对也没有数据来源（防御失效形态：静默，`-free` 池永远为空）。
+ */
+describe('★★ index.ts 接线：聚合的免费标记并回（catalogModels）', () => {
+  it('registerAggregateLlm 必须注入 catalogModels（并回 isFree 的数据来源）', () => {
+    expect(code).toMatch(/registerAggregateLlm\(ctx,\s*\{[\s\S]*?catalogModels:\s*\(provider\)\s*=>/)
+  })
+
+  it('modelAdapters 建好后必须把 it 赋给 sharedRawModelCatalogsRef（否则 catalogModels 恒 undefined）', () => {
+    expect(code).toMatch(/sharedRawModelCatalogsRef\s*=\s*\(provider\)\s*=>/)
+    // 必须读 modelAdapters 的 listAllModels（适配器自己的目录，带 isFree）。
+    expect(code).toMatch(/modelAdapters\[provider\]\?\.listAllModels\?\.\(\)/)
+  })
+
+  it('sharedRawModelCatalogsRef 的赋值必须在 modelAdapters 定义之后（TDZ 顺序约束）', () => {
+    const table = code.indexOf('const modelAdapters')
+    const assign = code.indexOf('sharedRawModelCatalogsRef = (provider)')
+    expect(table).toBeGreaterThan(-1)
+    expect(assign).toBeGreaterThan(table)
+  })
+})

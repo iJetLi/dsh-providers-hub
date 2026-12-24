@@ -625,6 +625,117 @@ describe('AggregateAdapter：resolveModel 必须按入参回填', () => {
   })
 })
 
+/**
+ * ★★ 免费标记的**真实链路**：宿主 `LlmRuntime.listModels()` 按白名单重建条目、
+ *    把 `isFree` 剥掉。聚合必须从**适配器自己的目录**（`modelAdapters[p].listAllModels()`）
+ * 按 id 把 `isFree: true` 并回来，否则 `-free` 池永远为空、免费模型落进付费池。
+ *
+ * ⚠️ 这里的桩**复刻宿主形状**：`llm.listModels` 返回的条目只有 id/name/provider
+ * （**没有** isFree），`catalogModels` 才带 isFree。若测试直接把 isFree 塞进
+ * `llm.listModels` 的目录，测的就是一个生产不存在的形状（假绿）。
+ */
+describe('★★ 聚合目录：isFree 必须从适配器目录按 id 并回（宿主 listModels 会剥掉它）', () => {
+  type HostModel = { id: string; name: string; provider?: string }
+  /** 宿主重建后的形状（无 isFree），以及适配器目录（带 isFree）。 */
+  const HOST: Record<string, HostModel[]> = {
+    qoder: [
+      { id: 'qmodel_38max', name: 'Qwen3.8-Max', provider: 'qoder' },
+      { id: 'qfmodel', name: 'Qwen3.8-Flash', provider: 'qoder' },
+      { id: 'ultimate', name: 'Ultimate', provider: 'qoder' },
+    ],
+    opencode: [
+      { id: 'big-pickle', name: 'Big Pickle', provider: 'opencode' },
+      { id: 'glm-5.2', name: 'GLM-5.2', provider: 'opencode' },
+    ],
+  }
+  /** 适配器 listAllModels 的结果（生产里由 ModelCatalog 的 toCatalogEntry 带出 isFree）。 */
+  const RAW: Record<string, Array<{ id: string; name: string; isFree?: boolean }>> = {
+    qoder: [
+      { id: 'qmodel_38max', name: 'Qwen3.8-Max', isFree: true },
+      { id: 'qfmodel', name: 'Qwen3.8-Flash', isFree: true },
+      { id: 'ultimate', name: 'Ultimate' },
+    ],
+    opencode: [
+      { id: 'big-pickle', name: 'Big Pickle', isFree: true },
+      { id: 'glm-5.2', name: 'GLM-5.2', isFree: false },
+    ],
+  }
+
+  function makeHostShapeCtx(): never {
+    const catalogs: Record<string, HostModel[]> = { ...HOST }
+    return {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listProviders: () => Object.keys(catalogs).map((id) => ({ id, name: id })),
+        // 宿主白名单重建：只给 id/name/provider，**刻意不含 isFree**。
+        listModels: async (provider: string) => (catalogs[provider] ?? []).map((m) => ({
+          id: m.id, name: m.name, provider,
+        })),
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: () => { throw new Error('本用例不应调用 stream') },
+      },
+    } as never
+  }
+
+  it('★★ refreshCatalog（冷读）：qoder 的 qmodel_38max / qfmodel 与 opencode 的 big-pickle 落 -free 键', async () => {
+    const adapter = new AggregateAdapter(makeHostShapeCtx(), {
+      accountPool: makePool(),
+      catalogModels: (provider) => RAW[provider],
+    })
+    await warmCatalog(adapter)
+    // ⚠️ 用 `listAllModels()`（全量、不套可路由门控）：`listModels` 会过滤掉
+    //    未接入临期折算的渠道，而这里要读的是**目录身份**（免费/付费分池）。
+    const keys = adapter.listAllModels().map((m) => m.id)
+
+    // 三个免费模型的规范键必须带 -free 后缀（落免费池）。
+    expect(keys).toContain('qwen3-8-max-free')
+    expect(keys).toContain('qwen3-8-flash-free')
+    expect(keys).toContain('big-pickle-free')
+    // 付费模型/未标 isFree 的模型不得被标成免费。
+    expect(keys).not.toContain('qwen3-8-max')
+    expect(keys).not.toContain('qwen3-8-flash')
+    expect(keys).not.toContain('big-pickle')
+    expect(keys).toContain('ultimate')
+  })
+
+  it('★★ 对照：不注入 catalogModels（宿主剥掉 isFree）⇒ 免费模型落回付费池（-free 键为空）', async () => {
+    const adapter = new AggregateAdapter(makeHostShapeCtx(), { accountPool: makePool() })
+    await warmCatalog(adapter)
+    const keys = adapter.listAllModels().map((m) => m.id)
+    expect(keys.some((k) => k.endsWith('-free')), '宿主形状下没有 isFree 就产不出 -free 键').toBe(false)
+    expect(keys).toContain('qwen3-8-max')
+    expect(keys).toContain('qwen3-8-flash')
+    expect(keys).toContain('big-pickle')
+  })
+
+  it('★★ updateProviderCatalog（手动刷新）：传进来的同样是宿主形状，isFree 必须仍被并回', async () => {
+    const adapter = new AggregateAdapter(makeHostShapeCtx(), {
+      accountPool: makePool(),
+      catalogModels: (provider) => RAW[provider],
+    })
+    await warmCatalog(adapter)
+    // 用户手动点了 qoder 的刷新：RPC 传的 models 来自 `llm.listModels`（无 isFree）。
+    await adapter.updateProviderCatalog('qoder', HOST.qoder!.map((m) => ({ id: m.id, name: m.name })))
+    const keys = adapter.listAllModels().map((m) => m.id)
+    expect(keys, '手动刷新后免费模型不得掉回付费池').toContain('qwen3-8-max-free')
+    expect(keys).toContain('qwen3-8-flash-free')
+    expect(keys).not.toContain('qwen3-8-max')
+    // opencode 那一份来自 refreshCatalog，仍应在。
+    expect(keys).toContain('big-pickle-free')
+  })
+
+  it('★ catalogModels 抛错：按宿主目录继续（不阻断刷新），不把付费模型误标成免费', async () => {
+    const adapter = new AggregateAdapter(makeHostShapeCtx(), {
+      accountPool: makePool(),
+      catalogModels: () => { throw new Error('boom') },
+    })
+    await warmCatalog(adapter)
+    const keys = adapter.listAllModels().map((m) => m.id)
+    expect(keys).toContain('qwen3-8-max')
+    expect(keys.some((k) => k.endsWith('-free'))).toBe(false)
+  })
+})
+
 describe('registerAggregateLlm：注册后预热目录', () => {
   /**
    * ⚠️ 为什么这条必须存在（真实缺陷）：`listAllModels()` 被契约要求是**同步**的，

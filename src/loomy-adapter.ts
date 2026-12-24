@@ -1793,6 +1793,16 @@ export class LoomyAdapter extends LlmAdapter {
           status = response.status
           failureClass = classifyLoomyFailure(errorText, status)
           await markCurrentAccount()
+          // ⚠️ 换到的账号也撞上上游 5xx：与首响应同格，**立刻以 UPSTREAM 抛出**。
+          // 不早退会继续把剩下的账号逐个打一遍（每号白挨一次 5xx），且循环
+          // 兜底出口报的是「所有账号均不可用」，把上游故障说成账号问题。
+          if (failureClass === 'upstream') {
+            throw new LlmError(
+              `loomy: ${errorDetail(errorText)}${loomyRateLimitHint(errorText, status)}${loomyTraceHeadersOf(response.headers)}`,
+              'UPSTREAM',
+              { status },
+            )
+          }
           if (failureClass === 'other') {
             // ⚠️ 附上游追踪头（IKXQMQ）：此前一个响应头都没读，上游把码放头里就永远看不到。
             throw new LlmError(
@@ -1806,24 +1816,10 @@ export class LoomyAdapter extends LlmAdapter {
           `loomy: 模型 ${options.model} 所有账号均不可用（${errorDetail(errorText)}）${loomyRateLimitHint(errorText, status)}${loomyTraceHeadersOf(response.headers)}`,
           failureClass === 'rate' ? 'RATE_LIMIT'
             : failureClass === 'auth' ? 'AUTH'
-              /**
-               * ⚠️ **上游故障用 `UPSTREAM` 而不是 `SERVER`**（2026-11-21 真机取证）。
-               *
-               * 宿主的 `DEFAULT_RETRYABLE_CODES` 实测为
-               * `[EMPTY_RESPONSE, 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT']`
-               * —— **`SERVER` 在里面**，所以抛 `SERVER` 会被 `llm-retry`
-               * 用同一个号退避重试 5 次（报障者实测 `0.5s → 1.0s → 2.1s → 4.1s → 8.6s`，
-               * 单会话 51 次调用里触发 23 次、prompt 24.5 万 tokens）。
-               *
-               * `UPSTREAM` **不在**该集合里 ⇒ 抛它则宿主**不重试**。
-               * 这一格同时解决三件事：
-               * ① 不再白重试 5 次（每轮从 6 发降到 **1 发**）；
-               * ② 归因属实（不是 `QUOTA_EXCEEDED` 那个「额度已用尽」的假原因）；
-               * ③ **不会**被 `classifyRateLimitFailure` 判成 quota ⇒ 不会在 1 小时
-               *    后被 rate-limit-resume 自动续跑（反向审计指出的连带缺陷）。
-               */
-              : failureClass === 'upstream' ? 'UPSTREAM'
-                : 'QUOTA_EXCEEDED',
+              // ⚠️ `upstream` **不在**这里：首响应与换号循环内都已在轮换前以
+              //    `UPSTREAM` 直接抛出（`UPSTREAM` 不在宿主的可重试集合里，
+              //    也不会被当成 quota 自动续跑）。走到这里只剩 rate / auth / quota。
+              : 'QUOTA_EXCEEDED',
           { status },
         )
       }

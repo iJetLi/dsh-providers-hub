@@ -346,6 +346,8 @@ import {
 import { ZCODE_CAPTCHA_FALLBACK, type ZcodeCaptchaConfig } from './zcode-captcha.js'
 import { buildCarrierPageHtml } from './zcode-carrier-page.js'
 import { pickTestModel,
+  clearedRateLimitCount,
+  needsPolicyFallbackProbe,
   resetAccount,
   resetAllAccounts,
   retestAccount,
@@ -10257,10 +10259,7 @@ function registerJetHubEndpoints(
         // 账号仅有 `policyBlockedAtMs`（如 raccoon [200109]）而没有模型冷却时，
         // 补测目录里**有该模型标记优先、否则前 3 个**模型；全部通过才清账号级封禁。
         const entry = pool.findAccount(req.accountId)
-        const needPolicyProbe = entry !== undefined
-          && Object.keys(entry.modelRateLimits ?? {}).length === 0
-          && typeof entry.policyBlockedAtMs === 'number'
-          && entry.policyBlockedAtMs > 0
+        const needPolicyProbe = entry !== undefined && needsPolicyFallbackProbe(entry)
         const blockedFallbackModels = needPolicyProbe
           ? (await fullCatalogIds(ctx, modelAdapters, entry.provider)).ids.slice(0, 3)
           : undefined
@@ -10269,15 +10268,33 @@ function registerJetHubEndpoints(
         })
         return {
           ok: true,
-          value: { accounts: [account], clearedCount: account.cleared.length },
+          value: { accounts: [account], clearedCount: clearedRateLimitCount(account) },
         }
       }
 
       // 重测该 provider 下的全部账号。**包含已停用账号**——用户明确要求
       // 停用账号也能重测（停用只影响自动选择，不影响手动排查）。
+      //
+      // ⚠️ 账号级封禁（如 raccoon [200109]）没有 `modelRateLimits`，不注入目录模型
+      //    时纯 policy 账号会被 `retestAccount` 直接短路（tested=0、永远清不掉封禁）。
+      //    与 `account.retest` 同口径：每个 provider 只读一次目录、取前 3 个模型；
+      //    没有纯 policy 账号时不读目录（不让普通重测白等目录 I/O）。
       case 'account.retestAll': {
         const req = payload as RpcRetestAllRequest
-        const value = await retestAllAccounts(pool, req.provider)
+        const entries = pool.listAccountsByProvider(req.provider)
+        const fallbackByProvider = new Map<string, readonly string[]>()
+        for (const entry of entries) {
+          if (!needsPolicyFallbackProbe(entry) || fallbackByProvider.has(entry.provider)) continue
+          fallbackByProvider.set(
+            entry.provider,
+            (await fullCatalogIds(ctx, modelAdapters, entry.provider)).ids.slice(0, 3),
+          )
+        }
+        const value = await retestAllAccounts(pool, req.provider, {
+          ...(fallbackByProvider.size === 0
+            ? {}
+            : { blockedFallbackModels: (entry: { provider: string }) => fallbackByProvider.get(entry.provider) }),
+        })
         return { ok: true, value }
       }
 
