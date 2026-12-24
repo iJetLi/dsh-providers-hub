@@ -390,8 +390,13 @@ function cachePutImage(key: string, imageId: string): void {
   }
 }
 
+function imageUploadTimeoutMs(): number {
+  const raw = Number.parseInt(process.env.DSH_TRAE_IMAGE_UPLOAD_TIMEOUT_MS ?? '', 10)
+  return Number.isFinite(raw) && raw > 0 ? raw : IMAGE_UPLOAD_TIMEOUT_MS
+}
+
 function withUploadTimeout(signal: AbortSignal | undefined): AbortSignal {
-  const timeout = AbortSignal.timeout(IMAGE_UPLOAD_TIMEOUT_MS)
+  const timeout = AbortSignal.timeout(imageUploadTimeoutMs())
   return signal ? AbortSignal.any([signal, timeout]) : timeout
 }
 
@@ -473,6 +478,12 @@ async function uploadImageBytes(
   }
 }
 /** 把 prompt 尾注（或图片 `image_id` 列表）同步写回 `query` / `user_input` / `render_context.variables` 四处。 */
+function systemRuleContent(bodyObj: Dict): string | null {
+  const rules = Array.isArray(bodyObj.raw_rules) ? bodyObj.raw_rules : []
+  const texts = rules.map(r => isRecord(r) && typeof r.content === "string" ? r.content : "").filter(t => t.length > 0)
+  return texts.length ? texts.join(String.fromCharCode(10)) : null
+}
+
 function writePromptAndImages(bodyObj: Dict, prompt: string, imageIds: readonly string[], extraNote: string): void {
   const fullPrompt = extraNote ? `${prompt}\n\n${extraNote}` : prompt
   const finalText = fullPrompt.length > 0 ? fullPrompt : '(image)'
@@ -571,6 +582,8 @@ export interface BuildAgentTaskBodyOptions {
   maxTokens?: number
   maxContextWindow?: number
   maxModeOutputTokens?: number
+  temperature?: number
+  stop?: readonly string[]
   sessionId?: string
   machineIdGeneration?: number
   signal?: AbortSignal
@@ -620,6 +633,9 @@ export async function buildAgentTaskRequest(
   const normChoice = normalizeAgentToolChoice(opts.toolChoice)
   const normEffort = normalizeAgentEffort(opts.reasoningEffort)
   const fnChannel = (typeof opts.channel === 'string' && opts.channel.trim()) ? opts.channel.trim() : 'solo_agent'
+  if (fnChannel === 'git_ai' || fnChannel === 'multimodal') {
+    throw new LlmError('trae: 模型 ' + baseModel + ' 属于专用通道 ' + fnChannel + '，官方 agent 协议不支持该通道对话（旧 llm_utils_chat 亦被上游端点拒绝），请改用其它对话模型', 'INVALID_REQUEST', { status: 422 })
+  }
   const agentType = agentTypeForChannel(fnChannel)
   let bodyObj: Dict | null = null
   try {
@@ -672,8 +688,14 @@ export async function buildAgentTaskRequest(
 
   bodyObj.function = fnChannel
   bodyObj.agent_type = agentType
+  // 采样参数边界（真机探针证实）：create_agent_task 服务端忽略顶层 temperature / stop / max_tokens 硬截断。
+  // temperature 由上游 agent 配置决定，不写入伪造的 wire 字段；stop 在本地桥按已产出正文截断（见 pushWithStop）。
   if (opts.maxMode) {
-    Object.assign(bodyObj, traeMaxModeFields(opts.maxContextWindow ?? TRAE_MAX_CONTEXT_TOKENS, opts.maxModeOutputTokens))
+    const maxFields = traeMaxModeFields(opts.maxContextWindow ?? TRAE_MAX_CONTEXT_TOKENS, opts.maxModeOutputTokens)
+    if (typeof opts.maxTokens === 'number' && opts.maxTokens > Number(maxFields.max_tokens ?? 0)) {
+      maxFields.max_tokens = Math.floor(opts.maxTokens)
+    }
+    Object.assign(bodyObj, maxFields)
   } else {
     // 非 Max 模式显式 mode_type=0，避免服务端按 __max 变体策略选模型而报 4001。
     bodyObj.mode_type = 0
@@ -686,7 +708,7 @@ export async function buildAgentTaskRequest(
     try {
       const vars = JSON.parse(rcFinal.variables) as Dict
       vars.agent_type = agentType
-      if (vars.custom_agent_prompt === undefined || vars.custom_agent_prompt === '') vars.custom_agent_prompt = null
+      vars.custom_agent_prompt = systemRuleContent(bodyObj)
       rcFinal.variables = JSON.stringify(vars)
     } catch { /* ignore */ }
   }
@@ -806,6 +828,7 @@ export async function openAgentTaskStreamResponse(
   try {
     req = await buildAgentTaskRequest(credential, product, options)
   } catch (error) {
+    if (options.signal?.aborted) throw error
     if (error instanceof ImageUploadHttpError) {
       // 保持上传失败的真实 HTTP 语义（5xx/429/超时等），body 不带原始上游文本以免误触错误码关键词。
       const status = error.status >= 400 && error.status <= 599 ? error.status : 502
@@ -831,6 +854,7 @@ export async function openAgentTaskStreamResponse(
     })
   }
 
+  const stopMarkers = Array.isArray(options.stop) ? options.stop.filter(x => typeof x === "string" && x.length > 0) : []
   const timeoutMs = options.readTimeoutMs ?? (Number.parseInt(process.env.DSH_TRAE_SSE_CHUNK_TIMEOUT_MS ?? '', 10) || DEFAULT_IDLE_TIMEOUT_MS)
   const signal = options.signal
   const decoder = new TextDecoder()
@@ -860,6 +884,9 @@ export async function openAgentTaskStreamResponse(
         if (frame) yield frame
       }
     } finally {
+      // 提前 return（如死循环守卫止损、命中 stop 标记）时主动 cancel 底层连接，
+      // 避免只 releaseLock 让剩余上游 token 继续产生。
+      try { void reader.cancel().catch(() => {}) } catch { /* ignore */ }
       try { reader.releaseLock() } catch { /* already released */ }
     }
   }
@@ -876,12 +903,16 @@ export async function openAgentTaskStreamResponse(
   let iterDone = false
   let earlyError: AgentTaskPart | null = null
 
+  let pulls = 0
   try {
-    while (buffered.length < 256) {
+    while (pulls++ < 2000) {
       const next = await parts.next()
       if (next.done) { iterDone = true; break }
       const p = next.value
       if (p.error !== undefined) { earlyError = p; iterDone = true; break }
+      // 非可见片段（空白思考、纯 usage 帧等）不耗尽预缓冲上限：
+      // 上游开头连发几十帧空白 reasoning 时，若按 buffered.length 截断会过早放行
+      // 后续错误/空回答，导致把预缓冲阶段的错误当成已产出后的中断抛 SERVER。
       buffered.push(p)
       if (hasVisiblePart(p)) break
     }
@@ -939,9 +970,37 @@ export async function openAgentTaskStreamResponse(
     }
 
     try {
-      for (const p of buffered) for (const s of pushPart(p)) yield s
+      let emittedProse = ""
+      let stoppedByMarker = false
+      const pushWithStop = (p: AgentTaskPart): string[] => {
+        if (stoppedByMarker) return []
+        if (p.text && stopMarkers.length > 0) {
+          const combined = emittedProse + p.text
+          let cut = -1
+          for (const m of stopMarkers) {
+            const idx = combined.indexOf(m)
+            if (idx !== -1 && (cut === -1 || idx < cut)) cut = idx
+          }
+          if (cut !== -1) {
+            stoppedByMarker = true
+            const keep = combined.slice(0, cut)
+            // 之前已发出的 emittedProse 前缀不能重复下发，只发本次增量中落在截断点之前的部分。
+            const fresh = combined.slice(emittedProse.length, cut)
+            emittedProse = keep
+            return fresh
+              ? [encodeSoloEvent("output", { response: fresh }), encodeSoloEvent("done", { finish_reason: "stop" })]
+              : [encodeSoloEvent("done", { finish_reason: "stop" })]
+          }
+          emittedProse = combined
+        }
+        return pushPart(p)
+      }
+      for (const p of buffered) {
+        for (const s of pushWithStop(p)) yield s
+        if (stoppedByMarker) return
+      }
       buffered.length = 0
-      while (!iterDone) {
+      while (!iterDone && !stoppedByMarker) {
         const next = await parts.next()
         if (next.done) { iterDone = true; break }
         const p = next.value
@@ -954,10 +1013,11 @@ export async function openAgentTaskStreamResponse(
           }
           throw new LlmError(`trae: agent task 输出中断：${msg}`, 'SERVER')
         }
-        for (const s of pushPart(p)) yield s
+        for (const s of pushWithStop(p)) yield s
       }
     } finally {
       try { await parts.return(undefined) } catch { /* ignore */ }
+      try { await reader.cancel() } catch { /* ignore */ }
     }
   }
 

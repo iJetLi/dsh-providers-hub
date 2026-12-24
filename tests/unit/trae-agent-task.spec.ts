@@ -8,21 +8,30 @@
  * 本文件全部使用注入 fetch 桩，不发真实网络请求；判据落在可观测行为与返回值上。
  */
 
-import { describe, expect, it, vi } from 'vitest'
+import { createDecipheriv, randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { TraeAdapter } from '../../src/trae-adapter.js'
 import { TRAE } from '../../src/trae-product.js'
+import { TRAE_MAX_CONTEXT_TOKENS, TRAE_MAX_OUTPUT_TOKENS, TRAE_MAX_PROMPT_TOKENS } from '../../src/trae.js'
 import type { TraeCredential } from '../../src/trae.js'
+import { SESSION_TITLE_MIN_MAX_TOKENS } from '../../src/session-title.js'
+import { REASONING_LOOP_CODE, TOOL_ARGS_INVALID_CODE } from '../../src/sse.js'
 import {
+  HISTORICAL_IMAGE_PLACEHOLDER,
   TOOL_RESULT_FOLLOWUP_NOTE,
   buildAgentTaskHeaders,
   buildAgentTaskRequest,
   crc32Hex,
   deriveAgentTaskConversationId,
+  flattenMessagesWithImages,
+  hasCurrentToolResults,
   isTraeAgentTaskChatEnabled,
   openAgentTaskStreamResponse,
 } from '../../src/trae-agent-task.js'
-import { V3_PATH, offeredOf, seal, unseal, v3Body } from '../../src/trae-agent-task-wire.js'
+import { V3_PATH, mergeArgs, offeredOf, seal, unseal, unwrapCall, v3Body, v3Parts } from '../../src/trae-agent-task-wire.js'
 
 type Dict = Record<string, any>
 
@@ -76,7 +85,7 @@ interface HarnessOpts {
   chatTransport?: 'agent-task' | 'legacy'
   withPool?: boolean
   credential?: TraeCredential
-  remoteModels?: Array<{ id: string, name: string, multimodal?: boolean, maxMode?: boolean }>
+  remoteModels?: Array<Record<string, unknown> & { id: string, name: string }>
   readImage?: (ref: unknown) => Promise<{ data: Uint8Array, mediaType: string } | undefined>
 }
 
@@ -144,6 +153,33 @@ describe('wire 协议：AES-256-GCM 加解密与 v3Body 形态', () => {
     expect(unseal(r1.body, r1.pin, r1.at)).toBe(plain)
     expect(() => unseal(s.body, 'ffffffffffffffff', s.at)).toThrow()
     expect(() => unseal(s.body, s.pin, String(FIXED_AT + 1))).toThrow()
+  })
+
+  it('★ 加密参数独立校验（M5/M6b）：同 salt 两次 nonce 不同；独立 crypto 按 BASE_KEY XOR salt + 秒级 AAD 解密，毫秒 AAD 解不开', () => {
+    // M5：固定 salt 时两次 seal 密文仍必须不同（nonce 必须每次随机）
+    const sameSaltA = seal('{"a":1}', { salt: FIXED_SALT, at: FIXED_AT })
+    const sameSaltB = seal('{"a":1}', { salt: FIXED_SALT, at: FIXED_AT })
+    expect(sameSaltA.pin).toBe(sameSaltB.pin)
+    expect(sameSaltA.body).not.toBe(sameSaltB.body)
+    expect(Buffer.from(sameSaltA.body, 'base64').subarray(0, 12).equals(Buffer.from(sameSaltB.body, 'base64').subarray(0, 12))).toBe(false)
+
+    // M6b：不调用生产 unseal，直接用 node:crypto 按公开参数独立解出
+    const plain = '{"marker":"独立校验","v":42}'
+    const s = seal(plain, { salt: FIXED_SALT, nonce: FIXED_NONCE, at: FIXED_AT })
+    const baseKey = Buffer.from('6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955', 'hex')
+    const key = Buffer.from(baseKey)
+    for (let i = 0; i < 8; i++) key[i] = key[i]! ^ FIXED_SALT[i]!
+    const raw = Buffer.from(s.body, 'base64')
+    expect(raw.subarray(0, 12).equals(FIXED_NONCE)).toBe(true)
+    const openWithAad = (aad: string): string => {
+      const d = createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12))
+      d.setAAD(Buffer.from(aad, 'ascii'))
+      d.setAuthTag(raw.subarray(raw.length - 16))
+      return Buffer.concat([d.update(raw.subarray(12, raw.length - 16)), d.final()]).toString('utf8')
+    }
+    expect(openWithAad(String(FIXED_AT))).toBe(plain)
+    expect(() => openWithAad(String(FIXED_AT * 1000))).toThrow()
+    expect(s.at).toBe(String(FIXED_AT))
   })
 
   it('v3Body：system 进 raw_rules、mcp_tool_name 是 map、工具 input_schema 为 JSON 字符串', () => {
@@ -217,6 +253,31 @@ describe('buildAgentTaskRequest：出站头、模型名归一、工具 schema、
     const m = dec(await mk('s-a', true))
     expect(m.mode_type).toBe(1)
     expect(m.model_selection_strategy).toBe('max')
+    expect(m.model_auto_selection).toEqual({ strategy: 'max', fallback_to_advance_model: null, entitlement_id: null })
+    expect(m.context_window_size).toBe(TRAE_MAX_CONTEXT_TOKENS)
+    expect(m.prompt_max_tokens).toBe(TRAE_MAX_PROMPT_TOKENS)
+    expect(m.max_tokens).toBe(TRAE_MAX_OUTPUT_TOKENS)
+  })
+
+  it('★ M9a/X6 守卫：function 按 channelFor 通道下发、agent_type 按通道映射，maxMode 自定义上下文与输出上限生效', async () => {
+    const decOf = async (opts: Record<string, unknown>) => {
+      const r = await buildAgentTaskRequest(makeCred(), TRAE, { model: 'm1', messages: [{ role: 'user', content: 'hi' }], ...opts })
+      return JSON.parse(unseal(r.body, r.headers['X-Request-Pin'], r.headers['X-Requested-At'])) as Dict
+    }
+    const c1 = await decOf({ channel: 'chat_v3' })
+    expect(c1.function).toBe('chat_v3')
+    expect(c1.agent_type).toBe('solo_agent')
+    expect(c1.mode_type).toBe(0)
+    const c2 = await decOf({ channel: 'code_reviewer' })
+    expect(c2.function).toBe('code_reviewer')
+    expect(c2.agent_type).toBe('code_reviewer')
+    const c3 = await decOf({ channel: 'solo_coder', maxMode: true, maxContextWindow: 500_000, maxModeOutputTokens: 32_000 })
+    expect(c3.function).toBe('solo_coder')
+    expect(c3.mode_type).toBe(1)
+    expect(c3.context_window_size).toBe(500_000)
+    expect(c3.prompt_max_tokens).toBe(TRAE_MAX_PROMPT_TOKENS)
+    expect(c3.max_tokens).toBe(32_000)
+    expect(c3.model_auto_selection).toEqual({ strategy: 'max', fallback_to_advance_model: null, entitlement_id: null })
   })
 
   it('非 object 根级 parameters 被归一为合法 object schema，且不污染调用方 tools 对象', async () => {
@@ -314,6 +375,19 @@ describe('buildAgentTaskRequest：出站头、模型名归一、工具 schema、
     expect(imgs).toEqual(['res-1', 'res-2'])
     expect(calls.filter(c => c.url.endsWith('/get_resource_upload_url')).length).toBe(2)
     expect(String(decoded.body.query)).toContain('哪张先？')
+    // [Image #1] / [Image #2] 编号与 user_input.messages 里 image_id 顺序严格对应
+    const qItems = JSON.parse(decoded.body.query) as Array<Dict>
+    const qContent = String(qItems[0]!.data.content)
+    expect(qContent.indexOf('[Image #1]')).toBeGreaterThanOrEqual(0)
+    expect(qContent.indexOf('[Image #1]')).toBeLessThan(qContent.indexOf('[Image #2]'))
+    const uiMsgs = decoded.body.user_input.messages as Dict[]
+    const textBlock = String(uiMsgs.find(m => m.type === 'text')!.text_content)
+    expect(textBlock.indexOf('[Image #1]')).toBeLessThan(textBlock.indexOf('[Image #2]'))
+    expect(uiMsgs.filter(m => m.type === 'image').map(m => m.image_id)).toEqual(['res-1', 'res-2'])
+    expect(qItems.filter(i => i.type === 'image').map(i => i.data.image_id)).toEqual(['res-1', 'res-2'])
+    // 带图分支 custom_agent_prompt 与无图分支一致（系统提示写进 raw_rules 与 variables）
+    expect(decoded.body.raw_rules).toEqual([])
+    expect(JSON.parse(decoded.body.render_context.variables).custom_agent_prompt).toBeNull()
 
     const before = mockFetch.mock.calls.length
     await expect(buildAgentTaskRequest(cred, TRAE, { ...opts, maxImageBytes: 4 })).rejects.toMatchObject({ code: 'INVALID_REQUEST' })
@@ -445,17 +519,28 @@ describe('TraeAdapter 经 create_agent_task 端到端（mock 上游 SSE → Stre
     expect(pool.getAvailableAccount).toHaveBeenCalledTimes(1)
   })
 
-  it('★ 无结构化 code 的提前断流 / 空回答 / null code：抛 SERVER，绝不伪造 4011、不写冷却、不换号、不 refresh', async () => {
-    const hA = makeHarness({
-      withPool: true,
-      responses: [new Response('event: thought\ndata: {"thought":""}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })],
-    })
-    await expect(drain(hA.adapter)).rejects.toMatchObject({ code: 'SERVER' })
-    expect(hA.fetcher).toHaveBeenCalledTimes(1)
+  it('★ 无可见产出的空回答 / 未收到 turn_completion 提前断流：同账号重试一次后仍空抛 TRANSPORT（upstream returned no events），不写冷却、不换号、不 refresh', async () => {
+    const emptyStream = () => new Response('event: thought\ndata: {"thought":""}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    const hA = makeHarness({ withPool: true, responses: [emptyStream(), emptyStream()] })
+    let errA: any
+    try { await drain(hA.adapter) } catch (e) { errA = e }
+    expect(errA).toBeTruthy()
+    expect(String(errA.message)).toContain('upstream returned no events')
+    expect(errA.code).not.toBe('QUOTA_EXCEEDED')
+    expect(hA.fetcher).toHaveBeenCalledTimes(2)
     expect(hA.pool.updateModelRateLimit).not.toHaveBeenCalled()
     expect(hA.pool.getAvailableAccount).not.toHaveBeenCalled()
     expect(hA.refresh).not.toHaveBeenCalled()
 
+    // 第一次空断流、第二次正常出字 ⇒ 自动恢复成功（对齐 legacy 空响应重试语义）
+    const hRec = makeHarness({ withPool: true, responses: [emptyStream(), agentSse(textReplyEvents('恢复成功'))] })
+    const recChunks = await drain(hRec.adapter)
+    expect(joinedText(recChunks)).toBe('恢复成功')
+    expect(hRec.fetcher).toHaveBeenCalledTimes(2)
+    expect(hRec.pool.updateModelRateLimit).not.toHaveBeenCalled()
+    expect(hRec.pool.getAvailableAccount).not.toHaveBeenCalled()
+
+    // 上游显式发 event:error 且 code=null（非空断流标记）⇒ 直接 SERVER，不重试不换号不写冷却
     const hB = makeHarness({
       withPool: true,
       responses: [agentSse([['error', { code: null, message: 'upstream worker closed connection' }]], false)],
@@ -482,9 +567,13 @@ describe('TraeAdapter 经 create_agent_task 端到端（mock 上游 SSE → Stre
     } catch (e) { err = e }
     expect(joinedText(seen)).toBe('已产出前半句')
     expect(err).toBeTruthy()
+    expect(err.code).toBe('SERVER')
+    expect(String(err.message)).toContain('输出中断')
+    expect(String(err.message)).not.toContain('4011')
     expect(fetcher).toHaveBeenCalledTimes(1)
     expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
     expect(pool.getAvailableAccount).not.toHaveBeenCalled()
+    expect(pool.updateModelRateLimit.mock.calls.flat().join(',')).not.toContain('4011')
   })
 
   it('agent-task 上游 HTTP 非 2xx 原样透传 status/body 给外层统一处理（HTTP 400 code=4027 映射 INVALID_REQUEST 且带原文）', async () => {
@@ -569,5 +658,777 @@ describe('buildAgentTaskHeaders 设备代次', () => {
     expect(h0[midKey]).toBe(h0b[midKey])
     expect(h1[midKey]).not.toBe(h0[midKey])
     expect(h0['X-Request-Pin']).toBe('p')
+  })
+})
+
+/* ════════════════════════════════════════════════════════════════════════════
+ * PR #294 审查（review-294）补充守卫：默认路径（不传 chatTransport，走新通道）行为覆盖
+ * 与 15 项无牙变异 + 审查 B/C/D/E 项的行为级断言。
+ * ════════════════════════════════════════════════════════════════════════════ */
+
+const REVIEW_ENV_KEYS = [
+  'DSH_TRAE_CHAT_TRANSPORT', 'DSH_TRAE_MAX_MODE', 'DSH_TRAE_MAX_MODELS',
+  'DSH_TRAE_MAX_COMPLETION_TOKENS', 'DSH_TRAE_IMAGE_UPLOAD_TIMEOUT_MS', 'DSH_REASONING_LOOP_GUARD',
+]
+function cleanReviewEnv() {
+  for (const k of REVIEW_ENV_KEYS) delete process.env[k]
+}
+afterEach(() => {
+  cleanReviewEnv()
+  vi.restoreAllMocks()
+})
+
+const TOOLS_WEATHER_DSH = [
+  { name: 'get_weather', description: '查天气', parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } },
+] as const
+const TOOLS_WEATHER = [
+  { type: 'function', function: { name: 'get_weather', description: '查天气', parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } } },
+] as const
+
+function toolCallReply(callId: string, name: string, args: string): Array<[string, unknown]> {
+  return [['tool_call', { toolcall_id: callId, tool_name: name, arguments: args }]]
+}
+
+function finishReasonOf(chunks: StreamChunk[]): Dict {
+  const last = chunks[chunks.length - 1] as any
+  expect(last && last.type).toBe('finish')
+  return last.reason as Dict
+}
+
+function blocksOf(chunks: StreamChunk[], kind: string): any[] {
+  return chunks
+    .filter((c: any) => c.type === 'block-end' && c.block && c.block.type === kind)
+    .map((c: any) => c.block)
+}
+
+describe('审查补守卫：加密与官方身份头（X1）', () => {
+  it('X1 官方客户端头逐字段存在且不被 SOLO 默认头覆盖', () => {
+    const h = buildAgentTaskHeaders(makeCred(), TRAE, { pin: '0123456789abcdef', at: '1790000000' })
+    expect(h['User-Agent']).toBe('TraeClient/TTNet')
+    expect(h['App-Version']).toBe('3.4.38')
+    expect(h['X-App-Version']).toBe('3.4.38')
+    expect(h['X-Ide-Version']).toBe('3.4.38')
+    expect(h['X-Ide-Version-Code']).toBe('20261124')
+    expect(h['X-App-Version-Code']).toBe('20261124')
+    expect(h['X-Ide-Version-Type']).toBe('stable')
+    expect(h['X-Device-Type']).toBe('windows')
+    expect(h['X-Harness']).toBe('1')
+    expect(h['X-Bridge-Transport']).toBe('aha')
+    expect(h['X-Request-Pin']).toBe('0123456789abcdef')
+    expect(h['X-Requested-At']).toBe('1790000000')
+    expect(h['Authorization']).toBe('Cloud-IDE-JWT AT-0001')
+  })
+
+  it('X1 默认 adapter 发往 agent-task 的实际请求也带全套官方头（防 adapter 漏传/覆盖）', async () => {
+    const { adapter, fetcher } = makeHarness({ responses: [agentSse(textReplyEvents('好'))] })
+    await drain(adapter)
+    const init = fetcher.mock.calls[0]![1] as RequestInit
+    const hdrs: Dict = {}
+    new Headers(init.headers).forEach((v, k) => { hdrs[k.toLowerCase()] = v })
+    expect(hdrs['user-agent']).toBe('TraeClient/TTNet')
+    expect(hdrs['x-ide-version-code']).toBe('20261124')
+    expect(hdrs['x-ide-version']).toBe('3.4.38')
+    expect(hdrs['x-device-type']).toBe('windows')
+    expect(hdrs['x-harness']).toBe('1')
+    expect(hdrs['x-bridge-transport']).toBe('aha')
+    expect(hdrs['x-device-id']).toMatch(/^\d{15}$/)
+    expect(String(fetcher.mock.calls[0]![0])).toContain(V3_PATH)
+  })
+})
+
+describe('审查补守卫：通道映射 function / agent_type（M9a / C）', () => {
+  it('M9a 默认 adapter 按目录 function 下发 function 字段（不按 solo_agent 一刀切）', async () => {
+    const models = [
+      { id: 'm-chat', name: 'm-chat', function: 'chat_v3' },
+      { id: 'm-cr', name: 'm-cr', function: 'code_reviewer' },
+      { id: 'm-sc', name: 'm-sc', function: 'solo_coder' },
+    ]
+    for (const [id, expectedFn, expectedAgent] of [
+      ['m-chat', 'chat_v3', 'solo_agent'],
+      ['m-cr', 'code_reviewer', 'code_reviewer'],
+      ['m-sc', 'solo_coder', 'solo_agent'],
+    ] as const) {
+      const { adapter, fetcher } = makeHarness({
+        responses: [agentSse(textReplyEvents('收到'))],
+        remoteModels: models as any,
+      })
+      await drain(adapter, { model: id } as any)
+      const { body } = decodeLastAgentRequest(fetcher.mock.calls[0]![1] as RequestInit)
+      expect(body.function).toBe(expectedFn)
+      expect(body.agent_type).toBe(expectedAgent)
+      expect(body.mode_type).toBe(0)
+      expect(body.model_auto_selection).toBeUndefined()
+      expect(body.model_selection_strategy).toBeUndefined()
+    }
+  })
+
+  it('非对话专用通道 git_ai / multimodal：本地明确报 INVALID_REQUEST，不发上游对话也不误写冷却', async () => {
+    for (const ch of ['git_ai', 'multimodal']) {
+      const { adapter, fetcher, pool } = makeHarness({
+        responses: [],
+        withPool: true,
+        remoteModels: [{ id: 'm-special', name: 'm-special', function: ch }] as any,
+      })
+      let err: any
+      try { await drain(adapter, { model: 'm-special' } as any) } catch (e) { err = e }
+      expect(err).toBeTruthy()
+      expect(err.code).toBe('INVALID_REQUEST')
+      expect(String(err.message)).toContain('专用通道')
+      expect(fetcher).toHaveBeenCalledTimes(0)
+      expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+      expect(pool.getAvailableAccount).not.toHaveBeenCalled()
+    }
+  })
+})
+
+describe('审查补守卫：maxMode / session-title / 采样参数边界（B / X6 / M10）', () => {
+  it('X6 默认 adapter maxMode：body 携带 traeMaxModeFields 全部 6 字段', async () => {
+    const { adapter, fetcher } = makeHarness({
+      responses: [agentSse(textReplyEvents('max 正常'))],
+      remoteModels: [{ id: 'm-max', name: 'm-max', function: 'solo_agent', maxMode: true, maxContextWindow: 1000000, maxModeOutputTokens: 88000 }],
+    })
+    const chunks = await drain(adapter, { model: 'm-max', maxTokens: 20000 } as any)
+    expect(joinedText(chunks)).toBe('max 正常')
+    const { body } = decodeLastAgentRequest(fetcher.mock.calls[0]![1] as RequestInit)
+    expect(body.mode_type).toBe(1)
+    expect(body.model_selection_strategy).toBe('max')
+    expect(body.model_auto_selection).toEqual({ strategy: 'max', fallback_to_advance_model: null, entitlement_id: null })
+    expect(body.context_window_size).toBe(1000000)
+    expect(body.prompt_max_tokens).toBe(TRAE_MAX_PROMPT_TOKENS)
+    expect(body.max_tokens).toBe(88000)
+  })
+
+  it('M10 tools 参数 schema 不被 transformToSOLOBody 原地改成字符串（agent-task 默认路径零转换污染）', async () => {
+    const tools = [{ name: 'get_weather', description: 'w', parameters: { type: 'object', properties: { city: { type: 'string' } } } }]
+    const { adapter, fetcher } = makeHarness({
+      responses: [agentSse(textReplyEvents('ok')), agentSse(textReplyEvents('ok2'))],
+      remoteModels: [{ id: 'deepseek-v4.1-flash-1214', name: 'DS', function: 'chat_v3' }],
+    })
+    await drain(adapter, { tools: tools as any })
+    await drain(adapter, { tools: tools as any })
+    for (const call of fetcher.mock.calls) {
+      const { body } = decodeLastAgentRequest(call[1] as RequestInit)
+      const mcp = body.mcp_tool_list[0].tools[0]
+      const schema = typeof mcp.input_schema === 'string' ? JSON.parse(mcp.input_schema) : mcp.input_schema
+      expect(schema.type).toBe('object')
+      expect(schema.properties.city).toEqual({ type: 'string' })
+    }
+    expect(typeof tools[0]!.parameters).toBe('object')
+  })
+
+  it('B session-title 默认路径：预算抬到 512 不被 Max 小输出上限压回、降档 light 写入 reasoning_effort_level 与尾注', async () => {
+    const { adapter, fetcher } = makeHarness({
+      responses: [agentSse(textReplyEvents('历史上的今天'))],
+      remoteModels: [{
+        id: 'm-title', name: 'm-title', function: 'solo_agent', maxMode: true,
+        maxContextWindow: 1000000, maxModeOutputTokens: 100,
+        reasoningConfig: { options: ['light', 'high', 'extra_high'], defaultLevel: 'high', supportThinking: true },
+      }],
+    })
+    const chunks = await drain(adapter, {
+      model: 'm-title',
+      purpose: 'session-title',
+      maxTokens: 64,
+      reasoningEffort: 'high',
+      system: 'Create a concise title for an AI coding-assistant session.',
+      messages: [{ role: 'user', content: '给我找一下历史上的今天发生了什么大事' }],
+    } as any)
+    expect(joinedText(chunks)).toBe('历史上的今天')
+    const { body } = decodeLastAgentRequest(fetcher.mock.calls[0]![1] as RequestInit)
+    expect(body.max_tokens).toBe(SESSION_TITLE_MIN_MAX_TOKENS)
+    expect(body.reasoning_effort_level).toBe('light')
+    expect(body.mode_type).toBe(1)
+    const prompt = JSON.parse(String(body.user_input.query))[0].data.content
+    expect(prompt).toContain(String(SESSION_TITLE_MIN_MAX_TOKENS))
+    expect(JSON.stringify(body.raw_rules)).toContain('Create a concise title')
+  })
+
+  it('B 普通路径 temperature / stop / maxTokens：正常出流、stop 在本地截断、maxTokens 写 body 与软预算提示', async () => {
+    const { adapter, fetcher } = makeHarness({
+      responses: [agentSse([
+        ['thought', { thought: '前一半' }],
+        ['thought', { thought: 'STOP后一半' }],
+      ])],
+    })
+    const chunks = await drain(adapter, { temperature: 0.2, stop: ['STOP'], maxTokens: 321 } as any)
+    expect(joinedText(chunks)).toBe('前一半')
+    expect(finishReasonOf(chunks).kind).toBe('stop')
+    const { body } = decodeLastAgentRequest(fetcher.mock.calls[0]![1] as RequestInit)
+    expect(body.max_tokens).toBe(321)
+    expect(body.temperature).toBeUndefined()
+    const vars = JSON.parse(String(body.render_context.variables))
+    expect(String(vars.input)).toContain('321')
+  })
+
+  it('B clampTraeMaxTokens：默认路径 maxTokens 超 64000 安全上限时收敛到 64000', async () => {
+    const { adapter, fetcher } = makeHarness({ responses: [agentSse(textReplyEvents('ok'))] })
+    await drain(adapter, { maxTokens: 131072 } as any)
+    const { body } = decodeLastAgentRequest(fetcher.mock.calls[0]![1] as RequestInit)
+    expect(body.max_tokens).toBe(64000)
+    expect(TRAE_MAX_OUTPUT_TOKENS).toBe(64000)
+    expect(TRAE_MAX_CONTEXT_TOKENS).toBe(1000000)
+  })
+})
+
+describe('审查补守卫：工具解包 / 参数合并 / 工具尾注 / 坏参分类（M12b / X3 / X4）', () => {
+  it('M12b run_mcp 内层 tool_name 带 client_ 前缀剥成声明名；直接 client_<name> 同样剥前缀', async () => {
+    const { adapter } = makeHarness({
+      responses: [
+        agentSse([
+          ...toolCallReply('c1', 'run_mcp', JSON.stringify({ server_name: 'client', tool_name: 'client_get_weather', args: { city: '上海' } })),
+          ['turn_completion', { finish_reason: 'tool_use' }],
+        ], false),
+        agentSse([
+          ...toolCallReply('c2', 'client_get_weather', JSON.stringify({ city: '北京' })),
+          ['turn_completion', { finish_reason: 'tool_use' }],
+        ], false),
+      ],
+    })
+    const c1 = await drain(adapter, { tools: TOOLS_WEATHER_DSH as any })
+    const t1 = blocksOf(c1, 'tool-call')
+    expect(t1).toHaveLength(1)
+    expect(t1[0].name).toBe('get_weather')
+    expect(JSON.parse(t1[0].arguments)).toEqual({ city: '上海' })
+    expect(finishReasonOf(c1).kind).toBe('tool-calls')
+
+    const c2 = await drain(adapter, { tools: TOOLS_WEATHER_DSH as any })
+    const t2 = blocksOf(c2, 'tool-call')
+    expect(t2).toHaveLength(1)
+    expect(t2[0].name).toBe('get_weather')
+    expect(JSON.parse(t2[0].arguments)).toEqual({ city: '北京' })
+  })
+
+  it('X3 tool_call 的 id 别名（id / toolCallId / tool_call_id / toolcall_id）均可聚合成同一调用', async () => {
+    for (const key of ['id', 'toolCallId', 'tool_call_id', 'toolcall_id']) {
+      const { adapter } = makeHarness({
+        responses: [agentSse([
+          ['tool_call', { [key]: 'id-xyz', tool_name: 'get_weather', arguments: '{"city":"' }],
+          ['tool_call', { [key]: 'id-xyz', tool_name: 'get_weather', arguments: '杭州"}' }],
+          ['turn_completion', { finish_reason: 'tool_use' }],
+        ], false)],
+      })
+      const c = await drain(adapter, { tools: TOOLS_WEATHER_DSH as any })
+      const t = blocksOf(c, 'tool-call')
+      expect(t).toHaveLength(1)
+      expect(t[0].id).toBe('id-xyz')
+      expect(JSON.parse(t[0].arguments)).toEqual({ city: '杭州' })
+    }
+  })
+
+  it('X4 mergeArgs 逐 key 累积片段（合并字符串值、非字符串覆盖）与整段拆字符合并', () => {
+    const merged = mergeArgs([
+      '{"command":"cd /tmp/a"}',
+      '{"command":"cd /tmp/a && ls"}',
+      '{"timeout":10}',
+      '{"timeout":20}',
+    ])
+    expect(merged).toEqual({ command: 'cd /tmp/a && ls', timeout: 20 })
+    expect(mergeArgs(['{"command":"cd /tmp"}', '{"command":" && ls"}'])).toEqual({ command: 'cd /tmp && ls' })
+    expect(mergeArgs([{ command: 'hello ' }, { command: 'world' }])).toEqual({ command: 'hello world' })
+    expect(mergeArgs([{ city: '杭' }, { city: '州' }])).toEqual({ city: '杭州' })
+    expect(mergeArgs(['{"a":"x', 'y"}'])).toEqual({ a: 'xy' })
+  })
+
+  it('X4 v3Parts 端到端合并逐 key 累积片段', async () => {
+    const events = (async function* () {
+      yield { event: 'tool_call', data: { toolcall_id: 'k1', tool_name: 'get_weather', arguments: "{\"city\":\"杭" } }
+      yield { event: 'tool_call', data: { toolcall_id: 'k1', tool_name: 'get_weather', arguments: "州\"}" } }
+      yield { event: 'turn_completion', data: { finish_reason: 'tool_use' } }
+    })()
+    const out: any[] = []
+    for await (const p of v3Parts(events, TOOLS_WEATHER as any, { tokensOf: (u: any) => u, callId: () => 'fallback' } as any)) out.push(p)
+    const calls = out.filter(p => p.call).map(p => p.call)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].name).toBe('get_weather')
+    expect(JSON.parse(calls[0].arguments)).toEqual({ city: '杭州' })
+
+    const events2 = (async function* () {
+      yield { event: 'tool_call', data: { id: 'k2', tool_name: 'run_mcp', arguments: "{\"tool_name\":\"client_get_weather\",\"args\":\"{\\\"city\\\":\\\"杭" } }
+      yield { event: 'tool_call', data: { id: 'k2', tool_name: 'run_mcp', arguments: "州\\\"}\"}" } }
+      yield { event: 'turn_completion', data: { finish_reason: 'tool_use' } }
+    })()
+    const out2: any[] = []
+    for await (const p of v3Parts(events2, TOOLS_WEATHER as any, { tokensOf: (u: any) => u, callId: () => 'fallback' } as any)) out2.push(p)
+    const call2 = out2.find(p => p.call)?.call
+    expect(call2?.name).toBe('get_weather')
+    expect(JSON.parse(call2!.arguments)).toEqual({ city: '杭州' })
+  })
+
+  it('工具结果尾注只在「当前末尾是工具结果」追加，后续纯用户轮不重复追加', async () => {
+    expect(hasCurrentToolResults([{ role: 'tool', tool_call_id: '1', content: '晴' }])).toBe(true)
+    expect(hasCurrentToolResults([
+      { role: 'tool', tool_call_id: '1', content: '晴' },
+      { role: 'user', content: [{ type: 'text', text: 'Attached image(s) from tool result:' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,aGVsbG8=' } }] },
+    ])).toBe(true)
+    expect(hasCurrentToolResults([{ role: 'tool', tool_call_id: '1', content: '晴' }, { role: 'user', content: '接着问个别的' }])).toBe(false)
+
+    const { adapter, fetcher } = makeHarness({
+      responses: [agentSse(textReplyEvents('答一')), agentSse(textReplyEvents('答二'))],
+    })
+    await drain(adapter, {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '北京天气' }] },
+        { role: 'assistant', content: [{ type: 'tool-call', id: 't1', name: 'get_weather', arguments: '{"city":"北京"}' }] },
+        { role: 'tool', toolCallId: 't1', content: [{ type: 'text', text: '晴 -3°C' }] },
+      ],
+      tools: TOOLS_WEATHER_DSH as any,
+    } as any)
+    await drain(adapter, {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '换个话题，写首诗' }] },
+      ],
+      tools: TOOLS_WEATHER_DSH as any,
+    } as any)
+    const b1 = decodeLastAgentRequest(fetcher.mock.calls[0]![1] as RequestInit).body
+    const b2 = decodeLastAgentRequest(fetcher.mock.calls[1]![1] as RequestInit).body
+    expect(JSON.stringify(b1)).toContain(TOOL_RESULT_FOLLOWUP_NOTE.slice(0, 25))
+    expect(JSON.stringify(b2)).not.toContain(TOOL_RESULT_FOLLOWUP_NOTE.slice(0, 25))
+  })
+
+  it('坏参分类默认路径与 legacy 判据一致（TOOL_ARGS_INVALID / 半截 JSON max-tokens / 好调用 tool-calls）', async () => {
+    const realBad = '{"content": 【m00055】\\n- memory_procedure_list 查询 → 技能库无匹配（共 8 条）。\\n- 用 write 写出 文件.md…待用户决定。}'
+    const run = async (evs: Array<[string, unknown]>) => {
+      const { adapter } = makeHarness({ responses: [agentSse(evs, false)] })
+      const c = await drain(adapter, { tools: [{ name: 'compress', parameters: { type: 'object', properties: { content: { type: 'string' } } } }] } as any)
+      return finishReasonOf(c)
+    }
+    const bad = await run([...toolCallReply('b1', 'compress', realBad), ['turn_completion', { finish_reason: 'tool_use' }]])
+    expect(bad.kind).toBe('error')
+    expect(bad.failure.code).toBe(TOOL_ARGS_INVALID_CODE)
+    const legal = await run([...toolCallReply('b2', 'compress', '{"content":"x"}'), ['turn_completion', { finish_reason: 'tool_use' }]])
+    expect(legal.kind).toBe('tool-calls')
+    const trunc = await run([...toolCallReply('b3', 'read', '{"file_path": "C:\\\\a\\\\'), ['turn_completion', { finish_reason: 'tool_use' }]])
+    expect(trunc.kind).toBe('max-tokens')
+  })
+})
+
+describe('审查补守卫：SSE 结束事件 / usage 合并与别名（X2 / M15 / X7）', () => {
+  it('X2 done 与 chat_done 均可作为正常结束标记', async () => {
+    for (const evName of ['done', 'chat_done']) {
+      const { adapter } = makeHarness({
+        responses: [agentSse([['thought', { thought: '结束标记测试' }], [evName, { finish_reason: 'stop' }]], false)],
+      })
+      const c = await drain(adapter)
+      expect(joinedText(c)).toBe('结束标记测试')
+      expect(finishReasonOf(c).kind).toBe('stop')
+    }
+  })
+
+  it('M15/X7 多轮内部工具调用 usage 合并：completion 与 reasoning 累加（4+3=7 而非只留首轮）', async () => {
+    const { adapter } = makeHarness({
+      responses: [agentSse([
+        ['thought', { thought: '最终答案' }],
+        ['token_usage', { prompt_tokens: 100, completion_tokens: 4, completion_tokens_details: { reasoning_tokens: 2 } }],
+        ['token_usage', { prompt_tokens: 200, completion_tokens: 3, completion_tokens_details: { reasoning_tokens: 3 } }],
+      ])],
+    })
+    const c = await drain(adapter)
+    const usages = c.filter((x: any) => x.type === 'usage').map((x: any) => x.usage)
+    expect(usages.length).toBeGreaterThan(0)
+    const u = usages[usages.length - 1]
+    expect(u.outputTokens).toBe(7)
+    expect(u.reasoningTokens).toBe(5)
+  })
+
+  it('usage 别名兼容：input_tokens / output_tokens / cached_tokens 被正确归一', async () => {
+    const { adapter } = makeHarness({
+      responses: [agentSse([
+        ['thought', { thought: '别名测试' }],
+        ['token_usage', { input_tokens: 150, output_tokens: 20, cached_tokens: 30 }],
+      ])],
+    })
+    const c = await drain(adapter)
+    const usages = c.filter((x: any) => x.type === 'usage').map((x: any) => x.usage)
+    expect(usages.length).toBe(1)
+    expect(usages[0].inputTokens).toBe(120)
+    expect(usages[0].outputTokens).toBe(20)
+    expect(usages[0].cacheReadTokens).toBe(30)
+  })
+})
+
+describe('审查补守卫：图片当前轮 / 缓存 uid 隔离 / 上传失败语义（E / D / M14 / M23 / X5）', () => {
+  const pngData = (text: string) => {
+    const bytes = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(text, 'utf8')])
+    return { url: 'data:image/png;base64,' + bytes.toString('base64'), bytes }
+  }
+
+  function uploadOk(storeUri: string, overrideId: string) {
+    return [
+      new Response(JSON.stringify({ store_infos: [{ store_uri: storeUri, override_resource_id: overrideId, auth: 'AUTH_' + storeUri }], upload_hosts: ['tos.example.com'], session_key: 'sk_' + storeUri }), { status: 200, headers: { 'content-type': 'application/json' } }),
+      new Response('ok', { status: 200 }),
+      new Response(JSON.stringify({}), { status: 200 }),
+    ]
+  }
+
+  it('E flatten 只收集当前轮连续 user 图片，历史图片与 assistant 图一律文字占位不重复上传', () => {
+    const u1 = pngData('old-user-img').url
+    const u2 = pngData('asst-img').url
+    const u3 = pngData('now-1').url
+    const u4 = pngData('now-2').url
+    const flat = flattenMessagesWithImages([
+      { role: 'user', content: [{ type: 'text', text: '第一张' }, { type: 'image_url', image_url: { url: u1 } }] },
+      { role: 'assistant', content: [{ type: 'text', text: '上一轮的图' }, { type: 'image_url', image_url: { url: u2 } }] },
+      { role: 'user', content: [{ type: 'text', text: '现在对比' }, { type: 'image_url', image_url: { url: u3 } }, { type: 'image_url', image_url: { url: u4 } }] },
+    ])!
+    expect(flat.imageUrls).toEqual([u3, u4])
+    expect(flat.prompt.split(HISTORICAL_IMAGE_PLACEHOLDER).length - 1).toBe(2)
+    expect(flat.prompt.indexOf('[Image #1]')).toBeGreaterThanOrEqual(0)
+    expect(flat.prompt.indexOf('[Image #1]')).toBeLessThan(flat.prompt.indexOf('[Image #2]'))
+
+    const noTurn = flattenMessagesWithImages([
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: u1 } }] },
+      { role: 'assistant', content: '回复' },
+    ])!
+    expect(noTurn.imageUrls).toEqual([])
+  })
+
+  it('E 端到端：历史轮图片不重传、只上传当前轮图片且 image_id 顺序对应', async () => {
+    const oldImg = pngData('history-image-payload-unique-1')
+    const curImg = pngData('current-turn-payload-unique-1')
+    const responses = [
+      ...uploadOk('store_cur_unique1', 'res_cur_u1'),
+      agentSse(textReplyEvents('看到当前图')),
+    ]
+    const { adapter, fetcher } = makeHarness({
+      responses,
+      readImage: async (ref: any) => {
+        if (ref === 'att_old_u1') return { data: oldImg.bytes, mediaType: 'image/png' }
+        return { data: curImg.bytes, mediaType: 'image/png' }
+      },
+      remoteModels: [{ id: 'deepseek-v4.1-flash-1214', name: 'DS', function: 'chat_v3', multimodal: true }] as any,
+    })
+    await adapter.listModels('trae')
+    await drain(adapter, {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '历史图' }, { type: 'image', attachment: { attachmentId: 'att_old_u1' } }] },
+        { role: 'assistant', content: '这是旧图' },
+        { role: 'user', content: [{ type: 'text', text: '看这张' }, { type: 'image', attachment: { attachmentId: 'att_cur_u1' } }] },
+      ],
+    } as any)
+
+    const genUrls = fetcher.mock.calls.map(c => String(c[0])).filter(u => u.includes('get_resource_upload_url'))
+    expect(genUrls.length).toBe(1)
+    const chatCalls = fetcher.mock.calls.filter(c => String(c[0]).endsWith(V3_PATH))
+    expect(chatCalls.length).toBe(1)
+    const b1 = decodeLastAgentRequest(chatCalls[0]![1] as RequestInit).body
+    expect(b1.user_input.messages.filter((m: any) => m.type === 'image').map((m: any) => m.image_id)).toEqual(['res_cur_u1'])
+    const prompt1 = JSON.parse(String(b1.user_input.query))[0].data.content
+    expect(prompt1).toContain('[Image #1]')
+    expect(prompt1).toContain(HISTORICAL_IMAGE_PLACEHOLDER)
+  })
+
+  it('X5 缓存命中不再发上传请求；M14 缓存 key 按 uid 隔离（同图换账号不串用 image_id）', async () => {
+    const tag = String(Date.now()) + Math.random()
+    const img = pngData('cache-shared-image-payload-' + tag)
+    const responses = [
+      ...uploadOk('store_uidA_' + tag, 'res_uidA_' + tag),
+      agentSse(textReplyEvents('A1')),
+      agentSse(textReplyEvents('A2')),
+      ...uploadOk('store_uidB_' + tag, 'res_uidB_' + tag),
+      agentSse(textReplyEvents('B1')),
+    ]
+    const fetcher = vi.fn(async (_url: string, _init?: RequestInit) => {
+      const next = responses.shift()
+      if (!next) throw new Error('unexpected extra fetch')
+      return next
+    })
+    let currentCred = makeCred('100000000000011')
+    const adapter = new TraeAdapter({
+      credentialRef: 'TRAE_ACCESS_TOKEN' as any,
+      resolveCredential: async () => currentCred,
+      refresh: async () => {},
+      fetchImpl: fetcher as any,
+      product: TRAE,
+      fetchRemoteModels: async () => [{ id: 'deepseek-v4.1-flash-1214', name: 'DS', function: 'chat_v3', multimodal: true }] as any,
+      readImage: async () => ({ data: img.bytes, mediaType: 'image/png' }),
+    })
+    await adapter.listModels('trae')
+    const msgs = [{ role: 'user', content: [{ type: 'text', text: '图' }, { type: 'image', attachment: { attachmentId: 'att_cache_' + tag } }] }]
+
+    await drain(adapter, { messages: msgs } as any)
+    await drain(adapter, { messages: msgs } as any)
+    currentCred = makeCred('100000000000099')
+    await drain(adapter, { messages: msgs } as any)
+
+    const genCount = fetcher.mock.calls.filter(c => String(c[0]).includes('get_resource_upload_url')).length
+    expect(genCount).toBe(2)
+    const chats = fetcher.mock.calls.filter(c => String(c[0]).endsWith(V3_PATH))
+    const imgIds = chats.map(c => decodeLastAgentRequest(c[1] as RequestInit).body.user_input.messages.filter((m: any) => m.type === 'image').map((m: any) => m.image_id)[0])
+    expect(imgIds).toEqual(['res_uidA_' + tag, 'res_uidA_' + tag, 'res_uidB_' + tag])
+  })
+
+  it('E 累计上限只统计新上传图片：缓存命中的大图不重复计入上限', async () => {
+    const bigBytes = Buffer.alloc(7 * 1024 * 1024, 7)
+    bigBytes[0] = 0x89
+    const tag = String(Date.now()) + Math.random()
+    bigBytes[1] = tag.length
+    const url = 'data:image/png;base64,' + bigBytes.toString('base64')
+    // 用 uid 哈希区分避免缓存残留：换不同 uid 测新上传，同 uid 测命中
+    const cred = makeCred('100000000000088')
+    const responses = [
+      ...uploadOk('store_big_' + tag, 'res_big_' + tag),
+      agentSse(textReplyEvents('1')),
+      agentSse(textReplyEvents('2')),
+      agentSse(textReplyEvents('3')),
+    ]
+    const fetcher = vi.fn(async (_url: string, _init?: RequestInit) => {
+      const next = responses.shift()
+      if (!next) throw new Error('unexpected extra fetch')
+      return next
+    })
+    for (let i = 0; i < 3; i++) {
+      const res = await openAgentTaskStreamResponse(cred, TRAE, {
+        fetchImpl: fetcher as any,
+        model: 'deepseek-v4.1-flash-1214',
+        channel: 'chat_v3',
+        maxImageBytes: 16 * 1024 * 1024,
+        maxTotalImageBytes: 10 * 1024 * 1024,
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url } }] }],
+      })
+      expect(res.status).toBe(200)
+      await res.text()
+    }
+    expect(fetcher.mock.calls.filter(c => String(c[0]).includes('get_resource_upload_url')).length).toBe(1)
+  })
+
+  it('M23 / D 图片校验类失败（远程 http URL / 空图 / 非图片格式 / 超限）：抛 INVALID_REQUEST，绝不上传或继续发对话', async () => {
+    for (const badUrl of [
+      'https://evil.example.com/a.png',
+      'data:image/png;base64,',
+      'data:text/plain;base64,aGVsbG8=',
+    ]) {
+      const fetcher = vi.fn()
+      let err: any
+      try {
+        await buildAgentTaskRequest(makeCred(), TRAE, {
+          model: 'deepseek-v4.1-flash-1214',
+          channel: 'chat_v3',
+          fetchImpl: fetcher as any,
+          messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: badUrl } }] }],
+        })
+      } catch (e) { err = e }
+      expect(err, badUrl).toBeTruthy()
+      expect(err.code).toBe('INVALID_REQUEST')
+      expect(fetcher).toHaveBeenCalledTimes(0)
+    }
+    let err2: any
+    try {
+      await buildAgentTaskRequest(makeCred(), TRAE, {
+        model: 'deepseek-v4.1-flash-1214',
+        channel: 'chat_v3',
+        maxImageBytes: 4,
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,' + Buffer.from('0123456789').toString('base64') } }] }],
+      })
+    } catch (e) { err2 = e }
+    expect(err2).toBeTruthy()
+    expect(err2.code).toBe('INVALID_REQUEST')
+  })
+
+  it('D / M23 上传失败不吞掉继续发对话：get_url 500 无池报 SERVER；PUT 429 判 soft-rate 冷却并换号', async () => {
+    const tag = String(Date.now()) + Math.random()
+    const validPngBytes = Buffer.from('valid-png-payload-for-upload-fail-' + tag)
+    {
+      const calls: string[] = []
+      const fetcher = async (url: string) => {
+        calls.push(String(url))
+        if (String(url).includes('get_resource_upload_url')) return new Response('internal error', { status: 500 })
+        throw new Error('unexpected fetch: ' + url)
+      }
+      const resp = await openAgentTaskStreamResponse(makeCred('100000000000211'), TRAE, {
+        fetchImpl: fetcher as any,
+        model: 'deepseek-v4.1-flash-1214',
+        channel: 'chat_v3',
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,' + validPngBytes.toString('base64') } }] }],
+      })
+      expect(resp.status).toBe(500)
+      expect(String(await resp.text())).toContain('HTTP 500')
+      expect(calls.some(u => u.includes(V3_PATH))).toBe(false)
+    }
+    {
+      const uBytes = Buffer.concat([validPngBytes, Buffer.from('429')])
+      const fetcher = vi.fn(async (url: string) => {
+        const s = String(url)
+        if (s.includes('get_resource_upload_url')) {
+          return new Response(JSON.stringify({ store_infos: [{ store_uri: 'st_429_' + tag + '_' + Math.random(), auth: 'a' }], upload_hosts: ['tos.example.com'] }), { status: 200 })
+        }
+        if (s.includes('tos.example.com')) return new Response('too many', { status: 429 })
+        return new Response('should not reach chat', { status: 500 })
+      })
+      const pool = {
+        findAccountIdByCredential: vi.fn(async () => 'acc-1'),
+        updateModelRateLimit: vi.fn(async () => {}),
+        getAvailableAccount: vi.fn(async () => null),
+        disabledModelsFor: () => new Set<string>(),
+      }
+      const adapter = new TraeAdapter({
+        credentialRef: 'TRAE_ACCESS_TOKEN' as any,
+        resolveCredential: async () => makeCred('100000000000212'),
+        refresh: async () => {},
+        fetchImpl: fetcher as any,
+        product: TRAE,
+        fetchRemoteModels: async () => [{ id: 'deepseek-v4.1-flash-1214', name: 'DS', function: 'chat_v3', multimodal: true }] as any,
+        readImage: async () => ({ data: uBytes, mediaType: 'image/png' }),
+        accountPool: pool as any,
+      })
+      await adapter.listModels('trae')
+      let err: any
+      try {
+        for await (const _ch of adapter.stream({ model: 'deepseek-v4.1-flash-1214', messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'att_429_' + tag } }] }] } as any)) { void _ch }
+      } catch (e) { err = e }
+      expect(err).toBeTruthy()
+      expect(err.code).not.toBe('INVALID_REQUEST')
+      expect(pool.updateModelRateLimit).toHaveBeenCalled()
+      expect(fetcher.mock.calls.every(c => !String(c[0]).endsWith(V3_PATH))).toBe(true)
+    }
+  })
+
+  it('D 上传超时（TimeoutError/AbortError）映射为 504 可重试语义，非 INVALID_REQUEST', async () => {
+    const prev = process.env.DSH_TRAE_IMAGE_UPLOAD_TIMEOUT_MS
+    process.env.DSH_TRAE_IMAGE_UPLOAD_TIMEOUT_MS = '20'
+    try {
+      const imgUrl = 'data:image/png;base64,' + Buffer.from('timeout-img-' + Date.now() + Math.random()).toString('base64')
+      const fetcher = vi.fn(async (url: string, _init?: RequestInit) => {
+        if (String(url).includes('get_resource_upload_url')) {
+          const e = new Error('The operation timed out')
+          e.name = 'TimeoutError'
+          throw e
+        }
+        throw new Error('unexpected: ' + url)
+      })
+      const resp = await openAgentTaskStreamResponse(makeCred('100000000000077'), TRAE, {
+        fetchImpl: fetcher as any,
+        model: 'deepseek-v4.1-flash-1214',
+        channel: 'chat_v3',
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: imgUrl } }] }],
+      })
+      expect(resp.status).toBe(504)
+      expect(await resp.text()).toContain('HTTP 504')
+    } finally {
+      if (prev === undefined) delete process.env.DSH_TRAE_IMAGE_UPLOAD_TIMEOUT_MS
+      else process.env.DSH_TRAE_IMAGE_UPLOAD_TIMEOUT_MS = prev
+    }
+  })
+})
+
+describe('审查补守卫：M21a 出字后中断不重放不伪造 4011 / 默认路径镜像守卫', () => {
+  it('M21a 已产出正文后流在 turn_completion 前 EOF：code 仍 SERVER、不含 4011、不换号不写冷却（无池与带池一致）', async () => {
+    for (const withPool of [false, true]) {
+      const { adapter, fetcher, pool } = makeHarness({
+        withPool,
+        responses: [agentSse([['thought', { thought: '正文一半' }]], false)],
+      })
+      const c: StreamChunk[] = []
+      let err: any
+      try {
+        for await (const ch of adapter.stream({ model: 'deepseek-v4.1-flash-1214', messages: [{ role: 'user', content: 'hi' }] } as any)) c.push(ch)
+      } catch (e) { err = e }
+      expect(joinedText(c)).toBe('正文一半')
+      expect(err).toBeTruthy()
+      expect(err.code).toBe('SERVER')
+      expect(String(err.message)).not.toContain('4011')
+      expect(fetcher).toHaveBeenCalledTimes(1)
+      expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+      expect(pool.getAvailableAccount).not.toHaveBeenCalled()
+    }
+  })
+
+  it('已产出正文后收到无 code 显式 event:error：同样抛 SERVER（非 empty 分支，绝不重放）', async () => {
+    const { adapter, fetcher, pool } = makeHarness({
+      withPool: true,
+      responses: [agentSse([
+        ['thought', { thought: '前半段' }],
+        ['error', { message: 'network glitch upstream' }],
+      ], false)],
+    })
+    let err: any
+    try { await drain(adapter) } catch (e) { err = e }
+    expect(err).toBeTruthy()
+    expect(err.code).toBe('SERVER')
+    expect(String(err.message)).not.toContain('4011')
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+    expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
+  it('预缓冲阶段收到流内 4011 数字 code：仍走原有 soft-rate 冷却并换号恢复（不误伤真流内限流）', async () => {
+    const { adapter, fetcher, pool } = makeHarness({
+      withPool: true,
+      responses: [
+        agentSse([['error', { code: 4011, message: "We're sorry, your requests have exceeded the rate limit." }]], false),
+        agentSse(textReplyEvents('换号成功')),
+      ],
+    })
+    const c = await drain(adapter)
+    expect(joinedText(c)).toBe('换号成功')
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(pool.updateModelRateLimit).toHaveBeenCalled()
+  })
+
+  it('默认路径镜像 blank-reasoning：纯空白思考 + 正文共存时正文完整且无 reasoning 块', async () => {
+    const { adapter } = makeHarness({
+      responses: [agentSse([
+        ['thought', { thought: '', reasoning_content: '   ' }],
+        ['thought', { thought: '正文内容' }],
+      ])],
+    })
+    const c = await drain(adapter)
+    expect(joinedText(c)).toBe('正文内容')
+    expect(blocksOf(c, 'reasoning')).toEqual([])
+    expect(blocksOf(c, 'text').map(b => b.text)).toEqual(['正文内容'])
+  })
+
+  it('默认路径镜像 blank-reasoning：只有空白思考 + end_turn 得到 EMPTY_RESPONSE（与 legacy 判据一致）', async () => {
+    const { adapter } = makeHarness({
+      responses: [agentSse([['thought', { thought: '', reasoning_content: '   ' }]])],
+    })
+    const c = await drain(adapter)
+    const r = finishReasonOf(c)
+    expect(r.kind).toBe('error')
+    expect(r.failure.code).toBe('EMPTY_RESPONSE')
+  })
+
+  it('默认路径镜像正常思考：非空白 reasoning 原样保留在一个 reasoning 块内（前导空白保留）', async () => {
+    const { adapter } = makeHarness({
+      responses: [agentSse([
+        ['thought', { reasoning_content: ' ' }],
+        ['thought', { reasoning_content: '我需要确认契约。' }],
+        ['thought', { thought: '好的' }],
+      ])],
+    })
+    const c = await drain(adapter)
+    const rb = blocksOf(c, 'reasoning')
+    expect(rb).toHaveLength(1)
+    expect(rb[0].text).toBe(' 我需要确认契约。')
+    expect(joinedText(c)).toBe('好的')
+  })
+
+  it('默认路径 reasoning-loop 止损：纯思考病态重复触发 REASONING_LOOP 且提前停止读取上游流', async () => {
+    const totalFrames = 400
+    let producedFrames = 0
+    const enc = new TextEncoder()
+    const upstreamStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (producedFrames >= totalFrames) { controller.close(); return }
+        producedFrames++
+        const data = { thought: '', reasoning_content: '重复行 abcdefghijklmnopqrstuvwxyz abcdefghijklmnop\n' }
+        controller.enqueue(enc.encode('event: thought\ndata: ' + JSON.stringify(data) + '\n\n'))
+      },
+    })
+    const fetcher = vi.fn(async () => new Response(upstreamStream, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+    const adapter = new TraeAdapter({
+      credentialRef: 'TRAE_ACCESS_TOKEN' as any,
+      resolveCredential: async () => makeCred(),
+      refresh: async () => {},
+      fetchImpl: fetcher as any,
+      product: TRAE,
+      fetchRemoteModels: async () => [{ id: 'deepseek-v4.1-flash-1214', name: 'DS' }] as any,
+    })
+    await adapter.listModels('trae')
+    const c = await drain(adapter)
+    const r = finishReasonOf(c)
+    expect(r.kind).toBe('error')
+    expect(r.failure.code).toBe(REASONING_LOOP_CODE)
+    expect(String(r.failure.message)).toContain('不是')
+    expect(String(r.failure.message)).toContain('token 上限')
+    expect(producedFrames).toBeLessThan(totalFrames)
   })
 })

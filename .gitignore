@@ -216,3 +216,6 @@ docs/audit/
 #    真邮箱报了出来 —— 那次告警本身是对的，缺的是这一行）。
 .dsh-logs/
 .dsh-logs-*/
+
+# Trae agent-task 审查变异反向验证脚本（本地跑单测零网络，PR #294 审查要求入库）
+!scripts/check-trae-agent-task-mutations.mjs

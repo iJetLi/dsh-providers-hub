@@ -1802,6 +1802,8 @@ export class TraeAdapter extends LlmAdapter {
           toolChoice: openaiBody.tool_choice,
           reasoningEffort: typeof openaiBody.reasoning_effort === 'string' ? openaiBody.reasoning_effort : undefined,
           maxTokens: typeof openaiBody.max_tokens === 'number' ? openaiBody.max_tokens : undefined,
+          temperature: typeof openaiBody.temperature === 'number' ? openaiBody.temperature : undefined,
+          stop: Array.isArray(openaiBody.stop) ? openaiBody.stop.filter((x): x is string => typeof x === 'string') : undefined,
           channel: this.channelFor(options.model),
           maxContextWindow: remoteMeta?.maxContextWindow,
           maxModeOutputTokens: remoteMeta?.maxModeOutputTokens,

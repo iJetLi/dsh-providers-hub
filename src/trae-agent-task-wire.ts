@@ -451,6 +451,12 @@ export function declaredCall(call: { name: string, args: Dict }, declared: Reado
 
 function isKeyByKeyPieces(pieces: unknown[]): boolean {
   if (pieces.length < 2) return false
+  // 若后续某个片段重新以 "{" 开头，说明这是逐 key 重发的对象片段（非整段 JSON 被切断）。
+  const startsNewObj = pieces.slice(1).some((p) => {
+    if (isRecord(p)) return true
+    return typeof p === 'string' && p.trimStart().startsWith('{')
+  })
+  if (startsNewObj) return true
   return pieces.every((p) => {
     if (isRecord(p)) return true
     if (typeof p !== 'string') return false
@@ -504,7 +510,6 @@ export async function* v3Parts(
   let finish = ''
   let done = false
   let text = false
-  let completed: boolean | null = null
 
   for await (const { event, data } of events) {
     const d: Dict = isRecord(data) ? data : {}
@@ -545,7 +550,6 @@ export async function* v3Parts(
     }
     if (event === 'turn_completion' || event === 'done' || event === 'chat_done') {
       done = true
-      if ('task_completion' in d) completed = Boolean(d.task_completion)
       const f = FINISH[String(d.finish_reason ?? d.stop_reason ?? '').trim().toLowerCase()]
       if (f) finish = f
       continue
@@ -572,14 +576,9 @@ export async function* v3Parts(
     const u = declaredCall(unwrapCall(c.name, wholeObj ?? mergeArgs(c.pieces), declared), declared, offered)
     if (u.name) out.push({ id: c.id, name: u.name, arguments: JSON.stringify(u.args) })
   }
-  if (!out.length && !text && finish !== 'length') {
-    yield {
-      error: completed === false ? '上游 agent 任务未完成且未给出任何回答' : '上游 agent 任务返回空回答',
-      code: null,
-      empty: true,
-    }
-    return
-  }
+  // 已收到正常结束标记（turn_completion / done / chat_done）但零正文零工具调用：
+  // 不在这里伪造 error，照常发出 finish，交给上层 consumeSse 既有的空白思考抑制与
+  // resolveEmptyResponseReason（stop + 0 块 → EMPTY_RESPONSE）处理，与 legacy 完全同判据。
   for (const c of out) yield { call: c }
   const usage = turnUsage(counts)
   if (usage) yield { usage: usage as Record<string, unknown> }
