@@ -382,6 +382,40 @@ describe('QwenworkAdapter', () => {
     const infer = server.calls.find((c) => c.url.includes('/v1/'))
     expect(infer?.headers['authorization']).toBe('Bearer external-t2')
   })
+
+  it('★★ ③ M10b 守卫：适配器层收到非 UUID sessionId 时，交给 broker.resolve 的必须是 v5 规范化后的 UUID', async () => {
+    // 为什么用外部 broker 断言而不用 header 断言：broker.resolve 内部**也会**规范化
+    // sessionId，所以只断 header/铸币 body 的话，删掉适配器层这行 normalize 仍然全绿
+    // （M10b 变异实测全绿的原因）。真正只由适配器层负责的是「传给 broker 的那个值」。
+    const expected = normalizeDesktopSessionUuid('conv-legacy-17')
+    expect(expected).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    const mint = mintResponder()
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return mint('')
+      return sseResponse(OAI_SSE)
+    })
+    const externalResolve = vi.fn(async (_sid?: string) => ({
+      accessToken: 'external-t2',
+      baseUrl: MAAS_BASE,
+      sessionId: expected!,
+      expiresAtMs: Date.now() + 3600_000,
+      ttlMs: 3600_000,
+    }))
+    const fakeBroker = { resolve: externalResolve, invalidate: vi.fn() }
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => T1,
+      fetchImpl: server.fetchImpl,
+      broker: fakeBroker as never,
+    })
+    await drain(adapter.stream(makeGenOptions('flash', { sessionId: 'conv-legacy-17' as never })))
+    expect(externalResolve).toHaveBeenCalled()
+    expect(externalResolve.mock.calls[0]?.[0]).toBe(expected)
+    // 传入已是标准 UUID（含大写）时原样转小写，不二次映射。
+    externalResolve.mockClear()
+    await drain(adapter.stream(makeGenOptions('flash', { sessionId: '11111111-1111-4111-8111-11111111111A' as never })))
+    expect(externalResolve.mock.calls[0]?.[0]).toBe('11111111-1111-4111-8111-11111111111a')
+  })
   it('支持图片的模型收到带 attachment 的图片消息：预处理成 dataUrl 且请求 body 不丢图', async () => {
     const mint = mintResponder()
     const server = createMockServer(async (url) => {
