@@ -435,9 +435,9 @@
 - `available === false` ⇒ `active:false`（不得进聚合轮换）
 - fixture 必须让 `cap ≠ remaining ≠ used+remaining`，否则 `total:cap` 改成 `total:remaining` **全绿**（初版就这么漏的）
 
-### `docs/agent-notes/trae-agent-task.md`（9 节）
+### `docs/agent-notes/trae-agent-task.md`（10 节）
 
-- **`create_agent_task` 主对话协议（2026-12-24，issue #292 PR2）** —— 旧 `llm_utils_chat` 被端点级 403 `access_rejected [U002]` 拒绝；不走 `v5/generate` 的 `solo_agent_remote` MCP 延迟加载老路（只调云端 `ToolSearch` 不出业务工具）；设备头从 `traeSOLOHeaders` 展开继承（严禁在 `trae.ts` 外写该头字符串字面量，注释也不行）；`thought` 事件 `d.thought` 才是正文；`mcp_tool_name` 必须是 map；工具结果回传末尾必须拼 `TOOL_RESULT_FOLLOWUP_NOTE` 否则重复调工具；图片走 `get_resource_upload_url` → PUT（带 `Content-CRC32`）→ commit，缓存 key 含 `uid`；预缓冲阶段无 code 断流直接抛 `SERVER` 绝不伪造 4011，产出后中断绝不重放
+- **`create_agent_task` 主对话协议（2026-12-24，issue #292 PR2）** —— 旧 `llm_utils_chat` 被端点级 403 `access_rejected [U002]` 拒绝；不走 `v5/generate` 的 `solo_agent_remote` MCP 延迟加载老路（只调云端 `ToolSearch` 不出业务工具）；设备头从 `traeSOLOHeaders` 展开继承（严禁在 `trae.ts` 外写该头字符串字面量，注释也不行）；`thought` 事件 `d.thought` 才是正文；`mcp_tool_name` 必须是 map；工具结果回传末尾必须拼 `TOOL_RESULT_FOLLOWUP_NOTE` 否则重复调工具；图片走 `get_resource_upload_url` → PUT（带 `Content-CRC32`）→ commit，仅当前活动轮（含同轮工具回灌）附带、缓存 key 含 `uid`、20MiB 新上传上限在任何网络上传/缓存写入前原子校验；预缓冲阶段空断流返 200 空流触发同账号一次重试，显式无 code 报错抛 `SERVER` 绝不伪造 4011，产出后中断绝不重放
 
 ### `docs/agent-notes/providers-trae.md`（2 节）
 

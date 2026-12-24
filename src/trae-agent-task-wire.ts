@@ -475,10 +475,11 @@ export function turnUsage(calls: readonly Record<string, any>[]): Record<string,
   const each = calls.filter((u, i) => u.prompt_tokens !== calls[i + 1]?.prompt_tokens)
   if (each.length < 2) return each[0] ?? null
   const sum = (of: (u: Record<string, any>) => unknown): number => each.reduce((n, u) => n + (Number(of(u)) || 0), 0)
-  const { completion_tokens_details: _ignored, ...first } = each[0]
+  const { completion_tokens_details: _ignored, reasoning_tokens: _ignoredReasoning, ...first } = each[0]
   void _ignored
+  void _ignoredReasoning
   const written = sum(u => u.completion_tokens)
-  const thought = sum(u => u.completion_tokens_details?.reasoning_tokens)
+  const thought = sum(u => u.completion_tokens_details?.reasoning_tokens ?? u.reasoning_tokens)
   return {
     ...first,
     completion_tokens: written,

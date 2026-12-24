@@ -31,7 +31,7 @@ import {
   isTraeAgentTaskChatEnabled,
   openAgentTaskStreamResponse,
 } from '../../src/trae-agent-task.js'
-import { V3_PATH, mergeArgs, offeredOf, seal, unseal, unwrapCall, v3Body, v3Parts } from '../../src/trae-agent-task-wire.js'
+import { V3_PATH, mergeArgs, offeredOf, seal, turnUsage, unseal, unwrapCall, v3Body, v3Parts } from '../../src/trae-agent-task-wire.js'
 
 type Dict = Record<string, any>
 
@@ -816,6 +816,34 @@ describe('审查补守卫：maxMode / session-title / 采样参数边界（B / X
     expect(typeof tools[0]!.parameters).toBe('object')
   })
 
+  it('legacy 分支发送含 tool_calls 的消息并触发空响应重试时，不原地改写共享 openaiBody.messages[].tool_calls[].function', async () => {
+    const emptySse = new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    const okSse = new Response('event:output\ndata:{"response":"legacy ok"}\n\nevent:done\ndata:{"finish_reason":"stop"}\n\n', {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    })
+    const { adapter, fetcher } = makeHarness({
+      chatTransport: 'legacy',
+      responses: [emptySse, okSse],
+    })
+    const chunks = await drain(adapter, {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '杭州天气' }] },
+        { role: 'assistant', content: [{ type: 'tool-call', id: 'tc-leg-1', name: 'get_weather', arguments: '{"city":"杭州"}' }] },
+        { role: 'tool', toolCallId: 'tc-leg-1', content: [{ type: 'text', text: '22°C' }] },
+      ],
+      tools: TOOLS_WEATHER_DSH as any,
+    } as any)
+    expect(joinedText(chunks)).toBe('legacy ok')
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    for (const call of fetcher.mock.calls) {
+      const sent = JSON.parse(String((call[1] as RequestInit).body)) as Dict
+      const asst = (sent.messages as Dict[]).find(m => m.role === 'assistant')!
+      expect(asst.tool_calls[0].function_call.name).toBe('get_weather')
+      expect(asst.tool_calls[0].function).toBeUndefined()
+    }
+  })
+
   it('B session-title 默认路径：预算抬到 512 不被 Max 小输出上限压回、降档 light 写入 reasoning_effort_level 与尾注', async () => {
     const { adapter, fetcher } = makeHarness({
       responses: [agentSse(textReplyEvents('历史上的今天'))],
@@ -1014,20 +1042,38 @@ describe('审查补守卫：SSE 结束事件 / usage 合并与别名（X2 / M15 
     }
   })
 
-  it('M15/X7 多轮内部工具调用 usage 合并：completion 与 reasoning 累加（4+3=7 而非只留首轮）', async () => {
+  it('M15/X7 多轮内部工具调用 usage 合并：completion 与 reasoning 累加（4+3=7 而非只留首轮），且平铺 reasoning_tokens 不遮蔽累加值', async () => {
     const { adapter } = makeHarness({
-      responses: [agentSse([
-        ['thought', { thought: '最终答案' }],
-        ['token_usage', { prompt_tokens: 100, completion_tokens: 4, completion_tokens_details: { reasoning_tokens: 2 } }],
-        ['token_usage', { prompt_tokens: 200, completion_tokens: 3, completion_tokens_details: { reasoning_tokens: 3 } }],
-      ])],
+      responses: [
+        agentSse([
+          ['thought', { thought: '最终答案' }],
+          ['token_usage', { prompt_tokens: 100, completion_tokens: 4, completion_tokens_details: { reasoning_tokens: 2 } }],
+          ['token_usage', { prompt_tokens: 200, completion_tokens: 3, completion_tokens_details: { reasoning_tokens: 3 } }],
+        ]),
+        agentSse([
+          ['thought', { thought: '带平铺字段的最终答案' }],
+          ['token_usage', { prompt_tokens: 100, completion_tokens: 4, reasoning_tokens: 2, completion_tokens_details: { reasoning_tokens: 2 } }],
+          ['token_usage', { prompt_tokens: 200, completion_tokens: 3, reasoning_tokens: 3, completion_tokens_details: { reasoning_tokens: 3 } }],
+        ]),
+      ],
     })
-    const c = await drain(adapter)
-    const usages = c.filter((x: any) => x.type === 'usage').map((x: any) => x.usage)
-    expect(usages.length).toBeGreaterThan(0)
-    const u = usages[usages.length - 1]
-    expect(u.outputTokens).toBe(7)
-    expect(u.reasoningTokens).toBe(5)
+    for (const _round of [1, 2]) {
+      void _round
+      const c = await drain(adapter)
+      const usages = c.filter((x: any) => x.type === 'usage').map((x: any) => x.usage)
+      expect(usages.length).toBeGreaterThan(0)
+      const u = usages[usages.length - 1]
+      expect(u.outputTokens).toBe(7)
+      expect(u.reasoningTokens).toBe(5)
+    }
+    // turnUsage 直接接收平铺 reasoning_tokens 时同样累加且不残留首轮旧平铺值
+    const mergedFlat = turnUsage([
+      { prompt_tokens: 100, completion_tokens: 4, reasoning_tokens: 2 },
+      { prompt_tokens: 200, completion_tokens: 3, reasoning_tokens: 3 },
+    ])!
+    expect(mergedFlat.completion_tokens).toBe(7)
+    expect(mergedFlat.reasoning_tokens).toBeUndefined()
+    expect(mergedFlat.completion_tokens_details).toEqual({ reasoning_tokens: 5 })
   })
 
   it('usage 别名兼容：input_tokens / output_tokens / cached_tokens 被正确归一', async () => {
@@ -1080,6 +1126,165 @@ describe('审查补守卫：图片当前轮 / 缓存 uid 隔离 / 上传失败�
       { role: 'assistant', content: '回复' },
     ])!
     expect(noTurn.imageUrls).toEqual([])
+
+    const trailingToolCallOnly = flattenMessagesWithImages([
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: u1 } }] },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'tc0', type: 'function', function: { name: 'get_weather', arguments: '{}' } }] },
+    ])!
+    expect(trailingToolCallOnly.imageUrls).toEqual([])
+  })
+
+  it('★ 同轮图片 + 工具回灌（新问题 1）：单步/多步工具循环与工具结果图载体均保留当前轮图片，更早已完结轮次图仍占位', async () => {
+    const uOld = pngData('turn1-old-img').url
+    const uCur = pngData('turn2-cur-img').url
+    const uTool = pngData('turn2-tool-img').url
+
+    // 1) 上一轮已完结的图占位，当前轮 user 图在工具回灌（单步/多步）中完整保留
+    const flatToolLoop = flattenMessagesWithImages([
+      { role: 'user', content: [{ type: 'text', text: '旧图' }, { type: 'image_url', image_url: { url: uOld } }] },
+      { role: 'assistant', content: '上一轮已完成答复' },
+      { role: 'user', content: [{ type: 'text', text: '看这张图再查天气' }, { type: 'image_url', image_url: { url: uCur } }] },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"杭州"}' } }] },
+      { role: 'tool', tool_call_id: 'tc1', content: '杭州晴 22°C' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'tc2', type: 'function', function: { name: 'get_weather', arguments: '{"city":"上海"}' } }] },
+      { role: 'tool', tool_call_id: 'tc2', content: '上海阴 19°C' },
+    ])!
+    expect(flatToolLoop.imageUrls).toEqual([uCur])
+    expect(flatToolLoop.prompt).toContain(HISTORICAL_IMAGE_PLACEHOLDER)
+    expect(flatToolLoop.prompt).toContain('[Image #1]')
+    expect(flatToolLoop.prompt.split(HISTORICAL_IMAGE_PLACEHOLDER).length - 1).toBe(1)
+
+    // 2) 同轮用户图 + 工具结果内嵌图载体 user 消息：两张都保留且编号与顺序严格一致
+    const flatBoth = flattenMessagesWithImages([
+      { role: 'user', content: [{ type: 'text', text: '结合我的图和工具截图' }, { type: 'image_url', image_url: { url: uCur } }] },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'read_image', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'tc1', content: 'Attached image(s) from tool result:' },
+      { role: 'user', content: [{ type: 'text', text: 'Attached image(s) from tool result:' }, { type: 'image_url', image_url: { url: uTool } }] },
+    ])!
+    expect(flatBoth.imageUrls).toEqual([uCur, uTool])
+    expect(flatBoth.prompt.indexOf('[Image #1]')).toBeGreaterThanOrEqual(0)
+    expect(flatBoth.prompt.indexOf('[Image #1]')).toBeLessThan(flatBoth.prompt.indexOf('[Image #2]'))
+
+    // 3) 工具轮最终回复完成后开启新纯文本轮：旧轮用户图与工具图全部退回占位
+    const flatAfterFinish = flattenMessagesWithImages([
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: uCur } }] },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'read_image', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'tc1', content: 'ok' },
+      { role: 'user', content: [{ type: 'text', text: 'Attached image(s) from tool result:' }, { type: 'image_url', image_url: { url: uTool } }] },
+      { role: 'assistant', content: '两张图都已经分析完了。' },
+      { role: 'user', content: '下一个纯文本问题' },
+    ])!
+    expect(flatAfterFinish.imageUrls).toEqual([])
+    expect(flatAfterFinish.prompt.split(HISTORICAL_IMAGE_PLACEHOLDER).length - 1).toBe(2)
+
+    // 4) 端到端 TraeAdapter.stream：第 1 步发图触发工具调用，第 2 步工具回灌命中缓存（零重传）且仍带 image_id 与尾注
+    const tag = 'combo-' + Date.now() + '-' + Math.random()
+    const comboImg = pngData('combo-turn-image-' + tag)
+    const { adapter, fetcher } = makeHarness({
+      responses: [
+        ...uploadOk('store_combo_' + tag, 'res_combo_' + tag),
+        agentSse([
+          ...toolCallReply('tc-combo-1', 'get_weather', '{"city":"杭州"}'),
+          ['turn_completion', { finish_reason: 'tool_use' }],
+        ], false),
+        agentSse(textReplyEvents('图是红色，杭州 22°C')),
+      ],
+      readImage: async () => ({ data: comboImg.bytes, mediaType: 'image/png' }),
+      remoteModels: [{ id: 'deepseek-v4.1-flash-1214', name: 'DS', function: 'chat_v3', multimodal: true }] as any,
+    })
+    await adapter.listModels('trae')
+    const step1 = await drain(adapter, {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '看这张图并查杭州天气' }, { type: 'image', attachment: { attachmentId: 'att-combo-' + tag } }] },
+      ],
+      tools: TOOLS_WEATHER_DSH as any,
+    } as any)
+    const tc = blocksOf(step1, 'tool-call')
+    expect(tc).toHaveLength(1)
+
+    const step2 = await drain(adapter, {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '看这张图并查杭州天气' }, { type: 'image', attachment: { attachmentId: 'att-combo-' + tag } }] },
+        { role: 'assistant', content: [{ type: 'tool-call', id: tc[0].id, name: 'get_weather', arguments: tc[0].arguments }] },
+        { role: 'tool', toolCallId: tc[0].id, content: [{ type: 'text', text: '杭州晴 22°C' }] },
+      ],
+      tools: TOOLS_WEATHER_DSH as any,
+    } as any)
+    expect(joinedText(step2)).toBe('图是红色，杭州 22°C')
+    // 只上传了一次（第 2 步工具回灌直接命中缓存），且第 2 步请求体依然带 image_id 与工具尾注
+    expect(fetcher.mock.calls.filter(c => String(c[0]).includes('get_resource_upload_url')).length).toBe(1)
+    const chatCalls = fetcher.mock.calls.filter(c => String(c[0]).endsWith(V3_PATH))
+    expect(chatCalls).toHaveLength(2)
+    const step2Body = decodeLastAgentRequest(chatCalls[1]![1] as RequestInit).body
+    expect(step2Body.user_input.messages.filter((m: any) => m.type === 'image').map((m: any) => m.image_id)).toEqual(['res_combo_' + tag])
+    const step2Prompt = JSON.parse(String(step2Body.user_input.query))[0].data.content as string
+    expect(step2Prompt).toContain('[Image #1]')
+    expect(step2Prompt).not.toContain(HISTORICAL_IMAGE_PLACEHOLDER)
+    expect(step2Prompt).toContain('杭州晴 22°C')
+    expect(step2Prompt.endsWith(TOOL_RESULT_FOLLOWUP_NOTE)).toBe(true)
+  })
+
+  it('★ 20MiB 总上限原子预检（新问题 2）：超限时零上传零缓存，同 uid 原样重发仍被拒（不可绕过）；同请求重复图去重计大小', async () => {
+    const tag = 'limit-' + Date.now() + '-' + Math.random()
+    const mkChunk = (label: string, size: number) => {
+      const b = Buffer.alloc(size, 0x41)
+      b.write(label + '-' + tag, 0, 'utf8')
+      return 'data:image/png;base64,' + b.toString('base64')
+    }
+    const imgA = mkChunk('A', 4000)
+    const imgB = mkChunk('B', 4000)
+    const imgC = mkChunk('C', 4000)
+    const cred = makeCred('100000000000301')
+    const fetcher = vi.fn(async () => {
+      throw new Error('超限时不应发起任何上传或对话请求')
+    })
+    const overLimitOpts = {
+      fetchImpl: fetcher as any,
+      model: 'deepseek-v4.1-flash-1214',
+      channel: 'chat_v3',
+      maxImageBytes: 8000,
+      maxTotalImageBytes: 10000,
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'image_url', image_url: { url: imgA } },
+          { type: 'image_url', image_url: { url: imgB } },
+          { type: 'image_url', image_url: { url: imgC } },
+        ],
+      }],
+    }
+    // 第一次超限拒绝，零网络、零缓存污染
+    await expect(buildAgentTaskRequest(cred, TRAE, overLimitOpts)).rejects.toMatchObject({ code: 'INVALID_REQUEST' })
+    expect(fetcher).toHaveBeenCalledTimes(0)
+    // 同 uid 同 3 张图立刻重发：仍必须拒绝（若前两张已被缓存就会绕过）
+    await expect(buildAgentTaskRequest(cred, TRAE, overLimitOpts)).rejects.toMatchObject({ code: 'INVALID_REQUEST' })
+    expect(fetcher).toHaveBeenCalledTimes(0)
+
+    // 同请求内两张完全相同的 6KB 图（总上限 10KB）：去重后只算 6KB 且只上传一次
+    const imgDup = mkChunk('DUP', 6000)
+    const dupResponses = [...uploadOk('store_dup_' + tag, 'res_dup_' + tag)]
+    const dupFetcher = vi.fn(async (_url: string, _init?: RequestInit) => {
+      const next = dupResponses.shift()
+      if (!next) throw new Error('unexpected extra upload')
+      return next
+    })
+    const dupReq = await buildAgentTaskRequest(cred, TRAE, {
+      fetchImpl: dupFetcher as any,
+      model: 'deepseek-v4.1-flash-1214',
+      channel: 'chat_v3',
+      maxImageBytes: 8000,
+      maxTotalImageBytes: 10000,
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'image_url', image_url: { url: imgDup } },
+          { type: 'image_url', image_url: { url: imgDup } },
+        ],
+      }],
+    })
+    expect(dupFetcher.mock.calls.filter(c => String(c[0]).includes('get_resource_upload_url')).length).toBe(1)
+    const dupBody = JSON.parse(unseal(dupReq.body, dupReq.headers['X-Request-Pin']!, dupReq.headers['X-Requested-At']!)) as Dict
+    expect(dupBody.user_input.messages.filter((m: any) => m.type === 'image').map((m: any) => m.image_id)).toEqual(['res_dup_' + tag, 'res_dup_' + tag])
   })
 
   it('E 端到端：历史轮图片不重传、只上传当前轮图片且 image_id 顺序对应', async () => {

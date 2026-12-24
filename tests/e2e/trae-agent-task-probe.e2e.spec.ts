@@ -11,7 +11,7 @@
  *   3. session-title 默认路径（64 token 预算被抬到 512 且正常产出标题文本）
  *   4. maxMode 默认路径（1M context_window_size 与 max_tokens 下发后仍正常出字）
  *   5. 带图对话（内联红色 PNG → 上传 get_resource_upload_url / PUT CRC32 / commit → 模型识别颜色）
- *   6. 多通道模型目录抽检（solo_coder / builder_v3 / chat_v3 / code_reviewer）
+ *   6. 同轮图片 + 工具调用 + 工具结果回传组合场景（回灌后仍可见图且图片命中缓存零重传）
  */
 import { deflateSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
@@ -66,12 +66,13 @@ function solidPng(r: number, g: number, b: number): Uint8Array {
   ]))
 }
 
-function makeAdapter() {
+function makeAdapter(imageBytes: Uint8Array = solidPng(255, 0, 0)) {
   const entries = readTraeCredentialsFromDshStore()
   expect(entries.length, '未找到 TRAE_ACCOUNT_* 凭据').toBeGreaterThan(0)
   const cred = entries[0]!.credential
   let hitAgentTask = 0
   let hitLegacy = 0
+  let hitUploadUrl = 0
   const adapter = new TraeAdapter({
     credentialRef: 'TRAE_ACCESS_TOKEN' as never,
     resolveCredential: async () => cred,
@@ -80,6 +81,7 @@ function makeAdapter() {
       const u = String(url)
       if (u.includes('/api/agent/v3/create_agent_task')) hitAgentTask++
       if (u.includes('/api/agent/v3/llm_utils_chat')) hitLegacy++
+      if (u.includes('/api/ide/v1/get_resource_upload_url')) hitUploadUrl++
       return fetch(url as never, init as never)
     }) as typeof fetch,
     product: TRAE,
@@ -92,9 +94,9 @@ function makeAdapter() {
       maxContextWindow: 1000000,
       reasoningConfig: { options: ['light', 'high', 'extra_high'], defaultLevel: 'high', supportThinking: true },
     }] as never,
-    readImage: async () => ({ data: solidPng(255, 0, 0), mediaType: 'image/png' }),
+    readImage: async () => ({ data: imageBytes, mediaType: 'image/png' }),
   })
-  return { adapter, hits: () => ({ hitAgentTask, hitLegacy }), uidSuffix: String(cred.uid).slice(-4) }
+  return { adapter, hits: () => ({ hitAgentTask, hitLegacy, hitUploadUrl }), uidSuffix: String(cred.uid).slice(-4) }
 }
 
 async function collect(adapter: TraeAdapter, options: Record<string, unknown>) {
@@ -170,4 +172,37 @@ suite('trae create_agent_task 真机验证', () => {
     })
     expect(r.text).toMatch(/红/)
   }, 120_000)
+
+  it('6 同轮图片 + 工具调用 + 工具结果回传组合（真机：回灌后仍看见蓝色图且命中缓存零重传）', async () => {
+    const { adapter, hits } = makeAdapter(solidPng(0, 0, 255))
+    await adapter.listModels('trae')
+    const tools = [{ name: 'get_code', description: '获取验证码', parameters: { type: 'object', properties: { tag: { type: 'string' } }, required: ['tag'] } }]
+    const userMsg = {
+      role: 'user',
+      content: [
+        { type: 'text', text: '先调用 get_code(tag="alpha") 获取验证码，拿到验证码后请同时告诉我：1）这张图片的主色调是什么颜色；2）验证码是多少。' },
+        { type: 'image', attachment: { attachmentId: 'e2e-blue-combo' } },
+      ],
+    }
+    const step1 = await collect(adapter, { messages: [userMsg], tools, maxTokens: 1024 })
+    expect(step1.tools.length).toBe(1)
+    expect(step1.tools[0].name).toBe('get_code')
+    expect(hits().hitUploadUrl).toBe(1)
+
+    const step2 = await collect(adapter, {
+      messages: [
+        userMsg,
+        { role: 'assistant', content: [{ type: 'tool-call', id: step1.tools[0].id, name: 'get_code', arguments: step1.tools[0].arguments }] },
+        { role: 'tool', toolCallId: step1.tools[0].id, content: [{ type: 'text', text: '验证码为 7391' }] },
+      ],
+      tools,
+      maxTokens: 1024,
+    })
+    expect(step2.tools).toEqual([])
+    expect(step2.text).toMatch(/蓝/)
+    expect(step2.text).toContain('7391')
+    expect(hits().hitUploadUrl).toBe(1)
+    expect(hits().hitAgentTask).toBe(2)
+    expect(hits().hitLegacy).toBe(0)
+  }, 180_000)
 })

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * PR #294 审查（review-294）指出的 15 项「无牙变异」反向验证脚本（仓内可复核，零网络，只跑单测）。
+ * PR #294 审查（review-294）指出的 15 项「无牙变异」+ 二轮新增 3 项（共 18 项）反向验证脚本（仓内可复核，零网络，只跑单测）。
  *
  * 运行：node scripts/check-trae-agent-task-mutations.mjs
  * 机制：对每个变异点把生产源码改成审查描述的错误写法 → 跑 tests/unit/trae-agent-task.spec.ts
@@ -50,8 +50,8 @@ const MUTANTS = [
   {
     id: 'M14 图片缓存 key 不带 uid',
     file: BRIDGE,
-    from: "const cacheKey = String(credential.uid) + ':' + createHash('sha256')",
-    to: "const cacheKey = createHash('sha256')",
+    from: "return String(uid) + ':' + createHash('sha256').update(buf).digest('hex')",
+    to: "return createHash('sha256').update(buf).digest('hex')",
   },
   {
     id: 'M15/X7 多调用 usage 不合并（只留首轮 details 抹平）',
@@ -104,14 +104,32 @@ const MUTANTS = [
   {
     id: 'X5 缓存永不命中',
     file: BRIDGE,
-    from: 'if (cached !== undefined) return { imageId: cached, fromCache: true }',
-    to: 'if (false && cached !== undefined) return { imageId: cached, fromCache: true }',
+    from: 'const hit = imageIdCache.get(key)',
+    to: 'const hit: string | undefined = undefined; void key',
   },
   {
     id: 'X6 maxMode 不写 model_auto_selection',
     file: BRIDGE,
     from: 'Object.assign(bodyObj, maxFields)',
     to: 'Object.assign(bodyObj, { ...maxFields, model_auto_selection: undefined })',
+  },
+  {
+    id: 'M24 同轮工具回灌丢当前轮图片',
+    file: BRIDGE,
+    from: "if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0 && turnStart < messages.length) {",
+    to: 'if (false) {',
+  },
+  {
+    id: 'M25 20MiB 上限先上传缓存再校验可重发绕过',
+    file: BRIDGE,
+    from: "if (plannedUploadBytes > maxTotal) {\n            throw new ImageValidationError('当前轮新上传图片总大小超过上限（' + plannedUploadBytes + ' > ' + maxTotal + '）')\n          }",
+    to: 'if (false && plannedUploadBytes > maxTotal) { void maxTotal }',
+  },
+  {
+    id: 'M26 多调用 usage 合并未累加平铺 reasoning_tokens',
+    file: WIRE,
+    from: 'const thought = sum(u => u.completion_tokens_details?.reasoning_tokens ?? u.reasoning_tokens)',
+    to: 'const thought = sum(u => u.completion_tokens_details?.reasoning_tokens)',
   },
 ]
 

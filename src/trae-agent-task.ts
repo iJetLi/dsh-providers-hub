@@ -221,8 +221,12 @@ export function hasCurrentToolResults(messages: unknown): boolean {
 
 /**
  * 支持图片占位的消息拍平。
- * 只收集并编号**当前轮**（末尾连续 role=user 段）的图片为 [Image #N]，
- * 历史轮次与工具结果里的图片一律替换为文字占位、不上传（避免每轮重复上传历史图片、也避免触发累计上限）。
+ * 只收集并编号**当前活动轮**的图片为 [Image #N]：
+ * - 普通用户轮：末尾连续 `role=user` 段；
+ * - 同轮工具回灌：从末尾的 `role=tool`/`function`（含工具结果内嵌图载体 user 消息）向上回溯，
+ *   穿过当前轮内带 `tool_calls` 的 `assistant` 与更早的工具结果，一直包含触发本轮的 `user` 消息；
+ *   遇到无 `tool_calls` 的已完结 `assistant` 回复即止（确保上一轮已结束的历史图片不重附）。
+ * 历史轮次与 assistant 消息里的图片一律替换为文字占位、不上传；
  * [Image #N] 编号与上传后写入 user_input.messages 的 image_id 顺序严格一一对应。
  */
 export function flattenMessagesWithImages(messages: unknown): { prompt: string, system: string, imageUrls: string[] } | null {
@@ -230,8 +234,18 @@ export function flattenMessagesWithImages(messages: unknown): { prompt: string, 
   let turnStart = messages.length
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]
-    if (isRecord(m) && String(m.role ?? 'user').toLowerCase() === 'user') turnStart = i
-    else break
+    if (!isRecord(m)) break
+    const role = String(m.role ?? 'user').toLowerCase()
+    if (role === 'system' || role === 'developer') continue
+    if (role === 'user' || role === 'tool' || role === 'function') {
+      turnStart = i
+      continue
+    }
+    if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0 && turnStart < messages.length) {
+      turnStart = i
+      continue
+    }
+    break
   }
   const names = new Map<string, string>()
   for (const m of messages) {
@@ -245,14 +259,14 @@ export function flattenMessagesWithImages(messages: unknown): { prompt: string, 
   const blocks: string[] = []
   const system: string[] = []
   const imageUrls: string[] = []
-  const renderContent = (content: unknown, isCurrentTurnUser: boolean): string => {
+  const renderContent = (content: unknown, isCurrentTurn: boolean): string => {
     const arr: unknown[] = content == null ? [] : typeof content === 'string' ? [content] : Array.isArray(content) ? content : [content]
     const pieces: string[] = []
     for (const p of arr) {
       if (isImagePart(p)) {
         const url = imageUrlOf(p)
         if (!url) continue
-        if (isCurrentTurnUser) {
+        if (isCurrentTurn) {
           imageUrls.push(url)
           pieces.push('[Image #' + imageUrls.length + ']')
         } else {
@@ -292,7 +306,7 @@ export function flattenMessagesWithImages(messages: unknown): { prompt: string, 
     } else if (role === 'tool' || role === 'function') {
       const id = String(m.tool_call_id ?? '')
       const name = String(m.name ?? names.get(id) ?? '').trim()
-      blocks.push('Tool result (call_id=' + id + (name ? ', name=' + name : '') + '):\n' + renderContent(m.content, false))
+      blocks.push('Tool result (call_id=' + id + (name ? ', name=' + name : '') + '):\n' + renderContent(m.content, idx >= turnStart))
     } else {
       blocks.push(role + ': ' + renderContent(m.content, false))
     }
@@ -372,6 +386,10 @@ function firstUploadHost(hosts: unknown): string {
 /** (uid, sha256(image bytes)) → image_id，进程内有界 LRU 缓存（image_id 与上传账号绑定）。 */
 const imageIdCache = new Map<string, string>()
 
+function imageCacheKey(uid: unknown, buf: Buffer): string {
+  return String(uid) + ':' + createHash('sha256').update(buf).digest('hex')
+}
+
 function cacheGetImage(key: string): string | undefined {
   const hit = imageIdCache.get(key)
   if (hit !== undefined) {
@@ -422,8 +440,9 @@ async function uploadImageBytes(
   mime: string,
   ext: string,
   signal?: AbortSignal,
+  precomputedCacheKey?: string,
 ): Promise<{ imageId: string, fromCache: boolean }> {
-  const cacheKey = String(credential.uid) + ':' + createHash('sha256').update(buf).digest('hex')
+  const cacheKey = precomputedCacheKey ?? imageCacheKey(credential.uid, buf)
   const cached = cacheGetImage(cacheKey)
   if (cached !== undefined) return { imageId: cached, fromCache: true }
   const uploadSignal = withUploadTimeout(signal)
@@ -469,7 +488,10 @@ async function uploadImageBytes(
         body: JSON.stringify({ oids: [storeUri], success_oids: [storeUri], session_key: sessionKey, biz_type: 'image' }),
       })
       if (r3.ok) override = findOverrideId(JSON.parse(await r3.text())) || override
-    } catch { /* commit 回执失败不影响已上传成功的对象 */ }
+    } catch (commitErr) {
+      if (signal?.aborted) throw commitErr
+      /* commit 回执失败不影响已上传成功的对象 */
+    }
     const imageId = override || storeUri
     cachePutImage(cacheKey, imageId)
     return { imageId, fromCache: false }
@@ -480,8 +502,8 @@ async function uploadImageBytes(
 /** 把 prompt 尾注（或图片 `image_id` 列表）同步写回 `query` / `user_input` / `render_context.variables` 四处。 */
 function systemRuleContent(bodyObj: Dict): string | null {
   const rules = Array.isArray(bodyObj.raw_rules) ? bodyObj.raw_rules : []
-  const texts = rules.map(r => isRecord(r) && typeof r.content === "string" ? r.content : "").filter(t => t.length > 0)
-  return texts.length ? texts.join(String.fromCharCode(10)) : null
+  const texts = rules.map(r => (isRecord(r) && typeof r.content === 'string' ? r.content : '')).filter(t => t.length > 0)
+  return texts.length ? texts.join('\n\n') : null
 }
 
 function writePromptAndImages(bodyObj: Dict, prompt: string, imageIds: readonly string[], extraNote: string): void {
@@ -505,9 +527,7 @@ function writePromptAndImages(bodyObj: Dict, prompt: string, imageIds: readonly 
       const vars = JSON.parse(rc.variables) as Dict
       vars.input = finalText
       vars.raw_input = finalText
-      const rules = Array.isArray(bodyObj.raw_rules) ? bodyObj.raw_rules : []
-      const sys = rules.map(r => (isRecord(r) ? String(r.content ?? '') : '')).filter(Boolean).join('\n\n')
-      vars.custom_agent_prompt = sys || null
+      vars.custom_agent_prompt = systemRuleContent(bodyObj)
       vars.agent_type = String(bodyObj.agent_type ?? 'solo_agent')
       rc.variables = JSON.stringify(vars)
     } catch { /* variables 非 JSON 时保持原样 */ }
@@ -644,15 +664,34 @@ export async function buildAgentTaskRequest(
       if (!flat) throw new ImageValidationError('消息内容为空，无法构造 agent 任务')
       const maxSingle = opts.maxImageBytes ?? MAX_IMAGE_BYTES
       const maxTotal = opts.maxTotalImageBytes ?? MAX_TOTAL_IMAGE_BYTES
-      const imageIds: string[] = []
-      let totalBytes = 0
+      // 两阶段原子校验与上传：先对本轮全部图片完成格式/单图上限与「未缓存唯一新上传字节」总上限预检，
+      // 超限立刻拒绝且零网络请求、零缓存写入（防超限抛错后前几张已入缓存导致重发绕过总上限）。
+      const prepared: Array<{ buf: Buffer, mime: string, ext: string, cacheKey: string, cachedId: string | undefined }> = []
+      const plannedUploadKeys = new Set<string>()
+      let plannedUploadBytes = 0
       for (const url of flat.imageUrls) {
         const { buf, mime, ext } = loadImageData(url, maxSingle)
-        const uploaded = await uploadImageBytes(fetchImpl, product.agentHost, credential, product, machineGen, buf, mime, ext, opts.signal)
-        if (!uploaded.fromCache) {
-          totalBytes += buf.length
-          if (totalBytes > maxTotal) throw new ImageValidationError('当前轮新上传图片总大小超过上限（' + totalBytes + ' > ' + maxTotal + '）')
+        const cacheKey = imageCacheKey(credential.uid, buf)
+        const cachedId = cacheGetImage(cacheKey)
+        if (cachedId === undefined && !plannedUploadKeys.has(cacheKey)) {
+          plannedUploadBytes += buf.length
+          if (plannedUploadBytes > maxTotal) {
+            throw new ImageValidationError('当前轮新上传图片总大小超过上限（' + plannedUploadBytes + ' > ' + maxTotal + '）')
+          }
+          plannedUploadKeys.add(cacheKey)
         }
+        prepared.push({ buf, mime, ext, cacheKey, cachedId })
+      }
+      const imageIds: string[] = []
+      for (const item of prepared) {
+        if (item.cachedId !== undefined) {
+          imageIds.push(item.cachedId)
+          continue
+        }
+        const uploaded = await uploadImageBytes(
+          fetchImpl, product.agentHost, credential, product, machineGen,
+          item.buf, item.mime, item.ext, opts.signal, item.cacheKey,
+        )
         imageIds.push(uploaded.imageId)
       }
       const tSpec = toolsOf({ tools: normTools, tool_choice: normChoice })
@@ -752,8 +791,10 @@ function normalizeTaskUsage(raw: unknown): Dict | null {
   const details = isRecord(raw.completion_tokens_details) ? raw.completion_tokens_details : {}
   const reasoning = firstNonNeg(details.reasoning_tokens, raw.reasoning_tokens)
   if (!prompt && !completion && !cacheRead && !cacheWrite && !raw.total_tokens) return null
+  const { reasoning_tokens: _flatReasoning, ...rest } = raw
+  void _flatReasoning
   return {
-    ...raw,
+    ...rest,
     prompt_tokens: prompt,
     completion_tokens: completion,
     cache_read_input_tokens: cacheRead,
@@ -767,7 +808,7 @@ function toSoloUsage(raw: unknown): Dict | null {
   const norm = normalizeTaskUsage(raw)
   if (!norm) return null
   const details = isRecord(norm.completion_tokens_details) ? norm.completion_tokens_details : undefined
-  const reasoning = firstNonNeg(norm.reasoning_tokens, details?.reasoning_tokens)
+  const reasoning = firstNonNeg(details?.reasoning_tokens, norm.reasoning_tokens)
   return {
     prompt_tokens: firstNonNeg(norm.prompt_tokens),
     completion_tokens: firstNonNeg(norm.completion_tokens),
@@ -778,13 +819,17 @@ function toSoloUsage(raw: unknown): Dict | null {
 }
 function parseSseFrameBlock(block: string): { event: string, data: unknown } | null {
   let event = ''
-  let data = ''
+  const dataLines: string[] = []
   for (const line of block.split(/\r?\n/)) {
     const t = line.trim()
     if (!t || t.startsWith(':')) continue
     if (t.startsWith('event:')) event = t.slice(6).trim()
-    else if (t.startsWith('data:')) data += t.slice(5)
+    else if (t.startsWith('data:')) {
+      const rest = t.slice(5)
+      dataLines.push(rest.startsWith(' ') ? rest.slice(1) : rest)
+    }
   }
+  const data = dataLines.join('\n')
   if (!event && !data) return null
   let parsed: unknown
   try { parsed = JSON.parse(data) } catch { parsed = data }
@@ -862,15 +907,12 @@ export async function openAgentTaskStreamResponse(
 
   async function* rawEvents(): AsyncGenerator<{ event: string, data: unknown }> {
     let buffer = ''
-    let pending = ''
     try {
       for (;;) {
         const res = await readWithIdleTimeout(reader, timeoutMs, 'trae agent task', signal)
         if (res.done) break
         buffer += decoder.decode(res.value, { stream: true })
         // 按空行切分 SSE 帧（兼容 CRLF）
-        buffer = pending + buffer
-        pending = ''
         const parts = buffer.split(/\r?\n\r?\n/)
         buffer = parts.pop() ?? ''
         for (const block of parts) {

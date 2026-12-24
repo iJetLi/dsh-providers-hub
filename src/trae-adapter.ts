@@ -1820,7 +1820,8 @@ export class TraeAdapter extends LlmAdapter {
         throw error
       }
     }
-    // 旧通道现场做 OpenAI → SOLO 转换（tools/messages 浅拷贝，避免 normalizeTools 原地序列化共享 parameters）。
+    // 旧通道现场做 OpenAI → SOLO 转换（tools/messages 浅拷贝，避免 normalizeTools 与
+    // transformSOLOMessage 原地改写共享的 parameters 与 tool_calls[].function）。
     // ★ 第四参传 DSH 的会话 id（issue #218 ①：促销模型要求 body 里有 session_id）
     const legacyTools = Array.isArray(openaiBody.tools)
       ? (openaiBody.tools as Array<Record<string, unknown>>).map(t => ({
@@ -1828,8 +1829,24 @@ export class TraeAdapter extends LlmAdapter {
           function: t && typeof t.function === 'object' && t.function !== null ? { ...(t.function as Record<string, unknown>) } : t.function,
         }))
       : undefined
+    const legacyMessages = Array.isArray(openaiBody.messages)
+      ? (openaiBody.messages as Array<Record<string, unknown>>).map(m => (
+          m && typeof m === 'object' && Array.isArray(m.tool_calls)
+            ? {
+                ...m,
+                tool_calls: (m.tool_calls as unknown[]).map(tc =>
+                  tc && typeof tc === 'object' && tc !== null ? { ...(tc as Record<string, unknown>) } : tc,
+                ),
+              }
+            : m
+        ))
+      : undefined
     const bodyObj = transformToSOLOBody(
-      { ...openaiBody, ...(legacyTools ? { tools: legacyTools } : {}) },
+      {
+        ...openaiBody,
+        ...(legacyTools ? { tools: legacyTools } : {}),
+        ...(legacyMessages ? { messages: legacyMessages } : {}),
+      },
       undefined,
       this.channelFor(options.model),
       options.sessionId,
