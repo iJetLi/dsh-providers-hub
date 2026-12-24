@@ -20,7 +20,7 @@
 ## 3. 加密体与设备头
 
 - **AES-256-GCM**：
-  - 固定根密钥 hex：`6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955`。
+  - 固定根密钥（32B）：源码中以**掩码分片（逐字节 XOR 掩码后 base64）**存储、运行时还原，不写连续十六进制明文（2026-12-24 用户要求；仅提高随手复制的门槛，不是安全边界）。
   - 每次请求生成 8 字节随机 `salt`（hex 后 16 字符作为请求头 `X-Request-Pin`），实际密钥 = 根密钥**前 8 字节**与 `salt` 逐字节 XOR + 根密钥后 24 字节。
   - 12 字节随机 `nonce`；AAD = `String(unixSeconds)`（与请求头 `X-Requested-At` 完全一致）。
   - 密文传输格式：`base64(nonce || ciphertext || authTag)`，`Content-Type: application/json` 不变。
@@ -104,3 +104,12 @@
 - **其它细节**：`raw_rules` 更新时同步 `render_context.variables.custom_agent_prompt`；工具结果尾注 `TOOL_RESULT_FOLLOWUP_NOTE` 只在当前末尾是工具结果（含工具图载体 user 消息）时追加，后续普通用户轮不再误加；legacy 转换 `transformToSOLOBody` 移入 `send()` 的 legacy 分支（并对 `tools` 与 `messages[].tool_calls` 浅拷贝，避免原地改写），默认 agent-task 路径零 `transformToSOLOBody`/`structuredClone` 死开销。
 - **变异反向验证脚本（入库可复核）**：`node scripts/check-trae-agent-task-mutations.mjs`（先跑基线确保全绿再逐个变异，结束后按 sha256 恢复原文件），覆盖审查指出的 M5/M6b/M9a/M12b/M14/M15(X7)/M21a/M23/X1(含 X-Harness)/X2/X3/X4/X5/X6 及二轮新补的 M24（同轮工具回灌丢图）/M25（20MiB 校验在缓存之后可绕过）/M26（多调用平铺 `reasoning_tokens` 遮蔽累加）共 **18 个变异**，实测 **18/18 全部检出**。加密参数测试使用 `node:crypto` `createDecipheriv` 独立按协议公式解密校验（不调用生产 `unseal` 自证）。
 - **可运行真机 E2E（入库）**：`npm run test:e2e:trae-agent-task`（闸门 `DSH_TRAE_E2E=1 DSH_TRAE_E2E_CONFIRM=yes`），脚本 `tests/e2e/trae-agent-task-probe.e2e.spec.ts` 覆盖：① 文本、`get_weather` 工具调用+结果回传两步、session-title、maxMode 全走新通道且旧通道 0 调用；② 内存生成 64×64 纯红 PNG 经三步上传链路识别颜色；③ 同轮图片 + 工具调用 + 工具结果回传组合场景（确认回灌后模型同时结合图片颜色与工具结果作答且图片命中缓存零重传）。
+
+## 合规 / 授权记录
+
+- **2026-12-24**：用户在维护者会话中要求 —— 根密钥**不得以明文出现**（「把 aes key 加密或者 encode 一下」）。
+  已把 `BASE_KEY` 改为**逐字节 XOR 掩码后 base64** 存储、运行时 `revealBaseKey()` 还原（源码与单测不再出现连续的密钥十六进制串）。
+  ⚠️ 这只是提高「随手 grep / 直接复制」的门槛，**不是安全边界**：客户端必须能还原同一把钥匙，读代码的人也能。
+- 路线说明：本实现按官方桌面客户端协议（AES-256-GCM 加密体 + `TraeClient/TTNet` 3.4.38 身份头）纯 JS 复刻 `create_agent_task` 对话；
+  风险（封号史、逆向常量随客户端升级需维护、可能违反 ToS）由使用者承担。
+- **2026-12-24 用户就此路线表态后合入**（先按上述要求改掉明文密钥，再合入）。

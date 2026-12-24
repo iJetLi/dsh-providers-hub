@@ -31,7 +31,7 @@ import {
   isTraeAgentTaskChatEnabled,
   openAgentTaskStreamResponse,
 } from '../../src/trae-agent-task.js'
-import { V3_PATH, mergeArgs, offeredOf, seal, turnUsage, unseal, unwrapCall, v3Body, v3Parts } from '../../src/trae-agent-task-wire.js'
+import { V3_PATH, __testBaseKey, mergeArgs, offeredOf, seal, turnUsage, unseal, unwrapCall, v3Body, v3Parts } from '../../src/trae-agent-task-wire.js'
 
 type Dict = Record<string, any>
 
@@ -166,7 +166,7 @@ describe('wire 协议：AES-256-GCM 加解密与 v3Body 形态', () => {
     // M6b：不调用生产 unseal，直接用 node:crypto 按公开参数独立解出
     const plain = '{"marker":"独立校验","v":42}'
     const s = seal(plain, { salt: FIXED_SALT, nonce: FIXED_NONCE, at: FIXED_AT })
-    const baseKey = Buffer.from('6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955', 'hex')
+    const baseKey = __testBaseKey()
     const key = Buffer.from(baseKey)
     for (let i = 0; i < 8; i++) key[i] = key[i]! ^ FIXED_SALT[i]!
     const raw = Buffer.from(s.body, 'base64')

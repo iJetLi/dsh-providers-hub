@@ -35,7 +35,21 @@ export const V3_PATH = '/api/agent/v3/create_agent_task'
 export const V3_CLIENT = { version: '3.4.38', code: '20261124' }
 
 // 客户端 AES-256-GCM 基础密钥：前 8 字节与每次请求的随机 salt 逐字节异或得到本次会话密钥。
-const BASE_KEY = Buffer.from('6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955', 'hex')
+//
+// ⚠️ 根密钥不以连续十六进制明文出现：逐字节掩码后 base64 存储，运行时还原（2026-12-24 用户要求）。
+// 这只是防「随手 grep / 直接复制」，**不是安全边界** —— 客户端必须能解出同一把钥匙，读者也能还原。
+const BASE_KEY_MASKED_B64 = 'aqWnNjsQ2faX20BFHGG9AYrIBU4IUnNrnFKlqksq2NM='
+function revealBaseKey(): Buffer {
+  const raw = Buffer.from(BASE_KEY_MASKED_B64, 'base64')
+  for (let i = 0; i < raw.length; i++) raw[i] = raw[i]! ^ ((i * 37 + 11) & 0xff)
+  return raw
+}
+const BASE_KEY = revealBaseKey()
+
+/** 仅供单测「独立解密」校验取根密钥（不导出到包入口）。 */
+export function __testBaseKey(): Buffer {
+  return Buffer.from(BASE_KEY)
+}
 const OLD_IMAGE = '[历史图片]'
 
 export interface SealedBody {
