@@ -23,6 +23,8 @@ export const TRAE_COOLDOWN_MS: Record<string, number> = {
   'not-found': 3_600_000,
   /** 会话死亡：不靠冷却恢复（只能重登），记 0。 */
   'session-dead': 0,
+  /** 端点级拒绝：不写冷却（快速失败，不换号），显式写 0 防走 1h 兜底。 */
+  'access-rejected': 0,
   /** 5xx：1 小时。 */
   'server': 3_600_000,
   /** 4xx（其他）：1 小时。 */

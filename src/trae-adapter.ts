@@ -58,7 +58,7 @@ import {
  * 腾讯/Qoder 的活动窗口）同值。两处不一致会让「价格」与「徽标」差 8 小时说话。
  */
 const TRAE_PROMOTION_TIME_ZONE = 'Asia/Shanghai'
-import { classifyTraeError, classifyTraeStreamCode, isRotatableTraeStreamCode, recordsTraeRateLimit, shouldRotateTraeAccount } from './trae-errors.js'
+import { classifyTraeError, classifyTraeStreamCode, isRotatableTraeStreamCode, isTraeEndpointRejection, recordsTraeRateLimit, shouldRotateTraeAccount } from './trae-errors.js'
 import { traeCooldownFor } from './trae-cooldown-table.js'
 import type { TraeModelAccess } from './trae-model-access.js'
 import { normalizeHarnessMessages } from './message-shape.js'
@@ -702,17 +702,44 @@ export function serializeTraeMessages(
 function errorDetail(body: string): string {
   try {
     const data = JSON.parse(body) as Record<string, unknown>
+    const nestedError = data.error !== null && typeof data.error === 'object' && !Array.isArray(data.error)
+      ? (data.error as Record<string, unknown>).message
+      : undefined
     const parts = [
       typeof data.code === 'number' || typeof data.code === 'string' ? `code=${String(data.code)}` : undefined,
       typeof data.message === 'string' ? data.message : undefined,
       typeof data.msg === 'string' ? data.msg : undefined,
+      // `{"error":{"message":"access_rejected [U002]"}}` 形态：不读嵌套 message 的话
+      // 最终文案只会剩 `code=4011`，用户看不出这是端点拒绝。
+      typeof nestedError === 'string' ? nestedError : undefined,
       // ⚠️ 上游代理的 `{"error":"…","detail":"<真实原因>"}` 形态（IKLBSH A1）。
       // 判据只留一份实现（`openai-compat.ts` 的 `detailFieldText`）；必须是最后一条腿。
       detailFieldText(data),
-    ].filter((value): value is string => value !== undefined)
-    if (parts.length > 0) return parts.join(' ')
+    ].filter((value): value is string => value !== undefined && value.length > 0)
+    if (parts.length > 0) return [...new Set(parts)].join(' ')
   } catch { /* 非 JSON 错误体 */ }
   return body
+}
+
+/**
+ * 端点级拒绝（HTTP 403 JSON `access_rejected`）的统一 `LlmError`。
+ *
+ * 码与状态码的选择约束：
+ * - **不能是 `AUTH`**：宿主 UI 的 `failureMessage` 对 `AUTH` 会把整条 message
+ *   替换成「API 密钥无效 / 请登录」，吞掉唯一有信息量的原因，还诱导用户重登；
+ * - **不能是 `RATE_LIMIT` / `QUOTA_EXCEEDED` / 429**：会触发自动续跑或「限额」徽章，
+ *   把端点拒绝误报成限流；文案也刻意不含频率或额度类关键词（续跑判据是纯正则，
+ *   不认「非限流」里的否定词）；
+ * - `INVALID_REQUEST` 不在宿主默认重试表内、不被 UI 替换文案；`status: 422`
+ *   避免下游把 403 当成 key 失效去重登，也避免网关对 5xx 做可重试处理。
+ */
+function traeAccessRejectedError(model: string, body: string): LlmError {
+  return new LlmError(
+    `trae: 上游拒绝了该端点的对话请求（模型 ${model}，HTTP 403 ${errorDetail(body)}）。`
+      + '这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复；请升级到包含此修复的插件版本。',
+    'INVALID_REQUEST',
+    { status: 422 },
+  )
 }
 
 /** HTTP 状态码映射。 */
@@ -1590,9 +1617,20 @@ export class TraeAdapter extends LlmAdapter {
     // 长上下文/大工具 schema 的 structuredClone 死开销）；旧 llm_utils_chat 通道在 send 内部
     // 现场执行 transformToSOLOBody（会对 tools/messages 做浅拷贝以防原地改写共享 schema）。
 
-    // 4. 发送请求（401/403 时刷新一次凭据后重试）
+    // 4. 发送请求（401/403 时刷新一次凭据后重试；端点级拒绝直接快速失败）
     let response = await this.send(credential, openaiBody, options)
     if (!response.ok && (response.status === 401 || response.status === 403)) {
+      // ⚠️ 端点级拒绝与凭证无关（issue #292）：若在这里照旧 refresh + 重发，
+      // 每次用户请求都会白刷一次 token（且刷的是池里第一个可用号，未必是刚被拒的号）
+      // 并多打一发必败请求。
+      // 注意：这里不需要重装 `Response`。预读后若未命中端点拒绝，这个响应不会再被
+      // 消费：紧随其后的 `refresh()` + `resolveCredential()` 成功时会用 `send()` 的
+      // 新响应覆盖 `response`，失败时只用原 `response.status` 构造 AUTH 错误
+      //（状态码因此仍保留原始的 401/403）。
+      const preRefreshText = await response.text().catch(() => '')
+      if (isTraeEndpointRejection(response.status, preRefreshText)) {
+        throw traeAccessRejectedError(options.model, preRefreshText)
+      }
       await this.options.refresh()
       // 与主路径一致：按本模型选号（跳过正在限流的账号）。
       const refreshed = await this.options.resolveCredential(options.model, options.sessionId)
@@ -1654,6 +1692,10 @@ export class TraeAdapter extends LlmAdapter {
         const status = response.status
         let kind = classifyTraeError(status, text)
         if (isTraePlanLimitBody(text)) kind = 'hard-plan'
+        // 端点级拒绝在「有账号池」与「无账号池」两条路径上行为一致：不写冷却、不换号、如实报错。
+        if (kind === 'access-rejected' || isTraeEndpointRejection(status, text)) {
+          throw traeAccessRejectedError(options.model, text)
+        }
         if (this.options.accountPool && shouldRotateTraeAccount(kind)) {
           // 先标记再换号，避免最后一个账号在预算耗尽时漏记。
           if (recordsTraeRateLimit(kind)) await markRestriction(kind, traeCooldownFor(kind))

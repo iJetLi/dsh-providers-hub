@@ -155,5 +155,7 @@
     //    仓内同型的真渲染守卫（`jet-hub-panel-wiring.spec.ts`、`jet-hub-tdz.spec.ts`）
     //    也都不在 include 里，理由相同。要纳入必须先给 `jet-hub.js` 补 `.d.ts`，
     //    那是独立任务；在此之前它的守卫力靠「真渲染断言」而不是编译器。
-  ]
+      // issue #292：403 access_rejected 分类与快速失败的行为级守卫（替身均带显式类型，零 TS 诊断）。
+    "tests/unit/trae-access-rejected.spec.ts",
+]
 }
