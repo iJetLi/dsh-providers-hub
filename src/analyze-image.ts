@@ -329,7 +329,14 @@ export function installAnalyzeImage(
           //   （Gitee IKPZW7，2026-10-23；症状是启动日志一条 error、工具静默消失）。
           required: ['description'],
         },
-        render: (_args: unknown, value: { description: string }) => value.description,
+        // ⚠️⚠️ `output.render` 的返回契约是 `ContentBlock[]`，**不是字符串**
+        //   （Gitee IL3R2D）：DSH 的 `dsh-tool-registry-ptc` 在 `commit()` 里直接对
+        //   `parked.result.content` 调 `.some()`；返回字符串 ⇒
+        //   `TypeError: parked.result.content.some is not a function` ⇒ 宿主 fatal、
+        //   当前轮 disposed。在 `run_code`（PTC）里调一次 analyzeImage 即可触发。
+        render: (_args: unknown, value: { description: string }): Array<{ type: 'text'; text: string }> => [
+          { type: 'text', text: value.description },
+        ],
       },
       isConcurrencySafe: () => false,
       async execute(_args: unknown, exec: AnalyzeExec) {

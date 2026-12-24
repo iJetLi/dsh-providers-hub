@@ -649,3 +649,18 @@ describe('analyzeImage 的应急禁用闸', () => {
     expect('true' === '1').toBe(false)
   })
 })
+
+describe('★ output.render 必须返回 ContentBlock[]（Gitee IL3R2D）', () => {
+  it('render 返回 [{type:"text",text}]（不是字符串），PTC 的 .some() 不炸', () => {
+    const tool = registerCapturing()
+    expect(tool).toBeDefined()
+    const out = tool!.output.render({}, { description: '一只猫' })
+    expect(Array.isArray(out)).toBe(true)
+    expect(out).toEqual([{ type: 'text', text: '一只猫' }])
+    // 复刻 dsh-tool-registry-ptc 的 commit(): parked.result.content.some(block => block.type === 'image')
+    expect((out as Array<{ type: string }>).some((block) => block.type === 'image')).toBe(false)
+    // 空描述也应返回合法数组（不是空串/undefined）
+    const empty = tool!.output.render({}, { description: '' })
+    expect(Array.isArray(empty)).toBe(true)
+  })
+})
