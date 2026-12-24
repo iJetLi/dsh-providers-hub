@@ -418,6 +418,14 @@ export function classifyDevecoFailureCode(error: DevecoUpstreamError | undefined
   const status = devecoErrorStatus(error)
   if (status === 429) return 'RATE_LIMIT'
   if (status === 400 || status === 422) return 'INVALID_REQUEST'
+  // ⚠️ 上游裸网关 HTML 页（如 `status=413` + `<h1>An error occurred.</h1>`，
+  //    用户 2026-12-24 实测 deveco/DeepSeek-V4.1-Flash-1017）没有业务码，
+  //    `normalizeDevecoError` 只塞进 `code: "413"` 与整段 HTML ⇒ 原先落
+  //    `SERVER`（宿主可重试集合），被 `llm-retry` 用同一请求体白重试 5 次。
+  //    网关层 HTML 5xx/413 属上游基础设施故障，用 `UPSTREAM` 明确不可重试。
+  //     判据用「HTML 网关页」而非所有 5xx：保留业务 JSON 5xx 的 SERVER（可重试）。
+  if (status >= 500 && /<html/i.test(error.message)) return 'UPSTREAM'
+  if (status === 413 && /<html/i.test(error.message)) return 'UPSTREAM'
   return 'SERVER'
 }
 

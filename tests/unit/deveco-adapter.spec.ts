@@ -473,6 +473,18 @@ describe('DevecoAdapter 错误映射', () => {
     expect(classifyDevecoFailureCode(undefined)).toBe('SERVER')
   })
 
+  it('★ 上游裸网关 HTML 页（413 / 5xx）⇒ UPSTREAM，不让宿主白重试 5 次', () => {
+    const html = '<!DOCTYPE html> <html> <head> <title>Error</title> </head> <body> <h1>An error occurred.</h1> </body> </html>'
+    expect(classifyDevecoFailureCode(normalizeDevecoError(html, 413))).toBe('UPSTREAM')
+    expect(classifyDevecoFailureCode(normalizeDevecoError(html, 503))).toBe('UPSTREAM')
+    // 非 HTML 的 5xx 文本（如 "boom"）保持 SERVER，不误伤既有语义
+    expect(classifyDevecoFailureCode(normalizeDevecoError('boom', 503))).toBe('SERVER')
+    // 仍是 JSON 业务 5xx（ModelServiceError）时保持 SERVER，不误伤
+    expect(classifyDevecoFailureCode(normalizeDevecoError({
+      error: { message: 'model service error', type: 'ModelServiceError' },
+    }, 500))).toBe('SERVER')
+  })
+
   it('★★ UserSessionLimitExceeded（200 + 流内 error）⇒ QUOTA_EXCEEDED，不是 AUTH/403', async () => {
     stubFetch(() => sseResponse([
       sseFrame({

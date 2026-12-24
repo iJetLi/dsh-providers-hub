@@ -161,6 +161,37 @@ export interface ProbeDeps {
   probe?: (entry: ProviderAccountEntry, modelId: string) => Promise<ProbeModelResult>
   /** 单次探测超时；默认 {@link PROBE_TIMEOUT_MS}。 */
   timeoutMs?: number
+  /**
+   * 「账号只有 `policyBlockedAtMs`、没有 `modelRateLimits` 标记」时，
+   * **仅本次探测**补测的模型列表（不写入 `modelRateLimits`）。
+   *
+   * 由 RPC 层用目录模型注入（纯函数层零网络、不猜模型）。只有**全部通过**
+   * 才允许 `clearAccountPolicyBlocked` —— 与既有「证据强度足够」纪律一致。
+   */
+  blockedFallbackModels?: readonly string[] | ((entry: ProviderAccountEntry) => readonly string[] | undefined)
+}
+
+/**
+ * 该账号是否只能靠「目录模型补测」来验证账号级封禁是否解除。
+ *
+ * 判据只有一份，`retestAccount` 与 RPC 的 `account.retest` / `account.retestAll`
+ * 都走它：无 `modelRateLimits` 且有 `policyBlockedAtMs`（既有账号级封禁，
+ * 例如 raccoon 200109 / buddy 11140）。两侧各自写一份会漂移。
+ */
+export function needsPolicyFallbackProbe(entry: ProviderAccountEntry): boolean {
+  return Object.keys(entry.modelRateLimits ?? {}).length === 0
+    && typeof entry.policyBlockedAtMs === 'number'
+    && entry.policyBlockedAtMs > 0
+}
+
+/**
+ * 本次重测**真正清除的模型限流标记数**。
+ *
+ * 账号级封禁补测（`probeOnly`）的 `cleared` 只是探测样本，没有任何模型限流标记
+ * 被清除 ⇒ 计 0；RPC 的 `clearedCount` 与 `retestAllAccounts` 的汇总都用它。
+ */
+export function clearedRateLimitCount(result: ProbeAccountResult): number {
+  return result.probeOnly === true ? 0 : result.cleared.length
 }
 
 /**
@@ -459,33 +490,54 @@ export async function retestAccount(
   }
 
   const modelIds = Object.keys(entry.modelRateLimits ?? {})
+  // ⚠️ 账号级封禁（如 raccoon [200109]、buddy 11140）**不写** `modelRateLimits`。
+  //    若只遍历 `modelIds`，`length === 0` 会提前返回 ⇒ 「重测」一发都不发、
+  //    也永远不会调 `clearAccountPolicyBlocked`，账号级封禁变成只能手动重置。
+  //    由调用方注入 `blockedFallbackModels` 补测（**只探测、不写入 `modelRateLimits`**），
+  //    且只有全部通过才走下方 `clearAccountPolicyBlocked`。
+  const blockedWithoutModels = needsPolicyFallbackProbe(entry)
+  const fallbackModels = typeof deps.blockedFallbackModels === 'function'
+    ? deps.blockedFallbackModels(entry)
+    : deps.blockedFallbackModels
+  const probeOnlyIds = blockedWithoutModels
+    ? (fallbackModels ?? []).filter((id) => typeof id === 'string' && id.length > 0)
+    : []
+  const targetModels = modelIds.length > 0 ? modelIds : [...new Set(probeOnlyIds)]
   const result: ProbeAccountResult = {
     accountId,
     nickname: entry.nickname,
-    tested: modelIds.length,
+    tested: targetModels.length,
     cleared: [],
     stillLimited: [],
+    ...(blockedWithoutModels ? { probeOnly: true } : {}),
   }
-  if (modelIds.length === 0) return result
+  if (targetModels.length === 0) return result
 
   const probe = deps.probe ?? makeDefaultProbe(pool, deps.timeoutMs ?? PROBE_TIMEOUT_MS)
-  for (const modelId of modelIds) {
+  for (const modelId of targetModels) {
     const outcome = await probe(entry, modelId)
     if (outcome.ok) result.cleared.push(modelId)
     else result.stillLimited.push(outcome)
   }
 
   // 只有实测通过的模型才清除标记；仍受限/无法确认的一律保留。
-  if (result.cleared.length > 0) {
+  // ⚠️ 账号级封禁补测路径（`probeOnlyIds`）**刻意不清** `modelRateLimits`：
+  //    那条路径本来就不写模型冷却，`cleared` 里的模型名只是探测样本，清池会误删旧冷却。
+  if (modelIds.length > 0 && result.cleared.length > 0) {
     await pool.clearModelRateLimits(accountId, result.cleared)
   }
   // [patch-codearts-probe-ratelimit] 对「仍受限且上游给出了新重置时刻」的模型，
   // 把**新时刻**写回存储。不写回的话，存储会一直停在第一次撞限流的旧时刻；
   // 旧时刻过期后 UI 不再渲染「限额重置」（卡片空白），而账号实际仍在受限，
   // 选号逻辑也会误判为可用。上游时刻是滚动的，每次重测都可能往后推。
-  for (const outcome of result.stillLimited) {
-    if (outcome.resetTimeMs === undefined) continue
-    await pool.updateModelRateLimit(accountId, outcome.modelId, outcome.resetTimeMs)
+  // ⚠️ 只写回**真实存在模型限流标记**的那些模型。
+  //    账号级封禁补测（`probeOnly`）本来就没有 `modelRateLimits`，往池里写
+  //    `updateModelRateLimit` 会凭空造出逐模型冷却（正是 200109 事故要消灭的形态）。
+  if (modelIds.length > 0) {
+    for (const outcome of result.stillLimited) {
+      if (outcome.resetTimeMs === undefined) continue
+      await pool.updateModelRateLimit(accountId, outcome.modelId, outcome.resetTimeMs)
+    }
   }
   /**
    * ★ 全部被测模型**都通过** ⇒ 这个账号显然没被封（Gitee issue IKS2MV）：
@@ -519,7 +571,7 @@ export async function retestAllAccounts(
   }
   return {
     accounts,
-    clearedCount: accounts.reduce((sum, a) => sum + a.cleared.length, 0),
+    clearedCount: accounts.reduce((sum, a) => sum + clearedRateLimitCount(a), 0),
   }
 }
 

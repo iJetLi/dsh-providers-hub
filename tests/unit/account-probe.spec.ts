@@ -145,6 +145,51 @@ describe('retestAccount', () => {
   })
 
   /**
+   * 账号级封禁（raccoon [200109] / buddy 11140）**不写** `modelRateLimits`，
+   * 若只遍历 `modelIds`，`tested === 0` 会直接短路 ⇒ 永远不调
+   * `clearAccountPolicyBlocked`，重测变成死路。补测模型由 RPC 层注入，
+   * 只探测、不写 `modelRateLimits`，且全部通过才清账号级封禁。
+   */
+  it('账号级封禁且无模型冷却时，用注入的补测模型探测、全部通过才清封禁且不写 modelRateLimits', async () => {
+    const pool = makePool([makeEntry({
+      modelRateLimits: undefined,
+      policyBlockedAtMs: Date.now() - 60_000,
+      policyBlockedMessage: '检测到异常调用行为，当前账号已被临时限制使用 [200109]',
+    })])
+    const probe = vi.fn(async (_entry: ProviderAccountEntry, modelId: string) => ({ modelId, ok: true }))
+    const result = await retestAccount(pool, 'buddy-1', {
+      probe,
+      blockedFallbackModels: ['m1', 'm2', 'm1'],
+    })
+
+    expect(result.tested).toBe(2)
+    expect(result.cleared).toEqual(['m1', 'm2'])
+    expect(probe).toHaveBeenCalledTimes(2)
+    expect(pool.policyCleared).toEqual(['buddy-1'])
+    expect(pool.cleared).toEqual([])
+    expect(pool.get('buddy-1')?.modelRateLimits).toBeUndefined()
+  })
+
+  it('账号级封禁补测只要有一个模型仍受限，就保留封禁标记', async () => {
+    const pool = makePool([makeEntry({
+      modelRateLimits: undefined,
+      policyBlockedAtMs: Date.now() - 60_000,
+    })])
+    const probe = vi.fn(async (_entry: ProviderAccountEntry, modelId: string) => (
+      modelId === 'm2' ? { modelId, ok: false, message: '仍受限' } : { modelId, ok: true }
+    ))
+    const result = await retestAccount(pool, 'buddy-1', {
+      probe,
+      blockedFallbackModels: ['m1', 'm2'],
+    })
+
+    expect(result.cleared).toEqual(['m1'])
+    expect(result.stillLimited).toEqual([{ modelId: 'm2', ok: false, message: '仍受限' }])
+    expect(pool.policyCleared).toEqual([])
+    expect(pool.get('buddy-1')?.policyBlockedAtMs).toEqual(expect.any(Number))
+  })
+
+  /**
    * 回归：限流是**滚动窗口**，上游每次都会把重置时刻往后推。若重测只报「仍受限」
    * 而不把新时刻写回，存储会一直停在第一次的旧值 —— 旧值一旦过期，
    * UI 的 `modelRateLimits[v] > Date.now()` 判为过期而**不再渲染「限额重置」**，
@@ -446,5 +491,73 @@ describe('★ 账号级封禁标记的清除（issue IKS2MV）', () => {
       probe: async (_entry, modelId) => ({ modelId, ok: false, message: '仍受限：403 11140' }),
     })
     expect(pool.get('buddy-1')?.policyBlockedAtMs).toBeDefined()
+  })
+})
+
+/**
+ * ★★ 账号级封禁补测（`probeOnly`）**只探测**：不得往池里写 `modelRateLimits`，
+ * 也不得把探测样本算进 `clearedCount`。
+ *
+ * 200109 事故的根因就是给纯 policy 账号写逐模型冷却；补测路径即便「仍受限」
+ * 并带回上游 `resetTimeMs`，也不能借 `updateModelRateLimit` 把冷却造出来。
+ */
+describe('★ 账号级封禁补测（probeOnly）不得写限流标记 / 不得计清除数', () => {
+  it('★ 仍受限且带 resetTimeMs：不写 updateModelRateLimit，封禁标记保留、clearedCount=0', async () => {
+    const pool = makePool([makeEntry({
+      id: 'raccoon-1', provider: 'raccoon', credentialRef: 'RACCOON_ACCOUNT_1',
+      modelRateLimits: undefined,
+      policyBlockedAtMs: Date.now() - 60_000,
+      policyBlockedMessage: '检测到异常调用行为，当前账号已被临时限制使用 [200109]',
+    })])
+    const freshReset = Date.now() + 30 * 60_000
+    const probe = vi.fn(async (_entry: ProviderAccountEntry, modelId: string) => ({
+      modelId, ok: false, message: '仍受限：账号级限制 [200109]', resetTimeMs: freshReset,
+    }))
+
+    const clearSpy = vi.spyOn(pool, 'clearModelRateLimits')
+    const one = await retestAccount(pool, 'raccoon-1', { probe, blockedFallbackModels: ['m1', 'm2', 'm3'] })
+    expect(one.tested).toBe(3)
+    expect(one.probeOnly).toBe(true)
+    expect(one.stillLimited).toHaveLength(3)
+    // 关键：哪怕上游给了 resetTimeMs，也不得写回 modelRateLimits。
+    expect(pool.updated, 'probeOnly 路径不得写逐模型限流冷却').toEqual([])
+    expect(clearSpy, 'probeOnly 路径不得调用 clearModelRateLimits（它没有模型限流标记可清）').not.toHaveBeenCalled()
+    expect(pool.get('raccoon-1')?.modelRateLimits).toBeUndefined()
+    expect(pool.cleared).toEqual([])
+    expect(pool.policyCleared).toEqual([])
+    expect(pool.get('raccoon-1')?.policyBlockedAtMs).toEqual(expect.any(Number))
+
+    // retestAllAccounts：同样的纯 policy 账号，clearedCount 不得把探测样本算成「清除」。
+    const all = await retestAllAccounts(pool, 'raccoon', { probe, blockedFallbackModels: ['m1', 'm2', 'm3'] })
+    expect(all.accounts).toHaveLength(1)
+    expect(all.accounts[0]!.cleared).toEqual([])
+    expect(all.clearedCount, 'clearedCount 必须只数真正清掉的模型限流标记').toBe(0)
+  })
+
+  it('★ 全部通过：清账号级封禁，但 clearedCount 仍为 0（没有清掉任何模型限流标记）', async () => {
+    const pool = makePool([makeEntry({
+      id: 'raccoon-2', provider: 'raccoon', credentialRef: 'RACCOON_ACCOUNT_2',
+      modelRateLimits: undefined,
+      policyBlockedAtMs: Date.now() - 60_000,
+    })])
+    const probe = vi.fn(async (_entry: ProviderAccountEntry, modelId: string) => ({ modelId, ok: true }))
+    const clearSpy = vi.spyOn(pool, 'clearModelRateLimits')
+    const all = await retestAllAccounts(pool, 'raccoon', { probe, blockedFallbackModels: ['m1', 'm2', 'm3'] })
+    expect(clearSpy, '全通过时也不得调 clearModelRateLimits（probeOnly 没有模型限流标记）').not.toHaveBeenCalled()
+    expect(all.accounts[0]!.tested).toBe(3)
+    expect(all.accounts[0]!.cleared).toEqual(['m1', 'm2', 'm3'])
+    expect(pool.policyCleared).toEqual(['raccoon-2'])
+    expect(pool.updated).toEqual([])
+    expect(pool.cleared).toEqual([])
+    expect(all.clearedCount).toBe(0)
+  })
+
+  it('★ 对照：真有模型限流标记的账号，清掉几条 clearedCount 就数几条', async () => {
+    const pool = makePool([makeEntry({ id: 'buddy-1', modelRateLimits: { m1: Date.now() + 1000 } })])
+    const probe = vi.fn(async (_entry: ProviderAccountEntry, modelId: string) => ({ modelId, ok: true }))
+    const all = await retestAllAccounts(pool, 'buddy', { probe })
+    expect(all.accounts[0]!.probeOnly).toBeUndefined()
+    expect(all.clearedCount).toBe(1)
+    expect(pool.cleared).toHaveLength(1)
   })
 })

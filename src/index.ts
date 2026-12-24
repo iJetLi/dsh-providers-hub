@@ -6613,6 +6613,11 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
   // ⚠️ 候选序缓存的键含**拒绝表**指纹但**不含账号状态**，故账号变化必须**显式**清它。
   // ⚠️ 同样用可变引用（`aggregateAdapter` 定义在本订阅之后）。
   let sharedChoiceCacheRef: { clearChoiceCache: () => void } | undefined
+  // ⚠️ 聚合目录的免费标记并回：`LlmRuntime.listModels()` 按白名单重建条目、丢 `isFree`，
+  //    故聚合要在 `modelAdapters` 里按 id 并回 `isFree === true`。而 `modelAdapters`
+  //    定义在 `registerAggregateLlm` **之后** ⇒ 同样用可变引用（TDZ）。
+  let sharedRawModelCatalogsRef:
+    ((provider: string) => readonly { id: string; isFree?: boolean }[] | undefined) | undefined
   const unsubscribeAccountAdded = pool.onAccountAdded(() => {
     refreshScheduler.notifyAccountAdded()
     // ⚠️ 未定义时什么都不做（订阅可能在它们建好前就触发 —— 那是正常时序）。
@@ -7538,6 +7543,7 @@ async function fetchBalanceReading(
     allowed: () => pool.listAggregateAllowed(),
     order: () => pool.listAggregateOrder(),
     orderMode: () => pool.listAggregateOrderMode(),
+    catalogModels: (provider) => sharedRawModelCatalogsRef?.(provider),
   })
   // ⚠️ 赋给上面的可变引用 ⇒ 账号入库时**也**清候选序缓存（见那里的长注释：
   //    两个缓存不同，只清折算缓存会让「刚登录的账号」在 60 秒内仍不进候选序）。
@@ -7725,6 +7731,12 @@ async function fetchBalanceReading(
     //    ⚠️ 同样传 `enabled: false`：auto 是**动态**的单模型（真实目标由选型决定），
     //    「编译期兜底快照跟不上上游下架」那套记录/过滤机制对它没有意义。
     'jet-hub-auto': pruned(AUTO_PROVIDER, autoAdapter, { enabled: false }),
+  }
+  // ⚠️ 赋给上面的可变引用 ⇒ 聚合的 `refreshCatalog` / `updateProviderCatalog`
+  //    能按 id 并回 `listAllModels()` 里的 `isFree`（宿主 `listModels` 会剥掉它）。
+  sharedRawModelCatalogsRef = (provider) => {
+    if (!Object.hasOwn(modelAdapters, provider)) return undefined
+    return modelAdapters[provider]?.listAllModels?.()
   }
 
   /**

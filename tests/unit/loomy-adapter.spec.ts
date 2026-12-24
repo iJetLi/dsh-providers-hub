@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { LlmError } from '@deepseek-ai/dsh-llm'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { mergeLoomyRemoteCatalogs, LoomyAdapter, classifyLoomyFailure, loomyCooldownResetAtMs, parseLoomyRemoteModels, reasoningFromEfforts, recordsLoomyRateLimit, rotatesLoomyAccount, shouldRotateLoomyAccount } from '../../src/loomy-adapter.js'
 import { classifyRaccoonFailure } from '../../src/raccoon-adapter.js'
@@ -819,7 +820,7 @@ describe('classifyLoomyFailure 判据（与 raccoon 逐格同构）', () => {
     expect(classifyLoomyFailure('该模型服务暂时不可用，请切换其他模型试试', 503)).toBe('upstream')
   })
 
-  it('★★★ 全池 5xx 的**终态码**必须是 SERVER，不是 QUOTA_EXCEEDED', async () => {
+  it('★★★ 全池 5xx 的**终态码**必须是 UPSTREAM（不得落 QUOTA_EXCEEDED / SERVER）', async () => {
     /**
      * 正向审计 P1：这个三元链原先只有 rate / auth / 兜底 `QUOTA_EXCEEDED` 三格。
      * 加了 `upstream` 而不加格子的话，**全池 5xx** 会落 `QUOTA_EXCEEDED`
@@ -830,12 +831,15 @@ describe('classifyLoomyFailure 判据（与 raccoon 逐格同构）', () => {
      *    成本远高于这条不变式的价值；而它恰恰是「三元链缺一格」这种**结构性**
      *    缺陷，源码形态足够锁住。
      */
+    // 现形态：`upstream` 在轮换门禁**之前**直接抛 UPSTREAM（首响应与换号循环内各一处），
+    // 不再经过终态三元链。行为级断言见下面的「上游 5xx」用例。
     const source = await import('node:fs').then((fs) =>
       fs.readFileSync(new URL('../../src/loomy-adapter.ts', import.meta.url), 'utf8'))
-    expect(source, 'upstream 必须单独走 UPSTREAM（不在宿主可重试集合 ⇒ 不被白重试 5 次）')
-      .toContain("failureClass === 'upstream' ? 'UPSTREAM'")
-    // 反向：绝不能落进 SERVER（它在 DEFAULT_RETRYABLE_CODES 里 ⇒ 白重试 5 次）
+    expect(source, 'upstream 必须抛 UPSTREAM（不在宿主可重试集合 ⇒ 不被白重试 5 次）')
+      .toContain("'UPSTREAM'")
+    // 反向：绝不能把 upstream 落进 SERVER / QUOTA_EXCEEDED。
     expect(source, 'upstream 不得走 SERVER').not.toContain("failureClass === 'upstream' ? 'SERVER'")
+    expect(source, 'upstream 不得落 QUOTA_EXCEEDED').not.toContain("failureClass === 'upstream' ? 'QUOTA_EXCEEDED'")
   })
 
   it('★★ 状态码闸门：**同一句文案**在 4xx 上不得判 upstream（防白烧整池）', () => {
@@ -2283,5 +2287,140 @@ describe('Loomy 上游静默改写模型的告警（issue #249 问题 2）', () 
       status: 200, headers: { 'content-type': 'text/event-stream' },
     }))
     expect(warns).toHaveLength(1)
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 无账号池时 5xx 上游故障必须仍报 UPSTREAM（不得退化成宿主的 SERVER 重试）
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Loomy 上游 5xx 故障的错误码（无账号池路径）', () => {
+  const UPSTREAM_503 = JSON.stringify({
+    error: { message: '该模型服务暂时不可用，请切换其他模型试试', code: 503 },
+  })
+
+  it('★ 无 accountPool：5xx 上游故障报 UPSTREAM，而非 SERVER（避免宿主白重试 5 次）', async () => {
+    const adapter = makeAdapter({
+      fetchImpl: (async () => new Response(UPSTREAM_503, {
+        status: 503, headers: { 'content-type': 'application/json' },
+      })) as unknown as typeof fetch,
+    })
+    let caught: unknown
+    try {
+      for await (const _chunk of adapter.stream({
+        provider: 'loomy', model: 'spark-x2.6-low', messages: [{ role: 'user', content: 'hi' }],
+      } as never)) {
+        // 只为把请求跑完
+      }
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(LlmError)
+    expect((caught as LlmError).failure.code).toBe('UPSTREAM')
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 有账号池时：上游 5xx 也必须立刻以 UPSTREAM 抛出，不轮换、不白打整池
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Loomy 上游 5xx 故障的错误码（有账号池路径）', () => {
+  const CRED_A: LoomyCredential = { access_token: 'tok-A', userid: 'ua', phone: '13800000001' }
+  const UPSTREAM_503 = JSON.stringify({
+    error: { message: '该模型服务暂时不可用，请切换其他模型试试', code: 503 },
+  })
+
+  function makeTwoAccountPool() {
+    const marks: string[] = []
+    const picks: Array<ReadonlySet<string> | undefined> = []
+    const accounts = [
+      { id: 'loomy-A', token: 'tok-A' },
+      { id: 'loomy-B', token: 'tok-B' },
+    ]
+    const pool = {
+      updateModelRateLimit: async (accountId: string) => { marks.push(accountId) },
+      getAvailableAccount: async (_p: string, _m: string, exclude?: ReadonlySet<string>) => {
+        picks.push(exclude)
+        for (const a of accounts) {
+          if (exclude?.has(a.id)) continue
+          return { entry: { id: a.id }, credential: { ...CRED_A, access_token: a.token } }
+        }
+        return null
+      },
+      findAccountIdByCredential: async (_p: string, identity: string) =>
+        accounts.find((a) => a.token === identity)?.id ?? '',
+    }
+    return { pool, marks, picks }
+  }
+
+  it('★ 有池 + 首响应 5xx：**只打 1 发**、立刻 UPSTREAM，不换号不写冷却', async () => {
+    const { pool, marks, picks } = makeTwoAccountPool()
+    const fetcher = vi.fn(async () => new Response(UPSTREAM_503, {
+      status: 503, headers: { 'content-type': 'application/json' },
+    })) as unknown as typeof fetch
+    const adapter = makeAdapter({
+      resolveCredential: async () => CRED_A, accountPool: pool as never, fetchImpl: fetcher,
+    })
+    let caught: unknown
+    try {
+      for await (const _chunk of adapter.stream({
+        provider: 'loomy', model: 'MiniMax-M3', messages: [{ role: 'user', content: 'hi' }],
+      } as never)) { /* 跑完 */ }
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(LlmError)
+    expect((caught as LlmError).failure.code).toBe('UPSTREAM')
+    expect((caught as LlmError).failure.status).toBe(503)
+    expect((caught as Error).message).toContain('暂时不可用')
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(picks).toEqual([])
+    expect(marks).toEqual([])
+  })
+
+  it('★★ 有池 + 换到的**第二个号**撞 5xx：立刻 UPSTREAM，不继续打第三个号（F 变异点）', async () => {
+    const marks: string[] = []
+    const ids = ['loomy-A', 'loomy-B', 'loomy-C']
+    const tokens = ['tok-A', 'tok-B', 'tok-C']
+    const pool = {
+      updateModelRateLimit: async (accountId: string) => { marks.push(accountId) },
+      getAvailableAccount: async (_p: string, _m: string, exclude?: ReadonlySet<string>) => {
+        for (let i = 0; i < ids.length; i++) {
+          if (exclude?.has(ids[i]!)) continue
+          return { entry: { id: ids[i]! }, credential: { ...CRED_A, access_token: tokens[i]! } }
+        }
+        return null
+      },
+      findAccountIdByCredential: async (_p: string, identity: string) =>
+        ids[tokens.indexOf(identity)] ?? '',
+    }
+    const fetcher = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const auth = String(new Headers(init?.headers).get('Authorization') ?? '')
+      if (auth.includes('tok-A')) {
+        // 首号限流 → 可换号，把流程带进换号循环。
+        return new Response(JSON.stringify({ error: { message: 'rate limit, slow down' } }), {
+          status: 429, headers: { 'content-type': 'application/json' },
+        })
+      }
+      // 第二、第三个号都是上游 5xx。
+      return new Response(UPSTREAM_503, { status: 503, headers: { 'content-type': 'application/json' } })
+    }) as unknown as typeof fetch
+    const adapter = makeAdapter({
+      resolveCredential: async () => CRED_A, accountPool: pool as never, fetchImpl: fetcher,
+    })
+    let caught: unknown
+    try {
+      for await (const _chunk of adapter.stream({
+        provider: 'loomy', model: 'MiniMax-M3', messages: [{ role: 'user', content: 'hi' }],
+      } as never)) { /* 跑完 */ }
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(LlmError)
+    expect((caught as LlmError).failure.code).toBe('UPSTREAM')
+    expect((caught as LlmError).failure.status).toBe(503)
+    expect((caught as Error).message).toContain('暂时不可用')
+    // 首号 1 发 + 二号 1 发 = 2；不早退会把第三个号也打一遍（3 发）。
+    expect(fetcher, '换号循环内撞 upstream 必须早退，不得继续打其余账号').toHaveBeenCalledTimes(2)
+    // 首号 429 写冷却 1 条；第二个号的 upstream 不写冷却。
+    expect(marks).toEqual(['loomy-A'])
   })
 })

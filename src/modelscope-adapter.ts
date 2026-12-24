@@ -307,7 +307,10 @@ const MODELSCOPE_RETIRED_MODEL_KEYS: ReadonlySet<string> = new Set(
 function dropRetired<T extends { id: string }>(entries: readonly T[]): T[] {
   return entries.filter((entry) => {
     if (MODELSCOPE_RETIRED_MODEL_IDS.has(entry.id)) return false
-    return !MODELSCOPE_RETIRED_MODEL_KEYS.has(normalizeModelKey(entry.id))
+    // ⚠️ 黑名单匹配要**剥掉** `:free` 等免费修饰（2026-12-24 免费/付费分池后
+    //    `normalizeModelKey` 默认保留 `-free`），否则已下线模型的 `:free` 变体
+    //    会逃过过滤。传 `false` 沿用旧的归并口径。
+    return !MODELSCOPE_RETIRED_MODEL_KEYS.has(normalizeModelKey(entry.id, false))
   })
 }
 

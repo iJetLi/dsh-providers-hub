@@ -800,6 +800,14 @@ export interface ProbeAccountResult {
   stillLimited: ProbeModelResult[]
   /** 探测过程中的异常（凭据不可用、网络失败等）。 */
   error?: string
+  /**
+   * 本次只是「账号级封禁补测」（无 `modelRateLimits`，模型来自目录兜底）。
+   *
+   * ⚠️ 此形态下没有清除任何**模型限流**标记：`cleared` 里的名字只是探测样本，
+   * 不得计入 `clearedCount`，也不得写回 `modelRateLimits`（不要把它们显示成
+   * 「已清除 N 条限流标记」）。
+   */
+  probeOnly?: boolean
 }
 
 /** 重测单个账号（使用该账号自己的凭据发送探测消息）。 */

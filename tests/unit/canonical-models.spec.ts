@@ -10,14 +10,13 @@ import {
 } from '../../src/canonical-models.js'
 
 describe('normalizeModelKey：命名空间与前缀', () => {
-  it('剥 cline 的命名空间前缀，保留末段', () => {
-    expect(normalizeModelKey('cline-free/deepseek-v4.1-flash')).toBe('deepseek-v4-1-flash')
+  // ⚠️ 2026-12-24 用户定案推翻旧行为：免费与付费**必须分池**（互不顶替），
+  //    因此 `cline-free/x` 与 `x:free` 不再剥成付费键，而是保留/归一到 `-free` 独立键。
+  it('免费命名空间与 `:free` 归一到 `-free` 独立键，不混入付费键', () => {
+    expect(normalizeModelKey('cline-free/deepseek-v4.1-flash')).toBe('deepseek-v4-1-flash-free')
     expect(normalizeModelKey('deepseek/deepseek-v4.1-flash')).toBe('deepseek-v4-1-flash')
     expect(normalizeModelKey('cline-pass/deepseek-v4.1-flash')).toBe('deepseek-v4-1-flash')
-  })
-
-  it('去 `:free` 后缀', () => {
-    expect(normalizeModelKey('kimi-k2.6:free')).toBe('kimi-k2-6')
+    expect(normalizeModelKey('kimi-k2.6:free')).toBe('kimi-k2-6-free')
   })
 
   it('剥 raccoon 的 `sn-` 前缀', () => {
@@ -572,10 +571,10 @@ describe('PR #89 对抗审计 D 域：补丁查找必须与排除集同口径（
    */
   it.each([
     ['ZAI_GLM-5.3-FLASH', 'glm-5-3-flash', '全大写'],
-    ['zai_glm-5.3-flash:free', 'glm-5-3-flash', '带 :free 后缀'],
+    ['zai_glm-5.3-flash:free', 'glm-5-3-flash-free', '带 :free 后缀'],
     ['zai_glm-5.3-flash ', 'glm-5-3-flash', '尾随空格'],
     ['ZAICODING_GLM-5.3', 'glm-5-3', '全大写'],
-    ['zaicoding_glm-5.3:free', 'glm-5-3', '带 :free 后缀'],
+    ['zaicoding_glm-5.3:free', 'glm-5-3-free', '带 :free 后缀'],
     ['zaicoding_glm-5.3 ', 'glm-5-3', '尾随空格'],
   ])('★★★ 书写形态变体 %s 必须照样归到 %s（%s）', (realId, want) => {
     expect(canonicalKeyFor('autoclaw', realId, 'whatever')?.key).toBe(want)
@@ -602,6 +601,44 @@ describe('PR #89 对抗审计 D 域：补丁查找必须与排除集同口径（
     expect(canonicalKeyFor('autoclaw', 'ZAI_AUTO', 'Auto (AutoClaw)')?.key).toBe('zai_auto')
     expect(canonicalKeyFor('workbuddy', 'AUTO', 'Auto')).toBeUndefined()
     expect(canonicalKeyFor('workbuddy', 'auto:free', 'Auto')).toBeUndefined()
+  })
+
+  it('★★ 不传 isFree 时，仅凭 id 字面免费标识（cline-free/ 命名空间）也必须分到 -free 池', () => {
+    // ⚠️ 下游（部分调用方 / 旧数据）不会带 isFree；分池不能只靠选项那一路。
+    expect(canonicalKeyFor('cline', 'cline-free/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key)
+      .toBe('deepseek-v4-1-flash-free')
+    // 对照：付费命名空间 + 不传 isFree ⇒ 送进付费池（不能把整家 cline 都当免费）。
+    expect(canonicalKeyFor('cline', 'cline-pass/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key)
+      .toBe('deepseek-v4-1-flash')
+    expect(canonicalKeyFor('opencode', 'deepseek-v4.1-flash-free', 'DeepSeek V4.1 Flash Free')?.key)
+      .toBe('deepseek-v4-1-flash-free')
+    expect(canonicalKeyFor('buddy', 'deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key)
+      .toBe('deepseek-v4-1-flash')
+  })
+
+  it('★★★ 免费与付费分池：免费池只收免费候选、付费池只收付费候选（2026-12-24 用户定案）', () => {
+    const virtuals = buildVirtualModels({
+      cline: [
+        { id: 'cline-free/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash · 免费', isFree: true },
+        { id: 'cline-pass/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', isFree: false },
+      ],
+      opencode: [
+        { id: 'deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash Free', isFree: true },
+      ],
+      buddy: [
+        { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash' },
+      ],
+    })
+    const paid = virtuals.find((v) => v.key === 'deepseek-v4-1-flash')
+    const free = virtuals.find((v) => v.key === 'deepseek-v4-1-flash-free')
+    expect(paid?.candidates.map((c) => `${c.provider}/${c.realId}`).sort()).toEqual([
+      'buddy/deepseek-v4.1-flash',
+      'cline/cline-pass/deepseek-v4.1-flash',
+    ])
+    expect(free?.candidates.map((c) => `${c.provider}/${c.realId}`).sort()).toEqual([
+      'cline/cline-free/deepseek-v4.1-flash',
+      'opencode/deepseek-v4.1-flash-free',
+    ])
   })
 })
 
