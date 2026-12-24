@@ -475,6 +475,13 @@ function callIdAvailability(list: readonly unknown[]): { dropped: Set<string>; k
  *
  * ⚠️ `call_id` 缺失、`arguments` 不是字符串**仍报错**：那是真·形状错误，无 id 也
  * 就无从在两侧配对。判据只放宽「名字」这一格 —— 正是客户端反复重放的那个字段。
+ *
+ * ## ⚠️ 缺 `call_id` 的 `function_call_output` 是**剔除**，不是 400（Issue IKLRSH）
+ *
+ * 与上面那条同源：客户端（Codex 桌面端）会往历史里注入**不是**工具调用回执的
+ * `function_call_output`（内置 goal 扩展的「当前目标」附加文本，只有 `id` /
+ * `name` / `namespace`，无 `call_id`）。它被每轮原样重放 ⇒ 原先的 400 让整条
+ * 会话永久不可用。故此处同样取「剔除」，判据与理由见该分支内的注释。
  */
 async function toMessages(
   input: unknown,
@@ -576,7 +583,27 @@ async function toMessages(
     }
     if (type === 'function_call_output') {
       const callId = nonEmptyString(raw.call_id)
-      if (callId === undefined) throw new OpenAiGatewayError('function_call_output requires call_id')
+      // ⚠️⚠️ **缺 `call_id` 的结果是剔除，不是 400**（Issue IKLRSH）。
+      //
+      // 真实形态（Codex 桌面端 26.1218 实测取证）：Codex 内置的 goal 扩展会往
+      // 历史里注入一条 `function_call_output`，它只有 `id`（`fco_…`）/ `name` /
+      // `namespace`，**没有 `call_id`** —— 因为它压根不是某个模型工具调用的回执，
+      // 而是客户端自己塞进上下文的「当前目标」附加文本（Codex 侧标记为
+      // `additional_context_tool_output`）。该条目被客户端**每轮原样重放**，
+      // 网关原先直接回 400 ⇒ **整条 Codex 会话永久不可用**（报错
+      // `function_call_output requires call_id`，实测同一会话两次调用即报废）。
+      //
+      // 为什么必须取「剔除」而不是「报错」：与 {@link toMessages} 里
+      // `name: ""` 那条同一判据 —— 下游每一层（`src/sse.ts` 的
+      // `resolveToolPairing`）对这类坏数据都是「剔除并继续」，判词见该函数：
+      // 「宁可丢失一轮工具上下文，也好过整条会话死亡」。网关是最后一道防线
+      //（消费者是把历史全部回传的 Codex / Claude 系客户端，它们没法自愈）。
+      //
+      // ⚠️ **只放宽这一格，不放宽「配对完整性」**：带 `call_id` 的结果仍受
+      // {@link callIdAvailability} 约束（该 id 因坏调用失去配对才剔除），
+      // 而带 `call_id` 却**没有任何调用引用**的结果仍照常保留 —— 那是既有行为，
+      // 本次不扩权、不收紧。
+      if (callId === undefined) continue
       // ⚠️ 该结果的 id **只**因坏调用而失去配对时才剔除；同一 id 上还有可用调用
       // 时必须照常保留（否则好调用变孤儿，上游照样拒）。判据见
       // {@link callIdAvailability}。

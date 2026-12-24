@@ -501,6 +501,102 @@ describe('Responses API 请求转换', () => {
       }, abort())).rejects.toThrow(/no usable message/)
     })
   })
+
+  // ⚠️⚠️ **真实缺陷回归**（Issue IKLRSH）：Codex 桌面端内置的 goal 扩展会往历史里
+  // 注入一条 `function_call_output`，它**没有 `call_id`** —— 因为它不是模型工具调用
+  // 的回执，而是客户端自己塞进上下文的「当前目标」附加文本（Codex 侧标记为
+  // `additional_context_tool_output`，字段只有 `id` / `name` / `namespace` / `output`）。
+  // 该条目被客户端**每轮原样重放** ⇒ 网关原先直接回 400
+  // （`function_call_output requires call_id`）⇒ **整条 Codex 会话永久不可用**
+  // （实测同一会话连续两次调用均 400，且报的是「请求错误」而非可自愈的形态）。
+  //
+  // 处置方向与 `name: ""` 那条同源：下游（`resolveToolPairing`）对这类坏数据是
+  // 「剔除并继续」，网关是最后一道防线 ⇒ 必须同取「剔除」，不取「400」。
+  describe('★ 缺 call_id 的 function_call_output 是剔除而不是 400（Issue IKLRSH）', () => {
+    // ⚠️ 形状取自**真机抓包**（Codex 桌面端 26.1218 的 rollout 日志），
+    // 不是自造：真实条目的 `id` 是 `fco_…` 形态（与 `fc_…` 的 function_call 不同），
+    // 且带 `namespace`。自造形状会漏掉「字段名恰好落在某条既有判据上」的巧合。
+    const goalObjectiveItem = {
+      type: 'function_call_output',
+      id: 'fco_01a2a5dc-1260-7373-9946-4d0791a1f33b',
+      name: 'goal_objective',
+      namespace: 'agent',
+      output: '把主菜单改造成手游化布局（底栏导航 + 中间关卡挑战选择）',
+    }
+
+    it('客户端注入的目标条目被剔除，请求不再 400', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'minimax/MiniMax-M3.1-Flash',
+        input: [
+          { type: 'message', role: 'user', content: '继续任务' },
+          goalObjectiveItem,
+        ],
+      }, abort())
+
+      expect(options.messages).toHaveLength(1)
+      expect(options.messages[0].role).toBe('user')
+      // 剔除后不得残留任何工具结果（孤儿结果上游照样拒）。
+      expect(options.messages.filter(message => message.role === 'tool')).toHaveLength(0)
+    })
+
+    it('剔除**按条**进行：同批其它工具调用与结果不受影响', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'minimax/MiniMax-M3.1-Flash',
+        input: [
+          { type: 'message', role: 'user', content: '继续任务' },
+          goalObjectiveItem,
+          { type: 'function_call', call_id: 'call_ok', name: 'read', arguments: '{}' },
+          { type: 'function_call_output', call_id: 'call_ok', output: 'file content' },
+        ],
+      }, abort())
+
+      const blocks = options.messages.flatMap(message => message.content ?? [])
+      expect(blocks.filter(block => block.type === 'tool-call')).toEqual([
+        { type: 'tool-call', id: 'call_ok', name: 'read', arguments: '{}' },
+      ])
+      // 好调用的回执**不能**被连带剔掉。
+      expect(options.messages.filter(message => message.role === 'tool').map(message => message.toolCallId))
+        .toEqual(['call_ok'])
+    })
+
+    it('带 call_id 的结果仍受配对约束（该 id 因坏调用失去配对时一并剔除）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'minimax/MiniMax-M3.1-Flash',
+        input: [
+          { type: 'message', role: 'user', content: '继续任务' },
+          { type: 'function_call', call_id: 'rs_bad', name: '', arguments: '{}' },
+          { type: 'function_call_output', call_id: 'rs_bad', output: 'nope' },
+        ],
+      }, abort())
+
+      expect(options.messages.filter(message => message.role === 'tool')).toHaveLength(0)
+    })
+
+    // ⚠️ **反向边界**：本次只放宽「缺 call_id」这一格。若某天把它放宽成
+    // 「凡是 function_call_output 都放过」，本例会红 —— 它守着「带 call_id 的
+    // 结果**仍**要经过配对校验」这条线。
+    it('带 call_id 但无任何调用引用的结果仍照常保留（既有行为，本次不收紧）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'minimax/MiniMax-M3.1-Flash',
+        input: [
+          { type: 'message', role: 'user', content: '继续任务' },
+          { type: 'function_call_output', call_id: 'call_unpaired', output: 'kept' },
+        ],
+      }, abort())
+
+      expect(options.messages.filter(message => message.role === 'tool').map(message => message.toolCallId))
+        .toEqual(['call_unpaired'])
+    })
+
+    // ⚠️ 剔除到最后一条不剩时，必须报**原有的**「没有可用消息」错误，
+    // 而不是静默发一个空 messages 数组给上游。
+    it('目标条目是唯一内容时仍明确报错（不是静默发空历史）', async () => {
+      await expect(toResponsesGenerateOptions({
+        model: 'minimax/MiniMax-M3.1-Flash',
+        input: [goalObjectiveItem],
+      }, abort())).rejects.toThrow(/no usable message/)
+    })
+  })
 })
 
 describe('Responses API 输出（非流式）', () => {
