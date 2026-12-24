@@ -1,0 +1,60 @@
+{
+  "code": "ok",
+  "data": {
+    "user": {
+      "id": "REDACTED",
+      "name": "REDACTED",
+      "username": "REDACTED",
+      "email": "REDACTED",
+      "avatar_url": "REDACTED",
+      "is_biz": false,
+      "onboarding_completed": true,
+      "organization": null,
+      "dingtalk_uid": "REDACTED",
+      "third_party_identities": "REDACTED",
+      "is_verified": true,
+      "is_active": true,
+      "blocked": false,
+      "language": "zh-CN",
+      "nation": null,
+      "created_at": "2026-12-24T22:36:14+08:00"
+    },
+    "plan": {
+      "pid": "qwen-office-basic",
+      "name": "个人基础版",
+      "user_type": "personal",
+      "is_personal_version": true,
+      "can_browse_without_seat": false,
+      "next_due_date": "2027-01-24T14:43:25Z",
+      "next_refresh_date": "2027-01-24T22:43:25+08:00",
+      "next_deduct_date": null,
+      "is_subscribed": true,
+      "subscription_status": true,
+      "period": "monthly",
+      "provider": "aliyun-ntm-cn",
+      "provider_conflict": 0,
+      "subscription_id": "REDACTED_SUB_ID",
+      "sessions": 100000000,
+      "storage": 10,
+      "scheduled_task_priority": 1
+    },
+    "quota": {
+      "total": null,
+      "used": null,
+      "remaining": 899.9989,
+      "exceeded": false
+    },
+    "page": {
+      "page_quota": 10,
+      "month_requests": 200000,
+      "month_traffic": "10GB",
+      "custom_hostname": true,
+      "access_code": true,
+      "page_database_enabled": true,
+      "page_database_spending_limit": 1000
+    },
+    "data_sharing": {
+      "mode": "shared"
+    }
+  }
+}

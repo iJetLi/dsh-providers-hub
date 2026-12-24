@@ -66,6 +66,8 @@ const AUTH_SERVICE: Readonly<Record<string, string>> = {
   //    （全小写、不带连字符）。**不是** `minimaxIntlAuth`（按变量名驼峰惯例拼会恒
   //    undefined）—— 与上面 `qodercnAuth` 同款的坑，本表就是为它存在的。
   minimaxintl: 'minimaxintlAuth',
+  qwenwork: 'qwenworkAuth',
+  qwenworkintl: 'qwenworkintlAuth',
   zcode: 'zcodeAuth',
   gemini: 'geminiAuth',
   // ⚠️ OfficeAce 的值是 **auth 模块命名空间**，不是 `ctx.*Auth` 服务实例 ——
@@ -389,7 +391,7 @@ describe('★ registerJetHubRpc 的命名对象接线（真跑 apply + account.r
     // ⚠️ 2026-11-19 加 agnescode + agnescodeintl（AgnesCode 两站）：28 → 30。
     // ⚠️ 加 today + todayintl（Today 两站）：30 → 32。
     // 2026-12-12: 加 deveco（DevEco Code）：32 -> 33 -> 34（承接前面的历史计数口径）。
-    expect(EXPECTED_AUTH_PROVIDER_IDS).toHaveLength(34)
+    expect(EXPECTED_AUTH_PROVIDER_IDS).toHaveLength(36)
     // 另一方向（原断言的**全部**证明力都在这条上，单独留着免得它随上面那条一起消失）：
     // 表里的每个键都必须是 registry 里真实存在的 provider id（防拼写错误造成的僵尸项）。
     for (const id of Object.keys(AUTH_SERVICE)) {

@@ -62,17 +62,7 @@ import { readFileSync } from 'node:fs'
 //    ⚠️ 而**本不变式结构上抓不到那种漏法**（两处同步缺失 ⇒ 差集皆空 ⇒ 绿）——
 //    真正的防线是「`AGGREGATE_CHANNELS` 的 channel 成员必须在清单里」那条，
 //    见本文件末尾的 ★★ 显式豁免表守卫。
-const EXPECTED_WIRED = [
-  // ⚠️ qoder / qodercn 2026-10-20 加入（**第 7 次复发**，同上成因）：
-  //    `usage.expiresAt` 是永久哨兵 `253402214400000`（`9999-12-31`）时
-  //    `qoder-credits.ts` **不写** `deductionEndTime` ⇒ 落永久桶 ⇒ 可分档。
-  //    ⚠️ 两站域名不同（`openapi.qoder.sh` / `openapi.qoder.com.cn`），
-  //    共用一个 `QoderAuth` 但**是两个渠道 id**，故必须各占一项。
-  // ⚠️ astudio 2026-10-20 加入：`/points/balance` 三池各带 `*NextExpireTime`，
-  //    由 `astudio-credits.ts` 的 `astudioLocalTimeMs` 归一化到 `deductionEndTime`。
-  //    这是「只加 AGGREGATE_CHANNELS 而漏本清单」的第 5 次复发。
-  // ⚠️ minimax / minimaxintl 2026-10-20 加入（**第 6 次复发**，同上成因）：
-  //    `/minimax-cloud/api/v1/credit/details` 的每条 `details[]` 带
+
   //    `expire_at_ms`（毫秒时间戳），由 `minimax-credits.ts` 直接写进
   //    `deductionEndTime`。⚠️ 国际站另有**地理分流**（307 到中国站且不认
   //    国际站 token）⇒ 折算原语必须透传 `xff`，否则「面板能刷新、聚合候选
@@ -106,11 +96,13 @@ const EXPECTED_WIRED = [
   //    有余额即 `NEVER`、烧光即 `UNUSABLE`。
   //    ⚠️ 三处必须同改：本清单 + `WIRED_EXPIRY_PROVIDERS` + `createProviderExpiry()`。
   //    ⚠️ 两站各占一项：账池不互通、域名族不同（`*.agnes-ai.cn` / `*.agnes-ai.com`）。
+const EXPECTED_WIRED = [
   'accio', 'agnescode', 'agnescodeintl', 'astudio', 'autoclaw', 'autoclawintl', 'baizhi', 'buddy', 'codearts',
   // ⚠️ 商汤小浣熊 / DevEco Code（2026-12-19）：无逐包到期时间，走有余额即 NEVER 口径。
   'deveco', 'doubao',
   'lobsterai', 'loomy', 'magicrew', 'magicrewintl', 'marvis', 'minimax', 'minimaxintl',
   'modelscope', 'monkeycode', 'monkeycodeintl', 'officeace', 'qoder', 'qodercn',
+  'qwenwork', 'qwenworkintl',
   'raccoon',
   'today', 'todayintl', 'trae', 'workbuddy', 'zcode',
 ]

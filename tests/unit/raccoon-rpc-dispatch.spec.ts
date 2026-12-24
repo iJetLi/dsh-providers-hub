@@ -125,8 +125,8 @@ describe('Raccoon 的 RPC 分派', () => {
     //    ⚠️ 国际站 `onboarding/tasks` **恒返回空数组**（账号没被登记进引导计划），
     //    但代码照样登记 —— 能领就领，领不到如实报 0 项。
     expect(Object.keys(onboarding).sort(), '能力表漏了某一家的新手任务')
-      .toEqual(['loomy', 'magicrew', 'magicrewintl', 'raccoon'])
-    for (const id of ['loomy', 'raccoon', 'magicrew', 'magicrewintl']) {
+      .toEqual(['loomy', 'magicrew', 'magicrewintl', 'qwenwork', 'qwenworkintl', 'raccoon'])
+    for (const id of ['loomy', 'raccoon', 'magicrew', 'magicrewintl', 'qwenwork', 'qwenworkintl']) {
       expect(onboarding[id]?.status, `${id} 缺少 status`).toBeTypeOf('function')
       expect(onboarding[id]?.claim, `${id} 缺少 claim`).toBeTypeOf('function')
     }

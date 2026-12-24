@@ -373,7 +373,7 @@ export const WIRED_EXPIRY_PROVIDERS: readonly string[] = Object.freeze([
   //    折算原语：`provider-expiry.ts` 的 `magicrewintl` 条目 → 同一个 `magicrewExpiry`，
   //    但**必须传 `MAGICREW_INTL`**（传国内版会拿国内基址查国际账号余额）。
   'magicrewintl',
-  'doubao',
+  'doubao', 'qwenwork', 'qwenworkintl',
 ])
 
 /**
@@ -1300,7 +1300,7 @@ async function fetchBalanceWithCache(
  *
  * @param fetchBalance - 取余额的函数；返回 `null` 表示查询失败 ⇒ `UNUSABLE`。
  */
-async function sharedPackageExpiry(
+export async function sharedPackageExpiry(
   fetchBalance: () => Promise<CreditBalance | null>,
 ): Promise<number> {
   let balance

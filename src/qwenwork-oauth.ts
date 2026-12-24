@@ -1,0 +1,647 @@
+/**
+ * 千问办公（QwenWork）登录三路径：PKCE 网页授权、PAT 兑换、本机 auth-v2.dat 桌面导入。
+ * 协议细节对齐参考实现 ref-qwenwork/src/protocol/auth/{device-flow,token-refresh,pat-exchange}.ts。
+ * @module src/qwenwork-oauth.ts
+ */
+
+import { execFileSync, spawn } from 'node:child_process'
+import { createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { hostname, userInfo } from 'node:os'
+import { join } from 'node:path'
+import type { QwenworkProduct } from './qwenwork-product.js'
+import { decodeJwtPayload, normalizeExpiresAtMs, type QwenworkCredential } from './qwenwork.js'
+
+export type QwenworkStoredCredential = QwenworkCredential & {
+  target?: 'c' | 'biz'
+  team_id?: string
+}
+
+export interface QwenworkLoginFlowHandle {
+  loginUrl: string
+  result: Promise<QwenworkCredential>
+  close: () => void
+}
+
+const DEFAULT_POLL_INTERVAL_MS = 2000
+const DEFAULT_POLL_TIMEOUT_MS = 5 * 60 * 1000
+const SINGLE_REQUEST_TIMEOUT_MS = 15_000
+const PLACEHOLDER_DESKTOP_TOKEN = 'placeholder-token-for-claudecode-sdk'
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined
+}
+
+function pickString(sources: readonly Record<string, unknown>[], ...keys: string[]): string | undefined {
+  for (const src of sources) {
+    for (const key of keys) {
+      const v = asNonEmptyString(src[key])
+      if (v !== undefined) return v
+    }
+  }
+  return undefined
+}
+
+function pickValue(sources: readonly Record<string, unknown>[], ...keys: string[]): unknown {
+  for (const src of sources) {
+    for (const key of keys) {
+      const v = src[key]
+      if (v !== undefined && v !== null && v !== '') return v
+    }
+  }
+  return undefined
+}
+
+/** 绝对时间戳（秒/毫秒）或相对秒数 expires_in 统一转毫秒。 */
+function resolveExpiryMs(absolute: unknown, expiresIn: unknown, jwtExp: unknown, nowMs: number): number | undefined {
+  if (absolute !== undefined) {
+    const numeric = typeof absolute === 'number' ? absolute : typeof absolute === 'string' && /^\d+(\.\d+)?$/.test(absolute) ? Number(absolute) : undefined
+    const ms = normalizeExpiresAtMs(numeric !== undefined ? numeric : absolute)
+    if (ms !== undefined && ms > 0) return ms
+    if (typeof absolute === 'string') {
+      const parsed = Date.parse(absolute)
+      if (Number.isFinite(parsed) && parsed > 0) return parsed
+    }
+  }
+  const rel = typeof expiresIn === 'number' ? expiresIn : typeof expiresIn === 'string' && expiresIn.trim() !== '' ? Number(expiresIn) : undefined
+  if (rel !== undefined && Number.isFinite(rel) && rel > 0) return Math.round(nowMs + rel * 1000)
+  const expNum = typeof jwtExp === 'number' ? jwtExp : undefined
+  if (expNum !== undefined && Number.isFinite(expNum) && expNum > 0) return Math.round(expNum > 1e12 ? expNum : expNum * 1000)
+  return undefined
+}
+
+function buildCredentialFromSources(
+  product: QwenworkProduct,
+  sources: readonly Record<string, unknown>[],
+  fallback: { refreshToken?: string; machineId?: string; nowMs: number },
+): QwenworkStoredCredential {
+  const token = pickString(sources, 'device_token', 'token', 'access_token')
+  if (!token) throw new Error('千问办公响应缺少有效的访问令牌')
+  const claims = decodeJwtPayload(token) ?? {}
+  const refreshToken = pickString(sources, 'refresh_token', 'refreshToken') ?? fallback.refreshToken ?? ''
+  const expiresAt = resolveExpiryMs(
+    pickValue(sources, 'expires_at', 'expiresAt'),
+    pickValue(sources, 'expires_in', 'expiresIn'),
+    claims['exp'],
+    fallback.nowMs,
+  ) ?? (fallback.nowMs + 3600_000)
+  const refreshExpiresAt = resolveExpiryMs(
+    pickValue(sources, 'refresh_token_expires_at', 'refreshTokenExpiresAt'),
+    pickValue(sources, 'refresh_token_expires_in', 'refreshTokenExpiresIn'),
+    undefined,
+    fallback.nowMs,
+  )
+  const userId = pickString(sources, 'user_id', 'userId') ?? asNonEmptyString(claims['user_id']) ?? asNonEmptyString(claims['sub'])
+  const sub = pickString(sources, 'sub') ?? asNonEmptyString(claims['sub'])
+  const nickname = pickString(sources, 'user_name', 'username', 'nickname', 'name') ?? asNonEmptyString(claims['username']) ?? asNonEmptyString(claims['name'])
+  const cred: QwenworkCredential = {
+    access_token: token,
+    refresh_token: refreshToken,
+    expires_at: expiresAt,
+    client_id: product.clientId,
+    redirect_uri: product.redirectUri,
+    site: product.site,
+  }
+  if (refreshExpiresAt !== undefined) cred.refresh_token_expires_at = refreshExpiresAt
+  if (fallback.machineId) cred.login_device_id = fallback.machineId
+  if (userId) cred.user_id = userId
+  if (sub) cred.sub = sub
+  if (nickname) cred.nickname = nickname
+  const firstSource = sources[0] ?? {}
+  const orgId = asNonEmptyString(firstSource['biz_org_id']) ?? asNonEmptyString(claims['biz_org_id'])
+    ?? asNonEmptyString(firstSource['org_id']) ?? asNonEmptyString(claims['org_id'])
+  const teamId = asNonEmptyString(firstSource['team_id']) ?? asNonEmptyString(claims['team_id'])
+  // 对齐 ref-qwenwork/src/protocol/auth/credentials.ts:197-206：
+  // 显式 target/accountTarget 优先，否则 biz_org_id / org_id / team_id 非空判为 'biz'，其余为 'c'。
+  const explicitTarget = firstSource['target'] === 'biz' || firstSource['target'] === 'c'
+    ? firstSource['target']
+    : firstSource['accountTarget'] === 'biz' || firstSource['accountTarget'] === 'c'
+      ? firstSource['accountTarget']
+      : undefined
+  const target: 'c' | 'biz' = explicitTarget ?? (orgId || teamId ? 'biz' : 'c')
+  const stored: QwenworkStoredCredential = { ...cred, target }
+  if (teamId) stored.team_id = teamId
+  return stored
+}
+
+function baseHeaders(product: QwenworkProduct, withJson = false): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'User-Agent': product.userAgent,
+  }
+  if (withJson) headers['Content-Type'] = 'application/json'
+  return headers
+}
+
+function combineAbortSignals(signals: readonly (AbortSignal | undefined)[], timeoutMs?: number): AbortSignal {
+  const list: AbortSignal[] = []
+  for (const s of signals) if (s) list.push(s)
+  if (timeoutMs !== undefined && timeoutMs > 0) list.push(AbortSignal.timeout(timeoutMs))
+  return AbortSignal.any(list)
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('千问办公登录轮询已取消'))
+      return
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      reject(new Error('千问办公登录轮询已取消'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+let cachedMachineId: string | undefined
+
+function getOrCreateQwenworkMachineId(): string {
+  if (cachedMachineId) return cachedMachineId
+  let userName = 'unknown-user'
+  try {
+    userName = userInfo().username || userName
+  } catch {
+    // 受限环境下 userInfo 可能抛异常，退回 hostname + site 派生
+  }
+  const hex = createHash('sha256').update(`qwenwork-machine:${hostname()}:${userName}`).digest('hex')
+  // 格式化为 UUID v4 外观的确定性字符串，兼容上游 machine_id 形态校验
+  const h = hex.slice(0, 32).split('')
+  if (h.length === 32) {
+    h[12] = '4'
+    const variantIdx = 16
+    const cur = Number.parseInt(h[variantIdx] ?? '8', 16)
+    h[variantIdx] = ((cur & 0x3) | 0x8).toString(16)
+  }
+  const hexStr = h.join('')
+  cachedMachineId = `${hexStr.slice(0, 8)}-${hexStr.slice(8, 12)}-${hexStr.slice(12, 16)}-${hexStr.slice(16, 20)}-${hexStr.slice(20, 32)}`
+  return cachedMachineId
+}
+
+export function createPkcePair(): { verifier: string; challenge: string } {
+  const verifier = randomBytes(48).toString('base64url')
+  const challenge = createHash('sha256').update(verifier).digest('base64url')
+  return { verifier, challenge }
+}
+
+export function buildQwenworkAuthUrl(params: {
+  product: QwenworkProduct
+  challenge: string
+  nonce: string
+  machineId: string
+}): string {
+  const qs = new URLSearchParams({
+    challenge: params.challenge,
+    challenge_method: 'S256',
+    nonce: params.nonce,
+    machine_id: params.machineId,
+    client_id: params.product.clientId,
+    redirect_uri: params.product.redirectUri,
+  })
+  return `${params.product.gatewayBaseUrl}/device/selectAccounts?${qs.toString()}`
+}
+
+export function openQwenworkBrowser(url: string): boolean {
+  // 仅允许 https 链接，防止 file://、javascript: 或自定义协议注入
+  if (!url.startsWith('https://')) return false
+  try {
+    let child: ReturnType<typeof spawn>
+    if (process.platform === 'win32') {
+      child = spawn('rundll32', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore' })
+    } else if (process.platform === 'darwin') {
+      child = spawn('open', [url], { detached: true, stdio: 'ignore' })
+    } else {
+      child = spawn('xdg-open', [url], { detached: true, stdio: 'ignore' })
+    }
+    // spawn 失败（如 ENOENT）异步 emit 'error'，无监听会抛未捕获异常杀宿主进程
+    child.on('error', () => {})
+    child.unref()
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function startQwenworkLoginFlow(options: {
+  product: QwenworkProduct
+  fetchImpl?: typeof fetch
+  openBrowser?: (url: string) => boolean | Promise<boolean>
+  intervalMs?: number
+  timeoutMs?: number
+  now?: () => number
+  signal?: AbortSignal
+}): QwenworkLoginFlowHandle {
+  const { product } = options
+  const { verifier, challenge } = createPkcePair()
+  const nonce = randomUUID() // 服务端严格校验 nonce 必须是 UUID 格式，非 UUID 会返回 INVALID_DEVICE_FLOW(query not_allowed)
+  const machineId = getOrCreateQwenworkMachineId()
+  const loginUrl = buildQwenworkAuthUrl({ product, challenge, nonce, machineId })
+
+  const controller = new AbortController()
+  const externalSignal = options.signal
+  const onExternalAbort = (): void => controller.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort()
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+
+  const openFn = options.openBrowser ?? openQwenworkBrowser
+  try {
+    void Promise.resolve(openFn(loginUrl)).catch(() => false)
+  } catch {
+    // 浏览器唤起失败不阻断后台轮询，用户可手动打开 loginUrl。
+  }
+
+  const result = pollQwenworkDeviceToken({
+    product,
+    nonce,
+    verifier,
+    challenge,
+    machineId,
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    ...(options.intervalMs !== undefined ? { intervalMs: options.intervalMs } : {}),
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.now ? { now: options.now } : {}),
+    signal: controller.signal,
+  }).finally(() => {
+    externalSignal?.removeEventListener('abort', onExternalAbort)
+  })
+  // 防 close() 或外部 signal 取消后调用方未立即 await result 触发宿主 unhandledRejection 崩溃。
+  // 不吞掉原 result 的 reject 语义，调用方仍可正常 await handle.result。
+  void result.catch(() => {})
+
+  return {
+    loginUrl,
+    result,
+    close: () => {
+      controller.abort()
+    },
+  }
+}
+
+export async function pollQwenworkDeviceToken(options: {
+  product: QwenworkProduct
+  nonce: string
+  verifier: string
+  fetchImpl?: typeof fetch
+  intervalMs?: number
+  timeoutMs?: number
+  signal?: AbortSignal
+  machineId?: string
+  challenge?: string
+  now?: () => number
+}): Promise<QwenworkCredential> {
+  const { product, nonce, verifier } = options
+  const fetcher = options.fetchImpl ?? globalThis.fetch
+  const intervalMs = options.intervalMs ?? DEFAULT_POLL_INTERVAL_MS
+  const timeoutMs = options.timeoutMs ?? DEFAULT_POLL_TIMEOUT_MS
+  const deadline = Date.now() + timeoutMs
+  const qs = new URLSearchParams({ nonce, verifier, challenge_method: 'S256' })
+  const url = `${product.gatewayBaseUrl}/api/v1/deviceToken/poll?${qs.toString()}`
+  // 参考实现为 GET；若上游对特定网关只开放 POST（405），回退 POST 一次并沿用。
+  let method: 'GET' | 'POST' = 'GET'
+  let postFallbackUsed = false
+  let transientRetries = 0
+
+  while (true) {
+    if (options.signal?.aborted) throw new Error('千问办公登录已取消')
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw new Error('千问办公扫码登录超时，请重试')
+
+    const signal = combineAbortSignals([options.signal], Math.min(SINGLE_REQUEST_TIMEOUT_MS, Math.max(1, remaining)))
+    const init: RequestInit = method === 'GET'
+      ? { method: 'GET', headers: baseHeaders(product), signal }
+      : { method: 'POST', headers: baseHeaders(product, true), body: JSON.stringify({ nonce, verifier, challenge_method: 'S256' }), signal }
+
+    let response: Response
+    try {
+      response = await fetcher(url, init)
+    } catch (err) {
+      if (options.signal?.aborted) throw new Error('千问办公登录已取消')
+      const leftAfterErr = deadline - Date.now()
+      if (leftAfterErr <= 0) throw err
+      await sleepWithSignal(Math.min(intervalMs, leftAfterErr), options.signal)
+      continue
+    }
+
+    if (response.status === 405 && !postFallbackUsed) {
+      postFallbackUsed = true
+      method = 'POST'
+      continue
+    }
+
+    // 404 表示授权尚未完成（pending），继续轮询
+    if (response.status === 404) {
+      const left404 = deadline - Date.now()
+      if (left404 <= 0) throw new Error('千问办公扫码登录超时，请重试')
+      await sleepWithSignal(Math.min(intervalMs, left404), options.signal)
+      continue
+    }
+
+    // 非 200/404：5xx/429 瞬时错误最多连续重试 2 次（共 3 次），其余 4xx 立即抛错，避免网关异常死等 5 分钟
+    if (response.status !== 200) {
+      const errText = await response.text()
+      if (response.status >= 500 || response.status === 429) {
+        if (transientRetries < 2 && deadline - Date.now() > intervalMs) {
+          transientRetries += 1
+          const left5xx = deadline - Date.now()
+          await sleepWithSignal(Math.min(intervalMs, Math.max(1, left5xx)), options.signal)
+          continue
+        }
+      }
+      throw new Error(`千问办公设备授权轮询失败（HTTP ${response.status}）${redactErrorSnippet(errText)}`)
+    }
+    transientRetries = 0
+
+    const bodyText = await response.text()
+    let body: Record<string, unknown> = {}
+    try {
+      const parsed: unknown = JSON.parse(bodyText)
+      if (isRecord(parsed)) body = parsed
+    } catch {
+      // 200 非 JSON 响应按 pending 处理
+    }
+    const inner = isRecord(body['data']) ? body['data'] : undefined
+    const sources: Record<string, unknown>[] = inner ? [inner, body] : [body]
+    const token = pickString(sources, 'token', 'device_token', 'access_token')
+    const errCode = (pickString(sources, 'error', 'code', 'status') ?? '').toLowerCase()
+    const explicitDenied = ['access_denied', 'expired_token', 'expired', 'denied', 'rejected', 'authorization_failed'].some((k) => errCode.includes(k))
+
+    if (token) {
+      // 上游参考实现恒返回 nonce/code_challenge；若响应携带 nonce（含 data 内层）则必须一致防串号。
+      // 未返回 nonce 字段时兼容放行（部分代理网关裁剪字段）。
+      const bodyNonce = pickString(sources, 'nonce')
+      if (bodyNonce !== undefined && bodyNonce !== nonce) {
+        throw new Error('设备登录响应 nonce 与本次授权不匹配，请重新登录')
+      }
+      const expectedChallenge = options.challenge ?? createHash('sha256').update(verifier).digest('base64url')
+      const bodyChallenge = pickString(sources, 'code_challenge')
+      if (bodyChallenge !== undefined && bodyChallenge !== expectedChallenge) {
+        throw new Error('设备登录响应 challenge 与本次授权不匹配，请重新登录')
+      }
+      return buildCredentialFromSources(product, sources, {
+        nowMs: options.now ? options.now() : Date.now(),
+        ...(options.machineId ? { machineId: options.machineId } : {}),
+      })
+    }
+
+    if (explicitDenied) {
+      throw new Error(`千问办公设备授权被拒绝或已过期（${redactErrorSnippet(bodyText) || errCode}）`)
+    }
+
+    const leftAfter = deadline - Date.now()
+    if (leftAfter <= 0) throw new Error('千问办公扫码登录超时，请重试')
+    await sleepWithSignal(Math.min(intervalMs, leftAfter), options.signal)
+  }
+}
+
+function redactErrorSnippet(text: string, maxLen = 200): string {
+  if (!text) return ''
+  const redacted = text
+    .replace(/("(?:access_token|refresh_token|device_token|token|personal_token)"\s*:\s*")[^"]*(")/gi, '$1[REDACTED]$2')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~-]+/gi, '$1[REDACTED]')
+    .slice(0, maxLen)
+  return redacted ? `: ${redacted}` : ''
+}
+
+export async function refreshQwenworkCredential(
+  product: QwenworkProduct,
+  credential: QwenworkStoredCredential,
+  fetchImpl?: typeof fetch,
+): Promise<QwenworkCredential> {
+  const fetcher = fetchImpl ?? globalThis.fetch
+  const refreshToken = credential.refresh_token
+  if (!refreshToken) throw new Error('缺少 refresh_token，无法续期千问办公凭据')
+  const teamId = typeof credential.team_id === 'string' ? credential.team_id.trim() : ''
+
+  let base: Record<string, unknown>
+  if (credential.target === 'biz') {
+    // 关键：biz 无 team_id 时绝不带 target:'biz'，否则上游报 400 INVALID_REFRESH_REQUEST。
+    base = teamId !== ''
+      ? { refresh_token: refreshToken, target: 'biz', team_id: teamId }
+      : { refresh_token: refreshToken }
+  } else {
+    base = { refresh_token: refreshToken, target: 'c' }
+  }
+  const body = { ...base, client_id: product.clientId, redirect_uri: product.redirectUri }
+
+  const response = await fetcher(`${product.gatewayBaseUrl}/api/v1/deviceToken/refresh`, {
+    method: 'POST',
+    headers: baseHeaders(product, true),
+    body: JSON.stringify(body),
+    signal: combineAbortSignals([], SINGLE_REQUEST_TIMEOUT_MS),
+  })
+  if (!response.ok) {
+    throw new Error(`千问办公令牌续期失败（HTTP ${response.status}）`)
+  }
+  const root: unknown = await response.json()
+  const record = isRecord(root) ? root : {}
+  const inner = isRecord(record['data']) ? record['data'] : undefined
+  const sources = inner ? [inner, record] : [record]
+  // 注意 pickString 键顺序：device_token 优先于 token（参考实现 token-refresh.ts）。
+  const nextToken = pickString(sources, 'device_token', 'token', 'access_token')
+  if (!nextToken) throw new Error('千问办公续期响应缺少有效令牌')
+  const claims = decodeJwtPayload(nextToken) ?? {}
+  const nextRefreshToken = pickString(sources, 'refresh_token', 'refreshToken') ?? credential.refresh_token
+  const nextExpiresAt = resolveExpiryMs(
+    pickValue(sources, 'expires_at', 'expiresAt'),
+    pickValue(sources, 'expires_in', 'expiresIn'),
+    claims['exp'],
+    Date.now(),
+  )
+  const nextRefreshExp = resolveExpiryMs(
+    pickValue(sources, 'refresh_token_expires_at', 'refreshTokenExpiresAt'),
+    pickValue(sources, 'refresh_token_expires_in', 'refreshTokenExpiresIn'),
+    undefined,
+    Date.now(),
+  )
+  const next: QwenworkStoredCredential = {
+    ...credential,
+    access_token: nextToken,
+    refresh_token: nextRefreshToken,
+    expires_at: nextExpiresAt ?? credential.expires_at,
+    site: credential.site ?? product.site,
+    client_id: product.clientId,
+    redirect_uri: product.redirectUri,
+  }
+  if (nextRefreshExp !== undefined) next.refresh_token_expires_at = nextRefreshExp
+  return next
+}
+
+export async function exchangeQwenworkPat(
+  product: QwenworkProduct,
+  pat: string,
+  fetchImpl?: typeof fetch,
+): Promise<QwenworkStoredCredential> {
+  const trimmed = pat.trim()
+  if (!trimmed) throw new Error('千问办公 PAT 不能为空')
+  const fetcher = fetchImpl ?? globalThis.fetch
+  // 对齐 ref-qwenwork/src/protocol/auth/pat-exchange.ts：请求体字段为 personal_token。
+  const response = await fetcher(`${product.gatewayBaseUrl}/api/v1/jobToken/exchange`, {
+    method: 'POST',
+    headers: baseHeaders(product, true),
+    body: JSON.stringify({ personal_token: trimmed }),
+    signal: combineAbortSignals([], SINGLE_REQUEST_TIMEOUT_MS),
+  })
+  if (!response.ok) {
+    throw new Error(`千问办公 PAT 兑换失败（HTTP ${response.status}）`)
+  }
+  const root: unknown = await response.json()
+  const record = isRecord(root) ? root : {}
+  const inner = isRecord(record['data']) ? record['data'] : undefined
+  const sources = inner ? [inner, record] : [record]
+  return buildCredentialFromSources(product, sources, { nowMs: Date.now(), machineId: getOrCreateQwenworkMachineId() })
+}
+
+function tryDecryptAesGcm(c: Buffer, aesKey: Buffer): Record<string, unknown> | undefined {
+  if (c.length < 29 || aesKey.length !== 32) return undefined
+  try {
+    const nonce = c.subarray(0, 12)
+    const tag = c.subarray(c.length - 16)
+    const ciphertext = c.subarray(12, c.length - 16)
+    const decipher = createDecipheriv('aes-256-gcm', aesKey, nonce)
+    decipher.setAuthTag(tag)
+    const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8')
+    const parsed: unknown = JSON.parse(plain)
+    return isRecord(parsed) ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function decryptAuthV2Buffer(raw: Buffer, aesKey: Buffer): Record<string, unknown> | undefined {
+  // 移植自真机验证脚本 qw-probe.mjs：二进制头长度可能是 3/4/5 字节，或 base64 文本形态。
+  const candidates = [raw.subarray(4), raw.subarray(3), raw.subarray(5)]
+  for (const c of candidates) {
+    const result = tryDecryptAesGcm(c, aesKey)
+    if (result) return result
+  }
+  if (raw.subarray(0, 3).toString('ascii') === 'v10') {
+    const txt = raw.toString('utf8').replace(/^v10\.?/, '').trim()
+    const result = tryDecryptAesGcm(Buffer.from(txt, 'base64'), aesKey)
+    if (result) return result
+  }
+  return undefined
+}
+
+function dpapiUnprotectToBase64(cipherBlobB64: string): Buffer {
+  const psCode = [
+    "$ErrorActionPreference = 'Stop'",
+    'Add-Type -AssemblyName System.Security',
+    '$keyBlob = [Convert]::FromBase64String(\'' + cipherBlobB64 + '\')',
+    "if ($keyBlob.Length -gt 5 -and [Text.Encoding]::ASCII.GetString($keyBlob, 0, 5) -eq 'DPAPI') { $keyBlob = $keyBlob[5..($keyBlob.Length - 1)] }",
+    '$key = [System.Security.Cryptography.ProtectedData]::Unprotect($keyBlob, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
+    '[Console]::Out.Write([Convert]::ToBase64String($key))',
+  ].join('\n')
+  const encoded = Buffer.from(psCode, 'utf16le').toString('base64')
+  const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], {
+    encoding: 'utf8',
+    timeout: 20_000,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim()
+  const keyBuf = Buffer.from(out, 'base64')
+  if (keyBuf.length !== 32) throw new Error('DPAPI 解出的 AES 密钥长度非 32 字节')
+  return keyBuf
+}
+
+export async function importQwenworkDesktopCredential(
+  product: QwenworkProduct,
+  options?: { appDataDir?: string; fetchImpl?: typeof fetch; aesKey?: Buffer },
+): Promise<{ ok: boolean; credential?: QwenworkStoredCredential; reason?: string }> {
+  const appDataDir = options?.appDataDir ?? process.env['APPDATA'] ?? ''
+  if (!appDataDir) return { ok: false, reason: '未找到 APPDATA 目录' }
+
+  let authFile = ''
+  let localStateFile = ''
+  for (const dirName of product.desktopUserDataDirs) {
+    const userDir = join(appDataDir, dirName)
+    const authCandidate = join(userDir, 'auth-v2.dat')
+    const localCandidate = join(userDir, 'Local State')
+    if (existsSync(authCandidate) && existsSync(localCandidate)) {
+      authFile = authCandidate
+      localStateFile = localCandidate
+      break
+    }
+  }
+  if (!authFile || !localStateFile) {
+    return { ok: false, reason: '未找到桌面端 auth-v2.dat 与 Local State 文件' }
+  }
+
+  let aesKey = options?.aesKey
+  if (!aesKey) {
+    if (process.platform !== 'win32') {
+      return { ok: false, reason: '当前平台不支持 DPAPI 自动读取桌面密钥' }
+    }
+    try {
+      const localState: unknown = JSON.parse(readFileSync(localStateFile, 'utf8'))
+      const encryptedKeyB64 = isRecord(localState) && isRecord(localState['os_crypt'])
+        ? asNonEmptyString(localState['os_crypt']['encrypted_key'])
+        : undefined
+      if (!encryptedKeyB64) return { ok: false, reason: 'Local State 缺少 os_crypt.encrypted_key' }
+      const rawKeyBlob = Buffer.from(encryptedKeyB64, 'base64')
+      const cipherBlob = rawKeyBlob.subarray(0, 5).toString('ascii') === 'DPAPI' ? rawKeyBlob.subarray(5) : rawKeyBlob
+      aesKey = dpapiUnprotectToBase64(cipherBlob.toString('base64'))
+    } catch (dpErr) {
+      return { ok: false, reason: `DPAPI 解密密钥失败: ${dpErr instanceof Error ? dpErr.message : String(dpErr)}` }
+    }
+  }
+
+  const decrypted = decryptAuthV2Buffer(readFileSync(authFile), aesKey)
+  if (!decrypted) return { ok: false, reason: 'auth-v2.dat 解密失败' }
+
+  const token = typeof decrypted['token'] === 'string' ? decrypted['token'].trim() : ''
+  if (!token || token === PLACEHOLDER_DESKTOP_TOKEN) {
+    return { ok: false, reason: '桌面凭据为占位 token，请先在桌面端完成登录' }
+  }
+  const claims = decodeJwtPayload(token)
+  if (!claims || token.split('.').length !== 3) {
+    return { ok: false, reason: '桌面凭据 token 不是有效的 JWT' }
+  }
+
+  const refreshToken = asNonEmptyString(decrypted['refreshToken']) ?? asNonEmptyString(decrypted['refresh_token']) ?? ''
+  const nowMs = Date.now()
+  const expiresAt = resolveExpiryMs(decrypted['expiresAt'] ?? decrypted['expires_at'], undefined, claims['exp'], nowMs) ?? nowMs
+  const orgId = asNonEmptyString(claims['biz_org_id']) ?? asNonEmptyString(claims['org_id'])
+  const teamId = asNonEmptyString(claims['team_id'])
+  const explicitTarget = decrypted['target'] === 'biz' || decrypted['target'] === 'c'
+    ? decrypted['target']
+    : decrypted['accountTarget'] === 'biz' || decrypted['accountTarget'] === 'c'
+      ? decrypted['accountTarget']
+      : undefined
+  const target: 'c' | 'biz' = explicitTarget ?? (orgId || teamId ? 'biz' : 'c')
+  const deviceId = asNonEmptyString(decrypted['loginDeviceId']) ?? asNonEmptyString(decrypted['login_device_id']) ?? getOrCreateQwenworkMachineId()
+  const credential: QwenworkStoredCredential = {
+    access_token: token,
+    refresh_token: refreshToken,
+    expires_at: expiresAt,
+    client_id: product.clientId,
+    redirect_uri: product.redirectUri,
+    site: product.site,
+    login_device_id: deviceId,
+    target,
+  }
+  if (teamId) credential.team_id = teamId
+  if (typeof claims['sub'] === 'string') credential.sub = claims['sub']
+  if (typeof claims['user_id'] === 'string') credential.user_id = claims['user_id']
+
+  if (expiresAt <= nowMs + 60_000 && refreshToken) {
+    try {
+      const refreshed = await refreshQwenworkCredential(product, credential, options?.fetchImpl)
+      return { ok: true, credential: refreshed }
+    } catch {
+      return { ok: false, reason: '桌面登录态已过期且自动续期失败，请重新登录' }
+    }
+  }
+
+  return { ok: true, credential }
+}

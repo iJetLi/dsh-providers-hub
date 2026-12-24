@@ -121,6 +121,10 @@ import type { MagicrewCredential } from './magicrew-auth.js'
 import { fetchMagicrewBalance, fetchMagicrewBalanceDetailed } from './magicrew-credits.js'
 import { MagicrewService } from './magicrew.js'
 import { MAGICREW, MAGICREW_INTL } from './magicrew-product.js'
+import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
+import { QwenworkAuth } from './qwenwork-auth.js'
+import { QwenworkAdapter, registerQwenworkLlm } from './qwenwork-adapter.js'
+import { type QwenworkCredential } from './qwenwork.js'
 import type { MagicrewProduct } from './magicrew-product.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
 import { fetchAstudioBalanceDetailed, fetchAstudioCreditBalance } from './astudio-credits.js'
@@ -1337,6 +1341,26 @@ export const probeById: Record<string, NonNullable<ProviderRuntime['probe']>> = 
           headers: devecoAuthHeaders({ access_token: accessToken }),
           signal: signal ?? AbortSignal.timeout(10_000),
         }),
+    }),
+  },  // 千问办公（国内 / 国际）：探测只喂目标凭据，绝不传 accountPool（不污染池内模型限流标记）。
+  qwenwork: {
+    createProbeAdapter: (ref, credential) => new QwenworkAdapter({
+      product: QWENWORK,
+      credentialRef: credentialRef(ref),
+      resolveCredential: async () => credential as QwenworkCredential,
+      getAccessToken: async () => (credential as QwenworkCredential).access_token,
+      refresh: async () => {},
+      fetchFor: (accountId) => getChannelFetcher(QWENWORK.id, accountId),
+    }),
+  },
+  qwenworkintl: {
+    createProbeAdapter: (ref, credential) => new QwenworkAdapter({
+      product: QWENWORKINTL,
+      credentialRef: credentialRef(ref),
+      resolveCredential: async () => credential as QwenworkCredential,
+      getAccessToken: async () => (credential as QwenworkCredential).access_token,
+      refresh: async () => {},
+      fetchFor: (accountId) => getChannelFetcher(QWENWORKINTL.id, accountId),
     }),
   },
 }
@@ -7527,6 +7551,40 @@ async function fetchBalanceReading(
   //    本仓库「缺一处就静默失效」的形态已经复发过多次（`SELF_HEAL_REFRESHABLE_PROVIDERS`、
   //    `WIRED_EXPIRY_PROVIDERS` 等）⇒ 凡是「靠可选成员挂钩」的表，**判据必须打在
   //    行为上**，源码/类型级断言只能当辅助。
+  // ===== 千问办公（国内 qwenwork / 国际 qwenworkintl）实例化与四协议适配器注册 =====
+  const qwenworkAuth = new QwenworkAuth(ctx, { product: QWENWORK })
+  const qwenworkintlAuth = new QwenworkAuth(ctx, { product: QWENWORKINTL })
+  ctx.effect(() => () => { qwenworkAuth.stop(); qwenworkintlAuth.stop() }, 'jet-hub: qwenwork auth lifecycle')
+  let activeQwenworkAccountId = ''
+  let activeQwenworkIntlAccountId = ''
+  const qwenworkResolveCredential = createCredentialResolver<QwenworkCredential>(
+    { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { activeQwenworkAccountId = id ?? '' } },
+    { product: QWENWORK, readCredential: (refName) => qwenworkAuth.currentCredential(refName), fallback: { kind: 'ref', refName: QWENWORK.defaultCredentialRef }, throwIfAllRateLimited: throwIfAllAccountsRateLimited },
+  )
+  const qwenworkintlResolveCredential = createCredentialResolver<QwenworkCredential>(
+    { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { activeQwenworkIntlAccountId = id ?? '' } },
+    { product: QWENWORKINTL, readCredential: (refName) => qwenworkintlAuth.currentCredential(refName), fallback: { kind: 'ref', refName: QWENWORKINTL.defaultCredentialRef }, throwIfAllRateLimited: throwIfAllAccountsRateLimited },
+  )
+  const qwenworkAdapter = registerQwenworkLlm(ctx, {
+    product: QWENWORK,
+    credentialRef: credentialRef(QWENWORK.defaultCredentialRef),
+    resolveCredential: (modelId, sessionId) => qwenworkResolveCredential(modelId, sessionId),
+    accountPool: pool,
+    getAccessToken: async () => (await qwenworkAuth.currentCredential())?.access_token ?? '',
+    fetchFor: (accountId) => getChannelFetcher(QWENWORK.id, accountId),
+    currentAccountId: () => activeQwenworkAccountId,
+    readImage: makeReadImage(ctx),
+  })
+  const qwenworkintlAdapter = registerQwenworkLlm(ctx, {
+    product: QWENWORKINTL,
+    credentialRef: credentialRef(QWENWORKINTL.defaultCredentialRef),
+    resolveCredential: (modelId, sessionId) => qwenworkintlResolveCredential(modelId, sessionId),
+    accountPool: pool,
+    getAccessToken: async () => (await qwenworkintlAuth.currentCredential())?.access_token ?? '',
+    fetchFor: (accountId) => getChannelFetcher(QWENWORKINTL.id, accountId),
+    currentAccountId: () => activeQwenworkIntlAccountId,
+    readImage: makeReadImage(ctx),
+  })
   const modelAdapters: Record<string, ModelCatalogSource> = {
     // `codearts` 是 registerCodeArtsLlm 返回的**适配器实例**（与 CodeArtsAuth
     // 服务实例 `service` 不同名，故这里可以简写）。
@@ -7599,6 +7657,8 @@ async function fetchBalanceReading(
     //    判据读的是 `listAllModels()` 那份**不套黑名单**的全量目录，表里缺它
     //    ⇒「关闭整个 provider」时漏写黑名单 ⇒「显示已关闭、模型仍可选用」。
     deveco: pruned(DEVECO.id, devecoAdapter),
+    qwenwork: pruned(QWENWORK.id, qwenworkAdapter),
+    qwenworkintl: pruned(QWENWORKINTL.id, qwenworkintlAdapter),
     magicrew: pruned(MAGICREW.id, magicrewAdapter),
     // MagiCrew 国际站（2026-11-01）：与国内版同款剪枝，目录/黑名单逻辑共用。
     magicrewintl: pruned(MAGICREW_INTL.id, magicrewIntlAdapter),
@@ -8121,6 +8181,8 @@ async function fetchBalanceReading(
       // ⚠️ 腾讯 Marvis（2026-11-09）：必须**单独一行**。漏加 = 它不进注册表
       //    ⇒ 续期 / 积分 / 探测三条链路全部**静默失效**。
       //    ⚠️ 位置：必须在 `['magicrew', …]` 之前（与 registry 声明序一致）。
+      ['qwenwork', qwenworkAuth],
+      ['qwenworkintl', qwenworkintlAuth],
       ['marvis', marvisAuth],
       // ⚠️ 超级麦吉（Magicrew，2026-10-29）：值必须是 `registerJetHubRpc` 的
       //    `auths.magicrew` 是**同一个对象**，否则守卫用例布在该实例上的 spy
@@ -8401,6 +8463,8 @@ async function fetchBalanceReading(
     // ⚠️ MagiCrew 国际站（2026-11-01）：必须与上面 `['magicrewintl', magicrewIntlAuth]`
     //    是**同一个实例**，否则 spec 布在该实例上的 spy 收不到调用。
     magicrewintl: magicrewIntlAuth,
+    qwenwork: qwenworkAuth,
+    qwenworkintl: qwenworkintlAuth,
     // ⚠️ AgnesCode（2026-11-19）：值必须是与上面 registry 数组里
     //    `['agnescode', agnescode]` **同一个实例**，否则
     //    `provider-runtime-wiring.spec.ts` 布在该实例上的 spy 收不到调用；

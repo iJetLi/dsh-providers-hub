@@ -1,0 +1,423 @@
+/**
+ * src/qwenwork-maas.ts —— QwenWork MaaS Session Broker
+ *
+ * 协议行为对齐参考实现（MIT）：
+ * - ref-qwenwork/src/protocol/maas/session-broker.ts：
+ *   · T1 → POST {gatewayBaseUrl}/api/desktop-sessions
+ *     body: { session_id, client_type: 'desktop', client_version }，Bearer 为 T1；
+ *     响应字段 access_token / base_url / expires_at_ms / ttl_ms，兼容 data 包裹。
+ *   · ttl/2 轮换：now - mintedAtMs >= ttlMs / 2 时
+ *     POST {baseUrl}/v1/access-tokens/exchange（Bearer 为旧 T2，body { session_id }）；
+ *     响应缺 expires_at_ms / ttl_ms 时按原 ttl_ms 顺延；轮换失败回退 desktop-sessions 重铸（Spec 2.3）。
+ *   · 不写死任何 maasBaseUrl（base_url 必须由响应下发）。
+ * - ref-qwenwork/src/protocol/headers.ts：
+ *   · DESKTOP_CLIENT_REQUEST_SOURCE = 'qwenwork_desktop'
+ *   · buildMaasRequestHeaders 的 x-mm-* 头与 device-type 映射。
+ */
+
+import { createHash, randomUUID } from 'node:crypto'
+
+export interface MaasSessionCredential {
+  accessToken: string
+  baseUrl: string
+  sessionId: string
+  expiresAtMs: number
+  ttlMs: number
+}
+
+/** 与 QwenworkProduct 结构兼容的最小产品配置（避免并行任务文件耦合）。 */
+export interface QwenworkMaasProductLike {
+  gatewayBaseUrl: string
+  clientVersion: string
+  userAgent: string
+}
+
+export interface QwenworkMaasBrokerOptions {
+  product: QwenworkMaasProductLike
+  getHostToken: () => Promise<{ token: string; accountKey: string; endpoint: string }>
+  fetchForEndpoint?: (endpoint: string) => typeof fetch
+  now?: () => number
+  /** 显式注入 fetch（低于 fetchForEndpoint（优先级：fetchForEndpoint > fetchImpl > 全局 fetch）），便于测试或自定义代理。 */
+  fetchImpl?: typeof fetch
+}
+
+const DESKTOP_CLIENT_REQUEST_SOURCE = 'qwenwork_desktop'
+const DEFAULT_TTL_MS = 3_600_000
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** 带 HTTP 状态码的错误，便于上层识别 401/403 触发重试。 */
+export class QwenworkMaasHttpError extends Error {
+  readonly status: number
+  readonly body: string
+
+  constructor(message: string, status: number, body: string) {
+    super(message)
+    this.name = 'QwenworkMaasHttpError'
+    this.status = status
+    this.body = body
+  }
+}
+
+function sha256Hex(input: string): string {
+  return createHash('sha256').update(input, 'utf8').digest('hex')
+}
+
+/**
+ * 规范化桌面端 session_id：
+ * - 空值 / 空白返回 undefined；
+ * - 标准 UUID 转小写返回；
+ * - 非 UUID 字符串映射为稳定、符合 RFC4122 v5 版本位与 variant 位的 UUID。
+ */
+export function normalizeDesktopSessionUuid(sessionId?: string): string | undefined {
+  const trimmed = sessionId?.trim()
+  if (!trimmed) return undefined
+  if (UUID_RE.test(trimmed)) return trimmed.toLowerCase()
+  const bytes = createHash('sha256').update(`dsh-qwenwork-session:${trimmed}`, 'utf8').digest().subarray(0, 16)
+  bytes[6] = (bytes[6] & 0x0f) | 0x50 // version 5
+  bytes[8] = (bytes[8] & 0x3f) | 0x80 // variant 10xx
+  const hex = bytes.toString('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+function resolveDeviceType(): string {
+  switch (process.platform) {
+    case 'win32':
+      return 'windows'
+    case 'darwin':
+      return 'macos'
+    case 'linux':
+      return 'linux'
+    default:
+      return 'unknown'
+  }
+}
+
+/** 对齐 ref-qwenwork/src/protocol/headers.ts 的 buildMaasRequestHeaders。 */
+export function maasRequestHeaders(params: {
+  token: string
+  sessionId: string
+  userAgent: string
+  anthropicVersion?: string
+  accept?: string
+  extraHeaders?: Record<string, string>
+}): Record<string, string> {
+  return {
+    ...params.extraHeaders,
+    Authorization: `Bearer ${params.token}`,
+    'Content-Type': 'application/json',
+    Accept: params.accept ?? 'text/event-stream',
+    'x-session-id': params.sessionId,
+    'x-mm-client-request-id': randomUUID(),
+    'x-mm-client-trace-id': randomUUID().replaceAll('-', ''),
+    'x-mm-client-request-source': DESKTOP_CLIENT_REQUEST_SOURCE,
+    'x-mm-device-type': resolveDeviceType(),
+    ...(params.userAgent ? { 'User-Agent': params.userAgent } : {}),
+    ...(params.anthropicVersion ? { 'anthropic-version': params.anthropicVersion } : {}),
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** 同时支持顶层字段与 data 嵌套字段（顶层优先）。 */
+function unwrapField(payload: unknown, key: string): unknown {
+  if (!isRecord(payload)) return undefined
+  if (payload[key] !== undefined && payload[key] !== null) return payload[key]
+  if (isRecord(payload.data)) return payload.data[key]
+  return undefined
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+}
+
+function positiveNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+/** 去掉末尾斜杠与末尾 /v1（含 /v1/），并严格限制为 http(s) URL。 */
+function normalizeMaasBaseUrl(raw: string): string {
+  let base = raw.trim().replace(/\/+$/, '')
+  base = base.replace(/\/v1$/i, '').replace(/\/+$/, '')
+  let parsed: URL
+  try {
+    parsed = new URL(base)
+  } catch {
+    throw new Error(`Invalid MaaS base_url (not a valid URL): ${raw}`)
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Invalid MaaS base_url protocol (only http/https allowed): ${raw}`)
+  }
+  return base
+}
+
+/** host.endpoint 为合法 http(s) URL 时优先作为网关 origin，否则回退 product.gatewayBaseUrl。 */
+function resolveGatewayOrigin(hostEndpoint: string, fallbackGateway: string): string {
+  const trimmed = hostEndpoint.trim().replace(/\/+$/, '')
+  if (trimmed) {
+    try {
+      const parsed = new URL(trimmed)
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return trimmed
+    } catch {
+      // 非 URL 字符串（如测试标签 "ep-cn"）走 product.gatewayBaseUrl
+    }
+  }
+  return fallbackGateway.replace(/\/+$/, '')
+}
+
+/** 兼容 expires_at_ms（毫秒）与 expires_at（秒级 <1e12 乘 1000）。 */
+function readExpiresAtMs(payload: unknown): number | undefined {
+  const ms = positiveNumber(unwrapField(payload, 'expires_at_ms'))
+  if (ms !== undefined) return ms
+  const raw = positiveNumber(unwrapField(payload, 'expires_at'))
+  if (raw === undefined) return undefined
+  return raw < 1e12 ? raw * 1000 : raw
+}
+
+interface CachedSession {
+  credential: MaasSessionCredential
+  mintedAtMs: number
+  /** 用于 invalidate 时与当前 T1 指纹匹配的辅助信息（可选） */
+  t1Fingerprint?: string
+}
+
+interface HostTokenInfo {
+  token: string
+  accountKey: string
+  endpoint: string
+}
+
+export class QwenworkMaasSessionBroker {
+  private readonly options: QwenworkMaasBrokerOptions
+  /** 以 accountKey + 规范化 sessionUuid 为主键，避免 T1 刷新后堆积孤儿缓存。 */
+  private readonly cache = new Map<string, CachedSession>()
+  private readonly inflight = new Map<string, Promise<MaasSessionCredential>>()
+  /** 每个缓存键的代次：invalidate 命中时递增，迟到结果绝不写回共享缓存。 */
+  private readonly generations = new Map<string, number>()
+  private defaultSessionId: string | undefined
+
+  constructor(options: QwenworkMaasBrokerOptions) {
+    this.options = options
+  }
+
+  private now(): number {
+    return this.options.now ? this.options.now() : Date.now()
+  }
+
+  /** fetchForEndpoint 用于按 host.endpoint 获取底层 fetch（如代理/特殊 TLS 配置）。 */
+  private pickFetch(endpoint: string): typeof fetch {
+    if (this.options.fetchForEndpoint) return this.options.fetchForEndpoint(endpoint)
+    if (this.options.fetchImpl) return this.options.fetchImpl
+    return globalThis.fetch.bind(globalThis)
+  }
+
+  private cacheKey(host: HostTokenInfo, sessionUuid: string): string {
+    // 键同时包含账号身份与 T1 指纹：同账号 T1 刷新走轮换复用 baseUrl 语义由 invalidate 触发重铸，
+    // 不同 T1（跨账号或刷新）绝不直接串用旧 token；同 accountKey 的旧键由 pruneStaleKeys 回收。
+    const identity = host.accountKey && host.accountKey.trim() !== ''
+      ? host.accountKey
+      : 'anon'
+    return `${identity}:${sessionUuid}:${sha256Hex(host.token).slice(0, 16)}`
+  }
+
+  private pruneStaleKeys(host: HostTokenInfo, sessionUuid: string, keepKey: string): void {
+    if (!host.accountKey) return
+    const prefix = `${host.accountKey}:${sessionUuid}:`
+    for (const key of [...this.cache.keys(), ...this.inflight.keys()]) {
+      if (!key.startsWith(prefix) || key === keepKey) continue
+      // 仅清理非在途的过期/旧缓存键，避免打断其他仍引用旧 token 的在途调用
+      if (this.cache.has(key) && !this.inflight.has(key)) this.cache.delete(key)
+    }
+  }
+
+  async resolve(sessionId?: string, signal?: AbortSignal): Promise<MaasSessionCredential> {
+    const normalized = normalizeDesktopSessionUuid(sessionId)
+    if (normalized === undefined) {
+      this.defaultSessionId ??= randomUUID()
+    }
+    const sessionUuid = normalized ?? (this.defaultSessionId as string)
+
+    const host = await this.options.getHostToken()
+    const key = this.cacheKey(host, sessionUuid)
+    this.pruneStaleKeys(host, sessionUuid, key)
+    const generation = this.generations.get(key) ?? 0
+
+    const cached = this.cache.get(key)
+    if (cached && !this.needsRotation(cached)) {
+      return { ...cached.credential }
+    }
+
+    const pending = this.inflight.get(key)
+    if (pending) return pending
+
+    // 外层统一负责写回与清理：仅当当前 inflight 仍是本 task 且代次未变才落缓存。
+    const task: Promise<MaasSessionCredential> = this.loadOrRotate(host, sessionUuid, cached, signal)
+      .then((entry) => {
+        if (this.inflight.get(key) === task && (this.generations.get(key) ?? 0) === generation) {
+          this.cache.set(key, entry)
+        }
+        return { ...entry.credential }
+      })
+      .finally(() => {
+        if (this.inflight.get(key) === task) this.inflight.delete(key)
+      })
+
+    this.inflight.set(key, task)
+    return task
+  }
+
+  private needsRotation(cached: CachedSession): boolean {
+    const nowMs = this.now()
+    const { expiresAtMs, ttlMs } = cached.credential
+    // ttl/2 轮换判据：提前留出 ttlMs/2 的安全余量（expiresAtMs - now <= ttlMs/2）
+    const halfTtl = ttlMs > 0 ? ttlMs / 2 : 0
+    return nowMs >= cached.mintedAtMs + halfTtl || (expiresAtMs > 0 && nowMs >= expiresAtMs - halfTtl)
+  }
+
+  private async loadOrRotate(
+    host: HostTokenInfo,
+    sessionUuid: string,
+    cached: CachedSession | undefined,
+    signal?: AbortSignal,
+  ): Promise<CachedSession> {
+    if (cached) {
+      try {
+        return await this.exchangeAccessToken(host.endpoint, cached.credential, sessionUuid, signal)
+      } catch (err) {
+        if (signal?.aborted) throw err
+        // Spec 2.3：轮换失败则重新走 desktop-sessions 铸新 T2
+      }
+    }
+    return this.mintDesktopSession(host.endpoint, host.token, sessionUuid, signal)
+  }
+
+  private async postJson(
+    endpoint: string,
+    url: string,
+    bearer: string,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const fetchFn = this.pickFetch(endpoint)
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${bearer}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'x-mm-client-request-source': DESKTOP_CLIENT_REQUEST_SOURCE,
+    }
+    if (this.options.product.userAgent) headers['User-Agent'] = this.options.product.userAgent
+
+    const res = await fetchFn(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
+    })
+    const text = await res.text()
+    if (res.status !== 200 && res.status !== 201) {
+      throw new QwenworkMaasHttpError(`QwenWork MaaS request failed (HTTP ${res.status}) at ${url}`, res.status, text)
+    }
+    try {
+      return JSON.parse(text) as unknown
+    } catch {
+      throw new Error(`QwenWork MaaS response is not valid JSON (HTTP ${res.status}) at ${url}`)
+    }
+  }
+
+  private async mintDesktopSession(
+    endpoint: string,
+    t1Token: string,
+    sessionUuid: string,
+    signal?: AbortSignal,
+  ): Promise<CachedSession> {
+    const gateway = resolveGatewayOrigin(endpoint, this.options.product.gatewayBaseUrl)
+    const payload = await this.postJson(
+      endpoint,
+      `${gateway}/api/desktop-sessions`,
+      t1Token,
+      {
+        session_id: sessionUuid,
+        client_type: 'desktop',
+        client_version: this.options.product.clientVersion,
+      },
+      signal,
+    )
+
+    const accessToken = nonEmptyString(unwrapField(payload, 'access_token'))
+    if (!accessToken) throw new Error('desktop-sessions response missing access_token')
+    const baseUrlRaw = nonEmptyString(unwrapField(payload, 'base_url'))
+    if (!baseUrlRaw) throw new Error('desktop-sessions response missing base_url')
+    const baseUrl = normalizeMaasBaseUrl(baseUrlRaw)
+
+    const nowMs = this.now()
+    const respExpiresAt = readExpiresAtMs(payload)
+    const ttlMs =
+      positiveNumber(unwrapField(payload, 'ttl_ms')) ??
+      (respExpiresAt !== undefined && respExpiresAt > nowMs ? respExpiresAt - nowMs : DEFAULT_TTL_MS)
+    const expiresAtMs = respExpiresAt ?? nowMs + ttlMs
+    const respSessionId = normalizeDesktopSessionUuid(nonEmptyString(unwrapField(payload, 'session_id')))
+
+    return {
+      mintedAtMs: nowMs,
+      t1Fingerprint: sha256Hex(t1Token).slice(0, 16),
+      credential: {
+        accessToken,
+        baseUrl,
+        sessionId: respSessionId ?? sessionUuid,
+        expiresAtMs,
+        ttlMs,
+      },
+    }
+  }
+
+  private async exchangeAccessToken(
+    endpoint: string,
+    current: MaasSessionCredential,
+    sessionUuid: string,
+    signal?: AbortSignal,
+  ): Promise<CachedSession> {
+    const payload = await this.postJson(
+      endpoint,
+      `${current.baseUrl}/v1/access-tokens/exchange`,
+      current.accessToken,
+      { session_id: current.sessionId || sessionUuid, ttl_ms: current.ttlMs },
+      signal,
+    )
+    const accessToken = nonEmptyString(unwrapField(payload, 'access_token'))
+    if (!accessToken) throw new Error('access-tokens/exchange response missing access_token')
+
+    const nowMs = this.now()
+    const ttlMs = positiveNumber(unwrapField(payload, 'ttl_ms')) ?? current.ttlMs
+    const expiresAtMs = readExpiresAtMs(payload) ?? nowMs + ttlMs
+
+    return {
+      mintedAtMs: nowMs,
+      credential: {
+        accessToken,
+        baseUrl: current.baseUrl,
+        sessionId: current.sessionId,
+        expiresAtMs,
+        ttlMs,
+      },
+    }
+  }
+
+  invalidate(sessionId?: string, accessToken?: string): void {
+    const normalized = sessionId !== undefined ? normalizeDesktopSessionUuid(sessionId) : undefined
+
+    const matches = (key: string, entry?: CachedSession): boolean => {
+      if (normalized !== undefined && !key.includes(`:${normalized}:`)) return false
+      if (accessToken !== undefined && (entry === undefined || entry.credential.accessToken !== accessToken)) return false
+      return true
+    }
+
+    // 传入 accessToken 时，若缓存里没有或 token 不匹配，但当前在途请求可能代表已刷新 token，也不应打断在途。
+    for (const key of new Set([...this.cache.keys(), ...this.inflight.keys()])) {
+      if (!matches(key, this.cache.get(key))) continue
+      this.generations.set(key, (this.generations.get(key) ?? 0) + 1)
+      this.inflight.delete(key)
+      this.cache.delete(key)
+    }
+  }
+}

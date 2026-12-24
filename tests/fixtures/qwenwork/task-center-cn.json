@@ -1,0 +1,850 @@
+{
+  "campaign": {
+    "alias": "task-center",
+    "name": "任务中心",
+    "status": "PUBLISHED"
+  },
+  "tasks": [
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_5571bc82-6042-4c9f-a882-79b178302fea",
+      "alias": "task-center",
+      "name": "帮你推进一件卡住的事",
+      "description": "梳理卡点、完善方案、推进工作等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我正在处理【你正在做的事】，目前卡在【具体困难】，希望得到【结果】。请根据我的需求选择合适的方式，完成一个有用的结果或可交付的第一步。不预设成果格式，也不只给泛泛建议。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 4,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_0523cdf4-8980-4508-a6dc-88e9b8707e75",
+      "alias": "task-center",
+      "name": "帮我生成「我的 12 月成长计划」",
+      "description": "能力提升、学习安排、习惯培养等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我想在12月提升【能力或方向】，目前的情况是【现状或主要困难】，可以投入【时间或精力】。请制定适合我的成长计划，明确练习安排、阶段目标和检验进步的方法，避免空泛或安排过满。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 5,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_f9b36329-dee2-4ae2-88b8-6e1165fb2f18",
+      "alias": "task-center",
+      "name": "把内容做成重点清晰的 PPT",
+      "description": "工作汇报、方案介绍、经验分享等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我准备向【听众】介绍【主题或现有材料】，希望通过这份 PPT【达到的目的】。请梳理讲述主线，制作或优化一份重点清晰、可编辑的 PPT，配合适的版式与必要图表，不虚构数据或案例。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 6,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_08982a4c-f7ee-482b-8399-b5a86e835ce3",
+      "alias": "task-center",
+      "name": "把你的想法做成专属网页",
+      "description": "产品官网、活动介绍、作品展示、个人主页等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我想做一个展示【主题或内容】的网页，给【目标人群】看，希望他们【了解什么或采取什么行动】。请设计合适的页面结构，制作可预览的展示型网页，检查内容与基本功能，不擅自公开发布。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 7,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_a8dd64bf-a24a-4665-ad50-39d4830a0227",
+      "alias": "task-center",
+      "name": "制作或修改一张专属图片",
+      "description": "海报、封面、配图、图片修改等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我想【制作新图或修改图片】，用于【用途】，具体要求是【画面内容或修改要求】。请用标准档模型、1K 分辨率，一次只出 1 张；修改已有图片时，只改指定部分，其余保留。生成前先报一下模型和尺寸，我确认后再执行；不满意时只按我指出的地方重跑一次，不要反复重试。",
+      "priority": 8,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_95d20a8c-7e4d-4cbe-a9d3-d7ac969ff9be",
+      "alias": "task-center",
+      "name": "给你的场景配一段专属音乐",
+      "description": "活动暖场、演示开场、视频配乐等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "请为【使用场景】创作一段音乐，希望营造【氛围或情绪】。请根据用途选择合适的风格，结合时长、人声或歌词要求，生成可播放的音乐，让节奏和情绪符合场景。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 9,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_d017e23c-4c61-4ac6-bc7c-81cf3c896f2d",
+      "alias": "task-center",
+      "name": "定时刷热点资讯发给我",
+      "description": "资讯速览、热点事件、政策变化等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我想关注【感兴趣的行业/主题】的资讯，仅取权威信源（官方/主流媒体），并设置定时任务。先用3–5句概括本期要点，然后分条列出标题/摘要/链接，按时间倒序；最后给出3–5个延伸的关键词。先在对话中发给我，根据反馈调整后，再固定形式。",
+      "priority": 10,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_703362a3-5808-4cf6-b9c3-1c48b2ccfe4e",
+      "alias": "task-center",
+      "name": "重要消息一出现立即提醒",
+      "description": "及时提醒、异常预警、定向通知等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "设置一个自动任务，关注办公软件中【群聊名称或联系人】的消息，当新消息命中【关键词】或@我时，通过单聊提醒我，并附上该来源消息的总结和待办。只提醒、不代为回复、不扩大监听范围。",
+      "priority": 11,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_2a7a765f-3749-4e6d-9f13-da4b895f2158",
+      "alias": "task-center",
+      "name": "把零散想法整理成文档",
+      "description": "项目方案、工作总结、说明材料等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我想写一份【文档主题或用途】，给【阅读对象】看，主要内容是【想法或现有材料】。请帮我梳理内容与结构，生成清晰、可编辑的 Word 初稿；有草稿、模板或参考材料时，结合材料整理，不虚构事实。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 12,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_45eec5cc-f9fb-4f63-ae83-740a24b46891",
+      "alias": "task-center",
+      "name": "把杂乱信息整理成实用表格",
+      "description": "信息登记、进度管理、预算计算等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我想用表格【要记录、管理或计算的事情】，目前有【已有资料，或写“从零制作”】。请设计合适的字段、公式和布局，生成实用的 Excel；没有数据时制作可填写的模板，检查关键公式并说明使用方法。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 13,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_e8a365dc-8f4a-450a-809d-749823d845c4",
+      "alias": "task-center",
+      "name": "从长篇 PDF 中抓住重点",
+      "description": "长文总结、信息提取、内容分析等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我想阅读【PDF文件】，用于【阅读目的】，重点想弄清楚【关心的问题】。请围绕需求提炼重点、提取信息或分析内容，标注页码或章节，区分原文与分析；先给核心结果，无法读取或未覆盖的部分明确说明。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 14,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_52a110f8-bb12-45c7-8c8c-27944d1900b2",
+      "alias": "task-center",
+      "name": "整理好数据，找出关键发现",
+      "description": "数据清洗、分类合并、趋势分析等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "请帮我整理和分析【数据或材料】，重点回答【想弄清楚的问题】。请检查字段与统计口径，按需清洗、去重、合并或分析，选择合适的结果形式，保留原始数据，区分事实、假设与待核实项。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 15,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_f2eb01a2-2b73-472d-83cc-16bf07691265",
+      "alias": "task-center",
+      "name": "做一个让人参与的互动网页",
+      "description": "互动教学、团队破冰、知识测验、趣味游戏等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我想为【参与对象】做一个用于【教学、培训、团队活动等场景】的互动网页，希望达到【预期效果】。请选择合适的互动形式，制作可体验的网页并检查操作与反馈，不默认增加账号、多人同步或结果收集。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 16,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_7ee11e47-ab26-4b1d-b77b-b6b063752acb",
+      "alias": "task-center",
+      "name": "把你关心的问题查清楚",
+      "description": "行业趋势、产品对比、工作课题等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我想研究【主题或问题】，用于【了解、比较或决策的目的】，重点关注【想弄清楚的问题】。请查找并核验相关资料，形成围绕需求展开的调研报告，保留来源与日期，说明主要结论、依据和不确定之处。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 17,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_cbf9f1b1-c348-4021-8a5d-47077f68d734",
+      "alias": "task-center",
+      "name": "把一次工作经历复盘明白",
+      "description": "项目复盘、活动总结、经验提炼等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我想复盘【一次工作经历或项目】，原本希望【预期目标】，实际情况是【结果和关键过程】。请对照目标梳理做得好的地方、存在的问题和改进方向，提炼值得保留的做法，区分事实与原因假设，不虚构经历。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 18,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_bd996455-3c7d-4dd0-93c6-43d9b9971586",
+      "alias": "task-center",
+      "name": "把复杂内容整理成思维导图",
+      "description": "知识梳理、资料阅读、思路整理等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我想把【资料、知识内容或零散想法】整理成思维导图，用于【学习、汇报或规划等用途】。请理清核心主题、层级和关系，生成可查看的思维导图，区分已有内容与新增建议，不补造原文结论。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 19,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_45c7a813-5e54-4223-9f7b-210efe1eb4d4",
+      "alias": "task-center",
+      "name": "把一个目标拆成可行步骤",
+      "description": "项目推进、活动筹备、学习安排等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我想完成【目标】，目前进展是【已完成和待完成的部分】，需要考虑【时间要求、限制或难点】。请拆成可执行步骤，明确每步交付物、依赖和优先级，并协助开展最先能做的一步，不自动创建待办或日历。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 20,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_2c53dfa0-ed1a-4b84-b9ed-102d69bafb39",
+      "alias": "task-center",
+      "name": "把想说的话写得清楚得体",
+      "description": "工作邮件、消息回复、通知说明等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我需要向【沟通对象】表达【事情及背景】，希望达到【沟通目的】。请帮我写一段清楚、得体、可直接使用的文案，不虚构事实，不擅自作出承诺，也不替我发送。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 21,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_711a0caa-c56c-4926-ba64-4c5c49c82eca",
+      "alias": "task-center",
+      "name": "按时给我健康小提示",
+      "description": "喝水提醒、起身护眼、作息管理等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我希望在【工作日或其他时间】，按【你想要的频次】，通过办公软件的单聊提醒我【喝水、起身活动或休息等内容】。请设置定时任务，只发送约定提醒，不执行其他操作。",
+      "priority": 22,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_02e20882-6fa3-40c2-bc81-75b0e2a7dddd",
+      "alias": "task-center",
+      "name": "帮我把近期问题做成「避坑手册」",
+      "description": "问题复盘、经验总结、风险提醒等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我近期在【工作或场景】中遇到【问题或经历】，希望以后避免【容易重复出现的情况】。请整理成实用的避坑手册，说明风险信号、应对方法和检查要点，区分已知事实与原因假设，不虚构经历。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 23,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_6834a258-1e45-4f92-9a32-b4ac15ae151e",
+      "alias": "task-center",
+      "name": "把一个不懂的知识学明白",
+      "description": "概念理解、知识入门、难点讲解等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我想学明白【知识或问题】，目前理解到【已有认识或困惑】，用于【学习或使用场景】。请从适合我的难度开始，用例子解释关键概念，通过简短问答检查理解，针对不懂的地方继续讲解，不只给资料摘要。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 24,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_81c0cf78-c0a7-406b-95bc-6785d942b8cd",
+      "alias": "task-center",
+      "name": "把一场会议准备得更有效",
+      "description": "会议议程、讨论梳理、决策准备等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我准备召开一场关于【会议主题】的会议，参与者是【人员或角色】，希望达成【结果】。请设计聚焦目标的议程，梳理需要讨论的问题、提前准备的材料和待决策事项，避免议题过散，不替我预约或发送邀请。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 25,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_745bece6-717e-41c1-bf58-22daa9f76078",
+      "alias": "task-center",
+      "name": "会后结论自动转成群聊消息",
+      "description": "会议行动项、任务分配、落实跟踪等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "设置一个自动任务，当【办公软件】中的会议结束且纪要可读取后，自动整理。按照会议结论、待确认项、任务分工，整理成简洁的、结构化的群聊消息，单聊给我确认。我确认后，可创建待办。",
+      "priority": 26,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_3bf152d3-0f3e-418e-bef5-5db63655d965",
+      "alias": "task-center",
+      "name": "把一份文件转换成需要的格式",
+      "description": "文档、图片、音频等文件格式转换",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我想把【原文件】转换为【目标格式】，用于【使用场景】。请保留原有内容与结构，生成可正常打开的文件，检查转换后的内容和排版，不覆盖原文件。无法保留的部分明确说明。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 27,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_c0d6b6bc-636f-4816-b436-73fe76bbe445",
+      "alias": "task-center",
+      "name": "把数据做成清楚直观的看板",
+      "description": "指标展示、分类筛选、趋势对比等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "请把【数据或材料】做成可交互看板，重点关注【指标或想弄清楚的问题】，支持按【分类或比较方式】查看。请选择合适的图表，说明统计口径，检查展示与筛选功能，不虚构数据或原因。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 28,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_5563282f-a30e-4044-b4c3-96111072aa97",
+      "alias": "task-center",
+      "name": "把一场重要对话提前练一遍",
+      "description": "面试练习、方案答辩、客户沟通等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "我准备进行【对话场景】，对方是【沟通对象】，希望达到【目标】。请扮演对方，与我逐轮练习，根据我的回答继续追问；练习后指出表达和应对中的改进点，给出具体建议，不只生成对话脚本。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 29,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_bed5663f-cfca-4599-b9e9-164930034574",
+      "alias": "task-center",
+      "name": "把聊天里的信息自动转待办",
+      "description": "需求收集、任务指派、进度跟催等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "设置一个自动任务，当在【群聊名称或联系人】 @我时，自动帮我创建待办。明确待办事项、对接人和截止时间，并关联相关文档。保留待办来源，不重复创建；负责人或期限未明确时先向我确认，不代发聊天消息。",
+      "priority": 30,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_c31acbbd-2dfd-4f19-82fe-dfdd63585344",
+      "alias": "task-center",
+      "name": "检查一份成果有没有漏掉要求",
+      "description": "交付检查、申请材料、方案验收等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "请检查【成果或材料】是否符合【要求或标准】，用于【提交或使用场景】。请逐项核对，列出已符合、缺漏和待确认的内容，说明依据与修改建议，不把未提供的信息当作已满足，不擅自修改原文件。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 31,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_92429f58-c1e3-48cd-8857-dd589e42072c",
+      "alias": "task-center",
+      "name": "把一份内容翻译得准确自然",
+      "description": "外文资料、双语介绍、邮件翻译等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "请把【原文或文件】翻译成【目标语言】，用于【使用场景或阅读对象】。请保留原意、关键术语和必要格式，让表达准确自然，提供可直接使用的译文；有歧义的内容明确说明，不擅自增删事实。信息不足时，优先询问影响结果的关键信息；需求明确后直接执行，再根据反馈调整。",
+      "priority": 32,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    },
+    {
+      "allow_repeat_execution": false,
+      "fatigue_period_seconds": null,
+      "latest_execution_status": null,
+      "next_executable_at": null,
+      "task_type": "EXECUTION",
+      "task_id": "rw_9ec3c83e-a031-494b-92b0-159206f3dccd",
+      "alias": "task-center",
+      "name": "群里有人咨询自动答复",
+      "description": "常见咨询、知识问答、自动派单等",
+      "icon_url": "https://img.alicdn.com/example/icon.png",
+      "prompt": "设置一个自动任务，当办公软件的【需关注的群聊】中出现【跟我相关的咨询】时，依据【知识库或官方资料】自动回复。拿不准时不发送，单聊我处理，不编造答案或擅自承诺。",
+      "priority": 33,
+      "task_status": "ENABLED",
+      "benefits": [
+        {
+          "alias": "task-center",
+          "benefit_id": "qy_249d901c-de3b-4476-88b3-066df1a67ff9",
+          "name": "做任务奖励 30 积分",
+          "benefit_type": "POINTS",
+          "quantity": 30,
+          "period_type": "monthly_credits"
+        }
+      ],
+      "session_id": null,
+      "can_execute": true,
+      "sold_out": false
+    }
+  ],
+  "next_offset": null
+}

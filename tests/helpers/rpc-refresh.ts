@@ -92,6 +92,7 @@ export const REFRESH_PROVIDERS = [
   //    —— 没有 refresh 端点，但 `refreshAccountCredential` 仍按统一接口做
   //    有效性对账并回写池内 `expiresAt`）。
   'modelscope',
+  'qwenwork', 'qwenworkintl',
   // ⚠️ **Codely**（Unity，2026-10-22 A6）：有真实 refresh 端点（`POST /auth/refresh`，
   //    实测 200 且 `refresh_token` 不轮换），`refreshAccountCredential` 续期并回写凭据 +
   //    池内 `expiresAt` ⇒ 不属 loomy / zcode 那类豁免。

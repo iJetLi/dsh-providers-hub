@@ -1,0 +1,1031 @@
+{
+  "schema_version": 2,
+  "catalog": [
+    {
+      "key": "flash",
+      "i18n": {
+        "display_name": {
+          "en": "Standard",
+          "zh": "标准"
+        },
+        "description": {
+          "zh": "办公文档类畅用，图片音视频等多模态按量计积分"
+        }
+      },
+      "is_default": true,
+      "frontier": false,
+      "price_factor": 0,
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i4/O1CN01OxdrO326l7HbHvl3Y_!!6000000007701-55-tps-24-24.svg",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": true,
+      "max_input_tokens": 1000000,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 1000000,
+          "is_default": true
+        },
+        "200K": {
+          "token_count": 200000
+        },
+        "400K": {
+          "token_count": 400000
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": [
+        {
+          "kind": "promotion",
+          "labels": {
+            "en": "Free for Members",
+            "zh": "会员限免"
+          }
+        }
+      ],
+      "promotion": {
+        "badge": {
+          "en": "Free for Members",
+          "zh": "会员限免"
+        },
+        "active": true,
+        "ruleId": "ffm-1",
+        "timezone": "Asia/Shanghai",
+        "windowEnd": "23:59",
+        "windowStart": "00:00"
+      }
+    },
+    {
+      "key": "pro",
+      "i18n": {
+        "display_name": {
+          "en": "Pro",
+          "zh": "高级"
+        },
+        "description": {
+          "en": "Balanced performance for complex tasks",
+          "zh": "性能均衡，擅长复杂任务"
+        }
+      },
+      "is_default": false,
+      "frontier": false,
+      "price_factor": 1,
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i1/O1CN013DjiLM1utZCXMDYDO_!!6000000006095-55-tps-24-24.svg",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": false,
+      "max_input_tokens": 1000000,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 1000000,
+          "is_default": true
+        },
+        "200K": {
+          "token_count": 200000
+        },
+        "400K": {
+          "token_count": 400000
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": [],
+      "model_params": {
+        "reasoning_effort": "high"
+      },
+      "thinking_config": {
+        "effort": "high"
+      }
+    },
+    {
+      "key": "qwen4-max",
+      "i18n": {
+        "display_name": {
+          "en": "Qwen4-Max",
+          "zh": "Qwen4-Max"
+        },
+        "description": {
+          "en": "Most capable for demanding tasks",
+          "zh": "强大出众，适合大型任务"
+        }
+      },
+      "is_default": false,
+      "frontier": true,
+      "price_factor": 1.6,
+      "thinking_policy": {
+        "default_level": "auto",
+        "levels": {
+          "auto": {
+            "effort": "high"
+          },
+          "high": {
+            "effort": "max"
+          },
+          "low": {
+            "effort": "low"
+          }
+        }
+      },
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i1/O1CN01ETorFq1Erzz12eLpB_!!6000000000406-55-tps-24-24.svg",
+      "enable": true,
+      "format": "anthropic/messages",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": true,
+      "max_input_tokens": 1000000,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 1000000,
+          "is_default": true
+        },
+        "20k": {
+          "token_count": 200000
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": [],
+      "model_params": {
+        "reasoning_effort": "high"
+      },
+      "thinking_config": {
+        "effort": "high"
+      },
+      "harness_config": {
+        "code_mode": {
+          "enabled": true
+        },
+        "schema_version": 1
+      }
+    },
+    {
+      "key": "qwen3.8-max-preview",
+      "i18n": {
+        "display_name": {
+          "en": "Qwen3.8-Max",
+          "zh": "Qwen3.8-Max"
+        },
+        "description": {
+          "en": "Proven flagship for intensive tasks",
+          "zh": "全维旗舰，驾驭高难任务"
+        }
+      },
+      "is_default": false,
+      "frontier": true,
+      "price_factor": 1.8,
+      "thinking_policy": {
+        "default_level": "auto",
+        "levels": {
+          "auto": {
+            "effort": "medium"
+          },
+          "high": {
+            "effort": "xhigh"
+          },
+          "low": {
+            "effort": "low"
+          }
+        }
+      },
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i4/O1CN01qh4CF31oPtpub82mX_!!6000000005218-55-tps-24-24.svg",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": true,
+      "max_input_tokens": 1000000,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 1000000,
+          "is_default": true
+        },
+        "200K": {
+          "token_count": 200000
+        },
+        "400K": {
+          "token_count": 400000
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": []
+    },
+    {
+      "key": "qwen3.8-flash",
+      "i18n": {
+        "display_name": {
+          "en": "Qwen3.8-Flash",
+          "zh": "Qwen3.8-Flash"
+        },
+        "description": {
+          "en": "Fast and light for routine tasks",
+          "zh": "轻量高效，适合高频任务"
+        }
+      },
+      "is_default": false,
+      "frontier": true,
+      "price_factor": 0.1,
+      "thinking_policy": {
+        "default_level": "auto",
+        "levels": {
+          "auto": {
+            "effort": "medium"
+          },
+          "high": {
+            "effort": "xhigh"
+          },
+          "low": {
+            "effort": "low"
+          }
+        }
+      },
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i1/O1CN01ETorFq1Erzz12eLpB_!!6000000000406-55-tps-24-24.svg",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": true,
+      "max_input_tokens": 1000000,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 1000000,
+          "is_default": true
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": []
+    },
+    {
+      "key": "kimi-k3.2-flash",
+      "i18n": {
+        "display_name": {
+          "en": "Kimi-K3.2-Flash",
+          "zh": "Kimi-K3.2-Flash"
+        },
+        "description": {
+          "en": "Faster, cheaper, built for everyday tasks.",
+          "zh": "更快、更省，适合高频任务"
+        }
+      },
+      "is_default": false,
+      "frontier": true,
+      "price_factor": 0.35,
+      "thinking_policy": {
+        "default_level": "auto",
+        "levels": {
+          "auto": {
+            "effort": "high"
+          },
+          "high": {
+            "effort": "max"
+          },
+          "low": {
+            "effort": "low"
+          }
+        }
+      },
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i1/O1CN01x8KTvF1Y8SvCpsydZ_!!6000000003014-55-tps-24-24.svg",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": true,
+      "max_input_tokens": 999963,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 999963,
+          "is_default": true
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": [
+        {
+          "kind": "promotion",
+          "labels": {
+            "en": "Now Live",
+            "zh": "首发上线"
+          }
+        }
+      ],
+      "promotion": {
+        "badge": {
+          "en": "Now Live",
+          "zh": "首发上线"
+        },
+        "active": true,
+        "ruleId": "kimi-k3.2-flash",
+        "timezone": "Asia/Shanghai",
+        "windowEnd": "23:59",
+        "windowStart": "00:00"
+      },
+      "model_params": {
+        "reasoning_effort": "high"
+      },
+      "thinking_config": {
+        "effort": "high"
+      }
+    },
+    {
+      "key": "minimax-m4",
+      "i18n": {
+        "display_name": {
+          "en": "MiniMax-M4",
+          "zh": "MiniMax-M4"
+        },
+        "description": {
+          "en": "Built for real-time chat, complex agents, and heavy coding",
+          "zh": "覆盖实时对话、复杂 Agent 与重度编程"
+        }
+      },
+      "is_default": false,
+      "frontier": true,
+      "price_factor": 0.64,
+      "thinking_policy": {
+        "default_level": "auto",
+        "levels": {
+          "auto": {
+            "effort": "low"
+          },
+          "high": {
+            "effort": "high"
+          },
+          "low": {
+            "effort": "low"
+          }
+        }
+      },
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i4/O1CN01wOyXbC1zDUtqa29XZ_!!6000000006680-55-tps-24-24.svg",
+      "enable": true,
+      "format": "anthropic/messages",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": false,
+      "max_input_tokens": 500000,
+      "harness": "oc",
+      "context_config": {
+        "50K": {
+          "token_count": 500000,
+          "is_default": true
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": [
+        {
+          "kind": "promotion",
+          "labels": {
+            "en": "Now Live",
+            "zh": "首发上线"
+          }
+        }
+      ],
+      "promotion": {
+        "badge": {
+          "en": "Now Live",
+          "zh": "首发上线"
+        },
+        "active": true,
+        "ruleId": "glm-5.4",
+        "timezone": "Asia/Shanghai",
+        "windowEnd": "23:59",
+        "windowStart": "00:00"
+      }
+    },
+    {
+      "key": "step-5",
+      "i18n": {
+        "display_name": {
+          "en": "Step-5",
+          "zh": "Step-5"
+        },
+        "description": {
+          "en": "Multimodal for CLI, research, and coding",
+          "zh": "多模态，擅长 CLI、深研与编程"
+        }
+      },
+      "is_default": false,
+      "frontier": true,
+      "price_factor": 0.7,
+      "thinking_policy": {
+        "default_level": "auto",
+        "levels": {
+          "auto": {
+            "effort": "high"
+          },
+          "high": {
+            "effort": "max"
+          },
+          "low": {
+            "effort": "low"
+          }
+        }
+      },
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i1/O1CN01BRdayz1iojdMgmNRO_!!6000000004460-55-tps-24-24.svg",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": true,
+      "max_input_tokens": 1000000,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 1000000,
+          "is_default": true
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": [
+        {
+          "kind": "promotion",
+          "labels": {
+            "en": "Now Live",
+            "zh": "首发上线"
+          }
+        }
+      ],
+      "promotion": {
+        "badge": {
+          "en": "Now Live",
+          "zh": "首发上线"
+        },
+        "active": true,
+        "ruleId": "step-5",
+        "timezone": "Asia/Shanghai",
+        "windowEnd": "23:59",
+        "windowStart": "00:00"
+      },
+      "model_params": {
+        "reasoning_effort": "medium"
+      },
+      "thinking_config": {
+        "effort": "medium"
+      }
+    },
+    {
+      "key": "glm-5.4",
+      "i18n": {
+        "display_name": {
+          "en": "GLM-5.4",
+          "zh": "GLM-5.4"
+        },
+        "description": {
+          "en": "Great for coding, multi-step & visual tasks",
+          "zh": "擅长编程，适合多步骤和视觉任务"
+        }
+      },
+      "is_default": false,
+      "frontier": true,
+      "price_factor": 1.2,
+      "thinking_policy": {
+        "default_level": "auto",
+        "levels": {
+          "auto": {
+            "effort": "high"
+          },
+          "high": {
+            "effort": "max"
+          },
+          "low": {
+            "effort": "low"
+          }
+        }
+      },
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i3/O1CN01HmBvRv25HW4O4Sget_!!6000000007501-55-tps-24-24.svg",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": false,
+      "max_input_tokens": 1000000,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 1000000,
+          "is_default": true
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": [],
+      "model_params": {
+        "thinking": {
+          "type": "enabled",
+          "clear_thinking": false
+        },
+        "reasoning_effort": "high"
+      },
+      "thinking_config": {
+        "effort": "high"
+      }
+    },
+    {
+      "key": "ling-3.1-flash",
+      "i18n": {
+        "display_name": {
+          "en": "Ling-3.1-Flash",
+          "zh": "Ling-3.1-Flash"
+        },
+        "description": {
+          "en": "Long-horizon reasoning for office and coding",
+          "zh": "长程推理，擅长办公与编程"
+        }
+      },
+      "is_default": false,
+      "frontier": true,
+      "price_factor": 0.1,
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i4/O1CN01r4bceX1nIk2tkJUc4_!!6000000005067-55-tps-24-24.svg",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": false,
+      "max_input_tokens": 1000000,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 1000000,
+          "is_default": true
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": [
+        {
+          "kind": "promotion",
+          "labels": {
+            "en": "90% OFF",
+            "zh": "限时1折"
+          }
+        }
+      ],
+      "promotion": {
+        "badge": {
+          "en": "90% OFF",
+          "zh": "限时1折"
+        },
+        "active": true,
+        "ruleId": "ling-discount",
+        "timezone": "Asia/Shanghai",
+        "windowEnd": "23:59",
+        "windowStart": "00:00"
+      },
+      "model_params": {
+        "thinking": {
+          "type": "enabled"
+        }
+      }
+    },
+    {
+      "key": "deepseek-flash",
+      "i18n": {
+        "display_name": {
+          "en": "DeepSeek-V4.1-Flash",
+          "zh": "DeepSeek-V4.1-Flash"
+        },
+        "description": {
+          "en": "Visual reasoning, coding, and agentic tasks",
+          "zh": "视觉推理，擅长编程与智能体任务"
+        }
+      },
+      "is_default": false,
+      "frontier": true,
+      "price_factor": 0.1,
+      "thinking_policy": {
+        "default_level": "auto",
+        "levels": {
+          "auto": {
+            "effort": "high"
+          },
+          "high": {
+            "effort": "max"
+          },
+          "low": {
+            "effort": "low"
+          }
+        }
+      },
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i2/O1CN019S68mo1FVqR91dYiI_!!6000000000493-55-tps-24-24.svg",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": true,
+      "max_input_tokens": 1000000,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 1000000,
+          "is_default": true
+        },
+        "200K": {
+          "token_count": 200000
+        },
+        "400K": {
+          "token_count": 400000
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": [],
+      "model_params": {
+        "reasoning_effort": "high"
+      },
+      "thinking_config": {
+        "effort": "high"
+      }
+    },
+    {
+      "key": "deepseek-v4-pro",
+      "i18n": {
+        "display_name": {
+          "en": "Deepseek-V4-Pro",
+          "zh": "Deepseek-V4-Pro"
+        },
+        "description": {
+          "en": "Deep reasoning for math and coding",
+          "zh": "深度推理，擅长数理与编程"
+        }
+      },
+      "is_default": false,
+      "frontier": true,
+      "price_factor": 0.2,
+      "thinking_policy": {
+        "default_level": "auto",
+        "levels": {
+          "auto": {
+            "effort": "high"
+          },
+          "high": {
+            "effort": "max"
+          },
+          "low": {
+            "effort": "low"
+          }
+        }
+      },
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i2/O1CN019S68mo1FVqR91dYiI_!!6000000000493-55-tps-24-24.svg",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": false,
+      "max_input_tokens": 1000000,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 1000000,
+          "is_default": true
+        },
+        "200K": {
+          "token_count": 200000
+        },
+        "400K": {
+          "token_count": 400000
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": []
+    },
+    {
+      "key": "glm-5.3",
+      "i18n": {
+        "display_name": {
+          "en": "GLM-5.3",
+          "zh": "GLM-5.3"
+        },
+        "description": {
+          "en": "1M context for engineering and agents",
+          "zh": "百万上下文，擅长工程与 Agent"
+        }
+      },
+      "is_default": false,
+      "frontier": true,
+      "price_factor": 1.2,
+      "thinking_policy": {
+        "default_level": "auto",
+        "levels": {
+          "auto": {
+            "effort": "high"
+          },
+          "high": {
+            "effort": "max"
+          },
+          "low": {
+            "effort": "low"
+          }
+        }
+      },
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i3/O1CN01HmBvRv25HW4O4Sget_!!6000000007501-55-tps-24-24.svg",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": false,
+      "max_input_tokens": 1000000,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 1000000,
+          "is_default": true
+        },
+        "200K": {
+          "token_count": 200000
+        },
+        "400K": {
+          "token_count": 400000
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": []
+    },
+    {
+      "key": "glm-5.3-flash",
+      "i18n": {
+        "display_name": {
+          "en": "GLM-5.3-Flash",
+          "zh": "GLM-5.3-Flash"
+        },
+        "description": {
+          "en": "Light multimodal for visual coding",
+          "zh": "轻量多模态，擅长视觉编程"
+        }
+      },
+      "is_default": false,
+      "frontier": true,
+      "price_factor": 0.2,
+      "thinking_policy": {
+        "default_level": "auto",
+        "levels": {
+          "auto": {
+            "effort": "high"
+          },
+          "high": {
+            "effort": "max"
+          },
+          "low": {
+            "effort": "low"
+          }
+        }
+      },
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i3/O1CN01HmBvRv25HW4O4Sget_!!6000000007501-55-tps-24-24.svg",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": false,
+      "max_input_tokens": 1000000,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 1000000,
+          "is_default": true
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": [],
+      "model_params": {
+        "reasoning_effort": "high"
+      },
+      "thinking_config": {
+        "effort": "high"
+      }
+    },
+    {
+      "key": "kimi-k3.1-pro",
+      "i18n": {
+        "display_name": {
+          "en": "Kimi-K3.1-Pro",
+          "zh": "Kimi-K3.1-Pro"
+        },
+        "description": {
+          "en": "Long context for UI and research",
+          "zh": "长上下文，擅长前端与深研"
+        }
+      },
+      "is_default": false,
+      "frontier": true,
+      "price_factor": 2.4,
+      "thinking_policy": {
+        "default_level": "auto",
+        "levels": {
+          "auto": {
+            "effort": "high"
+          },
+          "high": {
+            "effort": "max"
+          },
+          "low": {
+            "effort": "low"
+          }
+        }
+      },
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i1/O1CN01x8KTvF1Y8SvCpsydZ_!!6000000003014-55-tps-24-24.svg",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": true,
+      "max_input_tokens": 1000000,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 1000000,
+          "is_default": true
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": [],
+      "model_params": {
+        "reasoning_effort": "high"
+      },
+      "thinking_config": {
+        "effort": "high"
+      }
+    },
+    {
+      "key": "minimax-m3.1-flash",
+      "i18n": {
+        "display_name": {
+          "en": "MiniMax-M3.1-Flash",
+          "zh": "MiniMax-M3.1-Flash"
+        },
+        "description": {
+          "en": "Fast multimodal for office, agents, and coding",
+          "zh": "多模态，擅长办公、Agent 与编程"
+        }
+      },
+      "is_default": false,
+      "frontier": true,
+      "price_factor": 0.8,
+      "thinking_policy": {
+        "default_level": "auto",
+        "levels": {
+          "auto": {
+            "effort": "medium"
+          },
+          "high": {
+            "effort": "high"
+          },
+          "low": {
+            "effort": "low"
+          }
+        }
+      },
+      "show_zero_price_factor": true,
+      "icon": "https://img.alicdn.com/imgextra/i4/O1CN01wOyXbC1zDUtqa29XZ_!!6000000006680-55-tps-24-24.svg",
+      "enable": true,
+      "format": "anthropic/messages",
+      "source": "system",
+      "is_reasoning": true,
+      "is_vl": true,
+      "max_input_tokens": 1000000,
+      "harness": "oc",
+      "context_config": {
+        "1M": {
+          "token_count": 1000000,
+          "is_default": true
+        }
+      },
+      "mode_revision": 1,
+      "tags": [],
+      "badges": [],
+      "model_params": {
+        "reasoning_effort": "low"
+      },
+      "thinking_config": {
+        "effort": "low"
+      }
+    }
+  ],
+  "subtask_routing": {
+    "auto_mode_classifier": {
+      "key": "lite",
+      "format": "openai/chat-completions",
+      "request_overrides": {
+        "reasoning_effort": "none",
+        "max_output_tokens": 128
+      }
+    },
+    "awareness_reflection": {
+      "key": "lite",
+      "format": "openai/chat-completions",
+      "request_overrides": {
+        "reasoning_effort": "none",
+        "max_output_tokens": 128
+      }
+    },
+    "brand_memory": {
+      "key": "glm-5.3-flash",
+      "format": "openai/chat-completions",
+      "request_overrides": {
+        "reasoning_effort": "none",
+        "max_output_tokens": 32768
+      }
+    },
+    "command_intent": {
+      "key": "lite",
+      "format": "openai/chat-completions",
+      "request_overrides": {
+        "reasoning_effort": "none",
+        "max_output_tokens": 128
+      }
+    },
+    "ocr": {
+      "key": "omni",
+      "format": "openai/chat-completions",
+      "request_overrides": {
+        "reasoning_effort": "none",
+        "max_output_tokens": 128
+      }
+    },
+    "prompt_suggestion": {
+      "key": "lite",
+      "format": "openai/chat-completions",
+      "request_overrides": {
+        "reasoning_effort": "none",
+        "max_output_tokens": 128
+      }
+    },
+    "shell_output_summary": {
+      "key": "lite",
+      "format": "openai/chat-completions",
+      "request_overrides": {
+        "reasoning_effort": "none",
+        "max_output_tokens": 128
+      }
+    },
+    "title_generation": {
+      "key": "lite",
+      "format": "openai/chat-completions",
+      "request_overrides": {
+        "reasoning_effort": "none",
+        "max_output_tokens": 128
+      }
+    },
+    "tool_budget_evaluate": {
+      "key": "lite",
+      "format": "openai/chat-completions",
+      "request_overrides": {
+        "reasoning_effort": "none",
+        "max_output_tokens": 128
+      }
+    },
+    "voice_input_learning": {
+      "key": "lite",
+      "format": "openai/chat-completions",
+      "request_overrides": {
+        "reasoning_effort": "none",
+        "max_output_tokens": 128
+      }
+    },
+    "voice_polish": {
+      "key": "lite",
+      "format": "openai/chat-completions",
+      "request_overrides": {
+        "reasoning_effort": "none",
+        "max_output_tokens": 128
+      }
+    },
+    "web_fetch": {
+      "key": "lite",
+      "format": "openai/chat-completions",
+      "request_overrides": {
+        "reasoning_effort": "none",
+        "max_output_tokens": 128
+      }
+    }
+  }
+}

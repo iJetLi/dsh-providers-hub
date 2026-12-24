@@ -290,6 +290,7 @@ export const WRITES_RATE_LIMIT_PROVIDERS: readonly string[] = Object.freeze([
   //    （见 `modelscope-adapter.ts` 的 `modelscopeRetryAfterMs`）。漏登记 =
   //    标记写进去却在 `probeById` 里查不到 ⇒ 「重测 / 重置」清不掉（该陷阱已复发过）。
   'modelscope',
+  'qwenwork', 'qwenworkintl',
   // ⚠️ **本 fork 独有**（qiniu，2026-10-29）：它**会写** `modelRateLimits`
   //    （见 `qiniu-adapter.ts` 的 `qiniuRetryAfterMs`：429 指数退避 / 额度类对齐
   //    UTC+8 次日零点）。漏登记 = 标记写进去却在 `probeById` 里查不到 ⇒

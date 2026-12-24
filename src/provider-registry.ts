@@ -1367,6 +1367,29 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     channel: true,
   },
   {
+    /** 千问办公国内站（issue #273，双站凭据/域名/账号池完全隔离）。 */
+    id: 'qwenwork',
+    label: '千问办公',
+    displayName: '千问办公',
+    logoClass: 'qwenwork',
+    // 无传统每日签到；任务中心只领 REWARD_CLAIM 走 onboardingTasks 域。
+    credits: { balance: true, dailyCheckin: false, onboardingTasks: true },
+    creditPackages: true,
+    rateLimit: true,
+    channel: true,
+  },
+  {
+    /** 千问办公国际站（qwenwork.ai，与国内站账号体系独立）。 */
+    id: 'qwenworkintl',
+    label: '千问办公 (国际)',
+    displayName: '千问办公 (国际)',
+    logoClass: 'qwenwork',
+    credits: { balance: true, dailyCheckin: false, onboardingTasks: true },
+    creditPackages: true,
+    rateLimit: true,
+    channel: true,
+  },
+  {
     // 腾讯 Marvis（2026-11-09 接入）。
     //
     // ## 目录：11 个文本模型（2026-12-23 对齐 magpie 插件）

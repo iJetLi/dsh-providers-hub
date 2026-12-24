@@ -98,7 +98,7 @@ const PROVIDER_IDS = readProviderIds()
 //    `if (provider === 'marvis')` 早退打开），根本不经过本文件的载荷函数。
 //    曾经加进来过，结果它同时进了 ZCode 的渠道白名单 ⇒ 点「+ 新建账号」弹的是
 //    「添加 ZCode 账号」+ cn BigModel / z.ai（用户截图实证）。
-const EXCLUSIVE_FIELDS = ['zcodeProvider', 'accioRegion', 'astudioLoginMethod', 'autoclawMode']
+const EXCLUSIVE_FIELDS = ['zcodeProvider', 'accioRegion', 'astudioLoginMethod', 'autoclawMode', 'qwenworkMode', 'pat']
 
 /**
  * 载荷里带了哪些专属字段（0 个 / 1 个 / 多个）。
@@ -159,7 +159,9 @@ describe('A. 「+ 新建账号」必须按 provider 分支（IKJLK3 A1/A2/A3）'
     }
   })
 
-  it('★ 只有 zcode / accio / astudio / autoclaw / autoclawintl 走渠道弹窗，其余点按钮即登录', () => {
+  it('★ 只有 zcode / accio / astudio / autoclaw / autoclawintl / qwenwork / qwenworkintl 走登录方式弹窗，其余点按钮即登录', () => {
+    expect(newAccountAsksChannel('qwenwork')).toBe(true)
+    expect(newAccountAsksChannel('qwenworkintl')).toBe(true)
     expect(newAccountAsksChannel('zcode')).toBe(true)
     // ⚠ accio 的预选项是**登录区域**：区域决定登录页域名，而区域由服务端按账号
     //   下发、登录前无从推断 ⇒ 选错就登不进去（国际用户拿中国版登录页）。
@@ -179,7 +181,8 @@ describe('A. 「+ 新建账号」必须按 provider 分支（IKJLK3 A1/A2/A3）'
     //   只抽查两三个 provider 的话，新增一个 provider 漏判就会静默溜过去。
     for (const id of PROVIDER_IDS) {
       if (id === 'zcode' || id === 'accio' || id === 'astudio'
-        || id === 'autoclaw' || id === 'autoclawintl') continue
+        || id === 'autoclaw' || id === 'autoclawintl'
+        || id === 'qwenwork' || id === 'qwenworkintl') continue
       expect(newAccountAsksChannel(id), `${id} 不该弹预选窗`).toBe(false)
     }
   })
@@ -200,7 +203,8 @@ describe('A. 「+ 新建账号」必须按 provider 分支（IKJLK3 A1/A2/A3）'
   it('★ 不需要预选的 provider 载荷里**不许**出现任何专属字段（A2：选择被静默丢弃）', () => {
     for (const id of PROVIDER_IDS) {
       if (id === 'zcode' || id === 'accio' || id === 'astudio'
-        || id === 'autoclaw' || id === 'autoclawintl') continue
+        || id === 'autoclaw' || id === 'autoclawintl'
+        || id === 'qwenwork' || id === 'qwenworkintl') continue
       const payload = buildCreateAccountPayload(id, 'zai', 'global')
       expect(payload).toEqual({ provider: id })
       expect(exclusiveFieldsOf(payload as Record<string, unknown>)).toEqual([])
@@ -256,6 +260,18 @@ describe('A. 「+ 新建账号」必须按 provider 分支（IKJLK3 A1/A2/A3）'
     }
   })
 
+  it('★ qwenwork / qwenworkintl 三种登录方式载荷精确字段与互斥性', () => {
+    for (const p of ['qwenwork', 'qwenworkintl']) {
+      expect(buildCreateAccountPayload(p)).toEqual({ provider: p, mode: 'web', qwenworkMode: 'web' })
+      expect(buildCreateAccountPayload(p, undefined, undefined, undefined, undefined, 'web')).toEqual({ provider: p, mode: 'web', qwenworkMode: 'web' })
+      expect(buildCreateAccountPayload(p, undefined, undefined, undefined, undefined, 'local')).toEqual({ provider: p, mode: 'local', qwenworkMode: 'local' })
+      expect(buildCreateAccountPayload(p, undefined, undefined, undefined, undefined, 'pat', ' demo-pat-0001 ')).toEqual({ provider: p, mode: 'pat', qwenworkMode: 'pat', pat: 'demo-pat-0001', token: 'demo-pat-0001' })
+      expect(buildCreateAccountPayload(p, undefined, undefined, undefined, undefined, 'pat', '')).toEqual({ provider: p, mode: 'pat', qwenworkMode: 'pat' })
+      const local = buildCreateAccountPayload(p, 'zai', 'global', 'web', 'sms', 'local')
+      expect(exclusiveFieldsOf(local)).toEqual(['qwenworkMode'])
+    }
+  })
+
   it('★ zcode 的载荷带上渠道（这是它唯一一次选择的落点）', () => {
     expect(buildCreateAccountPayload('zcode', 'zai')).toEqual({ provider: 'zcode', zcodeProvider: 'zai' })
     expect(buildCreateAccountPayload('zcode', 'bigmodel')).toEqual({ provider: 'zcode', zcodeProvider: 'bigmodel' })
@@ -283,7 +299,7 @@ describe('A. 「+ 新建账号」必须按 provider 分支（IKJLK3 A1/A2/A3）'
     expect(jetHubCode, '调用点必须把 accioRegion 一起传给载荷构造器')
       // ⚠️ 2026-10-17 合并后调用点传**五个**实参（astudioLoginMethod 与 autoclawMode
       //    各占一位）。少传任一个 ⇒ 那家的选择**恒为 undefined**、宿主静默回落默认值。
-      .toMatch(/buildCreateAccountPayload\(\s*provider,\s*zcodeProvider,\s*accioRegion,\s*astudioLoginMethod,\s*autoclawMode\s*\)/)
+      .toMatch(/buildCreateAccountPayload\(\s*provider,\s*zcodeProvider,\s*accioRegion,\s*astudioLoginMethod,\s*autoclawMode,\s*qwenworkMode,\s*qwenworkPat\s*\)/)
   })
 })
 

@@ -278,6 +278,8 @@ describe('★★ 接线的**透传**腿（`provider-expiry.ts` 的 `context.cach
     // ⚠️ 2026-12-19：商汤小浣熊 / DevEco Code 接进折算时也接了 cachedBalance 透传。
     'raccoon',
     'deveco',
+    'qwenwork',
+    'qwenworkintl',
   ] as const
 
   it('★★ 所有接了 `cachedBalance` 透传的渠道都必须真的透传（本表即清单）', async () => {

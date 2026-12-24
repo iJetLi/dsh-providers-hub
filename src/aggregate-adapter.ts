@@ -1794,6 +1794,7 @@ export class AggregateAdapter extends LlmAdapter {
     // ⚠️ 豆包（doubao，2026-11-28）：已接入模型目录、余额与临期折算，三处同改
     //    （本数组 + `WIRED_EXPIRY_PROVIDERS` + `createProviderExpiry()`）。
     'doubao',
+    'qwenwork', 'qwenworkintl',
   ])
 
   /**

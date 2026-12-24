@@ -1,0 +1,49 @@
+{
+  "schema_version": 2,
+  "catalog": [
+    {
+      "key": "flash",
+      "display_name": "标准",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "price_factor": 0,
+      "is_vl": true,
+      "is_reasoning": true
+    },
+    {
+      "key": "qwen4-max",
+      "display_name": "Qwen4-Max",
+      "enable": true,
+      "format": "anthropic/messages",
+      "price_factor": 1.6,
+      "is_vl": true,
+      "is_reasoning": true
+    },
+    {
+      "key": "gpt-5.4",
+      "model_variant": "gpt-5.4",
+      "display_name": "GPT-5.4",
+      "enable": true,
+      "format": "openai/responses",
+      "price_factor": 2,
+      "is_vl": true,
+      "is_reasoning": true
+    },
+    {
+      "key": "gemini-3-pro",
+      "protocol": "gemini",
+      "display_name": "Gemini 3 Pro",
+      "enable": true,
+      "format": "openai/chat-completions",
+      "price_factor": 2.5,
+      "is_vl": true,
+      "is_reasoning": true
+    }
+  ],
+  "subtask_routing": {
+    "auto_mode_classifier": {
+      "key": "lite",
+      "format": "openai/chat-completions"
+    }
+  }
+}

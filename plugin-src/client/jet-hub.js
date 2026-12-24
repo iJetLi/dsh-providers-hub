@@ -5373,6 +5373,9 @@ function ProviderPanel({
   const [autoclawMode, setAutoclawMode] = React.useState(
     provider === 'autoclawintl' ? 'zai' : 'local',
   );
+  // 千问办公登录方式：web（网页授权，宿主开系统浏览器）/ local（导入桌面端）/ pat（个人令牌）。
+  const [qwenworkMode, setQwenworkMode] = React.useState('web');
+  const [qwenworkPat, setQwenworkPat] = React.useState('');
   /**
    * ★ 弹窗是否开着（`false` = 关着）。
    *
@@ -5766,6 +5769,7 @@ function ProviderPanel({
   //    这是「autoclaw 系按 id 逐个判」的**第 4 次复发**（RPC 分支 / refName /
   //    new-account 载荷 / 这里），每次症状都不同且都不报错。
   const autoclawDialog = provider === 'autoclaw' || provider === 'autoclawintl';
+  const qwenworkDialog = provider === 'qwenwork' || provider === 'qwenworkintl';
   /**
    * 国际版**没有可用的短信登录**（2026-10-20 审计 P1）。
    *
@@ -6308,6 +6312,15 @@ function ProviderPanel({
       if (Array.isArray(res.errors) && res.errors.length > 0) {
         parts.push(`${res.errors.length} 个失败`);
       }
+      // 千问办公任务中心的 EXECUTION 任务必须到客户端对话完成，一键领取只覆盖
+      // REWARD_CLAIM；暂无可直接领取奖励时给出明确指引，而不是笼统显示「全部失败」。
+      const qwenworkNoClaimable = qwenworkDialog
+        && parts.length === 0
+        && (res.claimed.length === 0)
+        && (res.earned === 0 || res.total === 0);
+      if (qwenworkNoClaimable) {
+        parts.push('当前暂无可直接领取的奖励（需在客户端完成的任务请前往千问办公客户端）');
+      }
       setOnboardingNotice({
         tone: manual.length > 0 || (Array.isArray(res.errors) && res.errors.length > 0)
           ? 'warn' : 'ok',
@@ -6315,7 +6328,7 @@ function ProviderPanel({
         details: [
           `累计已领 ${res.earned} / ${res.total}`,
           ...res.claimed.map((item) => `${item.title} +${item.points}`),
-          ...manual.map((key) => `${key}：需在网页里完成（发一条消息）后才能领`),
+          ...manual.map((key) => `${key}：需前往千问办公客户端完成（对话/交互任务）后才能领`),
           ...(Array.isArray(res.errors) ? res.errors : []).map((item) => `失败：${item}`),
         ],
       });
@@ -7437,9 +7450,13 @@ function ProviderPanel({
       //   （`buildCreateAccountPayload` 内部分支），
       //   其余 provider 的载荷与接入预选弹窗前**逐字节相同**。
       const res = await rpcCall('account.create',
-        // ⚠ 两个 provider 各占一个位置参数（astudio 第 4 位、autoclaw 第 5 位），
-        //    不可合并成一个 —— 载荷字段不同，合并会静默串台（见 new-account.js）。
-        buildCreateAccountPayload(provider, zcodeProvider, accioRegion, astudioLoginMethod, autoclawMode));
+        // ⚠ 各 provider 的专属参数各占独立位置参数，不可合并 —— 载荷字段不同，合并会静默串台。
+        buildCreateAccountPayload(provider, zcodeProvider, accioRegion, astudioLoginMethod, autoclawMode, qwenworkMode, qwenworkPat));
+      // 千问办公弹窗无论成败都已关闭，重置本次选择避免下次打开残留。
+      if (qwenworkDialog) {
+        setQwenworkMode('web');
+        setQwenworkPat('');
+      }
       accountId = res.accountId;
       loginUrl = res.loginUrl;
       console.log('[jet-hub] account.create ok, provider =', provider, ', accountId =', accountId);
@@ -7534,7 +7551,20 @@ function ProviderPanel({
          *   **一个都不改**（`codearts-incognito-login` / `minimax-forced-login` /
          *   `login-link-copy` 三条既有守卫都锚着它们）。
          */
-        if (!loginAutoOpenEnabled()) {
+        // ⚠️ 千问办公 web 模式由宿主后端直接打开系统浏览器（startQwenworkLoginFlow
+        //    默认调 openQwenworkBrowser）。前端这里绝不能再 window.open 一次（否则双开窗）；
+        //    改为展示「已打开浏览器 + 可点击重开授权页」兜底链接，并照常走下方轮询。
+        if (qwenworkDialog) {
+          setLoginUrlForManual(loginUrl);
+          setLoginManualMode(false);
+          setLoginLinkCopied(null);
+          skipClientOpen = true;
+          setProbeNotice({
+            tone: 'ok',
+            text: '已为你打开浏览器授权页；若未自动打开或窗口被拦截，可点下方链接重开授权页。',
+            details: [],
+          });
+        } else if (!loginAutoOpenEnabled()) {
           const manualUrl = typeof res.forcedLoginUrl === 'string' && res.forcedLoginUrl.length > 0
             ? res.forcedLoginUrl
             : loginUrl;
@@ -8929,7 +8959,7 @@ function ProviderPanel({
           'div',
             {
               className: 'dim-jh-zcDialogMask',
-              onClick: () => setPendingLogin(undefined),
+              onClick: () => { setPendingLogin(undefined); setQwenworkMode('web'); setQwenworkPat(''); },
             },
             React.createElement('div', {
               className: 'dim-jh-zcDialog',
@@ -8940,10 +8970,13 @@ function ProviderPanel({
                 //   各问各的东西：渠道 / 区域 / AStudio 登录方式 / AutoClaw 登录方式。
                 astudioDialog ? '添加 AStudio 账号'
                   : autoclawDialog ? '添加 AutoClaw 账号'
+                    : qwenworkDialog ? '添加千问办公账号'
                     : (accioDialog ? '添加 Accio 账号' : '添加 ZCode 账号')),
               React.createElement('p', { className: 'dim-jh-zcDialogHint' },
                 astudioDialog
                   ? '支持导入本机桌面端已登录会话，或在浏览器中打开三合一登录页（支持手机短信/账号密码/微信扫码）。'
+                  : qwenworkDialog
+                    ? '网页授权会打开系统浏览器完成登录；也可导入本机千问办公桌面端已登录凭据，或粘贴个人令牌 PAT。'
                   : autoclawDialog
                     ? (autoclawZaiAvailable
                         ? '请选择登录方式：可直接读取本机已安装并登录的桌面端凭据，或使用 Z.ai 账号在浏览器中授权登录。'
@@ -8952,13 +8985,14 @@ function ProviderPanel({
                         ? 'Accio 的登录页按区域分域名，且区域由服务端按账号下发 —— 登录前'
                           + '无法自动判断。请选择该账号所属的区域，否则会打开打不开的登录页。'
                         : '选择登录渠道后才会打开对应的认证页面。两个渠道的授权页与凭据各自独立，')),
-              (accioDialog || astudioDialog || autoclawDialog)
+              (accioDialog || astudioDialog || autoclawDialog || qwenworkDialog)
                 ? null
                 : React.createElement('p', { className: 'dim-jh-zcDialogHint' },
                     '可用 z.ai（国际）登录另一个账号。'),
               React.createElement('label', { className: 'dim-jh-zcProvider' },
                 astudioDialog ? '登录方式'
-                  : autoclawDialog ? '登录方式' : (accioDialog ? '登录区域' : '登录渠道'),
+                  : autoclawDialog ? '登录方式'
+                  : qwenworkDialog ? '登录方式' : (accioDialog ? '登录区域' : '登录渠道'),
                 // ⚠️⚠️ **原生 `<select>` 已整体删除**（2026-10-17 审计 P2 修复，
                 //    本次合并 astudio 侧时一并采纳 —— astudio 侧原本还留着第四个死 select）。
                 //   原先此处有**四个**各自带 `style:{display:'none'}` 的 `<select>`
@@ -9104,6 +9138,63 @@ function ProviderPanel({
                             )
                           );
                         })
+                  : (qwenworkDialog
+                      ? [
+                          { value: 'web', label: '🌐 网页授权登录 (web)', desc: '自动打开系统浏览器完成千问办公授权登录' },
+                          { value: 'local', label: '💻 导入本机千问办公桌面端登录态 (local)', desc: '读取本机已登录的千问办公桌面端凭据（auth-v2.dat）' },
+                          { value: 'pat', label: '🔑 个人令牌 PAT (pat)', desc: '粘贴千问办公个人访问令牌（PAT）兑换登录凭据' },
+                       ].map((opt) => {
+                         const active = qwenworkMode === opt.value;
+                         return React.createElement('div', {
+                           key: opt.value,
+                           onClick: () => setQwenworkMode(opt.value),
+                           style: {
+                             display: 'flex',
+                             alignItems: 'center',
+                             gap: '10px',
+                             padding: '10px 14px',
+                             borderRadius: '6px',
+                             border: active
+                               ? '1.5px solid var(--dsw-alias-primary, #0284c7)'
+                               : '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.25))',
+                             background: active
+                               ? 'var(--dsw-alias-primary-tint, rgba(2, 132, 199, 0.1))'
+                               : 'var(--dsw-alias-bg-layer-2, transparent)',
+                             cursor: 'pointer',
+                             transition: 'all 0.15s ease',
+                             userSelect: 'none',
+                           },
+                         },
+                           React.createElement('div', {
+                             style: {
+                               width: '14px',
+                               height: '14px',
+                               borderRadius: '50%',
+                               border: active
+                                 ? '4px solid var(--dsw-alias-primary, #0284c7)'
+                                 : '1.5px solid var(--dsw-alias-border-l2, #8b949e)',
+                               boxSizing: 'border-box',
+                               flexShrink: 0,
+                             },
+                           }),
+                           React.createElement('div', { style: { display: 'flex', flexDirection: 'column' } },
+                             React.createElement('span', {
+                               style: {
+                                 fontSize: '13px',
+                                 fontWeight: active ? 600 : 400,
+                                 color: 'var(--dsw-alias-label-primary, inherit)',
+                               },
+                             }, opt.label),
+                             React.createElement('span', {
+                               style: {
+                                 fontSize: '11px',
+                                 color: 'var(--dsw-alias-label-tertiary, #888)',
+                                 marginTop: '2px',
+                               },
+                             }, opt.desc)
+                           )
+                         );
+                       })
                   : (autoclawDialog
                       ? [
                           { value: 'local', label: '⚡ 一键导入本机桌面端凭据', desc: '需已在 AutoClaw 桌面端登录，自动秒级解密' },
@@ -9226,25 +9317,47 @@ function ProviderPanel({
                               }, opt.desc)
                             )
                           );
-                        }))))),
+                        })))))),
+              qwenworkDialog && qwenworkMode === 'pat'
+                ? React.createElement('div', { style: { margin: '0 0 12px' } },
+                    React.createElement('input', {
+                      type: 'password',
+                      value: qwenworkPat,
+                      placeholder: '粘贴千问办公个人令牌（PAT）',
+                      autoComplete: 'off',
+                      onChange: (e) => setQwenworkPat(e.target.value),
+                      style: {
+                        width: '100%',
+                        padding: '8px 10px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--dsw-alias-border-l2, #d0d7de)',
+                        background: 'var(--dsw-alias-bg-layer-1, transparent)',
+                        color: 'var(--dsw-alias-label-primary, inherit)',
+                        boxSizing: 'border-box',
+                      },
+                    }))
+                : null,
               React.createElement('div', { className: 'dim-jh-zcDialogActions' },
                 React.createElement('button', {
                   className: 'dim-jh-btn',
-                  onClick: () => setPendingLogin(undefined),
+                  onClick: () => { setPendingLogin(undefined); setQwenworkMode('web'); setQwenworkPat(''); },
                 }, '取消'),
                 React.createElement('button', {
                   className: 'dim-jh-btn',
                   'data-kind': 'primary',
+                  disabled: qwenworkDialog && qwenworkMode === 'pat' && qwenworkPat.trim() === '',
                   onClick: () => {
                     setPendingLogin(undefined)
                     void createAccount()
                   },
-                // ⚠ 两家（astudio / autoclaw）都在「本机导入」档时改成导入语义文案，
-                //    其余档都是打开认证页。两个 provider 各判各的，不可合并。
+                // ⚠ 各 provider 在「本机导入」或「PAT」档时给出对应按钮文案。
                 },
-                (astudioDialog && astudioLoginMethod === 'local') || (autoclawDialog && autoclawMode === 'local')
-                  ? '确定并导入本地账号'
-                  : '确定并打开认证页'))),
+                qwenworkDialog
+                  ? (qwenworkMode === 'local' ? '确定并导入本地账号'
+                    : qwenworkMode === 'pat' ? '确定并验证个人令牌' : '确定并打开认证页')
+                  : (astudioDialog && astudioLoginMethod === 'local') || (autoclawDialog && autoclawMode === 'local')
+                    ? '确定并导入本地账号'
+                    : '确定并打开认证页'))),
         ))),
     // ⚠️ 上面三个右括号缺一不可（2026-10-26 修）：第一个关 zcDialogMask、
     //    第二个关 .dim-jh-headerActions、**第三个关 .dim-jh-panelHead**。
@@ -11935,6 +12048,7 @@ const AGG_WIRED_CHANNEL_IDS = [
   'today', 'todayintl',
   'doubao',
   'raccoon', 'deveco',
+  'qwenwork', 'qwenworkintl',
 ];
 
 /**

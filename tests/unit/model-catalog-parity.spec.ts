@@ -72,6 +72,8 @@ import { MagicrewAdapter } from '../../src/magicrew-adapter.js'
 import { MarvisAdapter } from '../../src/marvis-adapter.js'
 import { MAGICREW_FALLBACK_CONTEXT_WINDOW, MAGICREW_INTL } from '../../src/magicrew-product.js'
 import { ModelscopeAdapter } from '../../src/modelscope-adapter.js'
+import { QwenworkAdapter } from '../../src/qwenwork-adapter.js'
+import { QWENWORK, QWENWORKINTL } from '../../src/qwenwork-product.js'
 // ⚠️ **本 fork 独有**（MonkeyCode，2026-11-02）。
 import { MonkeycodeAdapter } from '../../src/monkeycode-adapter.js'
 import { MONKEYCODE_INTL } from '../../src/monkeycode-product.js'
@@ -598,6 +600,8 @@ describe('端到端对拍：**全 provider 表驱动**（15 家，2026-10-08 复
    * 它的构造形状不同（需要 `identitySlots`），已在下表单列。
    */
   const CASES: ReadonlyArray<{ id: string; make: () => unknown }> = [
+    { id: 'qwenwork', make: () => new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => 'offline-test-token', fetchImpl: (async () => new Response('offline', { status: 500 })) as typeof fetch }) },
+    { id: 'qwenworkintl', make: () => new QwenworkAdapter({ product: QWENWORKINTL, getAccessToken: async () => 'offline-test-token', fetchImpl: (async () => new Response('offline', { status: 500 })) as typeof fetch }) },
     { id: 'buddy', make: () => new BuddyAdapter({ ...NO_CRED, product: CODEBUDDY } as never) },
     { id: 'workbuddy', make: () => new BuddyAdapter({ ...NO_CRED, product: WORKBUDDY } as never) },
     {
@@ -1116,7 +1120,7 @@ id: 'autoclaw',
     // ⚠️ 加 doubao（豆包翻 channel: true 接入聚合路由）⇒ 33 → 34。
     // ⚠️ 加 qurwork（QuWork，2026-12-08）⇒ 34 → 35。
     // 2026-12-12: 加 deveco（DevEco Code）⇒ 35 → 36。
-    expect(CASES).toHaveLength(36)
+    expect(CASES).toHaveLength(38)
   })
 
   it('★★ `catalog` 具备 `refresh` 的家，适配器上必须**存在** `refresh` 成员（转发接线）', () => {

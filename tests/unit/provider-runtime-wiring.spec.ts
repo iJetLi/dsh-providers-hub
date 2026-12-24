@@ -94,6 +94,8 @@ const AUTH_SERVICE_OF: ReadonlyArray<readonly [string, string]> = [
   //    它必须是**独立实例的服务名** —— 若误写成 `autoclawAuth`，按 id 查表会把
   //    国际账号分派到国内实例（续期打错基址）。
   ['autoclawintl', 'autoclawintlAuth'],
+  ['qwenwork', 'qwenworkAuth'],
+  ['qwenworkintl', 'qwenworkintlAuth'],
   // ⚠️ **本 fork 独有**（modelscope，2026-10-16）。服务名由 `${product.id}Auth`
   //    派生 ⇒ `modelscopeAuth`。同款坑：本表由**真跑 apply() 的探针**验证过，
   //    不凭注释推断。
@@ -482,7 +484,7 @@ describe('★ index.ts 的能力注册表接线（行为断言，替代源码文
     // 2026-11-19: agnescode + agnescodeintl 接入后 28 -> 30（两站各一个 id）。
     // today + todayintl 接入后 30 -> 32（两站各一个 id）。
     // 2026-12-12: deveco 接入后 33 -> 34（它有真实续期端点，占一个 auth 键）。
-    expect(shouldRegister, 'channel 集合变了，请复核 opencode 豁免是否仍成立').toHaveLength(34)
+    expect(shouldRegister, 'channel 集合变了，请复核 opencode 豁免是否仍成立').toHaveLength(36)
     expect(
       registeredRuntimeIds().sort(),
       'registry 里有账号的 provider 必须都注册进能力注册表（左侧多出 = 清单里多了僵尸项，' +
@@ -540,6 +542,7 @@ describe('★ index.ts 的 probe 域接线（Task 8 复审补齐：此前零守�
     //    —— 见 `modelscope-adapter.ts` 的 `modelscopeRetryAfterMs`（429 指数退避 /
     //    额度耗尽对齐 UTC+8 零点），与 registry 里**省略 `rateLimit`（= true）** 自洽。
     ['modelscope-adapter.ts', ['modelscope']],
+    ['qwenwork-adapter.ts', ['qwenwork', 'qwenworkintl']],
     // ⚠️ **本 fork 独有**（qiniu，2026-10-29）：它会写 `modelRateLimits`
     //    （`qiniu-adapter.ts` 的 `qiniuRetryAfterMs`：429 指数退避 / 额度类对齐
     //    UTC+8 次日零点）⇒ 与 registry 里**省略 `rateLimit`（= true）**自洽。

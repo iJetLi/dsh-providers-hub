@@ -60,6 +60,7 @@
  */
 
 import {
+  sharedPackageExpiry,
   accioExpiry,
   buddyExpiry,
   codeArtsExpiry,
@@ -251,8 +252,32 @@ function buddyFamilyExpiry(product: BuddyProduct): ProviderExpiry {
  * ⚠️ 返回**新对象**（不是模块级单例）：调用方（`index.ts` 与单测）各自持有一份，
  * 互不影响；表本身是**无状态**的（每个值只是一层转发闭包），故无共享状态风险。
  */
+import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
+import { fetchQwenworkBalanceDetailed } from './qwenwork-credits.js'
+import type { QwenworkCredential } from './qwenwork.js'
+
 export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Record<string, ProviderExpiry>> {
   return {
+    qwenwork: {
+      credentialExpiry: (c, context) => sharedPackageExpiry(async () => {
+        if (context?.cachedBalance !== undefined) {
+          const shared = await context.cachedBalance(context.accountId)
+          if (shared !== undefined) return shared as CreditBalance | null
+        }
+        const r = await fetchQwenworkBalanceDetailed(QWENWORK, c as QwenworkCredential, getChannelFetcher(QWENWORK.id, context?.accountId ?? ''), context?.accountId)
+        return r.balance
+      }),
+    },
+    qwenworkintl: {
+      credentialExpiry: (c, context) => sharedPackageExpiry(async () => {
+        if (context?.cachedBalance !== undefined) {
+          const shared = await context.cachedBalance(context.accountId)
+          if (shared !== undefined) return shared as CreditBalance | null
+        }
+        const r = await fetchQwenworkBalanceDetailed(QWENWORKINTL, c as QwenworkCredential, getChannelFetcher(QWENWORKINTL.id, context?.accountId ?? ''), context?.accountId)
+        return r.balance
+      }),
+    },
     // ⚠️ 两个 buddy 系产品：原语相同、product 不同（`CODEBUDDY` / `WORKBUDDY`）。
     buddy: buddyFamilyExpiry(CODEBUDDY),
     workbuddy: buddyFamilyExpiry(WORKBUDDY),

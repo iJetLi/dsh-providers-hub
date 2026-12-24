@@ -721,6 +721,8 @@ const BALANCE_PATH_OF: Readonly<Record<string, string>> = {
   autoclawintl: '/agent-assetmgr/api/v2/wallets',
   // ⚠️ 超级麦吉（Magicrew，2026-10-29）：`GET /api/v1/model-gateway/tokens`（`MAGICREW_POINTS_PATH`）。
   magicrew: '/api/v1/quota/points/total',
+  qwenwork: '/api/v1/adapter/user/wallets',
+  qwenworkintl: '/api/v1/adapter/user/wallets',
   // ⚠️ **MagiCrew 国际版**（2026-11-01）：同一个 Go 服务的另一个数据面，
   //    路径**逐字符相同**（只有 host 不同：`magic-service.magicrew.ai`）。
   //    ⚠️ 两站必须各登记一项 —— 漏了会让国际站的行为覆盖静默降到零。
@@ -946,6 +948,29 @@ describe('★★ MonkeyCode 两站的余额打到各自的 host（国际站串�
   })
 })
 
+
+describe('★★ 千问办公两站余额打到各自的 gateway host（国际站串号守卫）', () => {
+  it.each([
+    { provider: 'qwenwork', expectedBase: 'https://gateway.qwenwork.cn' },
+    { provider: 'qwenworkintl', expectedBase: 'https://gateway.qwenwork.ai' },
+  ])('$provider 的钱包请求打到 $expectedBase', async ({ provider, expectedBase }) => {
+    const ref = `${provider.toUpperCase()}_ACCOUNT_SPEC`
+    const { call, pool, credentials } = makeRpc()
+    await seed(pool, provider, `${provider}-1`, ref)
+    await credentials.set(ref, JSON.stringify({ access_token: 'test-access-token', refresh_token: 'RT_SPEC', expires_at: Date.now() + 3600_000 }))
+
+    const seen: string[] = []
+    vi.stubGlobal('fetch', async (input: string | URL | Request) => {
+      seen.push(String(input))
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    })
+
+    const result = await call('credits.balances', { provider })
+    expect(result.ok).toBe(true)
+    expect(seen.some((u) => u.startsWith(expectedBase + '/api/v1/adapter/user/wallets')), `期望打到 ${expectedBase}，实际：${seen.join(', ')}`).toBe(true)
+  })
+})
+
 describe('★★ 生产积分表的内容（源码文本断言的行为替代）', () => {
   it('★ 表里的渠道集合 === registry 里有余额能力、且非特例的渠道', () => {
     // ⚠️ 特例是**形态不匹配**的两类（见 `provider-credits.ts` 文件头）：
@@ -990,7 +1015,7 @@ describe('★★ 生产积分表的内容（源码文本断言的行为替代）
     //    `{apiRoot}/api/v2/subscription/credits-balance`（**不在 `/v1` 下**、
     //    信封 `code` 是字符串 `"000000"`），两站同一路径、不同 host。
     // DevEco Code 加入 credits.balance（2026-12-13）：30 → 31。
-    expect(expected.length).toBe(31)
+    expect(expected.length).toBe(33)
     // ⚠️ **关键集合判据必须对「生产真正调用的那种形态」也成立**（2026-10-08 复审 C1）：
     //    上面那次是 `createProviderCredits()`（无 deps），而端点与 `index.ts` 调的
     //    都是 `createProviderCredits({ loomy, raccoon, zcode })`。deps 只应影响**实现**，

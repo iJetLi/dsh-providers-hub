@@ -311,7 +311,7 @@ describe('★ 注册面守卫加固（递归 + 计数 + 参数形状）', () => 
       }
     }
     expect(bare).toEqual([])
-    expect(total).toBe(25) // 新增 provider 时须同步改这里（非空断言，别退化成「0 条也绿」）
+    expect(total).toBe(26) // 新增 provider 时须同步改这里（非空断言，别退化成「0 条也绿」）
   })
 
   it('ctx.provide(…) 的服务注册也都经 resolveServiceName 包装（2 条；单/双引号都认）', () => {
@@ -352,7 +352,7 @@ describe('★ 注册面守卫加固（递归 + 计数 + 参数形状）', () => 
       }
     }
     expect(bad).toEqual([])
-    expect(total).toBe(27) // 25 个 super + 2 个 provide
+    expect(total).toBe(28) // 26 个 super + 2 个 provide
   })
 
   it('ownAccountPool 的 5 个生产调用点：minimax-auth 4 + zcode-auth 1，且两文件不得退回裸读（A4/A5）', () => {

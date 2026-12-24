@@ -98,6 +98,9 @@ import { fetchAccioBalanceDetailed } from './accio-credits.js'
 // ⚠️ AgnesCode（2026-11-19）：订阅积分池（两个标量桶，无逐笔日期）。
 import { fetchAgnescodeBalanceDetailed } from './agnescode-credits.js'
 import { AGNESCODE, AGNESCODE_INTL } from './agnescode-product.js'
+import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
+import { fetchQwenworkBalanceDetailed } from './qwenwork-credits.js'
+import type { QwenworkCredential } from './qwenwork.js'
 import { fetchTodayBalanceDetailed } from './today-credits.js'
 import { TODAY, TODAY_INTL } from './today-product.js'
 import { fetchAstudioBalanceDetailed, claimDaily } from './astudio-credits.js'
@@ -1487,7 +1490,28 @@ export function createProviderCredits(
      *
      * ⚠️ 没有 `claim`：本家**没有**签到接口（未取证到，不凭空接一个）。
      */
-    agnescode: {
+    qwenwork: {
+      fetchBalanceDetailed: async (credential, call) => {
+        const r = await fetchQwenworkBalanceDetailed(
+          QWENWORK,
+          credential as QwenworkCredential,
+          getChannelFetcher(QWENWORK.id, call?.accountId ?? ''),
+          call?.accountId,
+        )
+        return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
+      },
+    },
+    qwenworkintl: {
+      fetchBalanceDetailed: async (credential, call) => {
+        const r = await fetchQwenworkBalanceDetailed(
+          QWENWORKINTL,
+          credential as QwenworkCredential,
+          getChannelFetcher(QWENWORKINTL.id, call?.accountId ?? ''),
+          call?.accountId,
+        )
+        return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
+      },
+    },    agnescode: {
       fetchBalanceDetailed: async (credential, call) =>
         fetchAgnescodeBalanceDetailed(
           AGNESCODE,

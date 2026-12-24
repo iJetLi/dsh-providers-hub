@@ -72,11 +72,11 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
     //（`ia - ii === 1` / `ii - im === 1`），插在两者之间会把它们挤开 ⇒ 直接红。
     // 2026-12-12: deveco（DevEco Code，本 fork）接入 -> 36 -> 37（同批 channel 35 -> 36）。
     //    声明位置在 qurwork 之后、marvis 之前（不动上面那条「marvis 紧邻 magicrew」）。
-    expect(PROVIDER_REGISTRY).toHaveLength(37)
+    expect(PROVIDER_REGISTRY).toHaveLength(39)
     // doubao（豆包）已翻 `channel: true` 接入聚合路由，故 channel 计数 33 -> 34。
     // QuWork（2026-12-08）接入后 34 -> 35。
     // DevEco Code（2026-12-12）接入后 35 -> 36。
-    expect(PROVIDER_REGISTRY.filter((d) => d.channel).length).toBe(36)
+    expect(PROVIDER_REGISTRY.filter((d) => d.channel).length).toBe(38)
     expect(
       PROVIDER_REGISTRY.find((d) => d.id === 'codely')?.channel,
       'codely 已接线完成，必须是 channel: true（否则它的模型永不进聚合目录）',

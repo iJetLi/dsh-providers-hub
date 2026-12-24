@@ -205,6 +205,9 @@ import {
 // ⚠️ 2026-11-01：MagiCrew 国际版（`magicrewintl`）接入 —— 登录/导入/轮询分支
 //    两站共用同一份实现，只差这个 `product` 常量（host / webOrigin / 凭据 ref 前缀）。
 import { MAGICREW, MAGICREW_INTL } from './magicrew-product.js'
+import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
+import { type QwenworkCredential } from './qwenwork.js'
+import type { QwenworkAuth } from './qwenwork-auth.js'
 // ⚠️ 腾讯 Marvis（2026-11-09，本 fork 独有）：OAuth（QQ / 微信）+ 从 magpie 导入。
 import { importCredentialFromMagpie, type MarvisAuth } from './marvis-auth.js'
 import { MARVIS } from './marvis-product.js'
@@ -2085,6 +2088,9 @@ export interface JetHubAuths {
    * 而按 id 查表（`authOf`）会把国际站账号分派到**国内站实例**上。
    */
   readonly minimaxintl: MinimaxAuth
+  /** 千问办公国内站与国际站实例（独立 provider id）。 */
+  readonly qwenwork?: QwenworkAuth
+  readonly qwenworkintl?: QwenworkAuth
   /**
    * Codely（Unity）的续期实例 —— **可选键**（2026-10-22 A6 接线）。
    *
@@ -3395,6 +3401,8 @@ function registerJetHubEndpoints(
     //    漏登记的后果与 issue IKKHL5 逐字相同：积分行报「未登录」而上游其实
     //    只需一次 refresh，且**日志零字**。
     MINIMAX_INTL.id,
+    QWENWORK.id,
+    QWENWORKINTL.id,
     GEMINI.id,
     // DevEco access token 由长期 JWT 续期；其余额能力已启用，必须参与积分前自愈。
     DEVECO.id,
@@ -6089,6 +6097,86 @@ function registerJetHubEndpoints(
          * ⚠️ `guid` 每次登录都**新造**（token 与设备绑定，用本机 svid 会让多个
          *    账号互相顶号）⇒ 它绝不能当身份判据。
          */
+        /** 千问办公（国内 qwenwork / 国际 qwenworkintl）：网页授权、桌面端导入、PAT 三条路径。 */
+        if (provider === QWENWORK.id || provider === QWENWORKINTL.id) {
+          const qwProduct = provider === QWENWORK.id ? QWENWORK : QWENWORKINTL
+          const qwAuth = provider === QWENWORK.id ? auths.qwenwork : auths.qwenworkintl
+          if (qwAuth === undefined) return { ok: false as const, error: { code: 'bad-request' as const, message: `unsupported provider: ${provider}` } }
+          const rawMode = typeof req.qwenworkMode === 'string' ? req.qwenworkMode : (typeof req.mode === 'string' ? req.mode : 'web')
+          const reqExtra = req as { token?: unknown; pat?: string }
+          const patValue = [reqExtra.pat, reqExtra.token, req.password].find((v): v is string => typeof v === 'string' && v.trim() !== '')?.trim() ?? ''
+          const qwMode: 'pat' | 'local' | 'web' = patValue !== '' || rawMode === 'pat' ? 'pat' : (rawMode === 'local' || rawMode === 'local-browser' || rawMode === 'desktop' || rawMode === 'magpie-import') ? 'local' : 'web'
+          const findExistingByIdentity = async (cred: QwenworkCredential, excludeId?: string) => {
+            const uid = (cred.user_id ?? cred.sub ?? '').trim()
+            if (uid === '') return undefined
+            for (const item of pool.listAccountsByProvider(qwProduct.id)) {
+              if (excludeId !== undefined && item.id === excludeId) continue
+              try {
+                const resolved = await ctx.credentials.resolve(credentialRef(item.credentialRef))
+                if (!resolved) continue
+                const parsed = JSON.parse(resolved.value) as QwenworkCredential
+                if (typeof parsed?.access_token === 'string' && ((parsed.user_id ?? parsed.sub ?? '').trim() === uid)) return item
+              } catch { /* 跳过损坏凭据 */ }
+            }
+            return undefined
+          }
+          const writeToExisting = async (existing: ProviderAccountEntry, cred: QwenworkCredential) => {
+            await qwAuth.saveCredential(existing.credentialRef, cred)
+            await pool.updateAccount(existing.id, {
+              ...(cred.nickname ? { nickname: cred.nickname } : {}),
+              expiresAt: cred.expires_at,
+              refreshable: Boolean(cred.refresh_token),
+            })
+          }
+          if (qwMode !== 'web') {
+            try {
+              const cred = qwMode === 'pat'
+                ? (patValue === '' ? (() => { throw new Error('请填写个人令牌 PAT') })() : await qwAuth.loginWithPat(patValue))
+                : await qwAuth.importDesktopLogin()
+              const existing = await findExistingByIdentity(cred)
+              if (existing !== undefined) {
+                await writeToExisting(existing, cred)
+                return { ok: true as const, value: { accountId: existing.id, done: true, success: true, reused: true } }
+              }
+              await qwAuth.saveCredential(refName, cred)
+              try {
+                await pool.addAccount({
+                  id, provider, nickname: cred.nickname || id, enabled: true, credentialRef: refName,
+                  createdAt: Date.now(), expiresAt: cred.expires_at, refreshable: Boolean(cred.refresh_token),
+                })
+              } catch (addErr) {
+                await ctx.credentials.unset(credentialRef(refName)).catch(() => undefined)
+                throw addErr
+              }
+              return { ok: true as const, value: { accountId: id, done: true, success: true } }
+            } catch (err) {
+              return { ok: false as const, error: { code: 'bad-request', message: err instanceof Error ? err.message : String(err) } }
+            }
+          }
+          // 网页授权（PKCE）：建占位（不写占位凭据！login.poll 只判凭据非空），后台等 startLogin.result 落库。
+          await pool.addAccount({ id, provider, nickname: id, enabled: true, credentialRef: refName, createdAt: Date.now(), refreshable: true })
+          let started: ReturnType<QwenworkAuth['startLogin']>
+          try {
+            started = qwAuth.startLogin({ accountId: id, refName, pool })
+          } catch (err) {
+            await pool.removeAccount(id).catch(() => undefined)
+            recordLoginFailure(id, err)
+            return { ok: false as const, error: { code: 'bad-request', message: err instanceof Error ? err.message : String(err) } }
+          }
+          void started.result.then(async (cred) => {
+            const existing = await findExistingByIdentity(cred, id).catch(() => undefined)
+            if (existing !== undefined) {
+              rememberLoginMergedRedirect(id, existing.id)
+              await pool.removeAccount(id).catch(() => undefined)
+              await writeToExisting(existing, cred)
+            }
+          }).catch((err) => {
+            recordLoginFailure(id, err)
+            void pool.removeAccount(id).catch(() => undefined)
+          })
+          return { ok: true as const, value: { accountId: id, loginUrl: started.loginUrl } }
+        }
+
         if (provider === MARVIS.id && req.mode === 'magpie-import') {
           /**
            * ## 为什么默认由**宿主**去读文件

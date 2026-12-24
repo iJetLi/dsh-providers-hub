@@ -1,0 +1,1002 @@
+import { describe, expect, it, vi } from 'vitest'
+import { BlockAssembler, LlmError } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { QwenworkAdapter, registerQwenworkLlm } from '../../src/qwenwork-adapter.js'
+import { QWENWORK } from '../../src/qwenwork-product.js'
+import type { QwenworkCredential } from '../../src/qwenwork.js'
+
+const T1 = 't1-host-token-secret'
+const MAAS_BASE = 'https://api9.qwenwork.cn'
+
+function sseResponse(body: string, status = 200): Response {
+  return new Response(body, { status, headers: { 'Content-Type': 'text/event-stream' } })
+}
+
+const OAI_SSE = [
+  'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"你好"}}]}',
+  '',
+  'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+  '',
+  'data: [DONE]',
+  '',
+  '',
+].join('\n')
+
+const ANTHROPIC_SSE = [
+  'event: message_start',
+  'data: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":5,"output_tokens":1}}}',
+  '',
+  'event: content_block_start',
+  'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+  '',
+  'event: content_block_delta',
+  'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"你好"}}',
+  '',
+  'event: content_block_stop',
+  'data: {"type":"content_block_stop","index":0}',
+  '',
+  'event: message_delta',
+  'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}',
+  '',
+  'event: message_stop',
+  'data: {"type":"message_stop"}',
+  '',
+  '',
+].join('\n')
+
+const RESPONSES_SSE = [
+  'data: {"type":"response.output_text.delta","delta":"你好"}',
+  '',
+  'data: {"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}',
+  '',
+  '',
+].join('\n')
+
+const GEMINI_SSE = [
+  'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"你好"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}',
+  '',
+  'data: [DONE]',
+  '',
+  '',
+].join('\n')
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), { status, headers: { 'Content-Type': 'application/json' } })
+}
+
+function makeGenOptions(model: string, extra: Partial<GenerateOptions> = {}): GenerateOptions {
+  return {
+    provider: QWENWORK.id,
+    model,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] as GenerateOptions['messages'],
+    system: 'You are helpful',
+    ...extra,
+  } as GenerateOptions
+}
+
+async function drain(iterable: AsyncIterable<StreamChunk>): Promise<StreamChunk[]> {
+  const out: StreamChunk[] = []
+  for await (const chunk of iterable) out.push(chunk)
+  return out
+}
+
+function textOf(chunks: StreamChunk[]): string {
+  return chunks
+    .filter((c): c is Extract<StreamChunk, { type: 'text-delta' }> => c.type === 'text-delta')
+    .map((c) => c.text)
+    .join('')
+}
+
+interface MockServer {
+  fetchImpl: typeof fetch
+  calls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> | undefined }>
+  mintCount: () => number
+}
+
+function createMockServer(handler: (url: string, init: RequestInit, calls: MockServer['calls']) => Response | Promise<Response>): MockServer {
+  const calls: MockServer['calls'] = []
+  const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    const headers: Record<string, string> = {}
+    new Headers(init?.headers).forEach((v, k) => { headers[k.toLowerCase()] = v })
+    let body: Record<string, unknown> | undefined
+    if (typeof init?.body === 'string') {
+      try { body = JSON.parse(init.body) as Record<string, unknown> } catch { body = undefined }
+    }
+    calls.push({ url, headers, body })
+    return handler(url, init ?? {}, calls)
+  }) as unknown as typeof fetch
+  return {
+    fetchImpl,
+    calls,
+    mintCount: () => calls.filter((c) => c.url.endsWith('/api/desktop-sessions')).length,
+  }
+}
+
+function mintResponder(): (token: string) => Response {
+  let seq = 0
+  return () => {
+    seq += 1
+    return jsonResponse({
+      access_token: `t2-token-${seq}`,
+      base_url: MAAS_BASE,
+      expires_in: 3600,
+    })
+  }
+}
+
+describe('QwenworkAdapter', () => {
+  it('openai/chat-completions：打到 /v1/chat/completions 且用 T2 Bearer 认证与 MaaS 请求头', async () => {
+    const mint = mintResponder()
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return mint('')
+      return sseResponse(OAI_SSE)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+
+    const chunks = await drain(adapter.stream(makeGenOptions('flash', { maxTokens: 128, sessionId: 'conv-1' as never })))
+
+    expect(textOf(chunks)).toBe('你好')
+    expect(chunks.some((c) => c.type === 'finish')).toBe(true)
+    const infer = server.calls.find((c) => c.url.includes('/v1/'))
+    expect(infer?.url).toBe(`${MAAS_BASE}/v1/chat/completions`)
+    expect(infer?.headers['authorization']).toBe('Bearer t2-token-1')
+    expect(infer?.headers['authorization']).not.toContain(T1)
+    expect(infer?.headers['x-session-id']).toBeTruthy()
+    expect(infer?.headers['x-mm-client-request-source']).toBe('qwenwork_desktop')
+    expect(infer?.headers['x-mm-device-type']).toBeTruthy()
+    expect(infer?.body?.model).toBe('flash')
+    expect(infer?.body?.stream).toBe(true)
+    const messages = infer?.body?.messages as Array<Record<string, unknown>>
+    expect(messages[0]).toEqual({ role: 'system', content: 'You are helpful' })
+    // 会话 id 经 normalizeDesktopSessionUuid 规范化后透传给 broker
+    const expectedUuid = infer?.headers['x-session-id']
+    expect(expectedUuid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+  })
+
+  it('anthropic/messages：打到 /v1/messages、带 anthropic-version 与扁平 body', async () => {
+    const mint = mintResponder()
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return mint('')
+      return sseResponse(ANTHROPIC_SSE)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+
+    const chunks = await drain(adapter.stream(makeGenOptions('qwen4-max', { maxTokens: 512 })))
+
+    expect(textOf(chunks)).toBe('你好')
+    const infer = server.calls.find((c) => c.url.includes('/v1/'))
+    expect(infer?.url).toBe(`${MAAS_BASE}/v1/messages`)
+    expect(infer?.headers['authorization']).toBe('Bearer t2-token-1')
+    expect(infer?.headers['anthropic-version']).toBe('2023-06-01')
+    expect(infer?.body?.model).toBe('qwen4-max')
+    expect(infer?.body?.max_tokens).toBe(512)
+    expect(infer?.body?.stream).toBe(true)
+    expect(infer?.body?.system).toBe('You are helpful')
+    expect(Array.isArray(infer?.body?.messages)).toBe(true)
+  })
+
+  it('openai/responses：打到 /v1/responses 且 body 带 model 与 input', async () => {
+    const mint = mintResponder()
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return mint('')
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        return jsonResponse({ catalog: [{ key: 'gpt-5.4', display_name: 'GPT-5.4', format: 'openai/responses' }] })
+      }
+      return sseResponse(RESPONSES_SSE)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+
+    const chunks = await drain(adapter.stream(makeGenOptions('gpt-5.4')))
+
+    expect(textOf(chunks)).toBe('你好')
+    const infer = server.calls.find((c) => c.url.includes('/v1/'))
+    expect(infer?.url).toBe(`${MAAS_BASE}/v1/responses`)
+    expect(infer?.headers['authorization']).toBe('Bearer t2-token-1')
+    expect(infer?.body?.model).toBe('gpt-5.4')
+    expect(infer?.body?.stream).toBe(true)
+    expect(Array.isArray(infer?.body?.input)).toBe(true)
+  })
+  it('gemini：打到 /v1/contents 且 body 显式带正确 model 字段', async () => {
+    const mint = mintResponder()
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return mint('')
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        return jsonResponse({ catalog: [{ key: 'gemini-3-pro', display_name: 'Gemini 3 Pro', protocol: 'gemini' }] })
+      }
+      return sseResponse(GEMINI_SSE)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+
+    const chunks = await drain(adapter.stream(makeGenOptions('gemini-3-pro')))
+
+    expect(textOf(chunks)).toBe('你好')
+    const infer = server.calls.find((c) => c.url.includes('/v1/'))
+    expect(infer?.url).toBe(`${MAAS_BASE}/v1/contents`)
+    expect(infer?.headers['authorization']).toBe('Bearer t2-token-1')
+    expect(infer?.body?.model).toBe('gemini-3-pro')
+    expect(infer?.body?.stream).toBe(true)
+  })
+
+  it('首次推理 401：invalidate 后重新铸 T2 重发并成功（desktop-sessions 调 2 次）', async () => {
+    const mint = mintResponder()
+    const server = createMockServer(async (url, init) => {
+      if (url.endsWith('/api/desktop-sessions')) return mint('')
+      const auth = new Headers(init.headers).get('authorization')
+      if (auth === 'Bearer t2-token-1') return jsonResponse({ error: 'expired' }, 401)
+      return sseResponse(OAI_SSE)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+
+    const chunks = await drain(adapter.stream(makeGenOptions('flash')))
+
+    expect(textOf(chunks)).toBe('你好')
+    expect(server.mintCount()).toBe(2)
+    const infers = server.calls.filter((c) => c.url.includes('/v1/'))
+    expect(infers).toHaveLength(2)
+    expect(infers[0]?.headers['authorization']).toBe('Bearer t2-token-1')
+    expect(infers[1]?.headers['authorization']).toBe('Bearer t2-token-2')
+  })
+
+  it('连续两次 401：抛出 code 为 AUTH 的 LlmError 而不返回空流', async () => {
+    const mint = mintResponder()
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return mint('')
+      return jsonResponse({ error: 'bad token' }, 401)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+
+    await expect(drain(adapter.stream(makeGenOptions('flash')))).rejects.toMatchObject({
+      name: 'LlmError',
+      code: 'AUTH',
+    })
+    expect(server.mintCount()).toBe(2)
+    expect(server.calls.filter((c) => c.url.includes('/v1/'))).toHaveLength(2)
+  })
+
+  it.each([[429, 'RATE_LIMIT'], [500, 'SERVER']] as const)('HTTP %i：直接抛 %s 错误且不重复铸 T2', async (status, code) => {
+    const mint = mintResponder()
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return mint('')
+      return jsonResponse({ error: 'upstream failure' }, status)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+
+    let caught: unknown
+    try {
+      await drain(adapter.stream(makeGenOptions('flash')))
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(LlmError)
+    expect((caught as LlmError).code).toBe(code)
+    expect(server.mintCount()).toBe(1)
+    expect(server.calls.filter((c) => c.url.includes('/v1/'))).toHaveLength(1)
+  })
+
+  it('模型目录：在线拉取并缓存，getModelProtocol 优先返回在线目录协议，请求头用 T1', async () => {
+    const mint = mintResponder()
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return mint('')
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        return jsonResponse({
+          catalog: [
+            { key: 'remote-only-claude', display_name: 'Remote Claude', format: 'anthropic/messages', is_vl: true, default_context_window: 400000 },
+            { key: 'flash', display_name: '远端极速', format: 'openai/chat-completions' },
+          ],
+        })
+      }
+      return sseResponse(OAI_SSE)
+    })
+    const getAccessToken = vi.fn(async () => T1)
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken, fetchImpl: server.fetchImpl })
+
+    const models = await adapter.listModels(QWENWORK.id)
+    expect(models.map((m) => m.id)).toEqual(['remote-only-claude', 'flash'])
+    expect(models[0]?.name).toBe('Remote Claude')
+    expect(models[0]?.inputModalities).toEqual(['text', 'image'])
+    expect(await adapter.getModelProtocol('remote-only-claude')).toBe('anthropic/messages')
+    expect(await adapter.getModelProtocol('qwen4-max')).toBe('anthropic/messages')
+    expect(await adapter.getModelProtocol('totally-unknown')).toBe('openai/chat-completions')
+
+    const catalogCalls = server.calls.filter((c) => c.url.endsWith('/api/desktop/chat-modes'))
+    expect(catalogCalls).toHaveLength(1)
+    expect(catalogCalls[0]?.headers['authorization']).toBe(`Bearer ${T1}`)
+  })
+
+  it('模型目录：在线拉取失败时回退 product.fallbackModels', async () => {
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'boom' }, 500)
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+
+    const models = await adapter.listModels(QWENWORK.id)
+    expect(models.map((m) => m.id)).toEqual(QWENWORK.fallbackModels.map((m) => m.id))
+    expect(models.length).toBeGreaterThan(0)
+    expect(await adapter.getModelProtocol('qwen4-max')).toBe('anthropic/messages')
+    expect(await adapter.getModelProtocol('unknown-x')).toBe('openai/chat-completions')
+  })
+
+  it('模型目录：在线返回空列表时也回退 fallbackModels', async () => {
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ catalog: [] })
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+
+    const models = await adapter.listModels(QWENWORK.id)
+    expect(models.map((m) => m.id)).toEqual(QWENWORK.fallbackModels.map((m) => m.id))
+  })
+
+  it('不支持图片的模型收到图片输入：抛 UNSUPPORTED_CONTENT 且不发推理请求', async () => {
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+    const options = makeGenOptions('pro', {
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: '看图' },
+          { type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png', bytes: 100, width: 1, height: 1 } },
+        ],
+      }] as GenerateOptions['messages'],
+    })
+
+    await expect(drain(adapter.stream(options))).rejects.toMatchObject({ code: 'UNSUPPORTED_CONTENT' })
+    expect(server.mintCount()).toBe(0)
+  })
+
+  it('外部传入共享 broker 时优先使用外部 broker，不自行铸 token', async () => {
+    const mint = mintResponder()
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return mint('')
+      return sseResponse(OAI_SSE)
+    })
+    const externalResolve = vi.fn(async () => ({
+      accessToken: 'external-t2',
+      baseUrl: MAAS_BASE,
+      sessionId: '11111111-1111-4111-8111-111111111111',
+      expiresAtMs: Date.now() + 3600_000,
+      ttlMs: 3600_000,
+    }))
+    const fakeBroker = { resolve: externalResolve, invalidate: vi.fn() }
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => T1,
+      fetchImpl: server.fetchImpl,
+      broker: fakeBroker as never,
+    })
+
+    await drain(adapter.stream(makeGenOptions('flash')))
+    expect(externalResolve).toHaveBeenCalledTimes(1)
+    const infer = server.calls.find((c) => c.url.includes('/v1/'))
+    expect(infer?.headers['authorization']).toBe('Bearer external-t2')
+  })
+  it('支持图片的模型收到带 attachment 的图片消息：预处理成 dataUrl 且请求 body 不丢图', async () => {
+    const mint = mintResponder()
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return mint('')
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        return jsonResponse({
+          catalog: [
+            { key: 'flash', display_name: 'Flash VL', format: 'openai/chat-completions', is_vl: true },
+            { key: 'qwen4-max', display_name: 'Qwen4-Max VL', format: 'anthropic/messages', is_vl: true },
+            { key: 'gpt-vl', display_name: 'GPT-VL', format: 'openai/responses', is_vl: true },
+            { key: 'gemini-vl', display_name: 'Gemini-VL', protocol: 'gemini', is_vl: true },
+          ],
+        })
+      }
+      if (url.endsWith('/v1/messages')) return sseResponse(ANTHROPIC_SSE)
+      if (url.endsWith('/v1/responses')) return sseResponse(RESPONSES_SSE)
+      if (url.endsWith('/v1/contents')) return sseResponse(GEMINI_SSE)
+      return sseResponse(OAI_SSE)
+    })
+    const expectedDataUrl = `data:image/png;base64,${Buffer.from('fake-png-bytes').toString('base64')}`
+    const readImage = vi.fn(async (_ref: unknown) => ({
+      data: Buffer.from('fake-png-bytes'),
+      mediaType: 'image/png',
+    }))
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => T1,
+      fetchImpl: server.fetchImpl,
+      readImage,
+    })
+    const imgOptions = (model: string) => makeGenOptions(model, {
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: '看图' },
+          { type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png', bytes: 15, width: 1, height: 1 } },
+        ],
+      }] as GenerateOptions['messages'],
+    })
+
+    // 1. openai/chat-completions：image_url 保留 dataUrl
+    await drain(adapter.stream(imgOptions('flash')))
+    const chatInfer = server.calls.find((c) => c.url.endsWith('/v1/chat/completions'))
+    const chatMsgs = chatInfer?.body?.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>
+    const userParts = chatMsgs.find((m) => m.role === 'user')?.content ?? []
+    expect(userParts).toContainEqual({ type: 'image_url', image_url: { url: expectedDataUrl } })
+
+    // 2. anthropic/messages：image source base64
+    await drain(adapter.stream(imgOptions('qwen4-max')))
+    const anthInfer = server.calls.find((c) => c.url.endsWith('/v1/messages'))
+    expect(JSON.stringify(anthInfer?.body)).toContain(Buffer.from('fake-png-bytes').toString('base64'))
+
+    // 3. openai/responses：body 含 input_image 或 image_url（若上游 builder 已升级）
+    await drain(adapter.stream(imgOptions('gpt-vl')))
+    const respInfer = server.calls.filter((c) => c.url.endsWith('/v1/responses')).pop()
+    expect(JSON.stringify(respInfer?.body)).toContain('fake-png-bytes'.length > 0 ? Buffer.from('fake-png-bytes').toString('base64') : '')
+    expect(JSON.stringify(respInfer?.body)).toMatch(/input_image|image_url/)
+
+    // 4. gemini：body 含 inlineData 或 inline_data
+    await drain(adapter.stream(imgOptions('gemini-vl')))
+    const gemInfer = server.calls.filter((c) => c.url.endsWith('/v1/contents')).pop()
+    expect(gemInfer?.body?.model).toBe('gemini-vl')
+    expect(JSON.stringify(gemInfer?.body)).toContain(Buffer.from('fake-png-bytes').toString('base64'))
+    expect(JSON.stringify(gemInfer?.body)).toMatch(/inlineData|inline_data/)
+
+    expect(readImage).toHaveBeenCalled()
+  })
+describe('QwenworkAdapter Reviewer Fix Round 1/5', () => {
+  function cred(accId: string): QwenworkCredential {
+    return {
+      access_token: 't1-' + accId,
+      refresh_token: 'rt-' + accId,
+      expires_at: Date.now() + 3600_000,
+      client_id: QWENWORK.clientId,
+      redirect_uri: QWENWORK.redirectUri,
+      site: 'cn',
+    }
+  }
+
+  function makePoolStub(available: Array<{ entry: { id: string }; credential: QwenworkCredential }>) {
+    return {
+      findAccountIdByCredential: vi.fn(async (_p: string, token: string) =>
+        token === 't1-acc-1' ? 'acc-1' : token === 't1-acc-2' ? 'acc-2' : ''),
+      getAvailableAccount: vi.fn(async (_p: string, _m: string, _exclude?: ReadonlySet<string>) => available.shift() ?? null),
+      updateModelRateLimit: vi.fn(async (_id: string, _model: string, _resetAtMs: number) => {}),
+    }
+  }
+
+  it('构造参数校验：getAccessToken 与 resolveCredential 二选一，都不传时抛错', () => {
+    expect(() => new QwenworkAdapter({ product: QWENWORK } as never)).toThrow()
+    expect(() => new QwenworkAdapter({ product: QWENWORK, resolveCredential: async () => cred('acc-1') })).not.toThrow()
+  })
+
+  it('providerInfo 固定返回 product.id 与 displayName，不回显任意入参', () => {
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1 })
+    expect(adapter.providerInfo('bogus-name')).toEqual({ id: QWENWORK.id, name: QWENWORK.displayName })
+  })
+
+  it('resolveModel：supportsReasoning 模型给出非空 efforts 与 defaultEffort，不支持时不返回 reasoning', async () => {
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1 })
+    const withReasoning = await adapter.resolveModel(QWENWORK.id, QWENWORK.fallbackModels.find((m) => m.supportsReasoning)?.id ?? 'qwen4-max')
+    expect(withReasoning.reasoning?.efforts.length).toBeGreaterThan(0)
+    expect(withReasoning.reasoning?.defaultEffort).toBeDefined()
+    const plainModel = QWENWORK.fallbackModels.find((m) => !m.supportsReasoning)
+    if (plainModel !== undefined) {
+      const withoutReasoning = await adapter.resolveModel(QWENWORK.id, plainModel.id)
+      expect(withoutReasoning).not.toHaveProperty('reasoning')
+    }
+  })
+
+  it('池模式 401：同账号先重铸 T2 仍 401 后换号成功，绝不写 updateModelRateLimit，且账号 broker 不串 token', async () => {
+    const pool = makePoolStub([{ entry: { id: 'acc-2' }, credential: cred('acc-2') }])
+    const tokensByT2 = new Map<string, string>()
+    let mintSeq = 0
+    const server = createMockServer(async (url, init) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        const t1 = new Headers(init.headers).get('authorization') ?? ''
+        const acc = t1.replace('Bearer t1-', '')
+        mintSeq += 1
+        const t2 = 't2-' + acc + '-' + mintSeq
+        tokensByT2.set(t2, t1)
+        return jsonResponse({ access_token: t2, base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      const auth = (new Headers(init.headers).get('authorization') ?? '').replace('Bearer ', '')
+      if (auth.startsWith('t2-acc-1-')) return jsonResponse({ error: 'bad token' }, 401)
+      expect(tokensByT2.get(auth)).toBe('Bearer t1-acc-2')
+      return sseResponse(OAI_SSE)
+    })
+    let active = 'acc-1'
+    const resolveCredential = vi.fn(async (_m?: string) => cred(active))
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential,
+      accountPool: pool as never,
+      currentAccountId: () => active,
+      fetchImpl: server.fetchImpl,
+    })
+    pool.getAvailableAccount.mockImplementationOnce(async () => {
+      active = 'acc-2'
+      return { entry: { id: 'acc-2' }, credential: cred('acc-2') }
+    })
+
+    const chunks = await drain(adapter.stream(makeGenOptions('flash')))
+    expect(textOf(chunks)).toBe('你好')
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+    expect(pool.getAvailableAccount).toHaveBeenCalledTimes(1)
+    expect(pool.getAvailableAccount.mock.calls[0]?.[0]).toBe(QWENWORK.id)
+    expect(pool.getAvailableAccount.mock.calls[0]?.[1]).toBe('flash')
+    expect(resolveCredential).toHaveBeenCalledTimes(1)
+  })
+
+  it('池模式 429：调用 updateModelRateLimit(账号, modelId, 时间戳) 并换号，透传 modelId 与排除集合', async () => {
+    const pool = makePoolStub([{ entry: { id: 'acc-2' }, credential: cred('acc-2') }])
+    const before = Date.now()
+    const server = createMockServer(async (url, init) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        const t1 = new Headers(init.headers).get('authorization') ?? ''
+        const acc = t1.replace('Bearer t1-', '')
+        return jsonResponse({ access_token: 't2-for-' + acc, base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      const auth = new Headers(init.headers).get('authorization')
+      if (auth === 'Bearer t2-for-acc-1') return jsonResponse({ error: 'rate limited' }, 429)
+      return sseResponse(OAI_SSE)
+    })
+    let active = 'acc-1'
+    const resolveCredential = vi.fn(async (_m?: string, _s?: string) => cred(active))
+    pool.getAvailableAccount.mockImplementationOnce(async () => {
+      active = 'acc-2'
+      return { entry: { id: 'acc-2' }, credential: cred('acc-2') }
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential,
+      accountPool: pool as never,
+      currentAccountId: () => active,
+      fetchImpl: server.fetchImpl,
+    })
+
+    const chunks = await drain(adapter.stream(makeGenOptions('flash')))
+    expect(textOf(chunks)).toBe('你好')
+    expect(pool.updateModelRateLimit).toHaveBeenCalledTimes(1)
+    const call = pool.updateModelRateLimit.mock.calls[0]
+    expect(call?.[0]).toBe('acc-1')
+    expect(call?.[1]).toBe('flash')
+    expect(call?.[2] as number).toBeGreaterThanOrEqual(before + 4 * 60_000)
+    expect(resolveCredential.mock.calls[0]?.[0]).toBe('flash')
+    expect(pool.getAvailableAccount.mock.calls[0]?.[1]).toBe('flash')
+  })
+
+  it('池模式额度耗尽：非 200 报文含 insufficient_quota / 余额不足关键字时按 UTC+8 次日零点冷却并换号，池无号时抛 QUOTA', async () => {
+    const pool1 = makePoolStub([])
+    let switched = false
+    pool1.getAvailableAccount.mockImplementationOnce(async () => {
+      switched = true
+      return { entry: { id: 'acc-2' }, credential: cred('acc-2') }
+    })
+    const srv1 = createMockServer(async (url, init) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        const t1 = new Headers(init.headers).get('authorization') ?? ''
+        const acc = t1.replace('Bearer t1-', '')
+        return jsonResponse({ access_token: 't2-for-' + acc, base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      const auth = new Headers(init.headers).get('authorization')
+      if (auth === 'Bearer t2-for-acc-1') return jsonResponse({ error: { code: 'insufficient_quota', message: '余额不足，额度已用尽' } }, 403)
+      return sseResponse(OAI_SSE)
+    })
+    const adOk = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => (switched ? cred('acc-2') : cred('acc-1')),
+      accountPool: pool1 as never,
+      currentAccountId: () => (switched ? 'acc-2' : 'acc-1'),
+      fetchImpl: srv1.fetchImpl,
+    })
+    const chunks = await drain(adOk.stream(makeGenOptions('flash')))
+    expect(textOf(chunks)).toBe('你好')
+    expect(pool1.updateModelRateLimit).toHaveBeenCalledTimes(1)
+    expect(pool1.updateModelRateLimit.mock.calls[0]?.[0]).toBe('acc-1')
+    expect(pool1.updateModelRateLimit.mock.calls[0]?.[1]).toBe('flash')
+    expect((pool1.updateModelRateLimit.mock.calls[0]?.[2] as number) - Date.now()).toBeLessThan(24 * 3600_000)
+    expect(pool1.getAvailableAccount).toHaveBeenCalledTimes(1)
+
+    const pool2 = makePoolStub([])
+    const srv2 = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-q', base_url: MAAS_BASE, expires_in: 3600 })
+      return jsonResponse({ error: { message: 'insufficient quota' } }, 429)
+    })
+    const ad2 = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => cred('acc-1'),
+      accountPool: pool2 as never,
+      currentAccountId: () => 'acc-1',
+      fetchImpl: srv2.fetchImpl,
+    })
+    await expect(drain(ad2.stream(makeGenOptions('flash')))).rejects.toMatchObject({ code: 'QUOTA' })
+  })
+
+  it('探测模式（未传 accountPool）：即使 resolveCredential 返回凭据且遇到 401/429 也绝不调池接口或跨号轮换', async () => {
+    const pool = makePoolStub([{ entry: { id: 'acc-2' }, credential: cred('acc-2') }])
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-fixed', base_url: MAAS_BASE, expires_in: 3600 })
+      return jsonResponse({ error: 'rate limit' }, 429)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => cred('acc-1'),
+      fetchImpl: server.fetchImpl,
+    })
+    await expect(drain(adapter.stream(makeGenOptions('flash')))).rejects.toMatchObject({ code: 'RATE_LIMIT' })
+    expect(pool.getAvailableAccount).not.toHaveBeenCalled()
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+  })
+
+  it('200 SSE 首帧即报额度耗尽：未 yield 任何业务 chunk 前换号恢复', async () => {
+    let switched = false
+    const pool = makePoolStub([])
+    pool.getAvailableAccount.mockImplementation(async () => {
+      switched = true
+      return { entry: { id: 'acc-2' }, credential: cred('acc-2') }
+    })
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-x', base_url: MAAS_BASE, expires_in: 3600 })
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      if (!switched) return sseResponse('data: {"error":{"message":"insufficient quota","code":"insufficient_quota"}}\n\n')
+      return sseResponse(OAI_SSE)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => (switched ? cred('acc-2') : cred('acc-1')),
+      accountPool: pool as never,
+      currentAccountId: () => 'acc-1',
+      fetchImpl: srv.fetchImpl,
+    })
+    const chunks = await drain(adapter.stream(makeGenOptions('flash')))
+    expect(textOf(chunks)).toBe('你好')
+  })
+
+  it('多轮图片按消息一一归位：Responses input 与 Gemini contents 绝不串位（含 2 图同消息）', async () => {
+    const imgBytes = (tag: string): Uint8Array => new TextEncoder().encode('img-' + tag)
+    const b64 = (tag: string) => Buffer.from(imgBytes(tag)).toString('base64')
+    const readImage = vi.fn(async (ref: unknown) => {
+      const att = ref as { tag?: string }
+      return {
+      data: imgBytes(att.tag ?? 'x'),
+      mediaType: 'image/png',
+    }
+    })
+
+    const msgs = [
+      { role: 'user', content: [{ type: 'text', text: 'q1' }, { type: 'image', attachment: { tag: 'one', attachmentId: 'a1' } }] },
+      { role: 'assistant', content: [{ type: 'text', text: '看过了' }] },
+      { role: 'user', content: [
+        { type: 'image', attachment: { tag: 'two', attachmentId: 'a2' } },
+        { type: 'text', text: 'q2' },
+        { type: 'image', attachment: { tag: 'three', attachmentId: 'a3' } },
+      ] },
+    ] as unknown as GenerateOptions['messages']
+
+    for (const proto of ['openai/responses', 'gemini'] as const) {
+      const modelId = proto === 'gemini' ? 'gemini-3-pro' : 'gpt-5.4'
+      const server = createMockServer(async (url) => {
+        if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-img', base_url: MAAS_BASE, expires_in: 3600 })
+        if (url.endsWith('/api/desktop/chat-modes')) {
+          return jsonResponse({ catalog: [{ key: modelId, display_name: modelId, format: proto, is_vl: true }] })
+        }
+        return sseResponse(proto === 'gemini' ? GEMINI_SSE : RESPONSES_SSE)
+      })
+      const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl, readImage })
+      await drain(adapter.stream(makeGenOptions(modelId, { messages: msgs })))
+      const infer = server.calls.find((c) => c.url.includes('/v1/'))!
+
+      if (proto === 'openai/responses') {
+        const input = infer.body?.input as Array<Record<string, unknown>>
+        const users = input.filter((it) => it.role === 'user')
+        expect(users).toHaveLength(2)
+        const c0 = users[0]?.content as Array<Record<string, unknown>>
+        const c1 = users[1]?.content as Array<Record<string, unknown>>
+        const rawUrls0 = c0.map((p) => (p.image_url as { url?: string } | undefined)?.url ?? p.image_url).filter(Boolean)
+        const rawUrls1 = c1.map((p) => (p.image_url as { url?: string } | undefined)?.url ?? p.image_url).filter(Boolean)
+        expect(rawUrls0).toEqual(['data:image/png;base64,' + b64('one')])
+        expect(rawUrls1).toEqual(['data:image/png;base64,' + b64('two'), 'data:image/png;base64,' + b64('three')])
+      } else {
+        const contents = infer.body?.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>
+        expect(contents.map((c) => c.role)).toEqual(['user', 'model', 'user'])
+        const inline0 = contents[0]!.parts.map((p) => (p.inlineData as { data?: string } | undefined)?.data).filter(Boolean)
+        const inline2 = contents[2]!.parts.map((p) => (p.inlineData as { data?: string } | undefined)?.data).filter(Boolean)
+        expect(inline0).toEqual([b64('one')])
+        expect(inline2).toEqual([b64('two'), b64('three')])
+      }
+    }
+  })
+
+  it('Anthropic：developer 与 system 一并归入顶层 system，不混入 messages，保留 options.system', async () => {
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-an', base_url: MAAS_BASE, expires_in: 3600 })
+      return sseResponse(ANTHROPIC_SSE)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+    await drain(adapter.stream(makeGenOptions('qwen4-max', {
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: 'sys-part' }] },
+        { role: 'developer', content: [{ type: 'text', text: 'dev-part' }] },
+        { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+      ] as unknown as GenerateOptions['messages'],
+    })))
+    const infer = server.calls.find((c) => c.url.includes('/v1/'))!
+    expect(String(infer.body?.system)).toContain('sys-part')
+    expect(String(infer.body?.system)).toContain('dev-part')
+    expect(String(infer.body?.system)).toContain('You are helpful')
+    const msgs = infer.body?.messages as Array<{ role: string }>
+    expect(msgs.every((m) => m.role === 'user' || m.role === 'assistant')).toBe(true)
+    expect(msgs.filter((m) => m.role === 'user')).toHaveLength(1)
+  })
+
+  it('Anthropic：首块 reasoning + text + 2 个 tool-call 的 SSE 流所有 index 配对闭合且 BlockAssembler 组装正确', async () => {
+    const anthroMulti = [
+      'event: message_start',
+      'data: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"qwen4-max","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}',
+      '',
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}',
+      '',
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"先想一想"}}',
+      '',
+      'event: content_block_stop',
+      'data: {"type":"content_block_stop","index":0}',
+      '',
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}',
+      '',
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"好的"}}',
+      '',
+      'event: content_block_stop',
+      'data: {"type":"content_block_stop","index":1}',
+      '',
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call_a","name":"get_weather"}}',
+      '',
+      'event: content_block_delta',
+      'data: ' + JSON.stringify({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ city: '杭州' }) } }),
+      '',
+      'event: content_block_stop',
+      'data: {"type":"content_block_stop","index":2}',
+      '',
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"call_b","name":"get_time"}}',
+      '',
+      'event: content_block_delta',
+      'data: ' + JSON.stringify({ type: 'content_block_delta', index: 3, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ tz: 'Asia/Shanghai' }) } }),
+      '',
+      'event: content_block_stop',
+      'data: {"type":"content_block_stop","index":3}',
+      '',
+      'event: message_delta',
+      'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":30}}',
+      '',
+      'event: message_stop',
+      'data: {"type":"message_stop"}',
+      '',
+      '',
+    ].join('\n')
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-m', base_url: MAAS_BASE, expires_in: 3600 })
+      return sseResponse(anthroMulti)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+    const chunks = await drain(adapter.stream(makeGenOptions('qwen4-max')))
+
+    const starts = new Map<number, string>()
+    const ends = new Set<number>()
+    let finishIdx = -1
+    chunks.forEach((ch, idx) => {
+      if (ch.type === 'block-start') {
+        expect(starts.has(ch.index)).toBe(false)
+        starts.set(ch.index, ch.blockType)
+      } else if (ch.type === 'block-end') {
+        expect(starts.get(ch.index)).toBeDefined()
+        expect(ends.has(ch.index)).toBe(false)
+        ends.add(ch.index)
+      } else if (ch.type === 'finish') {
+        finishIdx = idx
+      }
+    })
+    expect(starts.size).toBe(4)
+    expect(ends.size).toBe(4)
+    expect(finishIdx).toBe(chunks.length - 1)
+    for (const idx of starts.keys()) {
+      expect(chunks.findIndex((c) => c.type === 'block-end' && c.index === idx)).toBeLessThan(finishIdx)
+    }
+
+    const assembler = new BlockAssembler()
+    for (const ch of chunks) assembler.push(ch)
+    const blocks = assembler.blocks()
+    expect(blocks.map((b) => b.type)).toEqual(['reasoning', 'text', 'tool-call', 'tool-call'])
+    const tools = blocks.filter((b): b is Extract<typeof b, { type: 'tool-call' }> => b.type === 'tool-call')
+    expect(tools.map((t) => t.name)).toEqual(['get_weather', 'get_time'])
+    expect(JSON.parse(tools[0]?.arguments ?? '{}')).toEqual({ city: '杭州' })
+    expect(JSON.parse(tools[1]?.arguments ?? '{}')).toEqual({ tz: 'Asia/Shanghai' })
+    expect(assembler.finish.kind).toBe('tool-calls')
+  })
+
+  it('流式安全：200 SSE 已产出业务 chunk 后若抛错绝不换号重发（不重复输出）', async () => {
+    let inferCalls = 0
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-x', base_url: MAAS_BASE, expires_in: 3600 })
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      inferCalls += 1
+      return sseResponse('data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"半句"}}]}\n\ndata: {"error":{"message":"insufficient quota"}}\n\n')
+    })
+    const pool = makePoolStub([{ entry: { id: 'acc-2' }, credential: cred('acc-2') }])
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => cred('acc-1'),
+      accountPool: pool as never,
+      currentAccountId: () => 'acc-1',
+      fetchImpl: srv.fetchImpl,
+    })
+    const emitted: StreamChunk[] = []
+    await expect((async () => {
+      for await (const ch of adapter.stream(makeGenOptions('flash'))) emitted.push(ch)
+    })()).rejects.toBeDefined()
+    expect(inferCalls).toBe(1)
+    expect(pool.getAvailableAccount).not.toHaveBeenCalled()
+    expect(textOf(emitted)).toContain('半句')
+  })
+
+  it('Anthropic：system 消息带图片时并入首条 user 的 image block 不静默丢弃', async () => {
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-s', base_url: MAAS_BASE, expires_in: 3600 })
+      return sseResponse(ANTHROPIC_SSE)
+    })
+    const readImage = vi.fn(async () => ({ data: new TextEncoder().encode('sysimg'), mediaType: 'image/png' }))
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl, readImage })
+    await drain(adapter.stream(makeGenOptions('qwen4-max', {
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: '看系统图' }, { type: 'image', attachment: { attachmentId: 'sys-a' } }] },
+        { role: 'user', content: [{ type: 'text', text: '提问' }] },
+      ] as unknown as GenerateOptions['messages'],
+    })))
+    const infer = server.calls.find((c) => c.url.includes('/v1/'))!
+    const msgs = infer.body?.messages as Array<{ role: string; content: Array<Record<string, unknown>> | string }>
+    const firstUser = msgs.find((m) => m.role === 'user')
+    expect(Array.isArray(firstUser?.content)).toBe(true)
+    const imgs = (firstUser?.content as Array<Record<string, unknown>>).filter((b) => b.type === 'image')
+    expect(imgs.length).toBeGreaterThan(0)
+    expect(JSON.stringify(imgs[0])).toContain(Buffer.from('sysimg').toString('base64'))
+  })
+
+  it('OpenAI chat 默认补 max_tokens 合理默认值，避免上游因缺失拒绝', async () => {
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-mt', base_url: MAAS_BASE, expires_in: 3600 })
+      return sseResponse(OAI_SSE)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+    await drain(adapter.stream(makeGenOptions('flash')))
+    expect(server.calls.find((c) => c.url.includes('/v1/chat/completions'))?.body?.max_tokens).toBe(16384)
+  })
+
+  it('registerQwenworkLlm：支持 onCatalogLoaded 回调并在成功拉目录后触发', async () => {
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        return jsonResponse({ catalog: [{ key: 'flash', display_name: 'Flash', format: 'openai/chat-completions' }] })
+      }
+      throw new Error('unexpected ' + url)
+    })
+    const onCatalogLoaded = vi.fn()
+    const registerAdapter = vi.fn()
+    const fakeCtx = { llm: { registerAdapter } } as never
+    const adapter = registerQwenworkLlm(fakeCtx, {
+      product: QWENWORK,
+      getAccessToken: async () => T1,
+      fetchImpl: server.fetchImpl,
+      onCatalogLoaded,
+    } as never)
+    await adapter.listModels(QWENWORK.id)
+    expect(onCatalogLoaded).toHaveBeenCalledTimes(1)
+  })
+  it('accountIdOverride 固定探测锁号：即使同时传了 accountPool 与 resolveCredential 也绝不跨号轮换', async () => {
+    const pool = makePoolStub([{ entry: { id: 'acc-2' }, credential: cred('acc-2') }])
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-ov', base_url: MAAS_BASE, expires_in: 3600 })
+      return jsonResponse({ error: 'rate limit' }, 429)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => cred('acc-1'),
+      accountPool: pool as never,
+      accountIdOverride: 'fixed-probe-acc',
+      fetchImpl: srv.fetchImpl,
+    })
+    await expect(drain(adapter.stream(makeGenOptions('flash')))).rejects.toMatchObject({ code: 'RATE_LIMIT' })
+    expect(pool.getAvailableAccount).not.toHaveBeenCalled()
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+  })
+
+  it('单凭据模式 refresh 兜底：重铸 T2 抛错时先调 refresh 一次再重读 token 恢复', async () => {
+    let mintCalls = 0
+    let t1Current = 'old-t1'
+    const srv = createMockServer(async (url, init) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        mintCalls += 1
+        const auth = new Headers(init.headers).get('authorization')
+        if (mintCalls === 1) return jsonResponse({ access_token: 't2-bad', base_url: MAAS_BASE, expires_in: 3600 })
+        if (auth !== 'Bearer fresh-t1') return jsonResponse({ error: 'bad t1' }, 401)
+        return jsonResponse({ access_token: 't2-good', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      const auth = new Headers(init.headers).get('authorization')
+      if (auth !== 'Bearer t2-good') return jsonResponse({ error: 'unauthorized' }, 401)
+      return sseResponse(OAI_SSE)
+    })
+    const refresh = vi.fn(async () => { t1Current = 'fresh-t1' })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => cred('x'),
+      getAccessToken: async () => t1Current,
+      refresh,
+      fetchImpl: srv.fetchImpl,
+    })
+    // 将 initial broker token 与后续重铸绑定到动态 getAccessToken：首铸成功后 second resolve 重读 fresh-t1
+    const ad2 = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => t1Current,
+      refresh,
+      fetchImpl: srv.fetchImpl,
+    })
+    void adapter
+    const chunks = await drain(ad2.stream(makeGenOptions('flash')))
+    expect(textOf(chunks)).toBe('你好')
+    expect(refresh).toHaveBeenCalledTimes(1)
+  })
+
+  it('工具结果内嵌图片不遗漏：Anthropic tool-result 图片经 serializeMessages 提升到后续 user 的 image 块', async () => {
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-tr', base_url: MAAS_BASE, expires_in: 3600 })
+      return sseResponse(ANTHROPIC_SSE)
+    })
+    const readImage = vi.fn(async () => ({ data: new TextEncoder().encode('tool-img-bytes'), mediaType: 'image/png' }))
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: srv.fetchImpl, readImage })
+    await drain(adapter.stream(makeGenOptions('qwen4-max', {
+      messages: [
+        { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read_img', arguments: '{}' }] },
+        { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'done' }, { type: 'image', attachment: { attachmentId: 'tool-att-1' } }] },
+        { role: 'user', content: [{ type: 'text', text: '这张图说了什么' }] },
+      ] as unknown as GenerateOptions['messages'],
+    })))
+    const infer = srv.calls.find((c) => c.url.includes('/v1/'))!
+    expect(JSON.stringify(infer.body?.messages)).toContain(Buffer.from('tool-img-bytes').toString('base64'))
+  })
+
+  it('Responses：builder 尚未展开图片时适配器按消息后检查补齐且不重复（连续 user 合并场景）', async () => {
+    const b64Of = (s: string) => Buffer.from(s).toString('base64')
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-c', base_url: MAAS_BASE, expires_in: 3600 })
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        return jsonResponse({ catalog: [{ key: 'gpt-5.4', display_name: 'GPT-5.4', format: 'openai/responses', is_vl: true }] })
+      }
+      return sseResponse(RESPONSES_SSE)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => T1,
+      fetchImpl: srv.fetchImpl,
+      readImage: async (ref: unknown) => ({ data: new TextEncoder().encode(((ref as { s?: string })?.s) ?? ''), mediaType: 'image/png' }),
+    })
+    await drain(adapter.stream(makeGenOptions('gpt-5.4', {
+      messages: [
+        { role: 'user', content: [{ type: 'image', attachment: { s: 'u1-img' } }] },
+        { role: 'user', content: [{ type: 'image', attachment: { s: 'u2-img' } }] },
+      ] as unknown as GenerateOptions['messages'],
+    })))
+    const infer = srv.calls.find((c) => c.url.includes('/v1/'))!
+    const users = (infer.body?.input as Array<Record<string, unknown>>).filter((x) => x.role === 'user')
+    expect(users).toHaveLength(2)
+    const urls0 = (users[0]?.content as Array<Record<string, unknown>>).map((p) => (p.image_url as { url?: string } | undefined)?.url ?? p.image_url).filter(Boolean)
+    const urls1 = (users[1]?.content as Array<Record<string, unknown>>).map((p) => (p.image_url as { url?: string } | undefined)?.url ?? p.image_url).filter(Boolean)
+    expect(urls0).toEqual(['data:image/png;base64,' + b64Of('u1-img')])
+    expect(urls1).toEqual(['data:image/png;base64,' + b64Of('u2-img')])
+  })
+
+})
+
+})

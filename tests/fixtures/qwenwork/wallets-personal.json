@@ -1,0 +1,38 @@
+{
+  "code": "ok",
+  "data": {
+    "active_wallets": {
+      "wallets": [
+        {
+          "balance": 99.9989,
+          "valid_to": "2027-01-01T00:00:00+08:00"
+        },
+        {
+          "balance": 500,
+          "valid_to": "2027-01-24T22:43:25+08:00"
+        },
+        {
+          "balance": 300,
+          "valid_to": "2027-03-24T22:36:14.127+08:00"
+        }
+      ],
+      "total": 3,
+      "page_size": 20,
+      "page_number": 1
+    },
+    "daily_credits": {
+      "total_balance": 0
+    },
+    "expiring_soon": {
+      "count": 0,
+      "total_balance": 0,
+      "wallets": []
+    },
+    "longterm_credits": {
+      "total_balance": 300
+    },
+    "monthly_credits": {
+      "total_balance": 599.9989
+    }
+  }
+}

@@ -70,7 +70,7 @@
  *   故 astudio 占第 4 位、autoclaw 占第 5 位，两个都是可选的。
  */
 const PROVIDERS_ASKING_OPTIONS = Object.freeze([
-  'zcode', 'accio', 'astudio', 'autoclaw', 'autoclawintl',
+  'zcode', 'accio', 'astudio', 'autoclaw', 'autoclawintl', 'qwenwork', 'qwenworkintl',
 ]);
 
 /**
@@ -119,12 +119,23 @@ export function newAccountAsksChannel(provider) {
  * @param {string} [accioRegion] 弹窗里选的 Accio 登录区域（`'cn'` / `'global'`）
  * @param {string} [astudioLoginMethod] 弹窗里选的 AStudio 登录方式（`'local'` / `'web'`）
  * @param {string} [autoclawMode] 弹窗里选的 AutoClaw 登录方式（`'local'` / `'sms'`）
+ * @param {string} [qwenworkMode] 千问办公登录方式（`'web'` / `'local'` / `'pat'`）
+ * @param {string} [qwenworkPat] 千问办公 PAT（仅 `qwenworkMode === 'pat'` 时下发）
  * @returns {{ provider: string, zcodeProvider?: string, accioRegion?: string,
  *   astudioLoginMethod?: string, autoclawMode?: string }}
  */
 export function buildCreateAccountPayload(
   provider, zcodeProvider, accioRegion, astudioLoginMethod, autoclawMode,
+  qwenworkMode, qwenworkPat = '',
 ) {
+  if (provider === 'qwenwork' || provider === 'qwenworkintl') {
+    const m = qwenworkMode === 'local' || qwenworkMode === 'pat' ? qwenworkMode : 'web';
+    if (m === 'pat') {
+      const token = String(qwenworkPat ?? '').trim();
+      return { provider, mode: 'pat', qwenworkMode: 'pat', ...(token ? { pat: token, token } : {}) };
+    }
+    return { provider, mode: m, qwenworkMode: m };
+  }
   // 排除法：先把「载荷里没有任何专属字段」的 provider 早退掉（方向与白名单相反）。
   // ⚠️⚠️ **`autoclawintl` 必须在这里**（2026-10-20 修）：原实现只列了 `autoclaw`
   //    ⇒ 国际版的载荷被早退成 `{ provider }`，丢掉 `autoclawMode`

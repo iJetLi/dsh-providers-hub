@@ -718,6 +718,8 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     // QuWork（2026-12-08）：常量名与 id 同形。
     QURWORK: 'qurwork',
     DEVECO: 'deveco',
+    QWENWORK: 'qwenwork',
+    QWENWORKINTL: 'qwenworkintl',
   }
 
   /**
@@ -808,7 +810,7 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
       'DEVECO', 'GEMINI', 'LOBSTERAI',
       // ⚠️ 2026-11-09 加 marvis（腾讯 Marvis）：有真实 refresh 端点。
       'MARVIS',
-      'MINIMAX', 'MINIMAX_INTL', 'OFFICEACE', 'QODER', 'QODER_CN', 'RACCOON', 'TRAE',
+      'MINIMAX', 'MINIMAX_INTL', 'OFFICEACE', 'QODER', 'QODER_CN', 'QWENWORK', 'QWENWORKINTL', 'RACCOON', 'TRAE',
     ])
   })
 
@@ -818,7 +820,7 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
     expect([...inSet].sort()).toEqual([
       'accio', 'astudio', 'autoclaw', 'autoclawintl', 'buddy', 'cline', 'codearts', 'codely',
       'deveco', 'gemini', 'lobsterai', 'magicrew', 'magicrewintl', 'marvis', 'minimax', 'minimaxintl', 'officeace',
-      'qoder', 'qodercn', 'raccoon', 'trae', 'workbuddy',
+      'qoder', 'qodercn', 'qwenwork', 'qwenworkintl', 'raccoon', 'trae', 'workbuddy',
     ])
     // 反向：两家没有 refresh 端点，必须**静默跳过**而非尝试续期。
     expect(inSet.has('loomy')).toBe(false)
