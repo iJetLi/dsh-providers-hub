@@ -563,11 +563,27 @@ async function toMessages(
   // ⚠️ 为什么不用「直接丢弃」：这类提示（图片缩放说明等）对模型是有用的上下文，
   // 丢掉会让模型误以为图片没被处理。位置调整保留了信息，只消除上游拒绝的形态。
   //
-  // ⚠️ **只在 Responses 路径修**：Chat 路径（`messages.ts` 的 `convertMessage`）
-  // 没有 `developer` 分支，也没有这个交错形态 ⇒ 两端无需统一判据。
+  // ⚠️ **Chat 路径是同族缺陷，已一并修**：`messages.ts` 的 `toGenerateOptions`
+  // 同样会产出 `assistant(tool_calls) → system → tool` 的 wire 形态（实测
+  // `[user, assistant(tool_calls c1), system S1, tool c1]` 原样保留）⇒ 两个入口
+  // 共用同一判据：system 暂存、等没有未配对的 tool-call 再插入。
   const pendingSystemMessages: Message[] = []
-  /** 已经发出、但尚未拿到结果的 tool-call id（用于判定「有没有未配对的调用」）。 */
-  const pendingToolCallIds = new Set<string>()
+  /**
+   * 已经发出、但尚未拿到结果的 tool-call id → 尚未配对的同名调用数。
+   *
+   * ⚠️ **必须计数，不能用 Set**：两个同 id 的调用只有一个结果时，Set 一次 delete
+   * 就清空 ⇒ system 会在第二个调用仍未配对时提前插入。每次登记 +1，结果命中 −1，
+   * 减到 0 才删除（正常不重复 id 时与 Set 行为等价）。
+   */
+  const pendingToolCallIds = new Map<string, number>()
+  const addPendingToolCall = (callId: string): void => {
+    pendingToolCallIds.set(callId, (pendingToolCallIds.get(callId) ?? 0) + 1)
+  }
+  const releasePendingToolCall = (callId: string): void => {
+    const remaining = (pendingToolCallIds.get(callId) ?? 0) - 1
+    if (remaining > 0) pendingToolCallIds.set(callId, remaining)
+    else pendingToolCallIds.delete(callId)
+  }
   const flushPendingSystemMessages = (): void => {
     // ⚠️ 只在**没有未配对的 tool-call**时才插 ⇒ system 永远不会落进
     // 「调用 → system → 结果」那个被上游拒绝的形态。
@@ -644,7 +660,7 @@ async function toMessages(
       pushAssistant([{ type: 'tool-call', id: callId as never, name, arguments: raw.arguments }])
       // ⚠️ 登记为「未配对」：system/developer 消息在它配对完成之前不得插入
       // （见上方 {@link pendingSystemMessages}，Issue IKLRTX）。
-      pendingToolCallIds.add(callId)
+      addPendingToolCall(callId)
       continue
     }
     if (type === 'function_call_output') {
@@ -676,7 +692,7 @@ async function toMessages(
       if (!callIds.kept.has(callId) && callIds.dropped.has(callId)) continue
       messages.push(createGatewayToolResultMessage(callId, await outputParts(raw.output, bridge, limits)))
       // ⚠️ 该调用配对完成 ⇒ 可以插入被暂存的 system/developer 消息了。
-      pendingToolCallIds.delete(callId)
+      releasePendingToolCall(callId)
       flushPendingSystemMessages()
       continue
     }

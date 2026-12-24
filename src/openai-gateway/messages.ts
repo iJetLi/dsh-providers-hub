@@ -642,13 +642,74 @@ export async function toGenerateOptions(
   // 排在其后，逐条转换时已无从知道该剔除谁（见 `collectCallAvailability`）。
   // ⚠️ 必须同时拿到 `dropped` **与** `kept` 两个集合（见该函数的注释）。
   const callIds = collectCallAvailability(body.messages)
+  // ⚠️⚠️ **system 不得插在「未配对的 tool-call」与它的结果之间**（Issue IKLRTX）。
+  //
+  // 与 `responses.ts` 的 `toMessages` **同一判据、同一修法**：Chat 路径实测同样能
+  // 产出被上游拒绝的 wire 形态 —— `[user, assistant(tool_calls c1), system S1,
+  // tool c1]` 会原样转成 `user → assistant(tool_calls) → system → tool`（上游对这种
+  // 「未配对的 tool-call 之后紧跟 system」的形态直接 400/11148）。Chat 路径虽没有
+  // `developer` 角色（未支持，仍抛 unsupported role），`system` 一样能夹在调用与
+  // 结果之间。
+  //
+  // ⇒ system 消息先暂存，等**没有未配对的 tool-call** 时才插入；内容/角色/顺序
+  // （多条暂存的 system 保持 FIFO）都不改，只推迟位置。已配对的历史逐字节不变：
+  // 开头没有 pending 的 system 仍立即插在它原本的位置。
+  const pendingSystemMessages: Message[] = []
+  /**
+   * 已经发出、但尚未拿到结果的 tool-call id → 尚未配对的同名调用数。
+   *
+   * ⚠️ **必须计数，不能用 Set**：同 id 的两个调用只有一个结果时，Set 一次 delete
+   * 就清空 ⇒ system 会在第二个调用仍未配对时提前插入。只登记**保留**的调用
+   * （`convertToolCalls` 已剔除名字不可用的坏调用），与配对口径一致。
+   */
+  const pendingToolCallIds = new Map<string, number>()
+  const addPendingToolCall = (callId: string): void => {
+    pendingToolCallIds.set(callId, (pendingToolCallIds.get(callId) ?? 0) + 1)
+  }
+  const releasePendingToolCall = (callId: string): void => {
+    const remaining = (pendingToolCallIds.get(callId) ?? 0) - 1
+    if (remaining > 0) pendingToolCallIds.set(callId, remaining)
+    else pendingToolCallIds.delete(callId)
+  }
+  const flushPendingSystemMessages = (): void => {
+    if (pendingSystemMessages.length === 0) return
+    if (pendingToolCallIds.size > 0) return
+    messages.push(...pendingSystemMessages)
+    pendingSystemMessages.length = 0
+  }
   // ⚠️ **串行**而非 Promise.all：多张图会并发打附件服务，串行既让限额累计
   // 判定准确（`used` 是逐张累加的），也避免一次性压垮附件服务的并发额度。
   const messages: Message[] = []
   for (const message of body.messages) {
     const converted = await convertMessage(message, provider, model, images.bridge, limits, callIds)
     // 整条剔除（配对的 tool_call 名字不可用）—— 绝不 push 一条空消息充数。
-    if (converted !== undefined) messages.push(converted)
+    // ⚠️ 被剔除的 tool 结果**不得**释放 pending（它从未被登记）；下面直接 continue。
+    if (converted === undefined) continue
+    if (converted.role === 'system') {
+      // 先暂存再尝试 flush：没有未配对的调用时立刻回到原位（开头 system 不被挪动）。
+      pendingSystemMessages.push(converted)
+      flushPendingSystemMessages()
+      continue
+    }
+    messages.push(converted)
+    if (converted.role === 'assistant') {
+      // ⚠️ 只登记**转换后保留下来**的 tool-call（坏名字的调用在
+      // `convertToolCalls` 里已剔除，不会出现在 `content` 里）—— 否则被 drop 的
+      // 调用会永久占着 pending，把后面的 system 拖到末尾。
+      for (const block of converted.content) {
+        if (block.type === 'tool-call') addPendingToolCall(String(block.id))
+      }
+      continue
+    }
+    if (converted.role === 'tool') {
+      releasePendingToolCall(String(converted.toolCallId))
+      flushPendingSystemMessages()
+    }
+  }
+  // ⚠️ 收尾：历史被截断时（调用始终没有结果），暂存的 system 不能丢 ⇒ 落到末尾。
+  if (pendingSystemMessages.length > 0) {
+    messages.push(...pendingSystemMessages)
+    pendingSystemMessages.length = 0
   }
   return {
     provider,

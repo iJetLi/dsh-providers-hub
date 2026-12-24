@@ -540,3 +540,171 @@ describe('OpenAI gateway request conversion', () => {  it('parses a namespaced m
     })
   })
 })
+
+// ⚠️⚠️ **Chat 路径同族缺陷回归**（Issue IKLRTX）：作者原先声称「Chat 路径没有这个
+// 交错形态」，实测 `toGenerateOptions` 对
+// `[user, assistant(tool_calls c1), system S1, tool c1]` 会**原样产出**
+// `user → assistant(tool_calls) → system → tool` —— 与 PR 真机判 502 的 wire 同形
+// （`openai-compat.serializeMessages` / `buddy-adapter.serializeMessages` 也原样保留）。
+// 修法与 Responses 路径同一判据：system 暂存，等没有未配对的 tool-call 才插入。
+describe('★ Chat 路径：system 不得插在未配对的 tool-call 与其结果之间（Issue IKLRTX 同族）', () => {
+  /** 一条 Chat 形状的 function tool_call。 */
+  const call = (id: string, name = 'view_image') => ({
+    id, type: 'function', function: { name, arguments: '{}' },
+  })
+  const rolesOf = (options: { messages: Array<{ role: string }> }): string[] =>
+    options.messages.map(message => message.role)
+  const systemTexts = (options: { messages: Array<{ role: string; content: readonly unknown[] }> }): unknown[][] =>
+    options.messages.filter(message => message.role === 'system')
+      .map(message => message.content.map(block => (block as { text?: unknown }).text))
+
+  it('中间 system 被推迟到结果之后、后续 user 之前（完整 roles）', async () => {
+    const options = await toGenerateOptions({
+      model: 'buddy/kimi-k3.2-flash',
+      messages: [
+        { role: 'system', content: 'S0' },
+        { role: 'user', content: '开始' },
+        { role: 'assistant', content: null, tool_calls: [call('c1')] },
+        { role: 'system', content: 'S1' },
+        { role: 'tool', tool_call_id: 'c1', content: '图片内容' },
+        { role: 'user', content: 'U2' },
+      ],
+    }, new AbortController().signal)
+
+    // ⚠️ 断言**完整顺序**（不是 count / index 的弱断言）：
+    // S1 必须紧接 tool、在后续 U2 之前；忘记配对释放 / 忘记 flush 都会把它拖到末尾。
+    expect(rolesOf(options)).toEqual(['system', 'user', 'assistant', 'tool', 'system', 'user'])
+    expect(systemTexts(options)).toEqual([['S0'], ['S1']])
+  })
+
+  it('调用已配对时 system 位置不变（完整 roles，system 分支须 flush）', async () => {
+    const options = await toGenerateOptions({
+      model: 'buddy/kimi-k3.2-flash',
+      messages: [
+        { role: 'system', content: 'S0' },
+        { role: 'user', content: '开始' },
+        { role: 'assistant', content: null, tool_calls: [call('c1')] },
+        { role: 'tool', tool_call_id: 'c1', content: '图片内容' },
+        { role: 'system', content: 'S1' },
+        { role: 'user', content: 'U2' },
+      ],
+    }, new AbortController().signal)
+
+    expect(rolesOf(options)).toEqual(['system', 'user', 'assistant', 'tool', 'system', 'user'])
+  })
+
+  it('多个未配对调用时，system 等全部配对完成后才插入', async () => {
+    const options = await toGenerateOptions({
+      model: 'buddy/kimi-k3.2-flash',
+      messages: [
+        { role: 'system', content: 'S0' },
+        { role: 'user', content: '开始' },
+        { role: 'assistant', content: null, tool_calls: [call('c1'), call('c2')] },
+        { role: 'system', content: 'S1' },
+        { role: 'tool', tool_call_id: 'c1', content: '图一' },
+        { role: 'tool', tool_call_id: 'c2', content: '图二' },
+        { role: 'user', content: 'U2' },
+      ],
+    }, new AbortController().signal)
+
+    expect(rolesOf(options)).toEqual(['system', 'user', 'assistant', 'tool', 'tool', 'system', 'user'])
+  })
+
+  it('多条暂存的 system 保持 FIFO 顺序', async () => {
+    const options = await toGenerateOptions({
+      model: 'buddy/kimi-k3.2-flash',
+      messages: [
+        { role: 'system', content: 'S0' },
+        { role: 'user', content: '开始' },
+        { role: 'assistant', content: null, tool_calls: [call('c1')] },
+        { role: 'system', content: 'S A' },
+        { role: 'system', content: 'S B' },
+        { role: 'tool', tool_call_id: 'c1', content: '图' },
+        { role: 'user', content: 'U2' },
+      ],
+    }, new AbortController().signal)
+
+    expect(rolesOf(options)).toEqual(['system', 'user', 'assistant', 'tool', 'system', 'system', 'user'])
+    expect(systemTexts(options)).toEqual([['S0'], ['S A'], ['S B']])
+  })
+
+  it('名字不可用被 drop 的调用不污染 pending（S1 不被拖到末尾）', async () => {
+    const options = await toGenerateOptions({
+      model: 'buddy/kimi-k3.2-flash',
+      messages: [
+        { role: 'user', content: '开始' },
+        { role: 'assistant', content: null, tool_calls: [call('c1', '')] },
+        { role: 'system', content: 'S1' },
+        { role: 'user', content: 'U2' },
+      ],
+    }, new AbortController().signal)
+
+    // 坏调用整条 assistant 被剔除（既有语义），且从未登记 pending ⇒ S1 保持原位。
+    expect(rolesOf(options)).toEqual(['user', 'system', 'user'])
+    expect(systemTexts(options)).toEqual([['S1']])
+  })
+
+  it('正文非空的 assistant 里被 drop 的调用不污染 pending（只登记保留的 call）', async () => {
+    const options = await toGenerateOptions({
+      model: 'buddy/kimi-k3.2-flash',
+      messages: [
+        { role: 'user', content: '开始' },
+        { role: 'assistant', content: '我先看看', tool_calls: [call('c1', '')] },
+        { role: 'system', content: 'S1' },
+        { role: 'user', content: 'U2' },
+      ],
+    }, new AbortController().signal)
+
+    // 正文保留（既有语义），坏调用被剔光 ⇒ 不该登记 pending；S1 立即落在原位。
+    expect(rolesOf(options)).toEqual(['user', 'assistant', 'system', 'user'])
+    expect(systemTexts(options)).toEqual([['S1']])
+  })
+
+  it('重复 call_id：两个调用一个结果时，S 须等第二个结果或落末尾', async () => {
+    const body = (outputs: number) => ({
+      model: 'buddy/kimi-k3.2-flash',
+      messages: [
+        { role: 'system' as const, content: 'S0' },
+        { role: 'user' as const, content: '开始' },
+        { role: 'assistant' as const, content: null, tool_calls: [call('c1'), call('c1')] },
+        { role: 'system' as const, content: 'S1' },
+        ...Array.from({ length: outputs }, () => (
+          { role: 'tool' as const, tool_call_id: 'c1', content: '图' }
+        )),
+        { role: 'user' as const, content: 'U2' },
+      ],
+    })
+    const one = await toGenerateOptions(body(1), new AbortController().signal)
+    // 一个结果 → 仍有同名调用未配对 ⇒ S1 不得提前插入，落到末尾（U2 之后）。
+    expect(rolesOf(one)).toEqual(['system', 'user', 'assistant', 'tool', 'user', 'system'])
+    const two = await toGenerateOptions(body(2), new AbortController().signal)
+    expect(rolesOf(two)).toEqual(['system', 'user', 'assistant', 'tool', 'tool', 'system', 'user'])
+  })
+
+  it('开头的 system 不被无故挪动（[S0, U] 原样）', async () => {
+    const options = await toGenerateOptions({
+      model: 'buddy/kimi-k3.2-flash',
+      messages: [
+        { role: 'system', content: 'S0' },
+        { role: 'user', content: '你好' },
+      ],
+    }, new AbortController().signal)
+
+    expect(rolesOf(options)).toEqual(['system', 'user'])
+  })
+
+  it('调用始终未配对时，system 落到末尾而不是被丢掉', async () => {
+    const options = await toGenerateOptions({
+      model: 'buddy/kimi-k3.2-flash',
+      messages: [
+        { role: 'system', content: 'S0' },
+        { role: 'user', content: '开始' },
+        { role: 'assistant', content: null, tool_calls: [call('c1')] },
+        { role: 'system', content: 'S1' },
+      ],
+    }, new AbortController().signal)
+
+    expect(rolesOf(options)).toEqual(['system', 'user', 'assistant', 'system'])
+    expect(systemTexts(options)).toEqual([['S0'], ['S1']])
+  })
+})

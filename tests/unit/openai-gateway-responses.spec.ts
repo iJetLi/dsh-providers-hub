@@ -700,16 +700,18 @@ describe('Responses API 请求转换', () => {
           { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{"path":"/tmp/1.png"}' },
           { type: 'message', role: 'system', content: '中间的 system' },
           { type: 'function_call_output', call_id: 'c1', output: '图片内容' },
+          { type: 'message', role: 'user', content: '继续' },
         ],
       }, abort())
 
       // ⚠️ **核心不变式**：wire 上不得出现「tool-call → system → tool 结果」。
-      // 断言的是**顺序**，不是数量 —— 数量对但顺序错，上游照样拒。
+      // ⚠️ **断言完整 roles**（不是 count / index 的弱断言）：
+      // - 只看 count 或「第二条 system 在 tool 之后」时，**忘记 delete / 忘记 flush**
+      //   的变异会把 system 留到末尾、照样「在 tool 之后」而存活；
+      // - 末尾补一条 user U2 ⇒ 暂存的 system 必须**紧接 tool、在 U2 之前**，
+      //   否则「拖到末尾」会被精确顺序一眼抓住。
       const roles = options.messages.map(message => message.role)
-      const toolIndex = roles.indexOf('tool')
-      const systemIndex = roles.indexOf('system', roles.indexOf('system') + 1)
-      expect(toolIndex).toBeGreaterThanOrEqual(0)
-      expect(systemIndex).toBeGreaterThan(toolIndex)
+      expect(roles).toEqual(['system', 'user', 'assistant', 'tool', 'system', 'user'])
       // 内容一字不改（位置调整，不是丢弃，也不是改写）。
       const systems = options.messages.filter(message => message.role === 'system')
       expect(systems.map(message => message.content[0])).toEqual([
@@ -727,12 +729,13 @@ describe('Responses API 请求转换', () => {
           { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{"path":"/tmp/1.png"}' },
           resizeNotice,
           { type: 'function_call_output', call_id: 'c1', output: '图片内容' },
+          { type: 'message', role: 'user', content: '继续' },
         ],
       }, abort())
 
       const roles = options.messages.map(message => message.role)
-      // system（developer 转来的）在 tool 结果**之后**。
-      expect(roles.indexOf('system', roles.indexOf('system') + 1)).toBeGreaterThan(roles.indexOf('tool'))
+      // system（developer 转来的）紧接 tool 结果、在后续 user **之前**。
+      expect(roles).toEqual(['system', 'user', 'assistant', 'tool', 'system', 'user'])
       // notice 内容**保留**（不能丢：模型要靠它知道图片被缩放过）。
       const systems = options.messages.filter(message => message.role === 'system')
       expect(systems.some(message => JSON.stringify(message.content).includes('image_resize_notice'))).toBe(true)
@@ -747,13 +750,14 @@ describe('Responses API 请求转换', () => {
           { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{"path":"/tmp/1.png"}' },
           { type: 'function_call_output', call_id: 'c1', output: '图片内容' },
           { type: 'message', role: 'system', content: '调用之后的 system' },
+          { type: 'message', role: 'user', content: '继续' },
         ],
       }, abort())
 
       const roles = options.messages.map(message => message.role)
-      // 两条 system 都在 tool 结果之后（第二条本来就该在那儿）。
-      expect(roles.filter(role => role === 'system')).toHaveLength(2)
-      expect(roles.indexOf('system', roles.indexOf('system') + 1)).toBeGreaterThan(roles.indexOf('tool'))
+      // ⚠️ 完整 roles：已配对时 system **原地不动** —— 紧接 tool、仍在 U2 之前。
+      // 只断言数量 / 「在 tool 之后」时，system 分支漏 flush（被拖到末尾）也过。
+      expect(roles).toEqual(['system', 'user', 'assistant', 'tool', 'system', 'user'])
     })
 
     it('多个未配对调用时，system 一律等到**全部**配对完成后才插入', async () => {
@@ -767,13 +771,13 @@ describe('Responses API 请求转换', () => {
           { type: 'message', role: 'system', content: '中间的 system' },
           { type: 'function_call_output', call_id: 'c1', output: '图一' },
           { type: 'function_call_output', call_id: 'c2', output: '图二' },
+          { type: 'message', role: 'user', content: '继续' },
         ],
       }, abort())
 
       const roles = options.messages.map(message => message.role)
-      // 两个 tool 结果都在中间那条 system **之前**（否则它仍夹在未配对的调用旁）。
-      const lastTool = roles.lastIndexOf('tool')
-      expect(roles.indexOf('system', roles.indexOf('system') + 1)).toBeGreaterThan(lastTool)
+      // 两个 tool 结果都在中间那条 system **之前**，且 system 在后续 user 之前。
+      expect(roles).toEqual(['system', 'user', 'assistant', 'tool', 'tool', 'system', 'user'])
     })
 
     // ⚠️ **反向边界**：历史**本来就残缺**（调用没有结果可配对）时，暂存的 system
@@ -796,6 +800,87 @@ describe('Responses API 请求转换', () => {
         { type: 'text', text: 'You are a coding agent.' },
         { type: 'text', text: '末尾的 system' },
       ])
+      expect(options.messages.map(message => message.role))
+        .toEqual(['system', 'user', 'assistant', 'system'])
+    })
+
+    it('多条暂存的 system 保持 FIFO 顺序（不得 reverse）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'system', content: 'S0' },
+          { type: 'message', role: 'user', content: '开始' },
+          { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{}' },
+          { type: 'message', role: 'system', content: 'S A' },
+          { type: 'message', role: 'system', content: 'S B' },
+          { type: 'function_call_output', call_id: 'c1', output: '图' },
+          { type: 'message', role: 'user', content: '继续' },
+        ],
+      }, abort())
+
+      expect(options.messages.map(message => message.role))
+        .toEqual(['system', 'user', 'assistant', 'tool', 'system', 'system', 'user'])
+      expect(options.messages.filter(message => message.role === 'system'))
+        .toEqual([
+          expect.objectContaining({ content: [{ type: 'text', text: 'S0' }] }),
+          expect.objectContaining({ content: [{ type: 'text', text: 'S A' }] }),
+          expect.objectContaining({ content: [{ type: 'text', text: 'S B' }] }),
+        ])
+    })
+
+    it('名字不可用被 drop 的调用不污染 pending（S1 不被拖到末尾）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'user', content: '开始' },
+          { type: 'function_call', call_id: 'c1', name: '', arguments: '{}' },
+          { type: 'message', role: 'system', content: 'S1' },
+          { type: 'message', role: 'user', content: 'U2' },
+        ],
+      }, abort())
+
+      // 被 drop 的调用从未登记 ⇒ S1 立即落在原位（U2 之前）。
+      expect(options.messages.map(message => message.role)).toEqual(['user', 'system', 'user'])
+      expect(options.messages.filter(message => message.role === 'system'))
+        .toEqual([expect.objectContaining({ content: [{ type: 'text', text: 'S1' }] })])
+    })
+
+    it('重复 call_id：两个调用一个结果时，S 须等第二个结果或落末尾', async () => {
+      const input = (outputs: number) => [
+        { type: 'message', role: 'system' as const, content: 'S0' },
+        { type: 'message', role: 'user' as const, content: '开始' },
+        { type: 'function_call' as const, call_id: 'c1', name: 'view_image', arguments: '{}' },
+        { type: 'function_call' as const, call_id: 'c1', name: 'view_image', arguments: '{}' },
+        { type: 'message' as const, role: 'system', content: 'S1' },
+        ...Array.from({ length: outputs }, () => (
+          { type: 'function_call_output' as const, call_id: 'c1', output: '图' }
+        )),
+        { type: 'message' as const, role: 'user', content: 'U2' },
+      ]
+      const one = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash', input: input(1),
+      }, abort())
+      // 一个结果 → 仍剩一个未配对调用 ⇒ S1 不得提前插入，落到末尾（U2 之后）。
+      expect(one.messages.map(message => message.role))
+        .toEqual(['system', 'user', 'assistant', 'tool', 'user', 'system'])
+      const two = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash', input: input(2),
+      }, abort())
+      // 两个结果 → pending 清空 ⇒ S1 紧接第二个 tool、在 U2 之前。
+      expect(two.messages.map(message => message.role))
+        .toEqual(['system', 'user', 'assistant', 'tool', 'tool', 'system', 'user'])
+    })
+
+    it('开头的 system 不被无故挪动（[S0, U] 原样）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'system', content: 'S0' },
+          { type: 'message', role: 'user', content: '你好' },
+        ],
+      }, abort())
+
+      expect(options.messages.map(message => message.role)).toEqual(['system', 'user'])
     })
   })
 })
