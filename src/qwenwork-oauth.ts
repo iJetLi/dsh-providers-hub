@@ -9,7 +9,7 @@ import { createDecipheriv, createHash, randomBytes, randomUUID } from 'node:cryp
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir, hostname, userInfo } from 'node:os'
 import { join } from 'node:path'
-import type { QwenworkProduct } from './qwenwork-product.js'
+import { QWENWORK, QWENWORKINTL, type QwenworkProduct } from './qwenwork-product.js'
 import { RefreshFailureError, refreshFailureFromResponse } from './refresh-failure.js'
 import { decodeJwtPayload, normalizeExpiresAtMs, type QwenworkCredential } from './qwenwork.js'
 
@@ -573,6 +573,96 @@ function dpapiUnprotectToBase64(cipherBlobB64: string): Buffer {
   return keyBuf
 }
 
+/**
+ * 桌面登录态「站点归属」判据（防双站串用）。
+ *
+ * 为什么必须有这一道：桌面端 `auth-v2.dat` 是同一份 Electron safeStorage 结构，
+ * 国内站与国际站的 token 无法从密文格式上区分；只按目录找文件（或只信任 product.*
+ * 元数据）会把国际站的 token 盖成 `site:'cn'` 塞进国内站凭据里。
+ *
+ * 判据只认**明确表态**的信号（来源目录由 `desktopUserDataDirs` 各自独占）：
+ * - 明文 `endpoints.apiOrigin` / `endpoints.authOrigin` / `openApiBase` 等 URL 的 host；
+ * - JWT claim `iss` 的 host；
+ * - JWT claim / 明文的 `client_id`（含 `clientId` / `azp` / `aud`）与两站 clientId 的精确匹配；
+ * - 明文或 claim 的 `site` 字段（`cn` / `intl`）。
+ * 没有表态（老版本没有这些字段）时**不拒绝**（否则会误伤真实账号）；表态与当前
+ * product 不一致时直接拒绝并给出可操作提示。
+ */
+function siteOfHost(host: string): 'cn' | 'intl' | undefined {
+  const h = host.toLowerCase()
+  if (h === 'qwenwork.cn' || h.endsWith('.qwenwork.cn')) return 'cn'
+  if (h === 'qwenwork.ai' || h.endsWith('.qwenwork.ai')) return 'intl'
+  return undefined
+}
+
+function siteOfOriginish(value: unknown): 'cn' | 'intl' | undefined {
+  if (typeof value !== 'string' || value.trim() === '') return undefined
+  try {
+    return siteOfHost(new URL(value.trim()).hostname)
+  } catch {
+    return undefined
+  }
+}
+
+function siteOfClientId(value: unknown): 'cn' | 'intl' | undefined {
+  if (typeof value !== 'string') return undefined
+  const v = value.trim()
+  if (v === QWENWORK.clientId) return 'cn'
+  if (v === QWENWORKINTL.clientId) return 'intl'
+  return undefined
+}
+
+function siteOfSiteField(value: unknown): 'cn' | 'intl' | undefined {
+  if (typeof value !== 'string') return undefined
+  const v = value.trim().toLowerCase()
+  if (v === 'cn') return 'cn'
+  if (v === 'intl') return 'intl'
+  return undefined
+}
+
+function desktopCredentialOwnershipMismatch(
+  product: QwenworkProduct,
+  decrypted: Record<string, unknown>,
+  claims: Record<string, unknown>,
+): string | undefined {
+  const signals: Array<{ source: string; site: 'cn' | 'intl' }> = []
+  const add = (source: string, site: 'cn' | 'intl' | undefined): void => {
+    if (site !== undefined) signals.push({ source, site })
+  }
+
+  const endpoints = isRecord(decrypted['endpoints']) ? decrypted['endpoints'] : undefined
+  if (endpoints !== undefined) {
+    add('endpoints.apiOrigin', siteOfOriginish(endpoints['apiOrigin']))
+    add('endpoints.authOrigin', siteOfOriginish(endpoints['authOrigin']))
+    add('endpoints.openApiBase', siteOfOriginish(endpoints['openApiBase']))
+    add('endpoints.openApiBase', siteOfSiteField(endpoints['site']))
+  }
+  add('openApiBase', siteOfOriginish(decrypted['openApiBase']))
+  add('decrypted.site', siteOfSiteField(decrypted['site']))
+  add('decrypted.client_id', siteOfClientId(decrypted['client_id']))
+  add('decrypted.clientId', siteOfClientId(decrypted['clientId']))
+
+  add('claims.iss', siteOfOriginish(claims['iss']))
+  add('claims.site', siteOfSiteField(claims['site']))
+  add('claims.siteId', siteOfSiteField(claims['siteId']))
+  for (const key of ['client_id', 'clientId', 'azp'] as const) {
+    add(`claims.${key}`, siteOfClientId(claims[key]))
+  }
+  const aud = claims['aud']
+  if (Array.isArray(aud)) {
+    for (const item of aud) add('claims.aud', siteOfClientId(item))
+  } else {
+    add('claims.aud', siteOfClientId(aud))
+  }
+
+  const conflicting = signals.filter((s) => s.site !== product.site)
+  if (conflicting.length === 0) return undefined
+  const first = conflicting[0]!
+  const otherSite = first.site === 'cn' ? '国内站' : '国际站'
+  const ownSite = product.site === 'cn' ? '国内站' : '国际站'
+  return `桌面登录态属于${otherSite}（依据 ${first.source}），与当前渠道（${ownSite}）不一致，已拒绝导入；请用${ownSite}桌面端登录，或改用网页授权 / PAT 登录`
+}
+
 export async function importQwenworkDesktopCredential(
   product: QwenworkProduct,
   options?: { appDataDir?: string; fetchImpl?: typeof fetch; aesKey?: Buffer },
@@ -593,7 +683,11 @@ export async function importQwenworkDesktopCredential(
     }
   }
   if (!authFile || !localStateFile) {
-    return { ok: false, reason: '未找到桌面端 auth-v2.dat 与 Local State 文件' }
+    const dirs = product.desktopUserDataDirs.map((d) => `%APPDATA%\\${d}`).join(' 或 ')
+    const hint = product.site === 'cn'
+      ? '（若本机只装了国际站桌面端，请改用「千问办公国际版」渠道导入或网页授权 / PAT 登录）'
+      : ''
+    return { ok: false, reason: `未在${dirs} 找到桌面端 auth-v2.dat 与 Local State 文件：请确认本机已安装并登录对应站点的千问办公桌面端${hint}` }
   }
 
   let aesKey = options?.aesKey
@@ -625,6 +719,10 @@ export async function importQwenworkDesktopCredential(
   const claims = decodeJwtPayload(token)
   if (!claims || token.split('.').length !== 3) {
     return { ok: false, reason: '桌面凭据 token 不是有效的 JWT' }
+  }
+  const ownershipMismatch = desktopCredentialOwnershipMismatch(product, decrypted, claims)
+  if (ownershipMismatch !== undefined) {
+    return { ok: false, reason: ownershipMismatch }
   }
 
   const refreshToken = asNonEmptyString(decrypted['refreshToken']) ?? asNonEmptyString(decrypted['refresh_token']) ?? ''

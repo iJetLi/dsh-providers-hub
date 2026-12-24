@@ -98,7 +98,10 @@ const PROVIDER_IDS = readProviderIds()
 //    `if (provider === 'marvis')` 早退打开），根本不经过本文件的载荷函数。
 //    曾经加进来过，结果它同时进了 ZCode 的渠道白名单 ⇒ 点「+ 新建账号」弹的是
 //    「添加 ZCode 账号」+ cn BigModel / z.ai（用户截图实证）。
-const EXCLUSIVE_FIELDS = ['zcodeProvider', 'accioRegion', 'astudioLoginMethod', 'autoclawMode', 'qwenworkMode', 'pat']
+// ⚠️ 不要把 `pat` 列进来：它是**通用字段名**（任何 provider 的 PAT 表单都可能带），
+// 列入会让「载荷带恰好一个专属字段」的不变式在 pat 模式下误报两个字段；
+// qwenwork 的专属字段是 `qwenworkMode`（含其 'pat' 取值），它已经守住了三种登录方式。
+const EXCLUSIVE_FIELDS = ['zcodeProvider', 'accioRegion', 'astudioLoginMethod', 'autoclawMode', 'qwenworkMode']
 
 /**
  * 载荷里带了哪些专属字段（0 个 / 1 个 / 多个）。
@@ -269,6 +272,12 @@ describe('A. 「+ 新建账号」必须按 provider 分支（IKJLK3 A1/A2/A3）'
       expect(buildCreateAccountPayload(p, undefined, undefined, undefined, undefined, 'pat', '')).toEqual({ provider: p, mode: 'pat', qwenworkMode: 'pat' })
       const local = buildCreateAccountPayload(p, 'zai', 'global', 'web', 'sms', 'local')
       expect(exclusiveFieldsOf(local)).toEqual(['qwenworkMode'])
+      // pat 模式同样只带一个专属字段（`pat` 不是专属字段 ⇒ 不得被误计成第二个）。
+      for (const token of ['demo-pat-0001', '']) {
+        const patPayload = buildCreateAccountPayload(p, undefined, undefined, undefined, undefined, 'pat', token) as Record<string, unknown>
+        expect(exclusiveFieldsOf(patPayload)).toEqual(['qwenworkMode'])
+        expect(patPayload.qwenworkMode).toBe('pat')
+      }
     }
   })
 

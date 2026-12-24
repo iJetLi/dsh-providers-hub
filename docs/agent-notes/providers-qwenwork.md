@@ -5,9 +5,9 @@
 
 ## 0. 铁律与结论速览
 
-- **双站凭据与账号池完全隔离**：`qwenwork` 对应 `qwenwork.cn`，`qwenworkintl` 对应 `qwenwork.ai`，`client_id`、`redirect_uri`、域名与凭据存储命名空间互不通用（`src/qwenwork-product.ts`、`src/provider-registry.ts:1370` 起）。
+- **双站凭据与账号池完全隔离**：`qwenwork` 对应 `qwenwork.cn`，`qwenworkintl` 对应 `qwenwork.ai`，`client_id`、`redirect_uri`、域名与凭据存储命名空间互不通用（`src/qwenwork-product.ts` 的 `QWENWORK` / `QWENWORKINTL`、`src/provider-registry.ts` 的 `PROVIDER_REGISTRY`）。
 - **MaaS 推理域名是动态的，绝不可写死**：T2 换取接口返回的 `base_url` 才是本轮可用的推理地址（国内实测返回 `https://api9.qwenwork.cn`，而常量兜底值是 `https://api.qwenwork.cn`）。
-- **无传统每日签到**：`dailyCheckin: false`、`onboardingTasks: true`。任务中心只对 `REWARD_CLAIM` 类任务调领奖接口；**绝不调用 `/pending`、绝不上报对话进度、绝不模拟对话刷 `EXECUTION` 任务**（`src/qwenwork-tasks.ts:7-8`）。
+- **无传统每日签到**：`dailyCheckin: false`、`onboardingTasks: true`。任务中心只对 `REWARD_CLAIM` 类任务调领奖接口；**绝不调用 `/pending`、绝不上报对话进度、绝不模拟对话刷 `EXECUTION` 任务**（`src/qwenwork-tasks.ts` 模块头与 `claimQwenworkTaskCenter`）。
 - **所有积分包 `totalKnown: false`**：上游只给当前余额 `balance`、不给初始总额，不能编造初始额度。
 - **国内站已完成真机 E2E**：`tests/e2e/qwenwork.e2e.spec.ts` 双闸门（`DSH_QWENWORK_E2E=1` + `DSH_QWENWORK_E2E_CONFIRM=yes`）全绿。
 
@@ -21,68 +21,69 @@
 | `redirectUri` | `qwenwork-cn://` | `qwenwork://` |
 | `clientVersion` | `2.9.1` | `2.9.1` |
 | `userAgent` | `QwenWork/2.9.1 (Windows; x64)` | `QwenWork/2.9.1 (Windows; x64)` |
-| `desktopUserDataDirs`（`%APPDATA%` 下） | `['QwenWorkCN', 'QwenWork']`（主目录 `%APPDATA%\QwenWorkCN`） | `['QwenWork', 'QwenWorkIntl']` |
+| `desktopUserDataDirs`（`%APPDATA%` 下） | `['QwenWorkCN']`（国内版独占；**不得**回退读 `QwenWork`） | `['QwenWork', 'QwenWorkIntl']`（`QwenWork` 是国际版官方目录；不读 `QwenWorkCN`） |
 | `settingsNamespace` | `llm-qwenwork` | `llm-qwenworkintl` |
 
-注册表 label 分别为 `千问办公` 与 `千问办公 (国际)`（`src/provider-registry.ts:1370-1391`），能力均为 `balance: true, dailyCheckin: false, onboardingTasks: true`，`creditPackages: true`、`rateLimit: true`、`channel: true`。
+注册表 label 分别为 `千问办公` 与 `千问办公 (国际)`（`src/provider-registry.ts` 的 `PROVIDER_REGISTRY`），能力均为 `balance: true, dailyCheckin: false, onboardingTasks: true`，`creditPackages: true`、`rateLimit: true`、`channel: true`。
 
 ## 2. 三种登录方式与同一身份判重（`src/qwenwork-oauth.ts`、`src/qwenwork-auth.ts`）
 
 ### 2.1 PKCE 网页授权（非标准 OAuth `device_code`）
 
 - **打开授权页**：`{gatewayBaseUrl}/device/selectAccounts`，查询参数带 `challenge`（S256）、`challenge_method=S256`、`nonce`、`machine_id`、`client_id`、`redirect_uri`（`buildQwenworkAuthUrl`）。PKCE verifier 为 48 字节随机数的 base64url，challenge 为 SHA-256 的 base64url。
-- **后台轮询令牌**：`GET {gatewayBaseUrl}/api/v1/deviceToken/poll?nonce=...&verifier=...&challenge_method=S256`（`src/qwenwork-oauth.ts:309`），默认轮询间隔 2s、超时 5min。注意 verifier 在轮询阶段明文回传上游做校验，因此它不是标准 RFC 8628 device_code 流。
-- **刷新**：`POST {gatewayBaseUrl}/api/v1/deviceToken/refresh`（`src/qwenwork-oauth.ts:437`）。请求体除 `refresh_token` 外按 `target` 区分个人（`c`）与企业（`biz`）：
+- **后台轮询令牌**：`GET {gatewayBaseUrl}/api/v1/deviceToken/poll?nonce=...&verifier=...&challenge_method=S256`（`src/qwenwork-oauth.ts` 的 `pollQwenworkDeviceToken`），默认轮询间隔 2s、超时 5min。注意 verifier 在轮询阶段明文回传上游做校验，因此它不是标准 RFC 8628 device_code 流。
+- **刷新**：`POST {gatewayBaseUrl}/api/v1/deviceToken/refresh`（`src/qwenwork-oauth.ts` 的 `refreshQwenworkCredential`）。请求体除 `refresh_token` 外按 `target` 区分个人（`c`）与企业（`biz`）：
   - `target: 'c'` 时只发 `{ refresh_token, target: 'c' }`；
-  - `target: 'biz'` **仅当 `team_id` 非空时**才发 `{ refresh_token, target: 'biz', team_id }`；若 `biz` 缺 `team_id` 则**不带 `target: 'biz'`**，否则上游返回 `400 INVALID_REFRESH_REQUEST`（`src/qwenwork-oauth.ts:428` 注释）。
-  - 落盘时 `target` 判定优先级：显式 `target`/`accountTarget` > `biz_org_id`/`org_id`/`team_id` 非空推为 `'biz'` > 默认 `'c'`（`src/qwenwork-oauth.ts:119-125`）。
+  - `target: 'biz'` **仅当 `team_id` 非空时**才发 `{ refresh_token, target: 'biz', team_id }`；若 `biz` 缺 `team_id` 则**不带 `target: 'biz'`**，否则上游返回 `400 INVALID_REFRESH_REQUEST`（`src/qwenwork-oauth.ts` 的 `refreshQwenworkCredential` 的 `base` 分支）。
+  - 落盘时 `target` 判定优先级：显式 `target`/`accountTarget` > `biz_org_id`/`org_id`/`team_id` 非空推为 `'biz'` > 默认 `'c'`（`src/qwenwork-oauth.ts` 的 `buildCredentialFromSources` 与 `importQwenworkDesktopCredential` 的 `target` 判定）。
 
 ### 2.2 本机桌面端导入（`auth-v2.dat`）
 
-- 目录候选按 `product.desktopUserDataDirs` 在 `appDataDir`（默认 `process.env.APPDATA`）下查找。
-- **AES-256-GCM 密钥来源**：读取 `<userData>/Local State` 的 `os_crypt.encrypted_key`（base64），去掉前 5 字节 ASCII `'DPAPI'` 前缀后得到 DPAPI 密文（`src/qwenwork-oauth.ts:591-593`），调 Windows `ProtectedData::Unprotect(..., CurrentUser)` 解出 **32 字节** AES 密钥；非 32 字节直接报错。
+- 目录候选按 `product.desktopUserDataDirs` 在 `appDataDir`（默认 `process.env.APPDATA`）下查找。**双站候选集合互不相交**：国内站只读 `QwenWorkCN`，国际站只读 `QwenWork` / `QwenWorkIntl`。参考 `magpie-qwenwork-firee` 的 `docs/reverse/qwenwork-cn/endpoints.json`：`builds.cn.userDataDir = %APPDATA%\QwenWorkCN`，`builds.global.userDataDir = %APPDATA%\QwenWork`。
+- **归属校验**：`importQwenworkDesktopCredential` 内 `desktopCredentialOwnershipMismatch` 对解出的 `auth-v2.dat` 明文与 JWT claim 里**明确表态**的归属信号做比对 —— `endpoints.apiOrigin` / `authOrigin` / `openApiBase` 的 host、claim `iss` 的 host（`*.qwenwork.cn` = 国内站，`*.qwenwork.ai` = 国际站）、`client_id` / `clientId` / `azp` / `aud` 与两站 `clientId` 的精确匹配、`site` 字段（`cn` / `intl`）。**任一词明说另一站 ⇒ `ok:false` 并给出可操作提示**；没有这些字段的老格式不拒绝（不误伤真实账号）。
+- **AES-256-GCM 密钥来源**：读取 `<userData>/Local State` 的 `os_crypt.encrypted_key`（base64），去掉前 5 字节 ASCII `'DPAPI'` 前缀后得到 DPAPI 密文（`src/qwenwork-oauth.ts` 的 `importQwenworkDesktopCredential`），调 Windows `ProtectedData::Unprotect(..., CurrentUser)` 解出 **32 字节** AES 密钥；非 32 字节直接报错。
   - 非 Windows 且未注入 `aesKey` 时直接返回「当前平台不支持 DPAPI 自动读取桌面密钥」；传了 `aesKey` 可跨平台跳过 DPAPI（测试与排障常用）。
   - **DPAPI 子进程命令插值坑（已修并补防回归单测）**：`dpapiUnprotectToBase64` 用 PowerShell `-EncodedCommand`（UTF-16LE 编码的 base64）执行脚本。脚本里 `$keyBlob = [Convert]::FromBase64String('...')` 这一行**必须用单引号字符串显式 `+ cipherBlobB64 +` 拼接**——若误用 JS 双引号字符串写 `"${cipherBlobB64}"`，JS 不会插值，PowerShell 会收到字面量占位符导致解不出密钥。防回归测试在 `tests/unit/qwenwork-oauth.spec.ts`（mock `execFileSync`，解码 `-EncodedCommand` 断言真实 base64 出现且无占位字面量，跨平台不触发真实 PowerShell）。
-- **`auth-v2.dat` 解密**：先尝试二进制头偏移候选 `[4, 3, 5]` 字节切片做 AES-256-GCM 解密（前 12 字节 nonce、末 16 字节 auth tag），再兜底 `v10` 前缀的 base64 文本形态（`src/qwenwork-oauth.ts:521-533`）。
-- **token 过滤与提前续期**：拒绝 `placeholder-token-for-claudecode-sdk`（`PLACEHOLDER_DESKTOP_TOKEN`，桌面壳占位串而非真实令牌）与非 JWT 串；`expiresAt <= nowMs + 60s` 且有 `refresh_token` 时导入即续期（`src/qwenwork-oauth.ts:637`）。
+- **`auth-v2.dat` 解密**：先尝试二进制头偏移候选 `[4, 3, 5]` 字节切片做 AES-256-GCM 解密（前 12 字节 nonce、末 16 字节 auth tag），再兜底 `v10` 前缀的 base64 文本形态（`src/qwenwork-oauth.ts` 的 `decryptAuthV2Buffer`）。
+- **token 过滤与提前续期**：拒绝 `placeholder-token-for-claudecode-sdk`（`PLACEHOLDER_DESKTOP_TOKEN`，桌面壳占位串而非真实令牌）与非 JWT 串；`expiresAt <= nowMs + 60s` 且有 `refresh_token` 时导入即续期（`src/qwenwork-oauth.ts` 的 `importQwenworkDesktopCredential` 末段）。
 
 ### 2.3 PAT 个人令牌
 
-- `POST {gatewayBaseUrl}/api/v1/jobToken/exchange`，请求体 `{ personal_token: trimmedPat }`（注意字段名是 `personal_token` 不是 `token`/`pat`），从 `data` 或根对象提取令牌与有效期（`src/qwenwork-oauth.ts:489-502`）。
+- `POST {gatewayBaseUrl}/api/v1/jobToken/exchange`，请求体 `{ personal_token: trimmedPat }`（注意字段名是 `personal_token` 不是 `token`/`pat`），从 `data` 或根对象提取令牌与有效期（`src/qwenwork-oauth.ts` 的 `exchangeQwenworkPat`）。
 
 ### 2.4 同一身份自动判重合并
 
 - 判重键优先取 `cred.user_id?.trim() || cred.sub?.trim()`（JWT claim `sub`/`user_id` 兜底）。
-- `src/qwenwork-auth.ts:252-300`：保存账号时按 `user_id`/`sub` 匹配既有账号（`identityMatch`），命中则**直接复用既有账号**（更新凭据引用、回填昵称与有效期），不重复 `addAccount`，避免同一身份从网页登录和桌面导入各建一张卡。
+- `src/qwenwork-auth.ts` 的 `persistLoginResult`：保存账号时按 `user_id`/`sub` 匹配既有账号（`identityMatch`），命中则**直接复用既有账号**（更新凭据引用、回填昵称与有效期），不重复 `addAccount`，避免同一身份从网页登录和桌面导入各建一张卡。
 
 ## 3. 两层令牌与 MaaS 请求头（`src/qwenwork-maas.ts`）
 
 - **T1（用户令牌）**：OAuth 三路径拿到的 `access_token`（及 `refresh_token`），用于业务/账号接口；**不直接拿去打 MaaS 推理**。
 - **T1 → T2**：`POST {gatewayBaseUrl}/api/desktop-sessions` 换 T2 MaaS 临时密钥，响应返回 `access_token` 与 `base_url`（MaaS 地址）。
-- **动态 `maasBase`**：国内实测 T2 下发 `base_url` 为 `https://api9.qwenwork.cn`（带分片编号 `api9`）。代码里的 `DEFAULT_MAAS_BASE_URL = 'https://api.qwenwork.cn'` 仅作未下发时的兜底；正常请求必须使用 T2 下发并缓存的 `maasBase`。
-- **T2 轮换**：在 `ttl` 过半（`ttl/2`）时调用 `POST {maasBase}/v1/access-tokens/exchange` 轮换 T2（`MAAS_TOKEN_EXCHANGE_PATH = '/v1/access-tokens/exchange'`，`src/qwenwork-maas.ts:21`），避免推理中途令牌过期。
-- **MaaS 必需请求头**（`src/qwenwork-maas.ts:272-276` 一带）：
+- **动态 `base_url`**：国内实测 T2 下发 `base_url` 为 `https://api9.qwenwork.cn`（带分片编号 `api9`）。代码里**没有任何写死的 MaaS 默认地址 / 兜底地址**：`mintDesktopSession` 要求响应必须带 `base_url`（缺失直接抛错），`normalizeMaasBaseUrl` 只做「去掉末尾 `/` 与 `/v1` + 必须是 http/https」的规范化，结果作为 `MaasSessionCredential.baseUrl` 缓存在 broker 的会话缓存里。
+- **T2 轮换**：在 `ttl` 过半（`ttl/2`）时调用 `POST {baseUrl}/v1/access-tokens/exchange`（`baseUrl` 来自 T2 缓存的 `MaasSessionCredential.baseUrl`）轮换 T2（路径字面量 `/v1/access-tokens/exchange` 在 `src/qwenwork-maas.ts` 的 `QwenworkMaasSessionBroker.exchangeAccessToken` 内），避免推理中途令牌过期。
+- **MaaS 必需请求头**（`src/qwenwork-maas.ts` 的 `maasRequestHeaders`）：
 
 | 请求头 | 取值规则 |
 |---|---|
 | `Authorization` | `Bearer <T2>` |
-| `x-session-id` | 合法 UUID（会话级稳定/按会话生成） |
+| `x-session-id` | 合法 UUID：调用方 `sessionId` 经 `normalizeDesktopSessionUuid` 规范化（已是 UUID 转小写；非 UUID 用 v5 盐 `dsh-qwenwork-session:` 映射成 UUID；空值则按 broker 默认会话生成） |
 | `x-mm-client-request-id` | UUID（每次请求唯一） |
 | `x-mm-client-trace-id` | 32 位小写十六进制串 |
-| `x-mm-client-request-source` | `DESKTOP_REQUEST_SOURCE = 'desktop'` |
-| `x-mm-device-type` | `DESKTOP_DEVICE_TYPE = 'pc'` |
+| `x-mm-client-request-source` | `DESKTOP_CLIENT_REQUEST_SOURCE = 'qwenwork_desktop'` |
+| `x-mm-device-type` | `resolveDeviceType()`：`win32` → `windows`、`darwin` → `macos`、`linux` → `linux`、其余 → `unknown` |
 
 ## 4. 四协议驱动与 SSE 解析（`src/qwenwork.ts`、`src/qwenwork-adapter.ts`、`src/qwenwork-protocol.ts`）
 
-- **协议判定顺序**（`protocolOfModelEntry`，`src/qwenwork.ts:132-139`）：
+- **协议判定顺序**（`src/qwenwork.ts` 的 `protocolOfModelEntry`）：
   1. `entry.protocol === 'gemini'` 或 `entry.default_protocol === 'gemini'` → `'gemini'`（「或」语义，任一指向 gemini 即优先，哪怕另一个字段写了别的）；
   2. 否则看 `format`：`'anthropic/messages'` → `anthropic/messages`，`'openai/responses'` → `openai/responses`，`'gemini'` → `gemini`；
   3. 缺省/未识别 → `'openai/chat-completions'`。
-- **适配器分流**（`src/qwenwork-adapter.ts:713-723`）：
+- **适配器分流**（`src/qwenwork-adapter.ts` 的 `consumeProtocol`）：
   - `openai/chat-completions`：复用上游共享 OpenAI 兼容模块（`./openai-compat.js`）；
   - `anthropic/messages`：复用共享 Anthropic 转换（`toAnthropicMessages` / `toAnthropicTools` / `consumeAnthropicSse`，来自 `./zcode-anthropic.js`）；
   - `openai/responses` 与 `gemini`：自研请求组装与 SSE 解析（`src/qwenwork-protocol.ts`）。
-- **DSML 归一化**：`src/qwenwork-protocol.ts:444-477` 在自研解析器正文出口统一挂 `createDsmlMarkerNormalizer()`（与 `sse.ts` 同一实现），流式文本 delta 先过 `dsmlFix.push(delta)`，流尾兜底 `dsmlFix.flush()` 确保未闭合块中的待定缓冲全部下发，避免模型输出坏 DSML 标记时残留半截标记。
+- **DSML 归一化**：`src/qwenwork-protocol.ts` 的 `StreamBlockTracker` 在自研解析器正文出口统一挂 `createDsmlMarkerNormalizer()`（与 `sse.ts` 同一实现），流式文本 delta 先过 `dsmlFix.push(delta)`，流尾兜底 `dsmlFix.flush()` 确保未闭合块中的待定缓冲全部下发，避免模型输出坏 DSML 标记时残留半截标记。
 
 ## 5. 积分三档汇总、逐钱包精确到期与临期折算（`src/qwenwork-credits.ts`）
 
@@ -102,11 +103,11 @@
 
 ## 7. 任务中心：只领可直接领的奖励，不刷 EXECUTION（`src/qwenwork-tasks.ts`）
 
-- **列表接口**：`GET {origin}/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true`（注意挂在 `origin` 营销域而非 `gatewayBaseUrl`，`src/qwenwork-tasks.ts:41`）。
-- **领取接口**：`POST {origin}/api/marketing/v1/tasks/{taskId}/claim-reward`，请求头带 `X-Marketing-CSRF: 1`（`src/qwenwork-tasks.ts:195-201`）。
+- **列表接口**：`GET {origin}/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true`（注意挂在 `origin` 营销域而非 `gatewayBaseUrl`，`src/qwenwork-tasks.ts` 的 `LIST_PATH`）。
+- **领取接口**：`POST {origin}/api/marketing/v1/tasks/{taskId}/claim-reward`，请求头带 `X-Marketing-CSRF: 1`（`src/qwenwork-tasks.ts` 的 `claimQwenworkTaskCenter` 的 POST 请求）。
 - **只处理 `task_type === 'REWARD_CLAIM'`**：
-  - 状态统计也只统计 `REWARD_CLAIM`，避免 `EXECUTION` 任务把面板进度条永远卡住（`src/qwenwork-tasks.ts:8`）；
-  - 领取前置条件：`task_type === 'REWARD_CLAIM'` 且未完成、`can_execute === true`、`task_status` 为 `ENABLED`（或缺省）、`sold_out !== true`，串行领取（`src/qwenwork-tasks.ts:147-150`）；
+  - 状态统计也只统计 `REWARD_CLAIM`，避免 `EXECUTION` 任务把面板进度条永远卡住（`src/qwenwork-tasks.ts` 的 `claimQwenworkTaskCenter` 的 `rewardTasks` 过滤）；
+  - 领取前置条件：`task_type === 'REWARD_CLAIM'` 且未完成、`can_execute === true`、`task_status` 为 `ENABLED`（或缺省）、`sold_out !== true`，串行领取（`src/qwenwork-tasks.ts` 的 `normalizeTask` 的 `claimable` 判据）；
   - **绝不调用 `/pending`、绝不上报对话进度、绝不对 `EXECUTION` 调 `claim-reward`**。`EXECUTION` 任务依赖官方客户端真实对话行为上报，本插件不模拟对话上报刷任务；前端仅提示用户去官方客户端完成。
 
 ## 国际站真机实测（2026-12-25，网页 PKCE 授权）

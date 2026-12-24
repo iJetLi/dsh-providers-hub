@@ -73,7 +73,8 @@ export const QWENWORK: QwenworkProduct = {
   userAgent: 'QwenWork/2.9.1 (Windows; x64)',
   defaultCredentialRef: 'QWENWORK_ACCESS_TOKEN',
   settingsNamespace: 'llm-qwenwork',
-  desktopUserDataDirs: ['QwenWorkCN', 'QwenWork'],
+  // 双站目录互不交叉：国内站只认自己的 `%APPDATA%\QwenWorkCN`。
+  desktopUserDataDirs: ['QwenWorkCN'],
   fallbackModels: CN_FALLBACK_MODELS,
 }
 
@@ -89,6 +90,9 @@ export const QWENWORKINTL: QwenworkProduct = {
   userAgent: 'QwenWork/2.9.1 (Windows; x64)',
   defaultCredentialRef: 'QWENWORKINTL_ACCESS_TOKEN',
   settingsNamespace: 'llm-qwenworkintl',
+  // 国际站官方桌面端（global 2.1.0）把登录态写在 `%APPDATA%\QwenWork`（见参考实现
+  // magpie-qwenwork-firee `docs/reverse/qwenwork-cn/endpoints.json` 的 `builds.global.userDataDir`）；
+  // `QwenWorkIntl` 仅作历史候选保留。两者都不在国内站候选里 ⇒ 两站候选集合不相交。
   desktopUserDataDirs: ['QwenWork', 'QwenWorkIntl'],
   fallbackModels: INTL_FALLBACK_MODELS,
 }

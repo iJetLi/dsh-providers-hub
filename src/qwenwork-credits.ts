@@ -164,9 +164,14 @@ function buildTierFallbackPackages(
     if (!isFiniteNumber(tier.value)) continue
     const pkg = basePackage(tier.label, tier.value, true)
     // ⚠️ 上游 credit-expiry.js 分桶事实：没有 deductionEndTime 的包一律进 permanent 桶，
-    // expiryUnknown: true 只附加「到期未知」子量、不改桶归属。
-    // ⇒ Task 9 的 qwenworkExpiry / 临期折算对带 expiryUnknown 的包必须做保守处理，
-    //   不得把它们当作「永不过期」的永久锁额度。
+    // expiryUnknown: true 只附加「到期未知」子量、不改桶归属（展示层显示「到期未知」）。
+    // ⚠️ 聚合侧的已知取舍（与 marvis / agnescode **同格且已被用户接受**）：
+    //   `qwenworkExpiry` 复用 `sharedPackageExpiry`，该原语**不看** expiryUnknown ——
+    //   只有 expiryUnknown、没有 deductionEndTime 的包会被折算成 `NEVER`（= 可用、无临期，
+    //   排最后、不剔除），而不是剔除或按某个预计时刻提前排序。
+    //   代价：这批额度真正烧光时不会被提前剔出轮换，会失败一次再换号；
+    //   收益：不把「到期未知」误判成「不可用」，也不编造一个到期日。
+    //   该口径由 `tests/unit/qwenwork-credits.spec.ts` 的 expiryUnknown 用例锁定。
     if (tier.kind === 'daily') {
       // 每日积分会按日过期，但三档聚合值没有精确作废时刻：标到期未知，绝不瞎编零点。
       pkg.expiryUnknown = true

@@ -121,9 +121,9 @@ function loadIntlCredential(): LoadedCredential {
   }
 }
 
-function makeGenOptions(model: string, signal: AbortSignal): GenerateOptions {
+function makeGenOptions(model: string, signal: AbortSignal, provider: string = QWENWORK.id): GenerateOptions {
   return {
-    provider: QWENWORK.id,
+    provider,
     model,
     messages: [{ role: 'user', content: [{ type: 'text', text: '只回复 OK' }] }] as GenerateOptions['messages'],
     maxTokens: 64,
@@ -171,7 +171,7 @@ async function runMaasSmoke(product: QwenworkProduct, credential: QwenworkCreden
     try {
       await withTimeout(
         (async () => {
-          for await (const chunk of adapter.stream(makeGenOptions(modelId, controller.signal))) {
+          for await (const chunk of adapter.stream(makeGenOptions(modelId, controller.signal, product.id))) {
             chunks.push(chunk)
           }
         })(),
@@ -247,29 +247,27 @@ async function expectThreeTierWallets(product: QwenworkProduct, credential: Qwen
 }
 
 describe.skipIf(!CN_GATE_OPEN)('QwenWork 国内站真机 E2E（DSH_QWENWORK_E2E + CONFIRM 双闸门）', () => {
-  it('chat-modes：拉取真实模型目录非空、协议合法且非空壳 fallback', async () => {
+  it('chat-modes：拉取真实模型目录非空、协议合法且非空壳 fallback', async (ctx) => {
     const { credential, skipReason } = await loadCnDesktopCredential()
     if (!credential) {
-      console.warn(`[qwenwork e2e] 跳过国内站用例：${skipReason}`)
-      return
+      // ⚠️ 必须用 ctx.skip 显式跳过：`console.warn + return` 会被 vitest 记成 passed（假绿）。
+      ctx.skip(`[qwenwork e2e] 跳过国内站用例：${skipReason}`)
     }
     await expectChatModesAndProtocols(QWENWORK, credential)
   }, 90_000)
 
-  it('wallets：三档积分余额查询成功且数值有限非负', async () => {
+  it('wallets：三档积分余额查询成功且数值有限非负', async (ctx) => {
     const { credential, skipReason } = await loadCnDesktopCredential()
     if (!credential) {
-      console.warn(`[qwenwork e2e] 跳过国内站用例：${skipReason}`)
-      return
+      ctx.skip(`[qwenwork e2e] 跳过国内站用例：${skipReason}`)
     }
     await expectThreeTierWallets(QWENWORK, credential)
   }, 90_000)
 
-  it('maas-stream：默认冒烟 1 个低价非思考 flash + 1 个 anthropic 模型（耗积分）', async () => {
+  it('maas-stream：默认冒烟 1 个低价非思考 flash + 1 个 anthropic 模型（耗积分）', async (ctx) => {
     const { credential, skipReason } = await loadCnDesktopCredential()
     if (!credential) {
-      console.warn(`[qwenwork e2e] 跳过国内站用例：${skipReason}`)
-      return
+      ctx.skip(`[qwenwork e2e] 跳过国内站用例：${skipReason}`)
     }
     const catalog = await expectChatModesAndProtocols(QWENWORK, credential)
     await runMaasSmoke(QWENWORK, credential, catalog)
@@ -277,11 +275,10 @@ describe.skipIf(!CN_GATE_OPEN)('QwenWork 国内站真机 E2E（DSH_QWENWORK_E2E 
 })
 
 describe.skipIf(!INTL_GATE_OPEN)('QwenWork 国际站真机 E2E（DSH_QWENWORKINTL_E2E + CONFIRM 双闸门）', () => {
-  it('chat-modes 与 wallets：国际站目录协议与积分可用', async () => {
+  it('chat-modes 与 wallets：国际站目录协议与积分可用', async (ctx) => {
     const { credential, skipReason } = loadIntlCredential()
     if (!credential) {
-      console.warn(`[qwenwork e2e] 跳过国际站用例：${skipReason}`)
-      return
+      ctx.skip(`[qwenwork e2e] 跳过国际站用例：${skipReason}`)
     }
     const catalog = await expectChatModesAndProtocols(QWENWORKINTL, credential)
     await expectThreeTierWallets(QWENWORKINTL, credential)

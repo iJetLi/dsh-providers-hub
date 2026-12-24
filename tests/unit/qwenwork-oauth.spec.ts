@@ -344,6 +344,28 @@ describe('exchangeQwenworkPat', () => {
     expect(cred.redirect_uri).toBe(QWENWORKINTL.redirectUri)
     expect(cred.expires_at).toBeGreaterThan(Date.now() + 3500_000)
   })
+
+  it('★★ ③ PAT 空串 / 纯空白 ⇒ 直接抛错且不发任何请求', async () => {
+    for (const bad of ['', '   ', '\t\n ']) {
+      const fetchImpl = vi.fn(async () => jsonResponse({ data: { token: makeFakeJwt() } })) as unknown as typeof fetch
+      await expect(exchangeQwenworkPat(QWENWORK, bad, fetchImpl)).rejects.toThrow(/PAT|令牌|不能为空/)
+      expect(fetchImpl, `PAT=${JSON.stringify(bad)} 不得发请求`).not.toHaveBeenCalled()
+      const fetchImpl2 = vi.fn(async () => jsonResponse({ data: { token: makeFakeJwt() } })) as unknown as typeof fetch
+      await expect(exchangeQwenworkPat(QWENWORKINTL, bad, fetchImpl2)).rejects.toThrow()
+      expect(fetchImpl2).not.toHaveBeenCalled()
+    }
+  })
+
+  it('★★ ③ PAT 兑换非 2xx ⇒ 抛错（不得把失败响应当成功凭据返回）', async () => {
+    for (const status of [400, 401, 403, 404, 429, 500, 503]) {
+      const fetchImpl = vi.fn(async () => jsonResponse({ data: { token: makeFakeJwt(), expires_in: 3600 } }, status)) as unknown as typeof fetch
+      await expect(exchangeQwenworkPat(QWENWORK, 'pat-secret-123', fetchImpl), `HTTP ${status}`).rejects.toThrow(/PAT|HTTP/)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    }
+    // 200 但响应里没有有效令牌 ⇒ 也要抛错（不能返回 undefined token 的凭据）。
+    const emptyOk = vi.fn(async () => jsonResponse({ data: {} }, 200)) as unknown as typeof fetch
+    await expect(exchangeQwenworkPat(QWENWORK, 'pat-secret-123', emptyOk)).rejects.toThrow()
+  })
 })
 
 describe('decryptAuthV2Buffer 与桌面导入', () => {
@@ -429,7 +451,7 @@ describe('decryptAuthV2Buffer 与桌面导入', () => {
     const key = randomBytes(32)
     const expSec = Math.floor((Date.now() + 3600_000) / 1000)
     const token = makeFakeJwt({ exp: expSec, sub: 'sub-desktop' })
-    writeDesktopFixture(appData, 'QwenWork', { token, refreshToken: 'desk-rt', expiresAt: expSec }, key)
+    writeDesktopFixture(appData, 'QwenWorkCN', { token, refreshToken: 'desk-rt', expiresAt: expSec }, key)
     const fetchImpl = vi.fn() as unknown as typeof fetch
     const res = await importQwenworkDesktopCredential(QWENWORK, { appDataDir: appData, aesKey: key, fetchImpl })
     expect(res.ok).toBe(true)
@@ -440,6 +462,117 @@ describe('decryptAuthV2Buffer 与桌面导入', () => {
     expect(res.credential?.client_id).toBe(QWENWORK.clientId)
     expect(res.credential?.redirect_uri).toBe(QWENWORK.redirectUri)
     expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('★★ ① 双站桌面导入不串站：只装国际站（%APPDATA%\\QwenWork）时 CN 导入必须 ok:false（不再读共享目录）', async () => {
+    const appData = makeTempDir()
+    const key = randomBytes(32)
+    const expSec = Math.floor((Date.now() + 3600_000) / 1000)
+    const intlToken = makeFakeJwt({ exp: expSec, sub: 'sub-intl-only' })
+    writeDesktopFixture(appData, 'QwenWork', { token: intlToken, refreshToken: 'INTL-RT', expiresAt: expSec }, key)
+    const fetchImpl = vi.fn() as unknown as typeof fetch
+
+    // 修复前：CN 候选含 'QwenWork' ⇒ 返回 ok:true + site:'cn'，但 token/refresh_token 都是国际站的。
+    const cn = await importQwenworkDesktopCredential(QWENWORK, { appDataDir: appData, aesKey: key, fetchImpl })
+    expect(cn.ok).toBe(false)
+    expect(cn.credential).toBeUndefined()
+    expect(cn.reason).toContain('QwenWorkCN')
+    expect(cn.reason).toContain('QwenWork')
+    expect(fetchImpl).not.toHaveBeenCalled()
+
+    // 同一份目录国际站自己能读（目录独占国际站，不是一刀切拒绝）。
+    const intl = await importQwenworkDesktopCredential(QWENWORKINTL, { appDataDir: appData, aesKey: key, fetchImpl })
+    expect(intl.ok).toBe(true)
+    expect(intl.credential?.access_token).toBe(intlToken)
+    expect(intl.credential?.refresh_token).toBe('INTL-RT')
+    expect(intl.credential?.site).toBe('intl')
+    expect(intl.credential?.client_id).toBe(QWENWORKINTL.clientId)
+    expect(intl.credential?.redirect_uri).toBe(QWENWORKINTL.redirectUri)
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('★★ ① 两站目录同时存在时各自只取自己目录（CN 拿 CN token，INTL 拿 INTL token）', async () => {
+    const appData = makeTempDir()
+    const key = randomBytes(32)
+    const expSec = Math.floor((Date.now() + 3600_000) / 1000)
+    const cnToken = makeFakeJwt({ exp: expSec, sub: 'sub-cn' })
+    const intlToken = makeFakeJwt({ exp: expSec, sub: 'sub-intl' })
+    writeDesktopFixture(appData, 'QwenWorkCN', { token: cnToken, refreshToken: 'CN-RT', expiresAt: expSec }, key)
+    writeDesktopFixture(appData, 'QwenWork', { token: intlToken, refreshToken: 'INTL-RT', expiresAt: expSec }, key)
+    const fetchImpl = vi.fn() as unknown as typeof fetch
+
+    const cn = await importQwenworkDesktopCredential(QWENWORK, { appDataDir: appData, aesKey: key, fetchImpl })
+    expect(cn.ok).toBe(true)
+    expect(cn.credential?.access_token).toBe(cnToken)
+    expect(cn.credential?.refresh_token).toBe('CN-RT')
+    expect(cn.credential?.site).toBe('cn')
+
+    const intl = await importQwenworkDesktopCredential(QWENWORKINTL, { appDataDir: appData, aesKey: key, fetchImpl })
+    expect(intl.ok).toBe(true)
+    expect(intl.credential?.access_token).toBe(intlToken)
+    expect(intl.credential?.refresh_token).toBe('INTL-RT')
+    expect(intl.credential?.site).toBe('intl')
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('★★ ① 只有 CN 目录时 INTL 导入必须 ok:false（反向不串站）', async () => {
+    const appData = makeTempDir()
+    const key = randomBytes(32)
+    const expSec = Math.floor((Date.now() + 3600_000) / 1000)
+    writeDesktopFixture(appData, 'QwenWorkCN', { token: makeFakeJwt({ exp: expSec }), refreshToken: 'CN-RT', expiresAt: expSec }, key)
+    const res = await importQwenworkDesktopCredential(QWENWORKINTL, { appDataDir: appData, aesKey: key })
+    expect(res.ok).toBe(false)
+    expect(res.credential).toBeUndefined()
+  })
+
+  it('★★ ① token 归属校验：token claim 明说 client_id 是另一站 ⇒ 即使放在本站目录也拒绝（不刷新、不落凭据）', async () => {
+    for (const [product, dir, foreignClientId, foreignSite] of [
+      [QWENWORK, 'QwenWorkCN', QWENWORKINTL.clientId, 'intl'],
+      [QWENWORKINTL, 'QwenWork', QWENWORK.clientId, 'cn'],
+    ] as const) {
+      const appData = makeTempDir()
+      const key = randomBytes(32)
+      const expSec = Math.floor((Date.now() + 3600_000) / 1000)
+      const token = makeFakeJwt({ exp: expSec, sub: 'sub-claim', client_id: foreignClientId })
+      writeDesktopFixture(appData, dir, { token, refreshToken: 'rt-claim', expiresAt: expSec }, key)
+      const fetchImpl = vi.fn() as unknown as typeof fetch
+      const res = await importQwenworkDesktopCredential(product, { appDataDir: appData, aesKey: key, fetchImpl })
+      expect(res.ok).toBe(false)
+      expect(res.credential).toBeUndefined()
+      expect(res.reason).toContain('client_id')
+      expect(fetchImpl).not.toHaveBeenCalled()
+
+      // site claim 同理
+      const appData2 = makeTempDir()
+      const token2 = makeFakeJwt({ exp: expSec, sub: 'sub-claim2', site: foreignSite })
+      writeDesktopFixture(appData2, dir, { token: token2, refreshToken: 'rt-claim2', expiresAt: expSec }, key)
+      const res2 = await importQwenworkDesktopCredential(product, { appDataDir: appData2, aesKey: key, fetchImpl })
+      expect(res2.ok).toBe(false)
+      expect(res2.credential).toBeUndefined()
+      expect(fetchImpl).not.toHaveBeenCalled()
+    }
+  })
+
+  it('★★ ① token 归属校验：明文 endpoints 的 origin 是另一站 ⇒ 拒绝（同理本站 origin 放行）', async () => {
+    const expSec = Math.floor((Date.now() + 3600_000) / 1000)
+    const intlOriginToken = makeFakeJwt({ exp: expSec })
+    const mk = async (product: QwenworkProduct, dir: string, endpoints: Record<string, unknown>) => {
+      const appData = makeTempDir()
+      const key = randomBytes(32)
+      writeDesktopFixture(appData, dir, { token: intlOriginToken, refreshToken: 'rt-origin', expiresAt: expSec, endpoints }, key)
+      return await importQwenworkDesktopCredential(product, { appDataDir: appData, aesKey: key, fetchImpl: vi.fn() as unknown as typeof fetch })
+    }
+    const foreign = await mk(QWENWORK, 'QwenWorkCN', { apiOrigin: 'https://gateway.qwenwork.ai', authOrigin: 'https://qwenwork.ai' })
+    expect(foreign.ok).toBe(false)
+    expect(foreign.reason).toContain('endpoints.apiOrigin')
+    const foreign2 = await mk(QWENWORKINTL, 'QwenWork', { apiOrigin: 'https://api9.qwenwork.cn' })
+    expect(foreign2.ok).toBe(false)
+    const own = await mk(QWENWORK, 'QwenWorkCN', { apiOrigin: 'https://gateway.qwenwork.cn' })
+    expect(own.ok).toBe(true)
+    expect(own.credential?.site).toBe('cn')
+    // 没有归属信号的老格式仍然接受（不误伤真实账号）。
+    const noSignal = await mk(QWENWORK, 'QwenWorkCN', {})
+    expect(noSignal.ok).toBe(true)
   })
 
   it('桌面导入 T1 已过期但有 refresh_token 时调用刷新换新', async () => {

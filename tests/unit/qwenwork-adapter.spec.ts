@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import { BlockAssembler, LlmError } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { QwenworkAdapter, registerQwenworkLlm } from '../../src/qwenwork-adapter.js'
+import { QwenworkAdapter, classifyHttpFailure, classifyStreamError, codeForFailure, registerQwenworkLlm } from '../../src/qwenwork-adapter.js'
 import { QWENWORK } from '../../src/qwenwork-product.js'
 import type { QwenworkCredential } from '../../src/qwenwork.js'
+import { nextUtc8DayStartMs } from '../../src/model-queue.js'
+import { normalizeDesktopSessionUuid } from '../../src/qwenwork-maas.js'
 
 const T1 = 't1-host-token-secret'
 const MAAS_BASE = 'https://api9.qwenwork.cn'
@@ -142,7 +144,12 @@ describe('QwenworkAdapter', () => {
     expect(infer?.url).toBe(`${MAAS_BASE}/v1/chat/completions`)
     expect(infer?.headers['authorization']).toBe('Bearer t2-token-1')
     expect(infer?.headers['authorization']).not.toContain(T1)
-    expect(infer?.headers['x-session-id']).toBeTruthy()
+    // ★ ③ M10b 守卫：适配器层必须把非 UUID sessionId 规范化成 v5 UUID 后再送 broker / header
+    // （去掉 normalizeDesktopSessionUuid 接线 ⇒ header 会变成原样 'conv-1' ⇒ 必红）。
+    const normalizedConv1 = normalizeDesktopSessionUuid('conv-1')
+    expect(normalizedConv1).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    expect(infer?.headers['x-session-id']).toBe(normalizedConv1)
+    expect(server.calls.find((c) => c.url.endsWith('/api/desktop-sessions'))?.body?.session_id).toBe(normalizedConv1)
     expect(infer?.headers['x-mm-client-request-source']).toBe('qwenwork_desktop')
     expect(infer?.headers['x-mm-device-type']).toBeTruthy()
     expect(infer?.body?.model).toBe('flash')
@@ -561,14 +568,18 @@ describe('QwenworkAdapter Reviewer Fix Round 1/5', () => {
     const call = pool.updateModelRateLimit.mock.calls[0]
     expect(call?.[0]).toBe('acc-1')
     expect(call?.[1]).toBe('flash')
-    expect(call?.[2] as number).toBeGreaterThanOrEqual(before + 4 * 60_000)
+    // ★ ③ 精确冷却窗：rate = 5 分钟（改 60 分钟 ⇒ 这里必红）。原先只断 >= before+4min 且无上界，抓不住。
+    const after = Date.now()
+    expect(call?.[2] as number).toBeGreaterThanOrEqual(before + 5 * 60_000)
+    expect(call?.[2] as number).toBeLessThanOrEqual(after + 5 * 60_000)
     expect(resolveCredential.mock.calls[0]?.[0]).toBe('flash')
     expect(pool.getAvailableAccount.mock.calls[0]?.[1]).toBe('flash')
   })
 
-  it('池模式额度耗尽：非 200 报文含 insufficient_quota / 余额不足关键字时按 UTC+8 次日零点冷却并换号，池无号时抛 QUOTA', async () => {
+  it('池模式额度耗尽：402 报文的额度信号按 UTC+8 次日零点冷却并换号，池无号时抛 QUOTA_EXCEEDED', async () => {
     const pool1 = makePoolStub([])
     let switched = false
+    const before = Date.now()
     pool1.getAvailableAccount.mockImplementationOnce(async () => {
       switched = true
       return { entry: { id: 'acc-2' }, credential: cred('acc-2') }
@@ -580,7 +591,7 @@ describe('QwenworkAdapter Reviewer Fix Round 1/5', () => {
         return jsonResponse({ access_token: 't2-for-' + acc, base_url: MAAS_BASE, expires_in: 3600 })
       }
       const auth = new Headers(init.headers).get('authorization')
-      if (auth === 'Bearer t2-for-acc-1') return jsonResponse({ error: { code: 'insufficient_quota', message: '余额不足，额度已用尽' } }, 403)
+      if (auth === 'Bearer t2-for-acc-1') return jsonResponse({ error: { code: 'insufficient_quota', message: '余额不足，额度已用尽' } }, 402)
       return sseResponse(OAI_SSE)
     })
     const adOk = new QwenworkAdapter({
@@ -595,13 +606,18 @@ describe('QwenworkAdapter Reviewer Fix Round 1/5', () => {
     expect(pool1.updateModelRateLimit).toHaveBeenCalledTimes(1)
     expect(pool1.updateModelRateLimit.mock.calls[0]?.[0]).toBe('acc-1')
     expect(pool1.updateModelRateLimit.mock.calls[0]?.[1]).toBe('flash')
-    expect((pool1.updateModelRateLimit.mock.calls[0]?.[2] as number) - Date.now()).toBeLessThan(24 * 3600_000)
+    // ★ ③ 精确冷却窗：quota = 最近的下一个 UTC+8 零点（改成 now+1h ⇒ 这里必红）。
+    const after = Date.now()
+    const resetAt = pool1.updateModelRateLimit.mock.calls[0]?.[2] as number
+    expect(resetAt).toBeGreaterThanOrEqual(nextUtc8DayStartMs(before))
+    expect(resetAt).toBeLessThanOrEqual(nextUtc8DayStartMs(after))
     expect(pool1.getAvailableAccount).toHaveBeenCalledTimes(1)
 
     const pool2 = makePoolStub([])
     const srv2 = createMockServer(async (url) => {
       if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-q', base_url: MAAS_BASE, expires_in: 3600 })
-      return jsonResponse({ error: { message: 'insufficient quota' } }, 429)
+      // 402 Payment Required 本身就是额度信号（无需 quota 文案）。旧实现看文案关键词 ⇒ 会落到 other 不换号。
+      return jsonResponse({ error: { message: 'payment required' } }, 402)
     })
     const ad2 = new QwenworkAdapter({
       product: QWENWORK,
@@ -610,7 +626,81 @@ describe('QwenworkAdapter Reviewer Fix Round 1/5', () => {
       currentAccountId: () => 'acc-1',
       fetchImpl: srv2.fetchImpl,
     })
-    await expect(drain(ad2.stream(makeGenOptions('flash')))).rejects.toMatchObject({ code: 'QUOTA' })
+    // ★ ⑤ 额度耗尽必须报 QUOTA_EXCEEDED（QUOTA 会让客户端丢 message、dead-model-store 也不认）。
+    await expect(drain(ad2.stream(makeGenOptions('flash')))).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' })
+  })
+
+  it('★★ ② 池模式 401/403 + quota 文案：先判 auth（不写冷却），换号成功', async () => {
+    for (const status of [401, 403]) {
+      const pool = makePoolStub([])
+      let switched = false
+      pool.getAvailableAccount.mockImplementationOnce(async () => {
+        switched = true
+        return { entry: { id: 'acc-2' }, credential: cred('acc-2') }
+      })
+      const srv = createMockServer(async (url, init) => {
+        if (url.endsWith('/api/desktop-sessions')) {
+          const t1 = new Headers(init.headers).get('authorization') ?? ''
+          return jsonResponse({ access_token: 't2-for-' + t1.replace('Bearer t1-', ''), base_url: MAAS_BASE, expires_in: 3600 })
+        }
+        if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+        const auth = new Headers(init.headers).get('authorization')
+        if (!switched && auth === 'Bearer t2-for-acc-1') {
+          return jsonResponse({ error: { code: 'insufficient_quota', message: '余额不足，额度已用尽' } }, status)
+        }
+        return sseResponse(OAI_SSE)
+      })
+      const adapter = new QwenworkAdapter({
+        product: QWENWORK,
+        resolveCredential: async () => (switched ? cred('acc-2') : cred('acc-1')),
+        accountPool: pool as never,
+        currentAccountId: () => (switched ? 'acc-2' : 'acc-1'),
+        fetchImpl: srv.fetchImpl,
+      })
+      const chunks = await drain(adapter.stream(makeGenOptions('flash')))
+      expect(textOf(chunks), `status=${status}`).toBe('你好')
+      // 认证类只换号、绝不写 updateModelRateLimit（写冷却＝网关 403 会把全池账号锁到次日零点）。
+      expect(pool.updateModelRateLimit, `status=${status}`).not.toHaveBeenCalled()
+      expect(pool.getAvailableAccount).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('★★ ② 池模式 429 + insufficient_quota：归 rate（5 分钟），不是 quota（次日零点）', async () => {
+    const pool = makePoolStub([])
+    const before = Date.now()
+    let switched = false
+    pool.getAvailableAccount.mockImplementationOnce(async () => {
+      switched = true
+      return { entry: { id: 'acc-2' }, credential: cred('acc-2') }
+    })
+    const srv = createMockServer(async (url, init) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        const t1 = new Headers(init.headers).get('authorization') ?? ''
+        return jsonResponse({ access_token: 't2-for-' + t1.replace('Bearer t1-', ''), base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      const auth = new Headers(init.headers).get('authorization')
+      if (!switched && auth === 'Bearer t2-for-acc-1') {
+        return jsonResponse({ error: { code: 'insufficient_quota', message: 'insufficient quota / 余额不足' } }, 429)
+      }
+      return sseResponse(OAI_SSE)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => (switched ? cred('acc-2') : cred('acc-1')),
+      accountPool: pool as never,
+      currentAccountId: () => (switched ? 'acc-2' : 'acc-1'),
+      fetchImpl: srv.fetchImpl,
+    })
+    const chunks = await drain(adapter.stream(makeGenOptions('flash')))
+    expect(textOf(chunks)).toBe('你好')
+    expect(pool.updateModelRateLimit).toHaveBeenCalledTimes(1)
+    const resetAt = pool.updateModelRateLimit.mock.calls[0]?.[2] as number
+    const after = Date.now()
+    expect(resetAt).toBeGreaterThanOrEqual(before + 5 * 60_000)
+    expect(resetAt).toBeLessThanOrEqual(after + 5 * 60_000)
+    // 绝不能是「次日零点」那种额度冻结。
+    expect(resetAt).toBeLessThan(nextUtc8DayStartMs(before))
   })
 
   it('探测模式（未传 accountPool）：即使 resolveCredential 返回凭据且遇到 401/429 也绝不调池接口或跨号轮换', async () => {
@@ -998,5 +1088,112 @@ describe('QwenworkAdapter Reviewer Fix Round 1/5', () => {
   })
 
 })
+
+})
+
+describe('★★ ③②⑤ 失败分类判据表：401/403 先判 auth、429 恒 rate、quota ⇒ QUOTA_EXCEEDED', () => {
+  function testCred(accId: string): QwenworkCredential {
+    return {
+      access_token: 't1-' + accId,
+      refresh_token: 'rt-' + accId,
+      expires_at: Date.now() + 3600_000,
+      client_id: QWENWORK.clientId,
+      redirect_uri: QWENWORK.redirectUri,
+      site: 'cn',
+    }
+  }
+
+  function testPool() {
+    return {
+      findAccountIdByCredential: vi.fn(async (_p: string, token: string) => (token === 't1-acc-1' ? 'acc-1' : '')),
+      getAvailableAccount: vi.fn(async () => null as null | { entry: { id: string }; credential: QwenworkCredential }),
+      updateModelRateLimit: vi.fn(async (_id: string, _model: string, _resetAtMs: number) => {}),
+    }
+  }
+
+  const quotaTexts = [
+    '{"error":{"code":"insufficient_quota","message":"余额不足，额度已用尽"}}',
+    'insufficient quota',
+    '余额不足',
+    '额度已用尽',
+    'quota exceeded',
+  ]
+
+  it('classifyHttpFailure：401/403 + 任意 quota 文案 恒 auth；429 + quota 文案 恒 rate', () => {
+    for (const body of quotaTexts) {
+      expect(classifyHttpFailure(401, body), `401 ${body}`).toBe('auth')
+      expect(classifyHttpFailure(403, body), `403 ${body}`).toBe('auth')
+      expect(classifyHttpFailure(429, body), `429 ${body}`).toBe('rate')
+    }
+  })
+
+  it('classifyHttpFailure：非 401/403/429 的额度信号才归 quota；402 无文案也是 quota；400 普通错误 other', () => {
+    expect(classifyHttpFailure(402, '')).toBe('quota')
+    expect(classifyHttpFailure(402, '{"error":{"message":"payment required"}}')).toBe('quota')
+    expect(classifyHttpFailure(400, '{"error":{"message":"insufficient_quota"}}')).toBe('quota')
+    expect(classifyHttpFailure(400, '{"error":{"message":"bad request"}}')).toBe('other')
+    expect(classifyHttpFailure(500, 'internal error')).toBe('other')
+  })
+
+  it('classifyStreamError：401/403 恒 auth（即使 code=QUOTA / 文案是额度不足）；429 恒 rate', () => {
+    for (const body of quotaTexts) {
+      expect(classifyStreamError({ code: 'QUOTA', status: 401, message: body })).toBe('auth')
+      expect(classifyStreamError({ code: 'QUOTA_EXCEEDED', status: 403, message: body })).toBe('auth')
+      expect(classifyStreamError({ code: 'QUOTA_EXCEEDED', status: 429, message: body })).toBe('rate')
+      expect(classifyStreamError(new LlmError(body, 'SERVER', { status: 401 }))).toBe('auth')
+      expect(classifyStreamError(new LlmError(body, 'SERVER', { status: 429 }))).toBe('rate')
+    }
+  })
+
+  it('codeForFailure：quota ⇒ QUOTA_EXCEEDED（不是 QUOTA）；auth / rate / other 各自码', () => {
+    expect(codeForFailure('quota', 402)).toBe('QUOTA_EXCEEDED')
+    expect(codeForFailure('quota', 400)).toBe('QUOTA_EXCEEDED')
+    expect(codeForFailure('auth', 401)).toBe('AUTH')
+    expect(codeForFailure('auth', 403)).toBe('AUTH')
+    expect(codeForFailure('rate', 429)).toBe('RATE_LIMIT')
+    expect(codeForFailure('other', 400)).toBe('INVALID_REQUEST')
+  })
+
+  it('classifyStreamError：流内错误按 code 判额度（含 QUOTA 与 QUOTA_EXCEEDED 两个字面量）', () => {
+    // 自定义码不在宿主 BuiltinLlmFailureCode 联合里，故用形状等价的普通 Error 对象（classifyStreamError 读 error.code / message / status）。
+    expect(classifyStreamError(Object.assign(new Error('upstream says no'), { code: 'QUOTA_EXCEEDED' }))).toBe('quota')
+    expect(classifyStreamError(Object.assign(new Error('upstream says no'), { code: 'QUOTA' }))).toBe('quota')
+    expect(classifyStreamError(new LlmError('insufficient quota', 'SERVER'))).toBe('quota')
+    expect(classifyStreamError(new LlmError('余额不足', 'SERVER'))).toBe('quota')
+    expect(classifyStreamError(new LlmError('upstream flakes', 'SERVER'))).toBe('other')
+  })
+
+  it('★★ ③ 流内首帧 code=QUOTA_EXCEEDED（无额度文案，如 SSE 计费业务帧）仍按额度分类并换号', async () => {
+    // 真实通路：OpenAI SSE 顶层 `{code:110,message:"billing..."}` 由 openai-compat 归为
+    // LlmError code=QUOTA_EXCEEDED，其 message **不含** insufficient_quota 等文案。
+    // 删掉 classifyStreamError 的 code 分支 ⇒ 只能靠文案 ⇒ 归 other ⇒ 不换号 ⇒ 必红。
+    const pool = testPool()
+    let switched = false
+    pool.getAvailableAccount.mockImplementation(async () => {
+      switched = true
+      return { entry: { id: 'acc-2' }, credential: testCred('acc-2') }
+    })
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-x', base_url: MAAS_BASE, expires_in: 3600 })
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      if (!switched) return sseResponse('data: {"code":110,"message":"Billing daily count exceeded","type":"model_error"}\n\n')
+      return sseResponse(OAI_SSE)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => (switched ? testCred('acc-2') : testCred('acc-1')),
+      accountPool: pool as never,
+      currentAccountId: () => 'acc-1',
+      fetchImpl: srv.fetchImpl,
+    })
+    const chunks = await drain(adapter.stream(makeGenOptions('flash')))
+    expect(textOf(chunks)).toBe('你好')
+    expect(pool.getAvailableAccount).toHaveBeenCalledTimes(1)
+    expect(pool.updateModelRateLimit).toHaveBeenCalledTimes(1)
+    const resetAt = pool.updateModelRateLimit.mock.calls[0]?.[2] as number
+    expect(resetAt).toBeGreaterThanOrEqual(nextUtc8DayStartMs(Date.now() - 1000))
+    expect(resetAt).toBeLessThanOrEqual(nextUtc8DayStartMs(Date.now() + 1000))
+    expect(switched).toBe(true)
+  })
 
 })

@@ -100,32 +100,55 @@ function looksLikeQuotaText(text: string): boolean {
   )
 }
 
-function classifyHttpFailure(status: number, bodyText: string): FailureClass {
-  if (looksLikeQuotaText(bodyText)) return 'quota'
+/**
+ * HTTP 非 2xx 归类。
+ *
+ * ⚠️ 顺序铁律（AGENTS 5.1）：**401/403 先判，恒归 auth**（不写冷却）；
+ * **429 归 rate（5min）**，即使报文里带 `insufficient_quota` / 余额不足这类文案 ——
+ * 429 说的是限流，按额度冻结一整天会把可用账号误锁。之后才轮到额度文案（402 / 4xx 业务码等）。
+ */
+export function classifyHttpFailure(status: number, bodyText: string): FailureClass {
   if (status === 401 || status === 403) return 'auth'
   if (status === 429) return 'rate'
+  if (status === 402) return 'quota'
+  if (looksLikeQuotaText(bodyText)) return 'quota'
   if (status === 400 || (status >= 400 && status < 500)) return 'other'
   return 'other'
 }
 
-function codeForFailure(cls: FailureClass, status: number): string {
-  if (cls === 'quota') return 'QUOTA'
+/**
+ * 失败类别 → 宿主 LlmError code。
+ *
+ * ⚠️ quota 必须报 **`QUOTA_EXCEEDED`** 而不是 `QUOTA`：宿主 `QUOTA` 会让客户端
+ * 丢掉适配器写的 message（换成通用文案），`dead-model-store` 的 `IGNORED_CODES`
+ * 也只收 `QUOTA_EXCEEDED`（否则「模型不存在」的 message 会被误当死模型）。
+ */
+export function codeForFailure(cls: FailureClass, status: number): string {
+  if (cls === 'quota') return 'QUOTA_EXCEEDED'
   if (cls === 'auth') return 'AUTH'
   if (cls === 'rate') return 'RATE_LIMIT'
   return httpErrorCode(status)
 }
 
 /** 从已解析的 Error / LlmError 归类首帧流内失败（供未 yield 前换号判定）。 */
-function classifyStreamError(error: unknown): FailureClass {
+export function classifyStreamError(error: unknown): FailureClass {
   const code = typeof (error as { code?: unknown })?.code === 'string' ? String((error as { code: string }).code).toUpperCase() : ''
   const msg = error instanceof Error ? error.message : String(error ?? '')
-  if (code === 'QUOTA' || code === 'QUOTA_EXCEEDED' || looksLikeQuotaText(msg)) return 'quota'
+  // 宿主的 LlmError 把 status 放在 `failure.status`（0.2.x 起不再挂顶层）——两处都读，
+  // 否则「非 2xx 预检抛出的 LlmError(status=401,message=余额不足)」会被当成 quota。
+  const directStatus = (error as { status?: unknown } | null)?.status
+  const failureStatus = (error as { failure?: { status?: unknown } } | null)?.failure?.status
+  const status = typeof directStatus === 'number'
+    ? directStatus
+    : typeof failureStatus === 'number' ? failureStatus : undefined
+  // 顺序与 classifyHttpFailure 同构：401/403 恒 auth（不写冷却），429 恒 rate（5min）。
+  if (status === 401 || status === 403) return 'auth'
   if (code === 'AUTH' || code === 'UNAUTHORIZED' || code === 'FORBIDDEN') return 'auth'
   if (code === 'RATE_LIMIT') return 'rate'
-    const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : undefined
+  if (status === 429) return 'rate'
+  if (code === 'QUOTA' || code === 'QUOTA_EXCEEDED' || looksLikeQuotaText(msg)) return 'quota'
   const msgLower = String(msg).toLowerCase()
-  if (status === 401 || status === 403) return 'auth'
-  if (status === 429 || msgLower.includes('rate limit') || msgLower.includes('too many requests')) return 'rate'
+  if (msgLower.includes('rate limit') || msgLower.includes('too many requests')) return 'rate'
   return 'other'
 }
 

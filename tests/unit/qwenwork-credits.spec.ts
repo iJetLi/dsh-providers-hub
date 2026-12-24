@@ -384,3 +384,48 @@ describe('fetchQwenworkBalanceDetailed', () => {
     expectConservation(result.balance!)
   })
 })
+
+describe('★ ⑥ expiryUnknown 包的折算口径（已接受取舍的锁定）', () => {
+  it('★★ 只有 expiryUnknown 的聚合档位包（无 deductionEndTime）⇒ qwenworkExpiry 返回 NEVER（可用、无临期），绝不剔除', async () => {
+    const wallets = clone(walletsFixture) as any
+    delete wallets.data.active_wallets
+    // 只留每日档（fallback 会给它 expiryUnknown:true 且没有 deductionEndTime）
+    wallets.data.monthly_credits.total_balance = 0
+    wallets.data.longterm_credits.total_balance = 0
+    wallets.data.daily_credits.total_balance = 100
+    const fetcher = defaultFetcherFor(wallets)
+    const balance = await fetchQwenworkBalanceDetailed(product, credential, fetcher)
+    expect(balance.balance).not.toBeNull()
+    const pkg = balance.balance!.packages[0]!
+    expect(pkg.expiryUnknown).toBe(true)
+    expect(pkg.deductionEndTime).toBeUndefined()
+    expect(balance.balance!.total).toBe(100)
+
+    const { qwenworkExpiry } = await import('../../src/aggregate-expiry.js')
+    const { NEVER } = await import('../../src/aggregate-core.js')
+    const { QWENWORK } = await import('../../src/qwenwork-product.js')
+    const expiry = await qwenworkExpiry(
+      { access_token: credential.access_token } as never,
+      QWENWORK,
+      undefined,
+      defaultFetcherFor(wallets),
+    )
+    // 与 marvis / agnescode 同格：不看 expiryUnknown ⇒ 没有可用的 deductionEndTime ⇒ NEVER。
+    // 若有人把 sharedPackageExpiry 改成「带 expiryUnknown 的包一律 UNUSABLE」⇒ 这里变红。
+    expect(expiry).toBe(NEVER)
+    expect(Number.isFinite(expiry)).toBe(false)
+  })
+
+  it('★ 有精确 valid_to 的钱包（非 expiryUnknown）⇒ qwenworkExpiry 取最早的有效到期时刻', async () => {
+    const { qwenworkExpiry } = await import('../../src/aggregate-expiry.js')
+    const { QWENWORK } = await import('../../src/qwenwork-product.js')
+    const expiry = await qwenworkExpiry(
+      { access_token: credential.access_token } as never,
+      QWENWORK,
+      undefined,
+      defaultFetcherFor(walletsFixture),
+    )
+    expect(expiry).toBe(Date.parse('2027-01-01T00:00:00+08:00'))
+    expect(Number.isFinite(expiry)).toBe(true)
+  })
+})

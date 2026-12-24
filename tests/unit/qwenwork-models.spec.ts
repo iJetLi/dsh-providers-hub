@@ -46,7 +46,7 @@ describe('qwenwork product configs', () => {
       clientId: 'e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb', redirectUri: 'qwenwork-cn://',
       clientVersion: '2.9.1', userAgent: 'QwenWork/2.9.1 (Windows; x64)',
       defaultCredentialRef: 'QWENWORK_ACCESS_TOKEN', settingsNamespace: 'llm-qwenwork',
-      desktopUserDataDirs: ['QwenWorkCN', 'QwenWork'],
+      desktopUserDataDirs: ['QwenWorkCN'],
     })
     expect(QWENWORKINTL).toMatchObject({
       id: 'qwenworkintl', site: 'intl', displayName: '千问办公国际版',
@@ -61,6 +61,17 @@ describe('qwenwork product configs', () => {
     expect(qwenworkProductById('qwenwork')).toBe(QWENWORK)
     expect(qwenworkProductById('qwenworkintl')).toBe(QWENWORKINTL)
     expect(qwenworkProductById('other')).toBeUndefined()
+  })
+
+  it('★★ 双站桌面端候选目录互不交叉（CN 不得把国际站目录当回退）', () => {
+    // 真机参考：国内版 `%APPDATA%\\QwenWorkCN`，国际版 `%APPDATA%\\QwenWork`
+    // （magpie-qwenwork-firee docs/reverse/qwenwork-cn/endpoints.json builds.global.userDataDir）。
+    // 修复前 CN 的候选里带着 `QwenWork` ⇒ 只装国际站的机器上 CN 导入会拿到国际站的 token 再盖成 site:'cn'。
+    expect(QWENWORK.desktopUserDataDirs).toContain('QwenWorkCN')
+    for (const dir of QWENWORK.desktopUserDataDirs) {
+      expect(QWENWORKINTL.desktopUserDataDirs, `两站候选目录不得共享「${dir}」`).not.toContain(dir)
+    }
+    expect(QWENWORKINTL.desktopUserDataDirs).toContain('QwenWork')
   })
 })
 
