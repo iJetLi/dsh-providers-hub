@@ -236,18 +236,47 @@ describe.skipIf(host === undefined)(
    * 区间**不能宽到没有上界**。
    *
    * 「把区间改成 `>=` 或 `*` 让它永不报错」是一种看起来有效的假修复：
-   * 下一个大版本（0.4 / 1.0）的破坏性变更照样会被放进来。
-   * 判据**由实际运行时派生**：运行时所在 minor 往上数两个 minor 必须被拒。
-   * 例：运行时 `0.3.0-alpha.1` ⇒ `0.5.0` 必须被拒。
+   * 下一个大版本（0.5 / 1.0）的破坏性变更照样会被放进来。
+   *
+   * 判据取 **已安装运行时** 与 **peerDependencies 已声明支持的最高 minor** 二者较高者，
+   * 再往上数两个 minor 必须被拒：
+   * - 为什么取两者较大值而不是只看已安装运行时：适配刚发布的 alpha 宿主时，
+   *   peer 声明会先于开发基线（devDependencies / lockfile 仍锁旧版）声明支持新版。
+   *   例：开发基线 `0.2.2-rc.5`、peer 已声明 `^0.4.0-alpha.1` 时，若只按运行时算 `minor + 2`
+   *   会把合法声明的 `0.4.0` 本身误判成「无上界」。
+   * - 例：peer 最高声明 `^0.3.0-rc.1` ⇒ `0.5.0` 被拒；声明 `^0.4.0-alpha.1` ⇒ `0.6.0` 被拒。
+   * 判据由 manifest 与运行时共同派生，不硬编码版本字面量。
    */
-  it('★ 区间必须有上界（由运行时派生，不写死）：运行时 minor + 2 必须被拒', () => {
-    const [, major, minor] = runtime.match(/^(\d+)\.(\d+)\./)!
-    const tooFar = `${major}.${Number(minor) + 2}.0`
+  it('★ 区间必须有上界（由运行时与声明区间派生，不写死）：最高已声明 minor + 2 必须被拒', () => {
+    const [, runtimeMajor, runtimeMinor] = runtime.match(/^(\d+)\.(\d+)\./)!
+    let maxMajor = Number(runtimeMajor)
+    let maxMinor = Number(runtimeMinor)
+    for (const { field, range } of declaredDshRequirements()) {
+      if (field !== 'peerDependencies') continue
+      for (const part of range.split('||')) {
+        const m = part.trim().match(/^(?:\^|~|=)?(\d+)\.(\d+)\.\d+/)
+        if (m === null) continue
+        const maj = Number(m[1])
+        const min = Number(m[2])
+        if (maj > maxMajor || (maj === maxMajor && min > maxMinor)) {
+          maxMajor = maj
+          maxMinor = min
+        }
+      }
+    }
+    const tooFar = `${maxMajor}.${maxMinor + 2}.0`
     const issue = evaluate(MANIFEST as unknown as object, {}, tooFar)
     expect(
       issue,
-      `区间连 ${tooFar} 都接受 ⇒ 上界形同虚设，下一个大版本会被无条件放进来。`,
+      `区间连 ${tooFar} 都接受 ⇒ 上界形同虚设，下一个未适配的大版本会被无条件放进来。`,
     ).toBeDefined()
+  })
+
+  it('★ 区间禁止写成通配或裸 `>=`（防止绕过并集枚举把未适配版本放进来）', () => {
+    const bad = declaredDshRequirements()
+      .filter(({ range }) => range.includes('*') || />=/.test(range))
+      .map(({ field, name, range }) => `${field}.${name}: ${range}`)
+    expect(bad, 'dsh 区间必须枚举 minor tuple 并集（如 ^0.x.y-rc.z），不能用 * 或 >=').toEqual([])
   })
 
   /**
