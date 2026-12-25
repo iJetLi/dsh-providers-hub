@@ -18,14 +18,6 @@ export interface QwenworkTasksProductLike {
   readonly userAgent: string
 }
 
-/** 千问办公凭据的最小结构化接口。 */
-export interface QwenworkTokenCredentialLike {
-  readonly access_token: string
-}
-
-const LIST_PATH =
-  '/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true'
-const REQUEST_TIMEOUT_MS = 20_000
 
 /** 千问办公每日任务（EXECUTION）签到选项。 */
 export interface QwenworkTaskCheckinOptions {
