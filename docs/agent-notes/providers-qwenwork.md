@@ -107,11 +107,11 @@
 - **能力位与注册位置**：`balance: true, dailyCheckin: true`（不开 `onboardingTasks`）。在 `provider-credits.ts` 的每日签到域注册（`claim` + `precheckStatus: false`），不在 `provider-onboarding.ts` 注册。千问办公没有传统签到端点，用户点击面板「签到 / 一键签到」（或开启自动签到）即触发本签到。
 - **奖励与上限**：每轮自动完成最多 **3 个**未限制平台的 `EXECUTION` 任务（官方每日上限 3 个/天）；每个任务真机约 **30 积分**，计入月度钱包 `monthly_credits`，满额一次约 **+90 积分**。本签到当前专注 `EXECUTION` 任务；若官方下发 `REWARD_CLAIM` 直接领奖活动，本签到不会自动处理（旧的 `POST {origin}/api/marketing/v1/tasks/{taskId}/claim-reward` 领奖接口不再由本签到路径调用）。
 - **任务筛选（平台白名单）**：只处理 `task_type === 'EXECUTION'` 且 `extra.allowed_platforms` 未限制或包含 `'web'` 的任务；仅限客户端（如仅 `desktop`）限制的任务、`SHARE` / `EXTERNAL` 任务一律跳过不伪造。
-- **完成协议端点**（官方营销任务登记 + 官方桌面会话/回合完成上报通道，不运行真实模型推理、不消耗模型对话额度）：
-  1. `POST .../pending`（营销任务登记 pending）；
-  2. `POST /api/desktop-sessions/report`（请求体携带 `marketing_task_id`；会话名标注 `Jet Hub · 任务名`，`prompt_preview` 只取任务官方下发的提示词前 200 字，绝不模拟对话框编造聊天内容）；
-  3. `POST /api/desktop-sessions/turns/report`（上报 `status: 'completed'`）；
-  4. 按 `0/1/3/7/12` 秒间隔轮询 `GET /api/marketing/tasks/{id}` 确认完成后才计为领到积分。
+- **完成协议端点**（官方营销任务登记 + 官方桌面会话/回合完成上报通道，不运行真实模型推理、不消耗模型对话额度；以下 4 步请求全部基于 `product.origin`——主站 `https://qwenwork.cn` / `https://qwenwork.ai`，**不是** `gatewayBaseUrl`）：
+  1. `POST {origin}/api/marketing/v1/campaigns/task-center/tasks/{taskId}/pending`（营销任务登记 pending，需请求头 `X-Marketing-CSRF: 1`）；
+  2. `POST {origin}/api/desktop-sessions/report`（请求体携带 `marketing_task_id`；会话名标注 `Jet Hub · 任务名`，`prompt_preview` 只取任务官方下发的提示词前 200 字，绝不模拟对话框编造聊天内容）；
+  3. `POST {origin}/api/desktop-sessions/turns/report`（上报 `status: 'completed'`）；
+  4. 按 `0/1/3/7/12` 秒间隔轮询 `GET {origin}/api/marketing/tasks/{taskId}`（注意路径无 `/v1`）确认 `COMPLETED` 才计为领到积分。
 - **轮询确认判据**：任务详情响应可能是裸任务对象，也可能是 `data` 字段包裹的对象（先兼容解包 `data`）；检查 `latest_execution_status` / `status` 字段为 `COMPLETED` 才算完成。
 - **风控与安全止损纪律**：
   - 遇到任务停在 `STARTED`（官方每日额度已满的信号）**立即中止本轮剩余任务**，不空转请求；
