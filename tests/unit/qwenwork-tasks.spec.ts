@@ -280,6 +280,8 @@ describe('createQwenworkTaskCheckin', () => {
     reportStatusMap?: Record<string, number>
     turnStatusMap?: Record<string, number>
     pollScript?: Record<string, unknown[]>
+    pollHttpStatusByTask?: Record<string, number>
+    optionsOverride?: Record<string, unknown>
   }
 
   function makeHarness(plan: MockPlan) {
@@ -314,6 +316,8 @@ describe('createQwenworkTaskCheckin', () => {
       }
       if (method === 'GET' && url.includes('/api/marketing/tasks/')) {
         const id = decodeURIComponent(url.split('/').pop()!)
+        const httpStatus = plan.pollHttpStatusByTask?.[id]
+        if (httpStatus && httpStatus !== 200) return jsonResponse({ message: 'error' }, httpStatus)
         const n = pollCounts[id] ?? 0
         pollCounts[id] = n + 1
         const script = plan.pollScript?.[id] ?? [{ latest_execution_status: 'COMPLETED' }]
@@ -323,14 +327,17 @@ describe('createQwenworkTaskCheckin', () => {
       throw new Error('unexpected request: ' + method + ' ' + url)
     })
     uuidSeq = 0
+    const sleepSpy = vi.fn(async (_ms: number) => {})
+    const extraOptions = plan.optionsOverride ?? {}
     const checkin = createQwenworkTaskCheckin(product, spy as unknown as typeof fetch, {
-      interTaskDelayMs: 0,
       pollOffsetsMs: [0, 1, 2],
-      sleep: async () => {},
+      ...extraOptions,
+      interTaskDelayMs: 'interTaskDelayMs' in extraOptions ? (extraOptions.interTaskDelayMs as number) : 0,
+      sleep: 'sleep' in extraOptions ? (extraOptions.sleep as (ms: number) => Promise<void>) : sleepSpy,
       randomUUID: () => { uuidSeq += 1; return `00000000-0000-4000-8000-${String(uuidSeq).padStart(12, '0')}` },
       now: () => 1_700_000_000_000 + uuidSeq,
     })
-    return { checkin, spy, calls, posts: () => calls.filter((c) => (c.init.method ?? 'GET') === 'POST') }
+    return { checkin, spy, calls, sleepSpy, posts: () => calls.filter((c) => (c.init.method ?? 'GET') === 'POST') }
   }
 
   it('1) 缺 access_token → failed 且 fetch 零调用', async () => {
@@ -432,7 +439,7 @@ describe('createQwenworkTaskCheckin', () => {
       ],
     })
     const res = await h.checkin.claim(credential)
-    expect(res).toEqual({ kind: 'already-claimed', message: '当前暂无可自动完成的任务' })
+    expect(res.kind).toBe('inactive')
     expect(h.posts()).toHaveLength(0)
   })
 
@@ -473,14 +480,7 @@ describe('createQwenworkTaskCheckin', () => {
   })
 
   it('10) 连续 2 个任务轮询超时未完成（非 STARTED）→ 第 3 个任务不再发起写请求，返回 inactive', async () => {
-    const h = makeHarness({
-      tasks: [makeExecTask('t1'), makeExecTask('t2'), makeExecTask('t3')],
-      pollScript: {
-        t1: [{ task_id: 't1', status: 'STARTED' }],
-        t2: [{ data: { task_id: 't2', status: 'STARTED' } }],
-      },
-    })
-    // 注意：裸 status: 'STARTED' 属于规格中的 STARTED 止损分支，这里改用非 COMPLETED/STARTED 的中间态
+    const h = makeHarness({ tasks: [] })
     h.spy.mockImplementation(async (input: unknown, init?: RequestInit) => {
       const url = String(input)
       h.calls.push({ url, init: init ?? {} })
@@ -494,18 +494,133 @@ describe('createQwenworkTaskCheckin', () => {
     expect(h.posts().some((p) => p.url.includes('/t3/'))).toBe(false)
   })
 
-  it('11) 列表接口返回 500 → failed 且零写请求', async () => {
+  it('11) 列表接口返回 500 → failed 且 code=500，零写请求', async () => {
     const h = makeHarness({ listStatus: 500 })
     const res = await h.checkin.claim(credential)
     expect(res.kind).toBe('failed')
-    if (res.kind === 'failed') expect(res.code).toBe(-1)
+    if (res.kind === 'failed') expect(res.code).toBe(500)
     expect(h.posts()).toHaveLength(0)
   })
 
-  it('12) 空任务列表（可执行任务为空且 doneCount=0）→ already-claimed（当前暂无可自动完成的任务）', async () => {
+  it('12) 空任务列表（可执行任务为空且 doneCount=0）→ inactive（避免 coversToday 假成功）', async () => {
     const h = makeHarness({ tasks: [] })
     const res = await h.checkin.claim(credential)
-    expect(res).toEqual({ kind: 'already-claimed', message: '当前暂无可自动完成的任务' })
+    expect(res.kind).toBe('inactive')
     expect(h.posts()).toHaveLength(0)
+  })
+
+  it('13) 3 个已完成的 REWARD_CLAIM 不计入 EXECUTION 额度 → 正常执行 EXECUTION 并 claimed', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeRewardTask({ task_id: 'rc1', status: 'COMPLETED' }),
+        makeRewardTask({ task_id: 'rc2', status: 'COMPLETED' }),
+        makeRewardTask({ task_id: 'rc3', status: 'COMPLETED' }),
+        makeExecTask('t1'),
+      ],
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('claimed')
+    if (res.kind === 'claimed') expect(res.credit).toBe(30)
+    expect(h.posts()).toHaveLength(3)
+  })
+
+  it('14) 轮询详情 GET 返回 401/403 → 立即中止内层与外层循环，零多余写 POST', async () => {
+    const h = makeHarness({
+      tasks: [makeExecTask('t1'), makeExecTask('t2')],
+      pollHttpStatusByTask: { t1: 403 },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('failed')
+    if (res.kind === 'failed') {
+      expect(res.code).toBe(403)
+      expect(res.message).toContain('403')
+    }
+    expect(h.posts()).toHaveLength(3)
+    expect(h.calls.filter((c) => c.url === `${ORIGIN}/api/marketing/tasks/t1`)).toHaveLength(1)
+  })
+
+  it('15) 详情 GET 全 500 且其它写请求全 200 → 返回 failed 而非 inactive', async () => {
+    const h = makeHarness({
+      tasks: [makeExecTask('t1'), makeExecTask('t2')],
+      pollHttpStatusByTask: { t1: 500, t2: 500 },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('failed')
+    if (res.kind === 'failed') expect(res.code).toBe(-1)
+  })
+
+  it('16) prompt_preview 取 prompt 前 200 字、缺 prompt 回落 title，session_name 截断到 50 字', async () => {
+    const longPrompt = 'P'.repeat(250)
+    const longTitle = '题'.repeat(80)
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('t1', { prompt: longPrompt, title: longTitle }),
+        makeExecTask('t2', { title: '无提示词标题' }),
+      ],
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('claimed')
+    const sessions = h.posts().filter((p) => p.url.endsWith('/desktop-sessions/report'))
+    const turns = h.posts().filter((p) => p.url.endsWith('/turns/report'))
+    const s1 = JSON.parse(String(sessions[0].init.body)) as Record<string, string>
+    expect(s1.session_name).toBe(('Jet Hub · ' + longTitle).slice(0, 50))
+    expect(s1.session_name).toHaveLength(50)
+    const t1 = JSON.parse(String(turns[0].init.body)) as Record<string, string>
+    expect(t1.prompt_preview).toBe(longPrompt.slice(0, 200))
+    const s2 = JSON.parse(String(sessions[1].init.body)) as Record<string, string>
+    expect(s2.session_name).toBe('Jet Hub · 无提示词标题')
+    const t2 = JSON.parse(String(turns[1].init.body)) as Record<string, string>
+    expect(t2.prompt_preview).toBe('无提示词标题')
+  })
+
+  it('17) 列表响应 body.data.tasks 包裹格式可正常解析执行', async () => {
+    const h = makeHarness({ listBody: { data: { tasks: [makeExecTask('t1')] } } })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('claimed')
+  })
+
+  it('18) 不传 interTaskDelayMs 时用默认 2000 在相邻任务间调用 sleep', async () => {
+    const sleepSpy = vi.fn(async (_ms: number) => {})
+    const spy2 = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      if ((init?.method ?? 'GET') === 'POST') return jsonResponse({})
+      if (url === LIST_URL) return jsonResponse({ tasks: [makeExecTask('t1'), makeExecTask('t2')] })
+      return jsonResponse({ latest_execution_status: 'COMPLETED' })
+    })
+    const realDefault = createQwenworkTaskCheckin(product, spy2 as unknown as typeof fetch, { sleep: sleepSpy })
+    const res = await realDefault.claim(credential)
+    expect(res.kind).toBe('claimed')
+    expect(sleepSpy.mock.calls.map((c) => c[0])).toContain(2000)
+  })
+
+  it('19) DISABLED / can_execute=false / sold_out=true / 已完成被跳过；allowed_platforms=[] 与含 web 可执行', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('dis', { task_status: 'DISABLED' }),
+        makeExecTask('cant', { can_execute: false }),
+        makeExecTask('sold', { sold_out: true }),
+        makeExecTask('done', { latest_execution_status: 'COMPLETED' }),
+        makeExecTask('emptyPlat', { extra: { allowed_platforms: [] } }),
+        makeExecTask('webPlat', { extra: { allowed_platforms: ['web', 'desktop'] } }),
+      ],
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('claimed')
+    if (res.kind === 'claimed') expect(res.credit).toBe(60)
+    const pendingUrls = h.posts().filter((p) => p.url.endsWith('/pending')).map((p) => p.url)
+    expect(pendingUrls).toEqual([
+      `${ORIGIN}/api/marketing/v1/campaigns/task-center/tasks/emptyPlat/pending`,
+      `${ORIGIN}/api/marketing/v1/campaigns/task-center/tasks/webPlat/pending`,
+    ])
+  })
+
+  it('20) 空 task_id 脏数据不产生 sleep 间隔也不发请求', async () => {
+    const h = makeHarness({
+      tasks: [makeExecTask(''), makeExecTask('t2')],
+      optionsOverride: { interTaskDelayMs: 2000 },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('claimed')
+    expect(h.sleepSpy.mock.calls.map((c) => c[0])).not.toContain(2000)
   })
 })

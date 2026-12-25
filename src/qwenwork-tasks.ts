@@ -327,6 +327,7 @@ function isExecCompleted(obj: unknown): boolean {
 }
 
 function isExecStarted(obj: unknown): boolean {
+  // 主判据为详情接口的 latest_execution_status；兼容上游 H5 部分旧响应仅回传顶层 status='STARTED' 的写法。
   return isCheckinRecord(obj) && (obj.latest_execution_status === 'STARTED' || obj.status === 'STARTED')
 }
 
@@ -403,7 +404,7 @@ export function createQwenworkTaskCheckin(
           return { kind: 'failed', code: listRes.status, message: `千问办公任务列表鉴权失败（HTTP ${listRes.status}）` }
         }
         if (!listRes.ok) {
-          return { kind: 'failed', code: -1, message: `千问任务领取失败：列表请求失败（HTTP ${listRes.status}）` }
+          return { kind: 'failed', code: listRes.status, message: `千问任务领取失败：列表请求失败（HTTP ${listRes.status}）` }
         }
         listBody = await listRes.json()
       } catch (err) {
@@ -419,10 +420,14 @@ export function createQwenworkTaskCheckin(
       })()
 
       const taskRecords = rawTasks.filter(isCheckinRecord)
-      const doneCount = taskRecords.filter(isExecCompleted).length
+      // 只统计 EXECUTION 任务的已完成数，避免 REWARD_CLAIM 完成后（status=COMPLETED）占用每日 3 个额度
+      const doneCount = taskRecords.filter((t) => t.task_type === 'EXECUTION' && isExecCompleted(t)).length
       const executable = taskRecords.filter(isBrowserExecutableExec)
-      if (doneCount >= 3 || executable.length === 0) {
-        return { kind: 'already-claimed', message: doneCount >= 3 ? QUOTA_FULL_MESSAGE : '当前暂无可自动完成的任务' }
+      if (doneCount >= 3) {
+        return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE }
+      }
+      if (executable.length === 0) {
+        return { kind: 'inactive', message: '当前暂无可自动完成的任务' }
       }
 
       let completedCount = 0
@@ -432,16 +437,16 @@ export function createQwenworkTaskCheckin(
       let limitReached = false
       let attempted = false
       const errors: string[] = []
+      const pollErrors: string[] = []
       let authFailure: { status: number; message: string } | undefined
       let stopLoop = false
 
       for (const task of executable) {
         if (stopLoop || limitReached || completedCount >= 3) break
-        if (attempted) await sleep(interTaskDelayMs)
-        attempted = true
-
         const taskId = String(task.task_id ?? '')
         if (!taskId) continue
+        if (attempted) await sleep(interTaskDelayMs)
+        attempted = true
         const title = String(task.title || task.name || taskId)
 
         // Step A: 登记 pending
@@ -537,7 +542,14 @@ export function createQwenworkTaskCheckin(
               headers: authHeaders,
               signal: AbortSignal.timeout(15_000),
             })
-            if (!res.ok) continue
+            if (res.status === 401 || res.status === 403) {
+              authFailure = { status: res.status, message: `千问办公任务详情鉴权失败（HTTP ${res.status}）` }
+              break
+            }
+            if (!res.ok) {
+              pollErrors.push(`任务 ${taskId} 详情查询失败（HTTP ${res.status}）`)
+              continue
+            }
             const body: unknown = await res.json().catch(() => undefined)
             const detail = isCheckinRecord(body) && isCheckinRecord(body.data) ? body.data : body
             if (isExecCompleted(detail)) {
@@ -551,10 +563,12 @@ export function createQwenworkTaskCheckin(
               limitReached = true
               break
             }
-          } catch {
-            // 单次轮询网络异常不中断，继续后续偏移
+          } catch (err) {
+            // 单次轮询网络异常记入 pollErrors，继续后续偏移
+            pollErrors.push(`任务 ${taskId} 详情查询异常：${err instanceof Error ? err.message : String(err)}`)
           }
         }
+        if (authFailure) break
         if (limitReached) break
         if (!confirmed) {
           consecutiveUnconfirmed += 1
@@ -582,8 +596,8 @@ export function createQwenworkTaskCheckin(
       if (limitReached) {
         return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE }
       }
-      if (errors.length > 0) {
-        return { kind: 'failed', code: -1, message: '千问任务领取失败：' + errors[0] }
+      if (errors.length > 0 || pollErrors.length > 0) {
+        return { kind: 'failed', code: -1, message: '千问任务领取失败：' + (errors[0] ?? pollErrors[0]) }
       }
       return { kind: 'inactive', message: '当前未领到任务积分（任务可能已领完、未结算或仅限客户端完成）' }
     },
