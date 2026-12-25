@@ -103,7 +103,7 @@
 
 ## 7. 任务中心 / 每日签到：接入每日签到域处理 EXECUTION 任务（`src/qwenwork-tasks.ts`）
 
-- **列表接口**：`GET {origin}/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true`（注意挂在 `origin` 营销域而非 `gatewayBaseUrl`，`src/qwenwork-tasks.ts` 的 `LIST_PATH`）。
+- **列表接口**：`GET {origin}/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true`（注意挂在 `origin` 营销域而非 `gatewayBaseUrl`，列表请求 URL（内联））。
 - **能力位与注册位置**：`balance: true, dailyCheckin: true`（不开 `onboardingTasks`）。在 `provider-credits.ts` 的每日签到域注册（`claim` + `precheckStatus: false`），不在 `provider-onboarding.ts` 注册。千问办公没有传统签到端点，用户点击面板「签到 / 一键签到」（或开启自动签到）即触发本签到。
 - **奖励与上限**：每轮自动完成最多 **3 个**未限制平台的 `EXECUTION` 任务（官方每日上限 3 个/天）；每个任务真机约 **30 积分**，计入月度钱包 `monthly_credits`，满额一次约 **+90 积分**。本签到当前专注 `EXECUTION` 任务；若官方下发 `REWARD_CLAIM` 直接领奖活动，本签到不会自动处理（旧的 `POST {origin}/api/marketing/v1/tasks/{taskId}/claim-reward` 领奖接口不再由本签到路径调用）。
 - **任务筛选（平台白名单）**：只处理 `task_type === 'EXECUTION'` 且 `extra.allowed_platforms` 未限制或包含 `'web'` 的任务；仅限客户端（如仅 `desktop`）限制的任务、`SHARE` / `EXTERNAL` 任务一律跳过不伪造。
