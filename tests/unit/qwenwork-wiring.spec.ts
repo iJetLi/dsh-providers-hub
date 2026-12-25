@@ -25,12 +25,12 @@ describe('★ registry 声明', () => {
       expect(d?.channel).toBe(true)
       expect(d?.id).toMatch(/^[a-z]+$/)
     })
-    it(id + ' 能力位：dailyCheckin=false、onboardingTasks=true、balance=true', () => {
+    it(id + ' 能力位：dailyCheckin=true、onboardingTasks 关闭、balance=true', () => {
       const d = descriptorOf(id)
-      expect(d?.credits.dailyCheckin).toBe(false)
-      expect(d?.credits.onboardingTasks).toBe(true)
+      expect(d?.credits.dailyCheckin).toBe(true)
+      expect(d?.credits.onboardingTasks).toBeFalsy()
       expect(d?.credits.balance).toBe(true)
-      expect(creditCapabilitiesOf()[id]?.dailyCheckin).toBe(false)
+      expect(creditCapabilitiesOf()[id]?.dailyCheckin).toBe(true)
     })
   }
 })
@@ -46,15 +46,18 @@ describe('★ 聚合通道与表项', () => {
   it('AGGREGATE_CHANNELS 含两个 id', () => {
     expect(aggSrc).toMatch(/'qwenwork'\s*,\s*'qwenworkintl'|"qwenwork"\s*,\s*"qwenworkintl"/)
   })
-  it('createProviderCredits 表含两个 key', () => {
+  it('createProviderCredits 表含两个 key 且实现每日签到 claim（跳过外部预检）', () => {
     const credits = createProviderCredits({} as never)
-    expect(credits.qwenwork).toBeDefined()
-    expect(credits.qwenworkintl).toBeDefined()
+    for (const id of ['qwenwork', 'qwenworkintl']) {
+      expect(credits[id]).toBeDefined()
+      expect(typeof credits[id].claim).toBe('function')
+      expect(credits[id].precheckStatus).toBe(false)
+    }
   })
-  it('createProviderOnboarding 表含两个 key', () => {
+  it('createProviderOnboarding 表不含千问（新手任务已迁移每日签到域）', () => {
     const onboarding = createProviderOnboarding()
-    expect(onboarding.qwenwork).toBeDefined()
-    expect(onboarding.qwenworkintl).toBeDefined()
+    expect(onboarding.qwenwork).toBeUndefined()
+    expect(onboarding.qwenworkintl).toBeUndefined()
   })
 })
 

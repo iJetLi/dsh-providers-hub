@@ -6312,15 +6312,6 @@ function ProviderPanel({
       if (Array.isArray(res.errors) && res.errors.length > 0) {
         parts.push(`${res.errors.length} 个失败`);
       }
-      // 千问办公任务中心的 EXECUTION 任务必须到客户端对话完成，一键领取只覆盖
-      // REWARD_CLAIM；暂无可直接领取奖励时给出明确指引，而不是笼统显示「全部失败」。
-      const qwenworkNoClaimable = qwenworkDialog
-        && parts.length === 0
-        && (res.claimed.length === 0)
-        && (res.earned === 0 || res.total === 0);
-      if (qwenworkNoClaimable) {
-        parts.push('千问办公无每日签到；当前暂无可直接领取的奖励（需在客户端完成的任务请前往千问办公客户端）');
-      }
       setOnboardingNotice({
         tone: manual.length > 0 || (Array.isArray(res.errors) && res.errors.length > 0)
           ? 'warn' : 'ok',

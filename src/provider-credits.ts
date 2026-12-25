@@ -100,6 +100,7 @@ import { fetchAgnescodeBalanceDetailed } from './agnescode-credits.js'
 import { AGNESCODE, AGNESCODE_INTL } from './agnescode-product.js'
 import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
 import { fetchQwenworkBalanceDetailed } from './qwenwork-credits.js'
+import { createQwenworkTaskCheckin } from './qwenwork-tasks.js'
 import type { QwenworkCredential } from './qwenwork.js'
 import { fetchTodayBalanceDetailed } from './today-credits.js'
 import { TODAY, TODAY_INTL } from './today-product.js'
@@ -1487,8 +1488,6 @@ export function createProviderCredits(
      *    `createProviderCredits` 是**按 provider id 显式登记**的表，
      *    只写一条会让另一站的积分行恒「无余额实现」（面板显示查询失败）。
      *    实现完全共用，只在 `product` 上分叉。
-     *
-     * ⚠️ 没有 `claim`：本家**没有**签到接口（未取证到，不凭空接一个）。
      */
     qwenwork: {
       fetchBalanceDetailed: async (credential, call) => {
@@ -1500,6 +1499,12 @@ export function createProviderCredits(
         )
         return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
       },
+      // 任务中心 EXECUTION 签到自带任务列表与状态判据，跳过 CodeBuddy 式签到预检。
+      claim: (credential, entry) =>
+        createQwenworkTaskCheckin(QWENWORK, getChannelFetcher(QWENWORK.id, entry.id)).claim(
+          credential as QwenworkCredential,
+        ),
+      precheckStatus: false,
     },
     qwenworkintl: {
       fetchBalanceDetailed: async (credential, call) => {
@@ -1511,6 +1516,11 @@ export function createProviderCredits(
         )
         return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
       },
+      claim: (credential, entry) =>
+        createQwenworkTaskCheckin(QWENWORKINTL, getChannelFetcher(QWENWORKINTL.id, entry.id)).claim(
+          credential as QwenworkCredential,
+        ),
+      precheckStatus: false,
     },
     agnescode: {
       fetchBalanceDetailed: async (credential, call) =>
