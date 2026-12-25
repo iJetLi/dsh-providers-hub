@@ -7,7 +7,7 @@
 
 - **双站凭据与账号池完全隔离**：`qwenwork` 对应 `qwenwork.cn`，`qwenworkintl` 对应 `qwenwork.ai`，`client_id`、`redirect_uri`、域名与凭据存储命名空间互不通用（`src/qwenwork-product.ts` 的 `QWENWORK` / `QWENWORKINTL`、`src/provider-registry.ts` 的 `PROVIDER_REGISTRY`）。
 - **MaaS 推理域名是动态的，绝不可写死**：T2 换取接口返回的 `base_url` 才是本轮可用的推理地址（国内实测返回 `https://api9.qwenwork.cn`，而常量兜底值是 `https://api.qwenwork.cn`）。
-- **无传统每日签到**：`dailyCheckin: false`、`onboardingTasks: true`。任务中心只对 `REWARD_CLAIM` 类任务调领奖接口；**绝不调用 `/pending`、绝不上报对话进度、绝不模拟对话刷 `EXECUTION` 任务**（`src/qwenwork-tasks.ts` 模块头与 `claimQwenworkTaskCenter`）。
+- **每日签到走任务中心每日任务（credits 域）**：`balance: true, dailyCheckin: true`，不开 `onboardingTasks`。注册在每日签到域 `provider-credits.ts`（`claim` + `precheckStatus: false`），不在 `provider-onboarding.ts` 注册。点击面板「签到 / 一键签到」（或开启自动签到）时触发，自动完成最多 3 个未限制平台的 `EXECUTION` 任务（官方每日上限 3 个/天，每个约 30 积分计入 `monthly_credits`，满额约 +90 积分），详见第 7 节（`src/qwenwork-tasks.ts`）。
 - **所有积分包 `totalKnown: false`**：上游只给当前余额 `balance`、不给初始总额，不能编造初始额度。
 - **国内站已完成真机 E2E**：`tests/e2e/qwenwork.e2e.spec.ts` 双闸门（`DSH_QWENWORK_E2E=1` + `DSH_QWENWORK_E2E_CONFIRM=yes`）全绿。
 
@@ -24,7 +24,7 @@
 | `desktopUserDataDirs`（`%APPDATA%` 下） | `['QwenWorkCN']`（国内版独占；**不得**回退读 `QwenWork`） | `['QwenWork', 'QwenWorkIntl']`（`QwenWork` 是国际版官方目录；不读 `QwenWorkCN`） |
 | `settingsNamespace` | `llm-qwenwork` | `llm-qwenworkintl` |
 
-注册表 label 分别为 `千问办公` 与 `千问办公 (国际)`（`src/provider-registry.ts` 的 `PROVIDER_REGISTRY`），能力均为 `balance: true, dailyCheckin: false, onboardingTasks: true`，`creditPackages: true`、`rateLimit: true`、`channel: true`。
+注册表 label 分别为 `千问办公` 与 `千问办公 (国际)`（`src/provider-registry.ts` 的 `PROVIDER_REGISTRY`），能力均为 `balance: true, dailyCheckin: true`（`dailyCheckin` 注册在 `provider-credits.ts` 每日签到域，`onboardingTasks` 未开启），`creditPackages: true`、`rateLimit: true`、`channel: true`。
 
 ## 2. 三种登录方式与同一身份判重（`src/qwenwork-oauth.ts`、`src/qwenwork-auth.ts`）
 
@@ -101,14 +101,23 @@
 - **国际站网络连通性**：本机直连 `https://gateway.qwenwork.ai` 可达（未携带 token 请求返回 HTTP 401，证明 TLS 与网关链路通畅，非 DNS/墙阻断）。
 - **国内站 E2E**：`tests/e2e/qwenwork.e2e.spec.ts` 在双闸门开启下真机全绿。
 
-## 7. 任务中心：只领可直接领的奖励，不刷 EXECUTION（`src/qwenwork-tasks.ts`）
+## 7. 任务中心 / 每日签到：接入每日签到域处理 EXECUTION 任务（`src/qwenwork-tasks.ts`）
 
 - **列表接口**：`GET {origin}/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true`（注意挂在 `origin` 营销域而非 `gatewayBaseUrl`，`src/qwenwork-tasks.ts` 的 `LIST_PATH`）。
-- **领取接口**：`POST {origin}/api/marketing/v1/tasks/{taskId}/claim-reward`，请求头带 `X-Marketing-CSRF: 1`（`src/qwenwork-tasks.ts` 的 `claimQwenworkTaskCenter` 的 POST 请求）。
-- **只处理 `task_type === 'REWARD_CLAIM'`**：
-  - 状态统计也只统计 `REWARD_CLAIM`，避免 `EXECUTION` 任务把面板进度条永远卡住（`src/qwenwork-tasks.ts` 的 `claimQwenworkTaskCenter` 的 `rewardTasks` 过滤）；
-  - 领取前置条件：`task_type === 'REWARD_CLAIM'` 且未完成、`can_execute === true`、`task_status` 为 `ENABLED`（或缺省）、`sold_out !== true`，串行领取（`src/qwenwork-tasks.ts` 的 `normalizeTask` 的 `claimable` 判据）；
-  - **绝不调用 `/pending`、绝不上报对话进度、绝不对 `EXECUTION` 调 `claim-reward`**。`EXECUTION` 任务依赖官方客户端真实对话行为上报，本插件不模拟对话上报刷任务；前端仅提示用户去官方客户端完成。
+- **能力位与注册位置**：`balance: true, dailyCheckin: true`（不开 `onboardingTasks`）。在 `provider-credits.ts` 的每日签到域注册（`claim` + `precheckStatus: false`），不在 `provider-onboarding.ts` 注册。千问办公没有传统签到端点，用户点击面板「签到 / 一键签到」（或开启自动签到）即触发本签到。
+- **奖励与上限**：每轮自动完成最多 **3 个**未限制平台的 `EXECUTION` 任务（官方每日上限 3 个/天）；每个任务真机约 **30 积分**，计入月度钱包 `monthly_credits`，满额一次约 **+90 积分**。本签到当前专注 `EXECUTION` 任务；若官方下发 `REWARD_CLAIM` 直接领奖活动，本签到不会自动处理（旧的 `POST {origin}/api/marketing/v1/tasks/{taskId}/claim-reward` 领奖接口不再由本签到路径调用）。
+- **任务筛选（平台白名单）**：只处理 `task_type === 'EXECUTION'` 且 `extra.allowed_platforms` 未限制或包含 `'web'` 的任务；仅限客户端（如仅 `desktop`）限制的任务、`SHARE` / `EXTERNAL` 任务一律跳过不伪造。
+- **完成协议端点**（官方营销任务登记 + 官方桌面会话/回合完成上报通道，不运行真实模型推理、不消耗模型对话额度）：
+  1. `POST .../pending`（营销任务登记 pending）；
+  2. `POST /api/desktop-sessions/report`（请求体携带 `marketing_task_id`；会话名标注 `Jet Hub · 任务名`，`prompt_preview` 只取任务官方下发的提示词前 200 字，绝不模拟对话框编造聊天内容）；
+  3. `POST /api/desktop-sessions/turns/report`（上报 `status: 'completed'`）；
+  4. 按 `0/1/3/7/12` 秒间隔轮询 `GET /api/marketing/tasks/{id}` 确认完成后才计为领到积分。
+- **轮询确认判据**：任务详情响应可能是裸任务对象，也可能是 `data` 字段包裹的对象（先兼容解包 `data`）；检查 `latest_execution_status` / `status` 字段为 `COMPLETED` 才算完成。
+- **风控与安全止损纪律**：
+  - 遇到任务停在 `STARTED`（官方每日额度已满的信号）**立即中止本轮剩余任务**，不空转请求；
+  - 遇到 401/403 鉴权失效立即中止；连续 2 个任务轮询未确认完成也止损退出；
+  - 相邻任务间隔 **2 秒**串行执行，控制请求频率；
+  - 双站凭据与签到独立，不跨站代领。
 
 ## 国际站真机实测（2026-12-25，网页 PKCE 授权）
 
