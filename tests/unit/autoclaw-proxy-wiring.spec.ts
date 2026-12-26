@@ -48,6 +48,8 @@ vi.mock('../../src/channel-http-client.js', async (importOriginal) => {
 
 import { createProviderCredits } from '../../src/provider-credits.js'
 import { createProviderExpiry } from '../../src/provider-expiry.js'
+import { AutoclawAdapter } from '../../src/autoclaw-adapter.js'
+import { AUTOCLAW_INTL } from '../../src/autoclaw-product.js'
 
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src')
 const indexSrc = readFileSync(join(SRC_DIR, 'index.ts'), 'utf8')
@@ -107,20 +109,113 @@ describe('行为级：两站额度 / 折算 / 签到各自绑对 (channel, accou
   })
 })
 
+describe('行为级：AutoclawAdapter 通过 CredentialPick.selection.accountId 隔离并发连接池与 401 重发', () => {
+  it('★★ 并发请求与 401 续期重发严格使用各自 selection.accountId 对应的 fetcher，零串池', async () => {
+    const usedByToken: Array<{ token: string; fetcherAccountId: string }> = []
+    let releaseAccountAFirst!: () => void
+    const accountAFirstGate = new Promise<void>((resolve) => { releaseAccountAFirst = resolve })
+    let accountAFirstEntered!: () => void
+    const accountAFirstStarted = new Promise<void>((resolve) => { accountAFirstEntered = resolve })
+    let accountAAttempts = 0
+
+    const sseOk = (text: string) => new Response(
+      `data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`,
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    )
+
+    const adapter = new AutoclawAdapter({
+      product: AUTOCLAW_INTL,
+      resolveCredential: async (_modelId, sessionId, selection) => {
+        if (sessionId === 'sess-a') {
+          if (selection) selection.accountId = 'acc-a'
+          return { access_token: 'tok-a-1', refresh_token: 'rt-a', expires_at: Date.now() + 3600_000 }
+        }
+        if (selection) selection.accountId = 'acc-b'
+        return { access_token: 'tok-b-1', refresh_token: 'rt-b', expires_at: Date.now() + 3600_000 }
+      },
+      refresh: async (used) => ({
+        access_token: `${used?.access_token ?? ''}-renewed`,
+        refresh_token: used?.refresh_token ?? 'rt',
+        expires_at: Date.now() + 3600_000,
+      }),
+      fetchFor: (accountId) => (async (_input, init) => {
+        const headers = new Headers(init?.headers)
+        const auth = headers.get('X-Authorization') ?? ''
+        const token = auth.replace(/^Bearer\s+/i, '')
+        usedByToken.push({ token, fetcherAccountId: accountId })
+        if (token === 'tok-a-1') {
+          accountAAttempts += 1
+          accountAFirstEntered()
+          await accountAFirstGate
+          return new Response('{"error":"expired"}', { status: 401, headers: { 'content-type': 'application/json' } })
+        }
+        return sseOk(token)
+      }) as typeof fetch,
+    })
+
+    const drain = async (sessionId: string): Promise<string> => {
+      let out = ''
+      for await (const chunk of adapter.stream({
+        model: 'zai_auto',
+        sessionId,
+        messages: [{ role: 'user', content: 'hi' }],
+      } as never)) {
+        if (chunk.type === 'text-delta') out += chunk.text
+      }
+      return out
+    }
+
+    const reqA = drain('sess-a')
+    await accountAFirstStarted
+    const outB = await drain('sess-b')
+    releaseAccountAFirst()
+    const outA = await reqA
+
+    expect(outB).toBe('tok-b-1')
+    expect(outA).toBe('tok-a-1-renewed')
+    expect(accountAAttempts).toBe(1)
+    expect(usedByToken).toEqual([
+      { token: 'tok-a-1', fetcherAccountId: 'acc-a' },
+      { token: 'tok-b-1', fetcherAccountId: 'acc-b' },
+      { token: 'tok-a-1-renewed', fetcherAccountId: 'acc-a' },
+    ])
+  })
+
+  it('★ 远端目录拉取同样按 selection.accountId 取对应账号 fetcher', async () => {
+    const metaFetchAccounts: string[] = []
+    const adapter = new AutoclawAdapter({
+      product: AUTOCLAW_INTL,
+      resolveCredential: async (_modelId, _sessionId, selection) => {
+        if (selection) selection.accountId = 'acc-meta'
+        return { access_token: 'tok-meta', refresh_token: 'rt', expires_at: Date.now() + 3600_000 }
+      },
+      fetchFor: (accountId) => (async () => {
+        metaFetchAccounts.push(accountId)
+        return new Response(JSON.stringify({ code: 0, data: { models: [] } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }) as typeof fetch,
+    })
+
+    await adapter.resolveModel(AUTOCLAW_INTL.id, 'zai_auto')
+    expect(metaFetchAccounts).toEqual(['acc-meta'])
+  })
+})
+
 describe('源码级：apply()/RPC 的绑定点必须两站同源', () => {
-  it('★★ 国际站 adapter 的 fetchFor 必须绑 autoclawintl、currentAccountId 必须读国际站变量', () => {
-    // M15：绑成国内站 ⇒ 国际站推理走强制直连（代理网络上全挂），260 条用例全绿。
-    // 判据用「channel 与 currentAccountId **在同一段**里且互相匹配」，逐段匹配而不是全文包含。
+  it('★★ 两站 adapter 的 product 与 fetchFor 必须成对绑定，且不再使用进程级 activeAutoclawAccountId', () => {
     const pairs = [...indexSrc.matchAll(
-      /fetchFor:\s*\(accountId\)\s*=>\s*getChannelFetcher\((AUTOCLAW(?:_INTL)?)\.id,\s*accountId\)[\s\S]{0,120}?currentAccountId:\s*\(\)\s*=>\s*(activeAutoclaw(?:Intl)?AccountId)/g,
+      /product:\s*(AUTOCLAW(?:_INTL)?),[\s\S]{0,160}?fetchFor:\s*\(accountId\)\s*=>\s*getChannelFetcher\((AUTOCLAW(?:_INTL)?)\.id,\s*accountId\)/g,
     )].map(m => [m[1], m[2]] as const)
-    expect(pairs, '两站 adapter 的 fetchFor 与 currentAccountId 必须成对出现').toEqual(expect.arrayContaining([
-      ['AUTOCLAW', 'activeAutoclawAccountId'],
-      ['AUTOCLAW_INTL', 'activeAutoclawIntlAccountId'],
+    expect(pairs, '两站 adapter 的 product 与 fetchFor 必须成对出现').toEqual(expect.arrayContaining([
+      ['AUTOCLAW', 'AUTOCLAW'],
+      ['AUTOCLAW_INTL', 'AUTOCLAW_INTL'],
     ]))
-    // 交叉错配（国内 channel + 国际变量 / 反之）一律不允许
-    expect(pairs).not.toContainEqual(['AUTOCLAW', 'activeAutoclawIntlAccountId'])
-    expect(pairs).not.toContainEqual(['AUTOCLAW_INTL', 'activeAutoclawAccountId'])
+    expect(pairs).not.toContainEqual(['AUTOCLAW', 'AUTOCLAW_INTL'])
+    expect(pairs).not.toContainEqual(['AUTOCLAW_INTL', 'AUTOCLAW'])
+    expect(indexSrc).not.toContain('activeAutoclawAccountId')
+    expect(indexSrc).not.toContain('activeAutoclawIntlAccountId')
   })
 
   it('★★ 自愈腿必须走隔离池，不得回退裸 fetch', () => {

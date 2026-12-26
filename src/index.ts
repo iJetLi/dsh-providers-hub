@@ -4612,10 +4612,9 @@ export function apply(ctx: Context): void {
     }),
   })
   const autoclaw = new AutoclawAuth(ctx)
-  let activeAutoclawAccountId = ''
   const autoclawAdapter = registerAutoclawLlm(ctx, {
     resolveCredential: createCredentialResolver<AutoclawCredential>(
-      { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { activeAutoclawAccountId = id ?? ''; if (id !== undefined) reportLedgerAccount(AUTOCLAW.id, id) } },
+      { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { if (id !== undefined) reportLedgerAccount(AUTOCLAW.id, id) } },
       {
         product: AUTOCLAW,
         // ⚠️ 2026-10-21：改用上面共用的 `resolveAutoclawCredentialByRef`
@@ -4661,7 +4660,6 @@ export function apply(ctx: Context): void {
     ),
     product: AUTOCLAW,
     fetchFor: (accountId) => getChannelFetcher(AUTOCLAW.id, accountId),
-    currentAccountId: () => activeAutoclawAccountId,
     // ⚠️⚠️ **必须接 `readImage`**（2026-10-17 审计 P0 修复）。
     //    `zai_auto-fast` 的 `supportsImage: true` 有实测依据
     //    （`docs/autoclaw-models.md:42`：AutoClaw 体系内唯一支持图文多模态
@@ -4803,10 +4801,9 @@ export function apply(ctx: Context): void {
   //    （见 `AUTOCLAW_INTL` 的注释与 `src/autoclaw-oauth.ts`），
   //    ⚠️ **不是** `login.startOAuth` 分支 —— 原先这里预告的形态是错的。
   const autoclawIntl = new AutoclawAuth(ctx, { product: AUTOCLAW_INTL })
-  let activeAutoclawIntlAccountId = ''
   const autoclawIntlAdapter = registerAutoclawLlm(ctx, {
     resolveCredential: createCredentialResolver<AutoclawCredential>(
-      { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { activeAutoclawIntlAccountId = id ?? ''; if (id !== undefined) reportLedgerAccount(AUTOCLAW_INTL.id, id) } },
+      { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { if (id !== undefined) reportLedgerAccount(AUTOCLAW_INTL.id, id) } },
       {
         product: AUTOCLAW_INTL,
         // ⚠️ 与国内版共用同一个解析器（两站凭据形状逐字相同）。
@@ -4830,7 +4827,6 @@ export function apply(ctx: Context): void {
     //    查不到自己的账号（本插件在 workbuddy 上踩过同类坑）。
     product: AUTOCLAW_INTL,
     fetchFor: (accountId) => getChannelFetcher(AUTOCLAW_INTL.id, accountId),
-    currentAccountId: () => activeAutoclawIntlAccountId,
     readImage: makeReadImage(ctx),
     // ⚠️⚠️ 同国内版（2026-10-23 迁移）：黑名单与关闭意图由共享骨架从账号池读。
     //    两个站点**各一条** `accountPool`，漏一处即该站静默失效（本仓库的既有纪律）。

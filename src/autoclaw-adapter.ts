@@ -48,10 +48,11 @@ import { broadcastCatalogChanged } from './catalog-broadcast.js'
 import { createModelCatalog, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
 import { getChannelFetcher } from './channel-http-client.js'
+import type { CredentialPick } from './credential-resolver.js'
 
 export interface AutoclawAdapterOptions {
   /** 凭据获取函数。支持按模型选号。 */
-  resolveCredential?: (modelId?: string, sessionId?: string) => Promise<AutoclawCredential | undefined>
+  resolveCredential?: (modelId?: string, sessionId?: string, selection?: CredentialPick) => Promise<AutoclawCredential | undefined>
   /** 凭据获取函数（旧兼容）。 */
   credentialProvider?: () => Promise<AutoclawCredential | undefined>
   /** 探测凭据函数。 */
@@ -176,9 +177,13 @@ export class AutoclawAdapter extends LlmAdapter {
     )
   }
 
-  private async resolveCredential(modelId?: string, sessionId?: string): Promise<AutoclawCredential | undefined> {
+  private async resolveCredential(
+    modelId?: string,
+    sessionId?: string,
+    selection?: CredentialPick,
+  ): Promise<AutoclawCredential | undefined> {
     if (this.options.resolveCredential) {
-      return this.options.resolveCredential(modelId, sessionId)
+      return this.options.resolveCredential(modelId, sessionId, selection)
     }
     if (this.options.credentialProvider) {
       return this.options.credentialProvider()
@@ -186,11 +191,11 @@ export class AutoclawAdapter extends LlmAdapter {
     return undefined
   }
 
-  private async probeCredential(): Promise<AutoclawCredential | undefined> {
+  private async probeCredential(selection?: CredentialPick): Promise<AutoclawCredential | undefined> {
     if (this.options.probeCredential) {
       return this.options.probeCredential()
     }
-    return this.resolveCredential()
+    return this.resolveCredential(undefined, undefined, selection)
   }
 
   /**
@@ -208,10 +213,11 @@ export class AutoclawAdapter extends LlmAdapter {
     if (this.remoteMetaFetched) return this.remoteMeta
     this.remoteMetaInFlight ??= (async () => {
       try {
-        const credential = await this.probeCredential()
+        const selection: CredentialPick = {}
+        const credential = await this.probeCredential(selection)
         // ⚠️ 无凭据时**不**标记为「已取过」：等用户登录后仍要能取到。
         if (!credential) return
-        this.remoteMeta = await this.fetchRemoteModelMeta(credential)
+        this.remoteMeta = await this.fetchRemoteModelMeta(credential, selection.accountId)
       } finally {
         this.remoteMetaFetched = true
         this.remoteMetaInFlight = undefined
@@ -351,9 +357,10 @@ export class AutoclawAdapter extends LlmAdapter {
 
   private async fetchRemoteModelMeta(
     credential: AutoclawCredential,
+    accountId?: string,
   ): Promise<ReturnType<typeof parseAutoclawRemoteModels> | undefined> {
     try {
-      const f = this.fetchForAccount()
+      const f = this.fetchForAccount(accountId ?? this.currentAccountId())
       const ctrl = new AbortController()
       const timer = setTimeout(() => ctrl.abort(), 8_000)
       try {
@@ -537,7 +544,8 @@ export class AutoclawAdapter extends LlmAdapter {
 
   async *stream(options: GenerateOptions): AsyncGenerator<StreamChunk> {
     const model = options.model
-    let credential = await this.resolveCredential(model, options.sessionId)
+    const selection: CredentialPick = {}
+    let credential = await this.resolveCredential(model, options.sessionId, selection)
     if (!credential) {
       // ⚠️ **必须带错误码**（2026-10-17 审计 P0 修复）：原写法是裸 `Error`
       // ⇒ 宿主 `harnessErrorCode`（`dsh-llm/lib/adapter-failure.js:105-107`）
@@ -550,7 +558,7 @@ export class AutoclawAdapter extends LlmAdapter {
       )
     }
 
-    const accountId = this.currentAccountId()
+    const accountId = selection.accountId ?? this.currentAccountId()
     const f = this.fetchForAccount(accountId)
     const controller = new AbortController()
     const onAbort = () => controller.abort()
@@ -688,12 +696,14 @@ export class AutoclawAdapter extends LlmAdapter {
         const renewed = await this.options.refresh(credential)
         // ⚠️ 只有「形状可用」的返回值才采信：空 token 等于没续，
         //    交给下面的 `resolveCredential` 兜底（与旧行为一致）。
+        const retrySelection: CredentialPick = {}
         const refreshed = renewed !== undefined && typeof renewed.access_token === 'string'
           && renewed.access_token.length > 0
           ? renewed
-          : await this.resolveCredential(model, options.sessionId)
+          : await this.resolveCredential(model, options.sessionId, retrySelection)
         if (refreshed && refreshed.access_token.length > 0) {
           credential = refreshed
+          const retryFetcher = this.fetchForAccount(retrySelection.accountId ?? accountId)
           const retryHeaders = buildAutoclawHeaders({
             product: this.product,
             accessToken: credential.access_token,
@@ -701,7 +711,7 @@ export class AutoclawAdapter extends LlmAdapter {
             stream: true,
             deviceId: credential.device_id,
           })
-          response = await f(`${this.product.apiBase}${AUTOCLAW_CHAT_PATH}`, {
+          response = await retryFetcher(`${this.product.apiBase}${AUTOCLAW_CHAT_PATH}`, {
             method: 'POST',
             headers: retryHeaders,
             body: payload,

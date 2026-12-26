@@ -168,57 +168,76 @@ describe('★ qwenworkintl 三级代理接入与全链路隔离连接池', () =>
     expect(rCn).toEqual({ mode: 'direct', source: 'none', forcedDirect: false })
   })
 
-  it('PAT 兑换、凭据续期、MaaS Broker 与 Adapter 缺省 fetcher 均走 qwenworkintl 渠道代理', async () => {
+  const httpIntlProduct: QwenworkProduct = {
+    ...QWENWORKINTL,
+    origin: 'http://qwenwork.invalid',
+    gatewayBaseUrl: 'http://gateway.qwenwork.invalid',
+  }
+
+  it('PAT 兑换缺省 fetcher 走 qwenworkintl 渠道代理', async () => {
     const proxiedUrls: string[] = []
     const proxy = await startProxy((req, res) => {
-      const target = req.url ?? ''
-      proxiedUrls.push(target)
+      proxiedUrls.push(req.url ?? '')
       res.writeHead(200, { 'content-type': 'application/json' })
-      if (target.includes('/api/v1/jobToken/exchange') || target.includes('/api/v1/deviceToken/refresh')) {
-        res.end(JSON.stringify({ data: { device_token: 't1-proxied', refresh_token: 'rt-2', expires_in: 3600 } }))
-        return
-      }
-      if (target.includes('/api/desktop-sessions')) {
-        res.end(JSON.stringify({ access_token: 't2-proxied', base_url: 'http://maas.qwenwork.invalid', ttl_ms: 3600_000 }))
-        return
-      }
-      if (target.includes('/api/desktop/chat-modes')) {
-        res.end(JSON.stringify({ catalog: [{ key: 'flash', display_name: 'Flash', format: 'openai/chat-completions', enable: true }] }))
-        return
-      }
-      res.end(JSON.stringify({ ok: true }))
+      res.end(JSON.stringify({ data: { device_token: 't1-proxied', refresh_token: 'rt-2', expires_in: 3600 } }))
     })
-
     setActiveNetworkConfig(loadNetworkConfig({ env: { C2A_PROXY_QWENWORKINTL: proxy.url } }))
-    const httpIntlProduct: QwenworkProduct = {
-      ...QWENWORKINTL,
-      origin: 'http://qwenwork.invalid',
-      gatewayBaseUrl: 'http://gateway.qwenwork.invalid',
-    }
-
     const patCred = await exchangeQwenworkPat(httpIntlProduct, 'pat-demo')
     expect(patCred.access_token).toBe('t1-proxied')
+    expect(proxiedUrls.some((u) => u.includes('/api/v1/jobToken/exchange'))).toBe(true)
+  })
 
-    const refreshed = await refreshQwenworkCredential(httpIntlProduct, patCred)
-    expect(refreshed.access_token).toBe('t1-proxied')
+  it('凭据续期缺省 fetcher 走 qwenworkintl 渠道代理', async () => {
+    const proxiedUrls: string[] = []
+    const proxy = await startProxy((req, res) => {
+      proxiedUrls.push(req.url ?? '')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ data: { device_token: 't1-refreshed', refresh_token: 'rt-3', expires_in: 3600 } }))
+    })
+    setActiveNetworkConfig(loadNetworkConfig({ env: { C2A_PROXY_QWENWORKINTL: proxy.url } }))
+    const refreshed = await refreshQwenworkCredential(httpIntlProduct, {
+      access_token: 't1-old',
+      refresh_token: 'rt-2',
+      expires_at: Date.now() - 1000,
+      client_id: httpIntlProduct.clientId,
+      redirect_uri: httpIntlProduct.redirectUri,
+      site: httpIntlProduct.site,
+    })
+    expect(refreshed.access_token).toBe('t1-refreshed')
+    expect(proxiedUrls.some((u) => u.includes('/api/v1/deviceToken/refresh'))).toBe(true)
+  })
 
+  it('MaaS Broker 缺省 fetcher 走 qwenworkintl 渠道代理', async () => {
+    const proxiedUrls: string[] = []
+    const proxy = await startProxy((req, res) => {
+      proxiedUrls.push(req.url ?? '')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ access_token: 't2-proxied', base_url: 'http://maas.qwenwork.invalid', ttl_ms: 3600_000 }))
+    })
+    setActiveNetworkConfig(loadNetworkConfig({ env: { C2A_PROXY_QWENWORKINTL: proxy.url } }))
     const broker = new QwenworkMaasSessionBroker({
       product: httpIntlProduct,
       getHostToken: async () => ({ token: 't1-proxied', accountKey: 'acct-1', endpoint: httpIntlProduct.gatewayBaseUrl }),
     })
     const session = await broker.resolve('sess-1')
     expect(session.accessToken).toBe('t2-proxied')
+    expect(proxiedUrls.some((u) => u.includes('/api/desktop-sessions'))).toBe(true)
+  })
 
+  it('Adapter 目录拉取缺省 fetcher 走 qwenworkintl 渠道代理', async () => {
+    const proxiedUrls: string[] = []
+    const proxy = await startProxy((req, res) => {
+      proxiedUrls.push(req.url ?? '')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ catalog: [{ key: 'flash', display_name: 'Flash', format: 'openai/chat-completions', enable: true }] }))
+    })
+    setActiveNetworkConfig(loadNetworkConfig({ env: { C2A_PROXY_QWENWORKINTL: proxy.url } }))
     const adapter = new QwenworkAdapter({
       product: httpIntlProduct,
       getAccessToken: async () => 't1-proxied',
     })
     const models = await adapter.listModels(httpIntlProduct.id)
     expect(models.some((m) => m.id === 'flash')).toBe(true)
-
-    expect(proxiedUrls.some((u) => u.includes('/api/v1/jobToken/exchange'))).toBe(true)
-    expect(proxiedUrls.some((u) => u.includes('/api/v1/deviceToken/refresh'))).toBe(true)
-    expect(proxiedUrls.some((u) => u.includes('/api/desktop-sessions'))).toBe(true)
     expect(proxiedUrls.some((u) => u.includes('/api/desktop/chat-modes'))).toBe(true)
   })
 
@@ -390,6 +409,108 @@ describe('★ qwenworkintl 三级代理接入与全链路隔离连接池', () =>
       expect(accountHits.some((u) => u.includes('/api/v1/deviceToken/refresh'))).toBe(true)
       expect(accountHits.some((u) => u.includes('/api/desktop/chat-modes'))).toBe(true)
       expect(accountHits.some((u) => u.includes('/api/desktop-sessions'))).toBe(true)
+      expect(channelHits).toEqual([])
+    } finally {
+      auth.stop()
+    }
+  })
+
+  it('broker() 按 refName:accountId 隔离缓存并按各自账号代理出网', async () => {
+    const proxy1Hits: string[] = []
+    const proxy2Hits: string[] = []
+    const proxy1 = await startProxy((req, res) => {
+      proxy1Hits.push(req.url ?? '')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ access_token: 't2-from-proxy-1', base_url: 'http://maas.qwenwork.invalid', ttl_ms: 3600_000 }))
+    })
+    const proxy2 = await startProxy((req, res) => {
+      proxy2Hits.push(req.url ?? '')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ access_token: 't2-from-proxy-2', base_url: 'http://maas.qwenwork.invalid', ttl_ms: 3600_000 }))
+    })
+
+    setActiveNetworkConfig(loadNetworkConfig({
+      env: {
+        C2A_PROXY_QWENWORKINTL_ACCOUNT_ACCT_1: proxy1.url,
+        C2A_PROXY_QWENWORKINTL_ACCOUNT_ACCT_2: proxy2.url,
+      },
+    }))
+
+    const sharedCred = JSON.stringify({
+      access_token: 't1-shared',
+      refresh_token: 'rt-shared',
+      expires_at: Date.now() + 3600_000,
+    })
+    const auth = new QwenworkAuth(new Context(), {
+      product: httpIntlProduct,
+      store: {
+        resolve: async () => ({ value: sharedCred }),
+        set: async () => {},
+        unset: async () => {},
+      },
+      warnImpl: () => {},
+    })
+    try {
+      const s1 = await auth.resolveMaasSession('same-session', 'acct-1')
+      const s2 = await auth.resolveMaasSession('same-session', 'acct-2')
+      expect(s1.accessToken).toBe('t2-from-proxy-1')
+      expect(s2.accessToken).toBe('t2-from-proxy-2')
+      expect(proxy1Hits.some((u) => u.includes('/api/desktop-sessions'))).toBe(true)
+      expect(proxy2Hits.some((u) => u.includes('/api/desktop-sessions'))).toBe(true)
+    } finally {
+      auth.stop()
+    }
+  })
+
+  it('importDesktopLogin({ accountId }) 透传账号级代理 fetcher（渠道代理 0 命中）', async () => {
+    const channelHits: string[] = []
+    const accountHits: string[] = []
+    const channelProxy = await startProxy((req, res) => {
+      channelHits.push(req.url ?? '')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+    })
+    const accountProxy = await startProxy((req, res) => {
+      accountHits.push(req.url ?? '')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+    })
+
+    setActiveNetworkConfig(loadNetworkConfig({
+      env: {
+        C2A_PROXY_QWENWORKINTL: channelProxy.url,
+        C2A_PROXY_QWENWORKINTL_ACCOUNT_ACCT_1: accountProxy.url,
+      },
+    }))
+
+    const auth = new QwenworkAuth(new Context(), {
+      product: httpIntlProduct,
+      store: {
+        resolve: async () => undefined,
+        set: async () => {},
+        unset: async () => {},
+      },
+      importDesktopImpl: async (_product, opts) => {
+        const res = await opts?.fetchImpl?.(`${httpIntlProduct.gatewayBaseUrl}/api/desktop-import-probe`)
+        expect(res?.ok).toBe(true)
+        return {
+          ok: true,
+          credential: {
+            access_token: 't1-imported',
+            refresh_token: 'rt-imported',
+            expires_at: Date.now() + 3600_000,
+            client_id: httpIntlProduct.clientId,
+            redirect_uri: httpIntlProduct.redirectUri,
+            site: httpIntlProduct.site,
+          },
+        }
+      },
+      warnImpl: () => {},
+    })
+    try {
+      const imported = await auth.importDesktopLogin({ accountId: 'acct-1' })
+      expect(imported.access_token).toBe('t1-imported')
+      expect(accountHits.some((u) => u.includes('/api/desktop-import-probe'))).toBe(true)
       expect(channelHits).toEqual([])
     } finally {
       auth.stop()
