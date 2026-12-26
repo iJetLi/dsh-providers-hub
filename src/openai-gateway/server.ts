@@ -869,6 +869,23 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
       let stream = options.llm.stream(markGatewayChannel(generate))
       const fullId = `${route.provider}/${route.model}`
       if (body.stream === true) {
+        /**
+         * ⚠️⚠️ **`modelscope` 这条路由上，心跳救不了宽度**（2026-12-27 对抗审计实测）。
+         *
+         * `primeModelscopeStream()` 会 `await iterator.next()` —— 也就是**先把上游首帧
+         * 等回来**，之后才 `writeSseHead()`。所以首帧之前**一个字节都发不出去**，
+         * 心跳定时器根本没机会写（实测：workbuddy 首字节 4ms + `ccccddd`；
+         * modelscope 首字节 312ms、零注释帧）。
+         *
+         * 为什么**刻意不改**（不是忘了）：prime 的存在是为了在**提交 200 之前**把握手期
+         * 失败（凭据失效 / 上游 5xx / 空响应）变成真正的 HTTP 状态码 + JSON 错误体。
+         * 一旦把 `writeSseHead()` 提前，这些失败就只能退化成 SSE 里的错误帧 ——
+         * 而 `502 + error body` 是既有用例（`openai-gateway-server.spec.ts` 的
+         * 401/403→502、空响应）与客户端重试策略的判据，改它就等于改协议。
+         *
+         * ⇒ 记入后续：若 modelscope 也需要「等首帧期间不断链」，正确做法是给它一个
+         * ≤ keepalive 间隔的预读时限，**超时后先发头再继续等**（而不是无条件提前发头）。
+         */
         if (route.provider === 'modelscope') stream = await primeModelscopeStream(stream)
         writeSseHead(response)
         // ⚠️⚠️ 同 `handleResponses` 的缺陷（Gitee issue IKQODR 缺陷 1 §4.3）：
@@ -940,6 +957,23 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
       // 不能拿它回来查（`GET /v1/responses/{id}` 一律 404）。
       const responseId = `resp_${randomUUID().replaceAll('-', '')}`
       if (body.stream === true) {
+        /**
+         * ⚠️⚠️ **`modelscope` 这条路由上，心跳救不了宽度**（2026-12-27 对抗审计实测）。
+         *
+         * `primeModelscopeStream()` 会 `await iterator.next()` —— 也就是**先把上游首帧
+         * 等回来**，之后才 `writeSseHead()`。所以首帧之前**一个字节都发不出去**，
+         * 心跳定时器根本没机会写（实测：workbuddy 首字节 4ms + `ccccddd`；
+         * modelscope 首字节 312ms、零注释帧）。
+         *
+         * 为什么**刻意不改**（不是忘了）：prime 的存在是为了在**提交 200 之前**把握手期
+         * 失败（凭据失效 / 上游 5xx / 空响应）变成真正的 HTTP 状态码 + JSON 错误体。
+         * 一旦把 `writeSseHead()` 提前，这些失败就只能退化成 SSE 里的错误帧 ——
+         * 而 `502 + error body` 是既有用例（`openai-gateway-server.spec.ts` 的
+         * 401/403→502、空响应）与客户端重试策略的判据，改它就等于改协议。
+         *
+         * ⇒ 记入后续：若 modelscope 也需要「等首帧期间不断链」，正确做法是给它一个
+         * ≤ keepalive 间隔的预读时限，**超时后先发头再继续等**（而不是无条件提前发头）。
+         */
         if (route.provider === 'modelscope') stream = await primeModelscopeStream(stream)
         writeSseHead(response)
         // ⚠️⚠️ 必须区分「循环为什么结束」（Gitee issue IKQODR 缺陷 1，用户报障）：

@@ -41,7 +41,7 @@ afterEach(() => {
 })
 
 describe('BuddyAdapter 响应头阶段超时', () => {
-  it('默认响应头超时为 240s（兼顾大上下文长首字与 300s 客户端超时前故障转移）', () => {
+  it('默认响应头超时为 240s（兼顾大上下文长首字与外部客户端 300s 超时）', () => {
     expect(BUDDY_DEFAULT_HEADER_TIMEOUT_MS).toBe(240_000)
   })
 
@@ -75,14 +75,24 @@ describe('BuddyAdapter 响应头阶段超时', () => {
   })
 
   it('调用方主动中止时原样透传取消而不是误报为响应头超时', async () => {
+    /**
+     * ⚠️ 对抗审计 M4：这条原来只断言「错误的**形状**是 AbortError」——
+     * 把 `AbortSignal.any([options.signal, headerController.signal])` 改成只用
+     * `headerController.signal`（**用户取消到不了网络**）时**依然全绿**，
+     * 只是白等满了 5s 头预算才 reject。生产默认预算 240s ⇒ 点 Stop 后最多再挂 240s。
+     * ⇒ 必须同时断言「**耗时**」与「取消确实到达 fetcher」。
+     */
     process.env.DSH_BUDDY_HEADER_TIMEOUT_MS = '5000'
+    let fetcherSignalAbortedAt = 0
     const adapter = makeAdapter((_input, init) => new Promise((_resolve, reject) => {
       init?.signal?.addEventListener('abort', () => {
+        fetcherSignalAbortedAt = Date.now()
         reject(new DOMException('The operation was aborted', 'AbortError'))
       }, { once: true })
     }))
 
     const userController = new AbortController()
+    const startedAt = Date.now()
     setTimeout(() => userController.abort(), 30)
 
     let caught: unknown
@@ -96,9 +106,15 @@ describe('BuddyAdapter 响应头阶段超时', () => {
       caught = error
     }
 
+    const elapsed = Date.now() - startedAt
     expect(userController.signal.aborted).toBe(true)
     expect(caught).not.toBeInstanceOf(LlmError)
     expect((caught as Error).name).toBe('AbortError')
+    // 取消必须**真的到达网络**（M4 的判据）：
+    expect(fetcherSignalAbortedAt, 'fetcher 的 signal 根本没被 abort ⇒ 用户取消没有传下去').toBeGreaterThan(0)
+    expect(fetcherSignalAbortedAt - startedAt, '取消到网络的延迟应在数十毫秒内').toBeLessThan(500)
+    // 并且**不能**是等满了 5s 头预算才结束
+    expect(elapsed, '这段耗时说明它等的是头预算、不是用户取消').toBeLessThan(1_000)
   })
 
   it('拿到响应头后清理头阶段定时器，不会误杀耗时超过头预算的长 SSE 流', async () => {
