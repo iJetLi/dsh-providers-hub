@@ -47,6 +47,7 @@ import {
 import { broadcastCatalogChanged } from './catalog-broadcast.js'
 import { createModelCatalog, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
+import { getChannelFetcher } from './channel-http-client.js'
 
 export interface AutoclawAdapterOptions {
   /** 凭据获取函数。支持按模型选号。 */
@@ -57,6 +58,9 @@ export interface AutoclawAdapterOptions {
   probeCredential?: () => Promise<AutoclawCredential | undefined>
   /** 覆盖默认的 fetch（测试注入）。 */
   fetchImpl?: typeof fetch
+  fetchFor?: (accountId: string) => typeof fetch
+  currentAccountId?: () => string
+  accountIdOverride?: string
   /**
    * 凭据续期回调。
    *
@@ -337,11 +341,19 @@ export class AutoclawAdapter extends LlmAdapter {
    * ⚠️ **永不抛错**：目录是只读展示面，远端挂掉不该让它整个失败 ——
    *   回落兜底表即可（与原实现的可用性一致）。
    */
+  private currentAccountId(): string {
+    return this.options.currentAccountId?.() ?? this.options.accountIdOverride ?? ''
+  }
+
+  private fetchForAccount(accountId: string = this.currentAccountId()): typeof fetch {
+    return this.options.fetchImpl ?? this.options.fetchFor?.(accountId) ?? getChannelFetcher(this.product.id, accountId)
+  }
+
   private async fetchRemoteModelMeta(
     credential: AutoclawCredential,
   ): Promise<ReturnType<typeof parseAutoclawRemoteModels> | undefined> {
     try {
-      const f = this.options.fetchImpl ?? fetch
+      const f = this.fetchForAccount()
       const ctrl = new AbortController()
       const timer = setTimeout(() => ctrl.abort(), 8_000)
       try {
@@ -538,7 +550,8 @@ export class AutoclawAdapter extends LlmAdapter {
       )
     }
 
-    const f = this.options.fetchImpl ?? fetch
+    const accountId = this.currentAccountId()
+    const f = this.fetchForAccount(accountId)
     const controller = new AbortController()
     const onAbort = () => controller.abort()
     options.signal?.addEventListener('abort', onAbort)

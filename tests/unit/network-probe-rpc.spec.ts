@@ -105,7 +105,7 @@ describe('network-probe-rpc：network.probeExit 硬编码目标与分流自测',
         },
       }),
     )
-    for (const intlChannel of ['workbuddy', 'agnescodeintl', 'todayintl', 'magicrewintl', 'qwenworkintl']) {
+    for (const intlChannel of ['workbuddy', 'agnescodeintl', 'todayintl', 'magicrewintl', 'qwenworkintl', 'autoclawintl']) {
       const res = await handleNetworkProbeRpc(
         {} as never,
         {},
@@ -125,7 +125,7 @@ describe('network-probe-rpc：network.probeExit 硬编码目标与分流自测',
         },
       })
     }
-    for (const domesticChannel of ['qodercn', 'qwenwork']) {
+    for (const domesticChannel of ['qodercn', 'qwenwork', 'autoclaw']) {
       const domesticRes = await handleNetworkProbeRpc(
         {} as never,
         {},

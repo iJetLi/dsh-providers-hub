@@ -8406,7 +8406,7 @@ function registerJetHubEndpoints(
 
           let started
           try {
-            started = await autoclawAuthForProvider.startLogin({ refName })
+            started = await autoclawAuthForProvider.startLogin({ refName, accountId: id })
           } catch (error) {
             void pool.removeAccount(id).catch(() => {})
             const reason = error instanceof Error ? error.message : String(error)
@@ -8432,7 +8432,7 @@ function registerJetHubEndpoints(
              *   失败则抛错 → 落到下面的 `.catch` → `failLogin()` 记终态，
              *   占位条目被清理，用户看到指向性错误而不是一条死凭据。
              */
-            await autoclawAuthForProvider.verifyCredentialSite(credential)
+            await autoclawAuthForProvider.verifyCredentialSite(credential, id)
             const ref = credentialRef(refName)
             /**
              * ⚠️⚠️ **同账号去重**（2026-11-02 加，接的是 2026-10-19 那次真机报障的同款防线）。
@@ -9953,7 +9953,7 @@ function registerJetHubEndpoints(
           return { ok: false, error: { code: 'bad-request', message: '需要 11 位有效手机号（phone）' } }
         }
         if (req.provider === AUTOCLAW.id) {
-          const sendRes = await autoclaw.sendVerificationCode(phone)
+          const sendRes = await autoclaw.sendVerificationCode(phone, req.accountId)
           if (!sendRes.ok) {
             return { ok: false, error: { code: 'send-failed', message: sendRes.error ?? '验证码发送失败' } }
           }
@@ -9992,7 +9992,7 @@ function registerJetHubEndpoints(
         }
         if (req.provider === AUTOCLAW.id) {
           try {
-            const loginRes = await autoclaw.loginWithCode(pending.phone, req.code, account.credentialRef)
+            const loginRes = await autoclaw.loginWithCode(pending.phone, req.code, account.credentialRef, req.accountId)
             if (!loginRes.ok || !loginRes.credential) {
               return {
                 ok: true,

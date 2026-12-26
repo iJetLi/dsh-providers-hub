@@ -108,7 +108,7 @@ import { fetchAstudioBalanceDetailed, claimDaily } from './astudio-credits.js'
 import { claimDoubaoDailyCheckin, fetchDoubaoBalanceDetailed } from './doubao-credits.js'
 import type { DoubaoCredential } from './doubao.js'
 import { fetchAutoclawBalanceDetailed, claimAutoclawDailyQuota } from './autoclaw-credits.js'
-import { AUTOCLAW_INTL } from './autoclaw-product.js'
+import { AUTOCLAW, AUTOCLAW_INTL } from './autoclaw-product.js'
 import { fetchTraeCreditBalance, claimTraeDailyCheckin, fetchTraeCheckinStatus } from './trae-credits.js'
 import { collectBuddyGrowth } from './buddy-growth.js'
 import { keepWorkBuddyIntlActivity } from './workbuddy-intl-activity.js'
@@ -753,8 +753,11 @@ export function createProviderCredits(
      *    与 raccoon 同形。给它一句文案反而会让面板多出一个永远点不动的入口。
      */
     autoclaw: {
-      fetchBalanceDetailed: async (credential) =>
-        await fetchAutoclawBalanceDetailed(credential as AutoclawCredential),
+      fetchBalanceDetailed: async (credential, call) =>
+        await fetchAutoclawBalanceDetailed(credential as AutoclawCredential, {
+          fetcher: getChannelFetcher(AUTOCLAW.id, call?.accountId ?? ''),
+          ...(call?.accountId === undefined ? {} : { accountId: call.accountId }),
+        }),
       /**
        * ⚠️ **必须把 `call.warn` 与 `call.persistCredential` 透传下去**
        * （2026-10-27 Gitee PR #153 审计 P0/P1-3）：
@@ -768,6 +771,8 @@ export function createProviderCredits(
        */
       claim: (credential, entry, call) =>
         claimAutoclawDailyQuota(credential as AutoclawCredential, {
+          fetcher: getChannelFetcher(AUTOCLAW.id, entry?.id ?? call?.accountId ?? ''),
+          ...(entry?.id !== undefined ? { accountId: entry.id } : {}),
           warn: (message) => call?.warn(message),
           ...call?.persistCredential === undefined
             ? {}
@@ -793,15 +798,21 @@ export function createProviderCredits(
      * 两个批次包（`AutoClaw Weekly Perks` 3000 / `New-user credits` 10000）。
      */
     autoclawintl: {
-      fetchBalanceDetailed: async (credential) =>
+      fetchBalanceDetailed: async (credential, call) =>
         await fetchAutoclawBalanceDetailed(
           credential as AutoclawCredential,
-          { product: AUTOCLAW_INTL },
+          {
+            product: AUTOCLAW_INTL,
+            fetcher: getChannelFetcher(AUTOCLAW_INTL.id, call?.accountId ?? ''),
+            ...(call?.accountId === undefined ? {} : { accountId: call.accountId }),
+          },
         ),
       /** 与 `autoclaw` 同形（含 `warn` / `persistCredential` 透传），只差产品基址。 */
       claim: (credential, entry, call) =>
         claimAutoclawDailyQuota(credential as AutoclawCredential, {
           product: AUTOCLAW_INTL,
+          fetcher: getChannelFetcher(AUTOCLAW_INTL.id, entry?.id ?? call?.accountId ?? ''),
+          ...(entry?.id !== undefined ? { accountId: entry.id } : {}),
           warn: (message) => call?.warn(message),
           ...call?.persistCredential === undefined
             ? {}

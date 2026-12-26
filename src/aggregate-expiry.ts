@@ -1653,11 +1653,15 @@ export async function autoclawExpiry(
   product: typeof AUTOCLAW,
   /** 共享读数入口（见 {@link buddyExpiry} 的同名参数）。 */
   cached?: () => Promise<CreditBalance | null | undefined>,
+  fetcher?: typeof fetch,
 ): Promise<number> {
   return sharedPackageExpiry(() => fetchBalanceWithCache(
     cached,
     async () => {
-      const result = await fetchAutoclawBalanceDetailed(credential, { product })
+      const result = await fetchAutoclawBalanceDetailed(credential, {
+        product,
+        ...(fetcher === undefined ? {} : { fetcher }),
+      })
       // ⚠️ 同上：`fetchBalanceDetailed` 的失败形态是 `balance: null + error`，
       //    `sharedPackageExpiry` 认「`null` ⇒ UNUSABLE」⇒ 只取 `balance`。
       return result.balance

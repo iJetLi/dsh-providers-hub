@@ -188,7 +188,7 @@ describe('★★ 选号器必须接上 fetchBalanceDetailed（否则锁定时说
       // `tests/unit/minimax-proxy.spec.ts` 的「credits 表 fetchBalanceDetailed
       // 按 call.accountId 取出口」**行为级**守着 —— 与上面 Qoder 的注释同一个分工。
       ['minimaxIntlBalanceSelector', /fetchMinimaxCreditBalanceDetailed\(\s*credential,\s*[\s\S]*?\bproduct,?\s*\)/],
-      ['autoclawIntlBalanceSelector', /fetchAutoclawBalanceDetailed\(credential, \{ product \}\)/],
+      ['autoclawIntlBalanceSelector', /fetchAutoclawBalanceDetailed\(credential, \{\s*product,\s*fetcher:/],
       ['astudioBalanceSelector', /fetchAstudioBalanceDetailed\(credential, product === undefined \? \{\} : \{ product \}\)/],
     ]
     for (const [name, pattern] of perProduct) {

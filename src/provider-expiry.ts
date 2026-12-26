@@ -431,6 +431,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        getChannelFetcher(AUTOCLAW.id, context?.accountId ?? ''),
       ),
     },
     /**
@@ -452,6 +453,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        getChannelFetcher(AUTOCLAW_INTL.id, context?.accountId ?? ''),
       ),
     },
     // ⚠️ **MonkeyCode 国内站 / 国际站 / 百智云**（本 fork 独有，2026-11-02 审查
