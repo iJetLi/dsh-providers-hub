@@ -601,7 +601,7 @@ describe('Task 2 修复契约：默认超时 / 401 T1 自愈 / code / invalidate
       let shouldHang = true
       const signalsSeen: Array<AbortSignal | undefined> = []
       const fn = vi.fn(async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-        signalsSeen.push(init?.signal)
+        signalsSeen.push(init?.signal ?? undefined)
         if (shouldHang) {
           return new Promise<Response>((_res, reject) => {
             const sig = init?.signal
