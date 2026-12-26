@@ -6,7 +6,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
-import { LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, isContextWindowExceededError, LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmModelInfo,
@@ -389,7 +389,8 @@ export class QwenworkAdapter extends LlmAdapter {
   }
 
   private async resolveCatalogT1(_signal?: AbortSignal): Promise<string | undefined> {
-    if (this.getAccessToken !== undefined) return this.getAccessToken()
+    const t = await this.getAccessToken?.()
+    if (t) return t
     // 池/resolveCredential 模式下不为了拉目录额外触发选号副作用，复用已缓存 T1 或回退离线目录。
     const cached = this.currentTokens.get(this.accountKey)
     if (cached !== undefined) return cached
@@ -833,8 +834,12 @@ export class QwenworkAdapter extends LlmAdapter {
     if (!response.ok) {
       const text = await response.text().catch(() => '')
       const failureClass = classifyHttpFailure(response.status, text)
-      const code = codeForFailure(failureClass, response.status)
       const detail = errorDetail(text) || text.slice(0, 300) || response.statusText || '请求失败'
+      // 上下文超限必须报 CONTEXT_WINDOW_EXCEEDED（宿主 context-overflow 才认得），
+      // failureClass 保持 other：不换号、不写冷却。非 other（auth/rate/quota）不翻转。
+      const code = failureClass === 'other' && isContextWindowExceededError(text)
+        ? CONTEXT_WINDOW_EXCEEDED_CODE
+        : codeForFailure(failureClass, response.status)
       throw new ClassifiedHttpError(`${this.product.id} MaaS 请求失败 (${response.status}): ${detail}`, failureClass, response.status, code)
     }
 
@@ -856,6 +861,14 @@ export class QwenworkAdapter extends LlmAdapter {
       if (failureClass !== 'other') {
         const status = typeof (error as { status?: unknown }).status === 'number' ? (error as { status: number }).status : failureClass === 'auth' ? 401 : failureClass === 'rate' ? 429 : 429
         throw new ClassifiedHttpError(`${this.product.id}: ${error instanceof Error ? error.message : String(error)}`, failureClass, status, codeForFailure(failureClass, status))
+      }
+      const msg = error instanceof Error ? error.message : String(error)
+      // SSE 消费器（openai-compat / qwenwork-protocol 等）常把流内错误帧抛成 code='SERVER'，
+      // 这里统一把上下文超限重映射为宿主认识的 CONTEXT_WINDOW_EXCEEDED，failureClass 仍 other。
+      if (isContextWindowExceededError(msg)) {
+        const rawStatus = (error as { status?: unknown } | null)?.status ?? (error as { failure?: { status?: unknown } } | null)?.failure?.status
+        const status = typeof rawStatus === 'number' ? rawStatus : 400
+        throw new ClassifiedHttpError(`${this.product.id}: ${msg}`, 'other', status, CONTEXT_WINDOW_EXCEEDED_CODE)
       }
       throw error
     }

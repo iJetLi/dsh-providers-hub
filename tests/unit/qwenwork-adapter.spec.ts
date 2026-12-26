@@ -1231,3 +1231,199 @@ describe('★★ ③②⑤ 失败分类判据表：401/403 先判 auth、429 恒
   })
 
 })
+
+describe('F1 目录 T1 回退与上下文超长错误码', () => {
+  function poolCred(accId: string): QwenworkCredential {
+    return {
+      access_token: 't1-' + accId,
+      refresh_token: 'rt-' + accId,
+      expires_at: Date.now() + 3600_000,
+      client_id: QWENWORK.clientId,
+      redirect_uri: QWENWORK.redirectUri,
+      site: 'cn',
+    }
+  }
+
+  it('getAccessToken 返回非空 T1：resolveCatalogT1 用它，在线目录带该 Bearer 拉取', async () => {
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        return jsonResponse({ catalog: [{ key: 'remote-pool-model', display_name: '远端池模型', format: 'openai/chat-completions' }] })
+      }
+      throw new Error('unexpected fetch ' + url)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => 'pool-t1-from-ref',
+      fetchImpl: server.fetchImpl,
+    })
+    // 预置旧缓存：非空 getAccessToken 应优先于 currentTokens 缓存
+    ;(adapter as unknown as { currentTokens: Map<string, string> }).currentTokens.set('default', 'stale-cached-token')
+    const t1 = await (adapter as unknown as { resolveCatalogT1: (signal?: AbortSignal) => Promise<string | undefined> }).resolveCatalogT1()
+    expect(t1).toBe('pool-t1-from-ref')
+
+    const models = await adapter.listModels(QWENWORK.id)
+    expect(models.map((m) => m.id)).toContain('remote-pool-model')
+    const catCalls = server.calls.filter((c) => c.url.endsWith('/api/desktop/chat-modes'))
+    expect(catCalls.length).toBeGreaterThan(0)
+    expect(catCalls[0]?.headers['authorization']).toBe('Bearer pool-t1-from-ref')
+  })
+
+  it('getAccessToken 返回空串：resolveCatalogT1 继续回退 currentTokens 缓存（含 currentAccountId 对应缓存）', async () => {
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => '',
+      currentAccountId: () => 'acct-pool-1',
+    })
+    const inner = adapter as unknown as {
+      currentTokens: Map<string, string>
+      resolveCatalogT1: (signal?: AbortSignal) => Promise<string | undefined>
+    }
+    // 1) 仅当前 activeAccountId 对应的缓存有值
+    inner.currentTokens.set('acct-pool-1', 'cached-pool-t1')
+    expect(await inner.resolveCatalogT1()).toBe('cached-pool-t1')
+
+    // 2) 默认 accountKey 缓存优先命中
+    inner.currentTokens.set('default', 'cached-default-t1')
+    expect(await inner.resolveCatalogT1()).toBe('cached-default-t1')
+
+    // 3) 缓存全空时回退 undefined，不返回空串
+    inner.currentTokens.clear()
+    expect(await inner.resolveCatalogT1()).toBeUndefined()
+  })
+
+  it('HTTP 400 上下文超长：非池模式抛 CONTEXT_WINDOW_EXCEEDED 且不触发 refresh', async () => {
+    const refresh = vi.fn(async () => {})
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        return jsonResponse({ access_token: 't2-fixed', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      return jsonResponse({
+        error: { code: 'context_length_exceeded', message: 'This model\'s maximum context length is 131072 tokens.' },
+      }, 400)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, refresh, fetchImpl: server.fetchImpl })
+    let caught: unknown
+    try {
+      await drain(adapter.stream(makeGenOptions('flash')))
+    } catch (e) {
+      caught = e
+    }
+    expect(caught).toBeDefined()
+    expect((caught as { code?: string }).code).toBe('CONTEXT_WINDOW_EXCEEDED')
+    expect((caught as { failureClass?: string }).failureClass ?? 'other').toBe('other')
+  })
+
+  it('HTTP 400 上下文超长：池模式下 code=CONTEXT_WINDOW_EXCEEDED、failureClass=other，不换号也不写冷却', async () => {
+    const pool = {
+      findAccountIdByCredential: vi.fn(async () => 'acc-1'),
+      getAvailableAccount: vi.fn(async () => null),
+      updateModelRateLimit: vi.fn(async () => {}),
+    }
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        return jsonResponse({ access_token: 't2-fixed', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      return jsonResponse({
+        error: { code: 'context_length_exceeded', message: 'prompt is too long for this model' },
+      }, 400)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => poolCred('acc-1'),
+      accountPool: pool as never,
+      currentAccountId: () => 'acc-1',
+      fetchImpl: server.fetchImpl,
+    })
+    let caught: unknown
+    try {
+      await drain(adapter.stream(makeGenOptions('flash')))
+    } catch (e) {
+      caught = e
+    }
+    expect(caught, String((caught as Error)?.stack ?? caught)).toBeDefined()
+    expect((caught as { code?: string }).code, String((caught as Error)?.message)).toBe('CONTEXT_WINDOW_EXCEEDED')
+    expect((caught as { failureClass?: string }).failureClass).toBe('other')
+    expect(pool.getAvailableAccount).not.toHaveBeenCalled()
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+  })
+
+  it('上下文超长文案若同时带 quota 信号：仍按 quota 归类（防 too many tokens 误判额度）', async () => {
+    const body = JSON.stringify({ error: { code: 'insufficient_quota', message: 'insufficient quota: maximum context length exceeded billing' } })
+    expect(classifyHttpFailure(400, body)).toBe('quota')
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        return jsonResponse({ access_token: 't2-fixed', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      return new Response(body, { status: 400, headers: { 'Content-Type': 'application/json' } })
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+    await expect(drain(adapter.stream(makeGenOptions('flash')))).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' })
+  })
+
+  it('流内首帧上下文超长错误：归 CONTEXT_WINDOW_EXCEEDED，failureClass=other 不换号不冷却', async () => {
+    const pool = {
+      findAccountIdByCredential: vi.fn(async () => 'acc-1'),
+      getAvailableAccount: vi.fn(async () => null),
+      updateModelRateLimit: vi.fn(async () => {}),
+    }
+    const sseBody = 'data: {"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"prompt is too long for this model"}}\n\n'
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        return jsonResponse({ access_token: 't2-fixed', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      return sseResponse(sseBody)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => poolCred('acc-1'),
+      accountPool: pool as never,
+      currentAccountId: () => 'acc-1',
+      fetchImpl: server.fetchImpl,
+    })
+    let caught: unknown
+    try {
+      await drain(adapter.stream(makeGenOptions('flash')))
+    } catch (e) {
+      caught = e
+    }
+    expect(caught, String((caught as Error)?.stack ?? caught)).toBeDefined()
+    expect((caught as { code?: string }).code, String((caught as Error)?.message)).toBe('CONTEXT_WINDOW_EXCEEDED')
+    expect((caught as { failureClass?: string }).failureClass).toBe('other')
+    expect(pool.getAvailableAccount).not.toHaveBeenCalled()
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+  })
+
+  it('classifyStreamError 对上下文超长错误返回 other（不误判为 rate/quota/auth）', () => {
+    expect(classifyStreamError(new LlmError('maximum context length is 4096 tokens', 'SERVER'))).toBe('other')
+    expect(classifyStreamError(Object.assign(new Error('context_length_exceeded'), { code: 'INVALID_REQUEST' }))).toBe('other')
+  })
+
+  it('流内上下文超长但 classifyStreamError 判为 quota：quota 优先不被翻转', async () => {
+    const pool = {
+      findAccountIdByCredential: vi.fn(async () => 'acc-1'),
+      getAvailableAccount: vi.fn(async () => null),
+      updateModelRateLimit: vi.fn(async () => {}),
+    }
+    const sseBody = 'data: {"code":"insufficient_quota","message":"insufficient quota (maximum context length)"}\n\n'
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        return jsonResponse({ access_token: 't2-fixed', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      return sseResponse(sseBody)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => poolCred('acc-1'),
+      accountPool: pool as never,
+      currentAccountId: () => 'acc-1',
+      fetchImpl: server.fetchImpl,
+    })
+    await expect(drain(adapter.stream(makeGenOptions('flash')))).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED', failureClass: 'quota' })
+  })
+
+})

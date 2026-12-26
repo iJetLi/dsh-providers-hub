@@ -7483,15 +7483,33 @@ async function fetchBalanceReading(
     credentialRef: credentialRef(QWENWORK.defaultCredentialRef),
     resolveCredential: (modelId, sessionId) => qwenworkResolveCredential(modelId, sessionId),
     accountPool: pool,
-    getAccessToken: async () => (await qwenworkAuth.currentCredential())?.access_token ?? '',
-    fetchFor: (accountId) => getChannelFetcher(QWENWORK.id, accountId),
-    refresh: async (forCredential) => {
-      const accountId = activeQwenworkAccountId
-      if (accountId !== '') {
-        const entry = pool.listAccountsByProvider(QWENWORK.id).find((a) => a.id === accountId)
-        if (entry) { await qwenworkAuth.refreshAccountCredential(entry.credentialRef, pool, entry.id); return }
+    getAccessToken: async () => {
+      const entries = pool.listAccountsByProvider(QWENWORK.id)
+      const activeId = activeQwenworkAccountId
+      const activeEntry = activeId !== '' ? entries.find((a) => a.id === activeId && a.enabled !== false) : undefined
+      const ordered = activeEntry !== undefined
+        ? [activeEntry, ...entries.filter((a) => a.id !== activeEntry.id && a.enabled !== false)]
+        : entries.filter((a) => a.enabled !== false)
+      for (const entry of ordered) {
+        const cred = await qwenworkAuth.currentCredential(entry.credentialRef)
+        if (cred?.access_token) return cred.access_token
       }
-      if (forCredential?.refresh_token) await qwenworkAuth.refreshAccountCredential(QWENWORK.defaultCredentialRef)
+      return (await qwenworkAuth.currentCredential())?.access_token ?? ''
+    },
+    fetchFor: (accountId) => getChannelFetcher(QWENWORK.id, accountId),
+    refresh: async (forCredential?: QwenworkCredential) => {
+      const token = forCredential?.access_token ?? ''
+      if (token !== '') {
+        const entries = pool.listAccountsByProvider(QWENWORK.id)
+        for (const entry of entries) {
+          const cred = await qwenworkAuth.currentCredential(entry.credentialRef)
+          if (cred?.access_token && cred.access_token === token) {
+            await qwenworkAuth.refreshAccount(entry.credentialRef, pool, entry.id, true)
+            return
+          }
+        }
+      }
+      if (forCredential?.refresh_token) await qwenworkAuth.refreshAccount(QWENWORK.defaultCredentialRef, pool, undefined, true)
     },
     currentAccountId: () => activeQwenworkAccountId,
     readImage: makeReadImage(ctx),
@@ -7501,15 +7519,33 @@ async function fetchBalanceReading(
     credentialRef: credentialRef(QWENWORKINTL.defaultCredentialRef),
     resolveCredential: (modelId, sessionId) => qwenworkintlResolveCredential(modelId, sessionId),
     accountPool: pool,
-    getAccessToken: async () => (await qwenworkintlAuth.currentCredential())?.access_token ?? '',
-    fetchFor: (accountId) => getChannelFetcher(QWENWORKINTL.id, accountId),
-    refresh: async (forCredential) => {
-      const accountId = activeQwenworkIntlAccountId
-      if (accountId !== '') {
-        const entry = pool.listAccountsByProvider(QWENWORKINTL.id).find((a) => a.id === accountId)
-        if (entry) { await qwenworkintlAuth.refreshAccountCredential(entry.credentialRef, pool, entry.id); return }
+    getAccessToken: async () => {
+      const entries = pool.listAccountsByProvider(QWENWORKINTL.id)
+      const activeId = activeQwenworkIntlAccountId
+      const activeEntry = activeId !== '' ? entries.find((a) => a.id === activeId && a.enabled !== false) : undefined
+      const ordered = activeEntry !== undefined
+        ? [activeEntry, ...entries.filter((a) => a.id !== activeEntry.id && a.enabled !== false)]
+        : entries.filter((a) => a.enabled !== false)
+      for (const entry of ordered) {
+        const cred = await qwenworkintlAuth.currentCredential(entry.credentialRef)
+        if (cred?.access_token) return cred.access_token
       }
-      if (forCredential?.refresh_token) await qwenworkintlAuth.refreshAccountCredential(QWENWORKINTL.defaultCredentialRef)
+      return (await qwenworkintlAuth.currentCredential())?.access_token ?? ''
+    },
+    fetchFor: (accountId) => getChannelFetcher(QWENWORKINTL.id, accountId),
+    refresh: async (forCredential?: QwenworkCredential) => {
+      const token = forCredential?.access_token ?? ''
+      if (token !== '') {
+        const entries = pool.listAccountsByProvider(QWENWORKINTL.id)
+        for (const entry of entries) {
+          const cred = await qwenworkintlAuth.currentCredential(entry.credentialRef)
+          if (cred?.access_token && cred.access_token === token) {
+            await qwenworkintlAuth.refreshAccount(entry.credentialRef, pool, entry.id, true)
+            return
+          }
+        }
+      }
+      if (forCredential?.refresh_token) await qwenworkintlAuth.refreshAccount(QWENWORKINTL.defaultCredentialRef, pool, undefined, true)
     },
     currentAccountId: () => activeQwenworkIntlAccountId,
     readImage: makeReadImage(ctx),
