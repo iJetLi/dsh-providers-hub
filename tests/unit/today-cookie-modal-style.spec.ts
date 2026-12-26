@@ -2,6 +2,15 @@ import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+// PR #323 双审：组件本体因 `react` 不在 devDependencies 无法 import ⇒
+// 把判据抽成纯函数后**行为级**测（audit 的 P0：M5b/M6a/M10/M13 此前全绿）。
+import {
+  planTodayCookieSubmit,
+  planTodayOtpSend,
+  planTodayOtpVerify,
+  todayShowOtpTab,
+  todaySiteOf,
+} from '../../plugin-src/client/today-cookie-modal-plan.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const modalSrc = readFileSync(resolve(HERE, '../../plugin-src/client/today-cookie-modal.js'), 'utf8')
@@ -96,5 +105,68 @@ describe('Today 双站登录弹窗与设置弹窗视觉风格对齐', () => {
     }
     expect(checked).toBeGreaterThan(15)
     expect(offenders).toEqual([])
+  })
+})
+
+describe('行为级：提交判据 / 站点派生 / OTP 可用性（对抗审计 M5b/M6a/M10/M13）', () => {
+  it('★★ 站点派生：两站的 url 与 label 必须各自正确（写死国内版 ⇒ 国际版标题错）', () => {
+    expect(todaySiteOf('today')).toEqual({
+      isIntl: false,
+      siteUrl: 'https://todayai.cn',
+      siteLabel: 'Today',
+    })
+    expect(todaySiteOf('todayintl')).toEqual({
+      isIntl: true,
+      siteUrl: 'https://today.ai',
+      siteLabel: 'Today (国际版)',
+    })
+  })
+
+  it('★★ OTP 页签只在国际站 + 非编辑态出现（国内站上游已停用 OTP）', () => {
+    expect(todayShowOtpTab('todayintl', false)).toBe(true)
+    expect(todayShowOtpTab('today', false), '国内版不得出现 OTP 页签').toBe(false)
+    expect(todayShowOtpTab('todayintl', true), '编辑态不得出现 OTP 页签').toBe(false)
+  })
+
+  it('★★ Cookie 提交：必须去空白、空串与 busy 时**不提交**', () => {
+    expect(planTodayCookieSubmit({ cookieText: '  abc  ', busy: false })).toBe('abc')
+    expect(planTodayCookieSubmit({ cookieText: '   ', busy: false })).toBeNull()
+    expect(planTodayCookieSubmit({ cookieText: '', busy: false })).toBeNull()
+    expect(planTodayCookieSubmit({ cookieText: 'abc', busy: true })).toBeNull()
+    expect(planTodayCookieSubmit({ cookieText: undefined, busy: false })).toBeNull()
+  })
+
+  it('★★ 发码：去空白、空串/发送中/busy 时不发', () => {
+    expect(planTodayOtpSend({ email: ' a@b.c ', sendingOtp: false, busy: false })).toBe('a@b.c')
+    expect(planTodayOtpSend({ email: '  ', sendingOtp: false, busy: false })).toBeNull()
+    expect(planTodayOtpSend({ email: 'a@b.c', sendingOtp: true, busy: false })).toBeNull()
+    expect(planTodayOtpSend({ email: 'a@b.c', sendingOtp: false, busy: true })).toBeNull()
+  })
+
+  it('★★ 校验：两个字段都非空才提交，且 **email / otp 不得对调**', () => {
+    expect(planTodayOtpVerify({ email: ' a@b.c ', otp: ' 123456 ', busy: false }))
+      .toEqual({ email: 'a@b.c', otp: '123456' })
+    expect(planTodayOtpVerify({ email: 'a@b.c', otp: '  ', busy: false })).toBeNull()
+    expect(planTodayOtpVerify({ email: '  ', otp: '123456', busy: false })).toBeNull()
+    expect(planTodayOtpVerify({ email: 'a@b.c', otp: '123456', busy: true })).toBeNull()
+  })
+
+  it('★★ 客户端四个 RPC 方法名与 payload 键必须与宿主契约一致（写错=静默失败）', () => {
+    /**
+     * ⚠️ 方法名在 `jet-hub.js` 里是**模板串**（`${provider}.addAccount`，
+     * provider 由站点决定），所以不能断言字面量 `today.addAccount` —— 那样必然假红。
+     * 判据落在「后缀 + payload 键」上：后缀写错（例如 `.importCookie`）宿主会落到
+     * 未知方法分支、**静默失败**（审计 M5a/M6b 此前全绿）。
+     */
+    const hub = readFileSync(resolve(HERE, '../../plugin-src/client/jet-hub.js'), 'utf8')
+    const expectations: Array<[string, RegExp]> = [
+      ['addAccount', /\.addAccount`,\s*\{\s*cookie\s*\}/],
+      ['setCookie', /\.setCookie`,\s*\{\s*accountId:[^}]*cookie\s*\}/],
+      ['sendOtp', /\.sendOtp`,\s*\{\s*email\s*\}/],
+      ['verifyOtp', /\.verifyOtp`,\s*\{\s*email,\s*otp\s*\}/],
+    ]
+    for (const [name, pattern] of expectations) {
+      expect(hub, `缺少 .${name} 的调用点或 payload 键变了`).toMatch(pattern)
+    }
   })
 })

@@ -7,6 +7,7 @@
  */
 
 import * as React from 'react'
+import { planTodayCookieSubmit, planTodayOtpSend, planTodayOtpVerify, todayShowOtpTab, todaySiteOf } from './today-cookie-modal-plan.js'
 
 /**
  * Today 账号登录 / 更新 Cookie 弹窗组件。
@@ -34,9 +35,7 @@ export function TodayCookieModal({
   onClose,
   onDismissError,
 }) {
-  const isIntl = provider === 'todayintl'
-  const siteUrl = isIntl ? 'https://today.ai' : 'https://todayai.cn'
-  const siteLabel = isIntl ? 'Today (国际版)' : 'Today'
+  const { isIntl, siteUrl, siteLabel } = todaySiteOf(provider)
 
   const [mode, setMode] = React.useState('cookie')
   const [cookieText, setCookieText] = React.useState('')
@@ -45,21 +44,20 @@ export function TodayCookieModal({
   const [otpSent, setOtpSent] = React.useState(false)
   const [sendingOtp, setSendingOtp] = React.useState(false)
 
-  const showOtpTab = isIntl && !editing
+  const showOtpTab = todayShowOtpTab(provider, editing)
 
   const submitCookie = () => {
-    const trimmed = cookieText.trim()
-    if (trimmed.length === 0 || busy) return
-    if (onSubmitCookie) onSubmitCookie(trimmed)
+    const value = planTodayCookieSubmit({ cookieText, busy })
+    if (value !== null && onSubmitCookie) onSubmitCookie(value)
   }
 
   const handleSendOtp = async () => {
-    if (!onSendOtp || sendingOtp || busy) return
-    const trimmedEmail = email.trim()
-    if (trimmedEmail.length === 0) return
+    if (!onSendOtp) return
+    const target = planTodayOtpSend({ email, sendingOtp, busy })
+    if (target === null) return
     setSendingOtp(true)
     try {
-      await onSendOtp(trimmedEmail)
+      await onSendOtp(target)
       setOtpSent(true)
     } finally {
       setSendingOtp(false)
@@ -67,11 +65,10 @@ export function TodayCookieModal({
   }
 
   const submitOtp = () => {
-    if (!onVerifyOtp || busy) return
-    const trimmedEmail = email.trim()
-    const trimmedOtp = otp.trim()
-    if (trimmedEmail.length === 0 || trimmedOtp.length === 0) return
-    onVerifyOtp(trimmedEmail, trimmedOtp)
+    if (!onVerifyOtp) return
+    const plan = planTodayOtpVerify({ email, otp, busy })
+    if (plan === null) return
+    onVerifyOtp(plan.email, plan.otp)
   }
 
   const close = () => {
