@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { BlockAssembler, LlmError } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { QwenworkAdapter, classifyHttpFailure, classifyStreamError, codeForFailure, registerQwenworkLlm } from '../../src/qwenwork-adapter.js'
+import { QwenworkAdapter, classifyHttpFailure, classifyStreamError, codeForFailure, registerQwenworkLlm, repackageStreamError } from '../../src/qwenwork-adapter.js'
 import { QWENWORK } from '../../src/qwenwork-product.js'
 import type { QwenworkCredential } from '../../src/qwenwork.js'
 import { nextUtc8DayStartMs } from '../../src/model-queue.js'
@@ -1320,10 +1320,10 @@ describe('F1 目录 T1 回退与上下文超长错误码', () => {
     }
     expect(caught).toBeDefined()
     expect((caught as { code?: string }).code).toBe('CONTEXT_WINDOW_EXCEEDED')
-    expect((caught as { failureClass?: string }).failureClass ?? 'other').toBe('other')
+    expect((caught as { failureClass?: string }).failureClass).toBe('context_exceeded')
   })
 
-  it('HTTP 400 上下文超长：池模式下 code=CONTEXT_WINDOW_EXCEEDED、failureClass=other，不换号也不写冷却', async () => {
+  it('HTTP 400 上下文超长：池模式下 code=CONTEXT_WINDOW_EXCEEDED、failureClass=context_exceeded，不换号也不写冷却', async () => {
     const pool = {
       findAccountIdByCredential: vi.fn(async () => 'acc-1'),
       getAvailableAccount: vi.fn(async () => null),
@@ -1353,14 +1353,14 @@ describe('F1 目录 T1 回退与上下文超长错误码', () => {
     }
     expect(caught, String((caught as Error)?.stack ?? caught)).toBeDefined()
     expect((caught as { code?: string }).code, String((caught as Error)?.message)).toBe('CONTEXT_WINDOW_EXCEEDED')
-    expect((caught as { failureClass?: string }).failureClass).toBe('other')
+    expect((caught as { failureClass?: string }).failureClass).toBe('context_exceeded')
     expect(pool.getAvailableAccount).not.toHaveBeenCalled()
     expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
   })
 
-  it('上下文超长文案若同时带 quota 信号：仍按 quota 归类（防 too many tokens 误判额度）', async () => {
+  it('上下文超长文案同时带 quota 信号：按 Spec T3.4 优先级 context_exceeded > quota', async () => {
     const body = JSON.stringify({ error: { code: 'insufficient_quota', message: 'insufficient quota: maximum context length exceeded billing' } })
-    expect(classifyHttpFailure(400, body)).toBe('quota')
+    expect(classifyHttpFailure(400, body)).toBe('context_exceeded')
     const server = createMockServer(async (url) => {
       if (url.endsWith('/api/desktop-sessions')) {
         return jsonResponse({ access_token: 't2-fixed', base_url: MAAS_BASE, expires_in: 3600 })
@@ -1369,10 +1369,10 @@ describe('F1 目录 T1 回退与上下文超长错误码', () => {
       return new Response(body, { status: 400, headers: { 'Content-Type': 'application/json' } })
     })
     const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
-    await expect(drain(adapter.stream(makeGenOptions('flash')))).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' })
+    await expect(drain(adapter.stream(makeGenOptions('flash')))).rejects.toMatchObject({ code: 'CONTEXT_WINDOW_EXCEEDED', failureClass: 'context_exceeded' })
   })
 
-  it('流内首帧上下文超长错误：归 CONTEXT_WINDOW_EXCEEDED，failureClass=other 不换号不冷却', async () => {
+  it('流内首帧上下文超长错误：归 CONTEXT_WINDOW_EXCEEDED，failureClass=context_exceeded 不换号不冷却', async () => {
     const pool = {
       findAccountIdByCredential: vi.fn(async () => 'acc-1'),
       getAvailableAccount: vi.fn(async () => null),
@@ -1401,17 +1401,17 @@ describe('F1 目录 T1 回退与上下文超长错误码', () => {
     }
     expect(caught, String((caught as Error)?.stack ?? caught)).toBeDefined()
     expect((caught as { code?: string }).code, String((caught as Error)?.message)).toBe('CONTEXT_WINDOW_EXCEEDED')
-    expect((caught as { failureClass?: string }).failureClass).toBe('other')
+    expect((caught as { failureClass?: string }).failureClass).toBe('context_exceeded')
     expect(pool.getAvailableAccount).not.toHaveBeenCalled()
     expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
   })
 
-  it('classifyStreamError 对上下文超长错误返回 other（不误判为 rate/quota/auth）', () => {
-    expect(classifyStreamError(new LlmError('maximum context length is 4096 tokens', 'SERVER'))).toBe('other')
-    expect(classifyStreamError(Object.assign(new Error('context_length_exceeded'), { code: 'INVALID_REQUEST' }))).toBe('other')
+  it('classifyStreamError 对上下文超长错误返回 context_exceeded（不误判为 rate/quota/auth）', () => {
+    expect(classifyStreamError(new LlmError('maximum context length is 4096 tokens', 'SERVER'))).toBe('context_exceeded')
+    expect(classifyStreamError(Object.assign(new Error('context_length_exceeded'), { code: 'INVALID_REQUEST' }))).toBe('context_exceeded')
   })
 
-  it('流内上下文超长但 classifyStreamError 判为 quota：quota 优先不被翻转', async () => {
+  it('流内上下文超长且带 quota 信号：按 Spec T3.4 优先级 context_exceeded > quota', async () => {
     const pool = {
       findAccountIdByCredential: vi.fn(async () => 'acc-1'),
       getAvailableAccount: vi.fn(async () => null),
@@ -1432,7 +1432,7 @@ describe('F1 目录 T1 回退与上下文超长错误码', () => {
       currentAccountId: () => 'acc-1',
       fetchImpl: server.fetchImpl,
     })
-    await expect(drain(adapter.stream(makeGenOptions('flash')))).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED', failureClass: 'quota' })
+    await expect(drain(adapter.stream(makeGenOptions('flash')))).rejects.toMatchObject({ code: 'CONTEXT_WINDOW_EXCEEDED', failureClass: 'context_exceeded' })
   })
 
 })
@@ -1446,7 +1446,7 @@ describe('Task 3：402 配额分类、状态透传、多模态精确对齐、目
     expect(classifyStreamError(Object.assign(new Error('pay'), { code: 'QUOTA_EXCEEDED', status: 429 }))).toBe('rate')
   })
 
-  it('首帧 SSE error 帧 code=402 时重包后 status 保持 402、code=QUOTA_EXCEEDED，且保留 providerRetryAfterMs', async () => {
+  it('首帧 SSE error 帧 code=402 时重包后 status 保持 402、code=QUOTA_EXCEEDED', async () => {
     const sseErr = 'data: {"error":{"code":402,"message":"insufficient quota: billing balance empty"}}\n\n'
     const srv = createMockServer(async (url) => {
       if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-q', base_url: MAAS_BASE, expires_in: 3600 })
@@ -1481,31 +1481,82 @@ describe('Task 3：402 配额分类、状态透传、多模态精确对齐、目
     expect(ce.providerRetryAfterMs ?? (caught as { failure?: { providerRetryAfterMs?: number } }).failure?.providerRetryAfterMs).toBe(2000)
   })
 
-  it('属性测试（5000 组合）：classifyStreamError 优先级恒为 auth > rate > quota > other', () => {
+  it('属性测试（5000 组合）：classifyHttpFailure 与 classifyStreamError 优先级恒为 auth > rate > context_exceeded > quota > other，且重包 status/providerRetryAfterMs 守恒', () => {
     let seed = 0x12345678
     const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 0x100000000 }
-    const looksQuota = (s: string): boolean => /insufficient quota|余额不足/i.test(s)
-    const statuses = [undefined, 400, 401, 403, 402, 429, 500, 503] as const
-    const codes = ['SERVER', 'AUTH', 'QUOTA', 'QUOTA_EXCEEDED', 'RATE_LIMIT', 'UNAUTHORIZED'] as const
-    const texts = ['plain failure', 'insufficient quota balance', '余额不足', 'too many requests', 'rate limit exceeded', 'auth token invalid'] as const
+    const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)]!
+    // 独立 oracle：不使用被测分类器，仅按 Spec T3.4 的固定顺序与生成器的已知文本集合判定。
+    const contextTexts = ['', 'context_length_exceeded', 'maximum context length exceeded', 'context window exceeded', 'input exceeds the model context'] as const
+    const quotaTexts = ['', 'insufficient_quota', 'insufficient quota', '余额不足', '额度已用尽', 'quota exceeded'] as const
+    const statuses = [undefined, 400, 401, 402, 403, 429, 500, 503] as const
+    const httpStatuses = [400, 401, 402, 403, 429, 500, 503] as const
+    const codes = ['SERVER', 'AUTH', 'QUOTA', 'QUOTA_EXCEEDED', 'RATE_LIMIT', 'UNAUTHORIZED', 'INVALID_REQUEST'] as const
+    const isContextText = (t: string): boolean => t !== ''
+    const isQuotaText = (t: string): boolean => t !== ''
+    const oracleHttp = (st: number, cd: string, ctx: string, quota: string): string => {
+      if (st === 401 || st === 403) return 'auth'
+      if (st === 429) return 'rate'
+      if (isContextText(ctx)) return 'context_exceeded'
+      // HTTP 报文整体过 looksLikeQuotaText：body 里只有 QUOTA_EXCEEDED 字面量命中 quota_exceeded，
+      // 单独的 QUOTA 不算额度文案信号（与 classifyStreamError 的 code 分支不同）。
+      if (st === 402 || cd === 'QUOTA_EXCEEDED' || isQuotaText(quota)) return 'quota'
+      return 'other'
+    }
+    const oracleStream = (st: number | undefined, cd: string, ctx: string, quota: string): string => {
+      if (st === 401 || st === 403 || cd === 'AUTH' || cd === 'UNAUTHORIZED' || cd === 'FORBIDDEN') return 'auth'
+      if (st === 429 || cd === 'RATE_LIMIT') return 'rate'
+      if (isContextText(ctx)) return 'context_exceeded'
+      if (st === 402 || cd === 'QUOTA' || cd === 'QUOTA_EXCEEDED' || isQuotaText(quota)) return 'quota'
+      return 'other'
+    }
+    const oracleStatus = (st: number | undefined, cls: string): number => {
+      if (st !== undefined) return st
+      if (cls === 'auth') return 401
+      if (cls === 'rate') return 429
+      if (cls === 'quota') return 402
+      if (cls === 'context_exceeded') return 400
+      return 500
+    }
     for (let i = 0; i < 5000; i++) {
-      const st = statuses[Math.floor(rand() * statuses.length)]!
-      const cd = codes[Math.floor(rand() * codes.length)]!
-      const tx = texts[Math.floor(rand() * texts.length)]!
+      const st = pick(statuses)
+      const httpSt = pick(httpStatuses)
+      const cd = pick(codes)
+      const ctx = pick(contextTexts)
+      const quota = pick(quotaTexts)
       const where = Math.floor(rand() * 3)
-      const err: Record<string, unknown> = { code: cd, message: tx }
+      const bodyText = JSON.stringify({ error: { code: cd, message: ctx + ' ' + quota } })
+
+      // 1) classifyHttpFailure
+      const httpGot = classifyHttpFailure(httpSt, bodyText)
+      expect(httpGot, 'http case ' + JSON.stringify({ httpSt, cd, ctx, quota })).toBe(oracleHttp(httpSt, cd, ctx, quota))
+
+      // 2) classifyStreamError（status 挂载在顶层 / failure / cause 三种位置）
+      const err: Record<string, unknown> = { code: cd, message: ctx + ' ' + quota }
       if (where === 0) err['status'] = st
-      else if (where === 1) err['failure'] = { status: st, message: tx }
+      else if (where === 1) err['failure'] = { status: st, message: ctx + ' ' + quota }
       else err['cause'] = { status: st }
-      const got = classifyStreamError(err)
-      const isAuth = st === 401 || st === 403 || cd === 'AUTH' || cd === 'UNAUTHORIZED' || cd === 'FORBIDDEN'
-      let expected: string
-      if (isAuth) expected = 'auth'
-      else if (st === 429 || cd === 'RATE_LIMIT') expected = 'rate'
-      else if (st === 402 || cd === 'QUOTA' || cd === 'QUOTA_EXCEEDED' || looksQuota(tx)) expected = 'quota'
-      else if (/rate limit|too many requests/i.test(tx)) expected = 'rate'
-      else expected = 'other'
-      expect(got, 'case ' + JSON.stringify({ st, cd, tx, where })).toBe(expected)
+      const retryAfter = rand() < 0.5 ? 1234 : undefined
+      if (retryAfter !== undefined) err['providerRetryAfterMs'] = retryAfter
+      const streamGot = classifyStreamError(err)
+      const expectedClass = oracleStream(st, cd, ctx, quota)
+      expect(streamGot, 'stream case ' + JSON.stringify({ st, cd, ctx, quota, where })).toBe(expectedClass)
+
+      // 3) 重包守恒：非 other 重包后 status 与 providerRetryAfterMs 保留；other 原样返回。
+      const repacked = repackageStreamError(err, 'qwenwork') as {
+        failureClass?: string
+        status?: number
+        providerRetryAfterMs?: number
+        failure?: { status?: number; providerRetryAfterMs?: number }
+      }
+      if (expectedClass === 'other') {
+        expect(repacked, 'other should pass through ' + JSON.stringify({ st, cd, ctx, quota, where })).toBe(err)
+      } else {
+        expect(repacked.failureClass).toBe(expectedClass)
+        const gotStatus = repacked.status ?? repacked.failure?.status
+        expect(gotStatus, 'status case ' + JSON.stringify({ st, cd, ctx, quota, where })).toBe(oracleStatus(st, expectedClass))
+        const gotRetry = repacked.providerRetryAfterMs ?? repacked.failure?.providerRetryAfterMs
+        expect(gotRetry).toBe(retryAfter)
+      }
     }
   })
 
@@ -1587,6 +1638,226 @@ describe('Task 3：402 配额分类、状态透传、多模态精确对齐、目
     }
   })
 
+  it('图片归属属性测试（随机 60 轮 × 三协议含 Anthropic）：图片多重集合守恒且每张图只出现在对应消息下', async () => {
+    const b64Of = (s: string) => Buffer.from(s).toString('base64')
+    const b64FromDataUrl = (url: string): string => url.slice(url.indexOf('base64,') + 7)
+    const ownerOfB64 = (b64: string): string => {
+      const decoded = Buffer.from(b64, 'base64').toString('utf8')
+      const m = /^IMG\|([^|]+)\|/.exec(decoded)
+      if (m === null) throw new Error('bad image payload: ' + decoded)
+      return m[1]!
+    }
+    const markersIn = (text: string): string[] => [...text.matchAll(/M\|([^|]+)\|/g)].map((m) => m[1]!)
+    let seed = 0x51ed270b
+    const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 0x100000000 }
+    const pickInt = (n: number) => Math.floor(rand() * n)
+
+    type Unit =
+      | { kind: 'user'; id: string; images: string[] }
+      | { kind: 'pure'; id: string; images: string[] }
+      | { kind: 'tool'; id: string; callId: string; images: string[] }
+
+    const protoConfigs = [
+      { model: 'qwen4-max', proto: 'anthropic/messages', sse: ANTHROPIC_SSE, suffix: '/v1/messages' },
+      { model: 'gpt-5.4', proto: 'openai/responses', sse: RESPONSES_SSE, suffix: '/v1/responses' },
+      { model: 'gemini-3-pro', proto: 'gemini', sse: GEMINI_SSE, suffix: '/v1/contents' },
+    ] as const
+    const envs = protoConfigs.map((cfg) => {
+      const srv = createMockServer(async (url) => {
+        if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-prop', base_url: MAAS_BASE, expires_in: 3600 })
+        if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ catalog: [{ key: cfg.model, display_name: cfg.model, format: cfg.proto, is_vl: true }] })
+        return sseResponse(cfg.sse)
+      })
+      const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: srv.fetchImpl })
+      return { cfg, srv, adapter }
+    })
+
+    for (let round = 0; round < 60; round++) {
+      const units: Unit[] = []
+      const count = 3 + pickInt(4)
+      for (let i = 0; i < count; i++) {
+        const prev = units[units.length - 1]
+        // 工具单元后强制跟一个带文本的 user 单元（Anthropic 会把工具图提升到该 user 消息），且工具不能是最后一个。
+        let kind: Unit['kind']
+        if (prev?.kind === 'tool') kind = 'user'
+        else {
+          const r = rand()
+          kind = r < 0.5 ? 'user' : r < 0.75 ? 'pure' : 'tool'
+        }
+        if (kind === 'tool' && i === count - 1) kind = 'user'
+        const id = round + '-' + i + '-' + kind
+        const makeImgs = (n: number) => Array.from({ length: n }, (_, k) => 'data:image/png;base64,' + b64Of('IMG|' + id + '|' + k))
+        if (kind === 'pure') units.push({ kind, id, images: makeImgs(1 + pickInt(2)) })
+        else if (kind === 'tool') units.push({ kind, id, callId: 'call_' + id, images: makeImgs(1 + pickInt(2)) })
+        else units.push({ kind, id, images: makeImgs(pickInt(3)) })
+      }
+      const unitById = new Map<string, Unit>(units.map((u) => [u.id, u]))
+      const carriersInto = new Map<string, string[]>()
+      for (let i = 0; i < units.length; i++) {
+        const u = units[i]!
+        if (u.kind !== 'tool') continue
+        const next = units[i + 1]!
+        expect(next.kind, 'generator invariant').toBe('user')
+        const list = carriersInto.get(next.id) ?? []
+        list.push(u.id)
+        carriersInto.set(next.id, list)
+      }
+      const expectedB64: string[] = []
+      for (const u of units) for (const url of u.images) expectedB64.push(b64FromDataUrl(url))
+      expectedB64.sort()
+
+      const messages: Array<Record<string, unknown>> = []
+      for (const u of units) {
+        if (u.kind === 'user') {
+          messages.push({ role: 'user', content: [{ type: 'text', text: 'M|' + u.id + '|' }, ...u.images.map((dataUrl) => ({ type: 'image', dataUrl }))] })
+        } else if (u.kind === 'pure') {
+          messages.push({ role: 'user', content: u.images.map((dataUrl) => ({ type: 'image', dataUrl })) })
+        } else {
+          messages.push({ role: 'assistant', content: [{ type: 'tool-call', id: u.callId, name: 'shot', arguments: '{}' }] })
+          messages.push({
+            role: 'tool',
+            toolCallId: u.callId,
+            content: [
+              { type: 'text', text: 'T|' + u.id + '|' },
+              { type: 'tool-result', toolCallId: u.callId, content: u.images.map((dataUrl) => ({ type: 'image', dataUrl })) },
+            ],
+          })
+        }
+      }
+      const opts = makeGenOptions('unused', { messages: messages as unknown as GenerateOptions['messages'] })
+
+      for (const env of envs) {
+        await drain(env.adapter.stream({ ...opts, model: env.cfg.model } as GenerateOptions))
+        const infer = env.srv.calls.filter((c) => c.url.endsWith(env.cfg.suffix))
+        const body = infer[infer.length - 1]!.body!
+        const caseLabel = 'round ' + round + ' proto ' + env.cfg.proto + ' units ' + JSON.stringify(units.map((u) => ({ kind: u.kind, id: u.id, n: u.images.length })))
+
+        if (env.cfg.proto === 'anthropic/messages') {
+          const amsgs = body['messages'] as Array<{ role: string; content: unknown }>
+          const gotB64: string[] = []
+          for (const m of amsgs) {
+            expect(['user', 'assistant'], caseLabel).toContain(m.role)
+            const blocks: Array<Record<string, unknown>> = Array.isArray(m.content)
+              ? (m.content as Array<Record<string, unknown>>)
+              : typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : []
+            const b64s: string[] = []
+            const markers: string[] = []
+            for (const b of blocks) {
+              if (b['type'] === 'image') {
+                const src = b['source'] as { data?: string } | undefined
+                if (src?.data) b64s.push(src.data)
+              } else if (b['type'] === 'text' && typeof b['text'] === 'string') {
+                markers.push(...markersIn(b['text']))
+              }
+            }
+            gotB64.push(...b64s)
+            if (m.role === 'assistant') {
+              expect(b64s, caseLabel + ' assistant image').toEqual([])
+              continue
+            }
+            if (markers.length > 0) {
+              expect(markers.length, caseLabel + ' marker count').toBe(1)
+              const uid = markers[0]!
+              const u = unitById.get(uid)!
+              expect(u.kind).toBe('user')
+              const carrierTools = carriersInto.get(uid) ?? []
+              const expectedForMsg = [
+                ...u.images,
+                ...carrierTools.flatMap((tid) => unitById.get(tid)!.images),
+              ].map((url) => b64FromDataUrl(url)).sort()
+              expect(b64s.slice().sort(), caseLabel + ' user msg ' + uid).toEqual(expectedForMsg)
+              expect(new Set(b64s.map(ownerOfB64)), caseLabel + ' user msg owners ' + uid).toEqual(new Set(expectedForMsg.map(ownerOfB64)))
+            } else if (b64s.length > 0) {
+              const owners = new Set(b64s.map(ownerOfB64))
+              expect(owners.size, caseLabel + ' pure owners').toBe(1)
+              const u = unitById.get([...owners][0]!)!
+              expect(u.kind, caseLabel + ' pure kind').toBe('pure')
+              expect(b64s.slice().sort(), caseLabel + ' pure msg ' + u.id).toEqual(u.images.map((url) => b64FromDataUrl(url)).sort())
+            }
+          }
+          gotB64.sort()
+          expect(gotB64, caseLabel + ' anthropic multiset').toEqual(expectedB64)
+        } else if (env.cfg.proto === 'openai/responses') {
+          const input = body['input'] as Array<Record<string, unknown>>
+          const gotB64: string[] = []
+          for (const it of input) {
+            const content = Array.isArray(it['content']) ? (it['content'] as Array<Record<string, unknown>>) : []
+            const b64s: string[] = []
+            const markers: string[] = []
+            for (const part of content) {
+              if (part['type'] === 'input_image') b64s.push(b64FromDataUrl(String(part['image_url'])))
+              else if (part['type'] === 'input_text' && typeof part['text'] === 'string') markers.push(...markersIn(part['text']))
+            }
+            gotB64.push(...b64s)
+            if (markers.length > 0) {
+              expect(markers.length, caseLabel + ' resp marker count').toBe(1)
+              const u = unitById.get(markers[0]!)!
+              expect(u.kind).toBe('user')
+              const expectedForItem = u.images.map((url) => b64FromDataUrl(url)).sort()
+              expect(b64s.slice().sort(), caseLabel + ' resp user ' + u.id).toEqual(expectedForItem)
+              expect(new Set(b64s.map(ownerOfB64)), caseLabel + ' resp user owners ' + u.id).toEqual(new Set(expectedForItem.map(ownerOfB64)))
+            } else if (b64s.length > 0) {
+              const owners = new Set(b64s.map(ownerOfB64))
+              expect(owners.size, caseLabel + ' resp single-owner item').toBe(1)
+              const u = unitById.get([...owners][0]!)!
+              expect(b64s.slice().sort(), caseLabel + ' resp owner ' + u.id).toEqual(u.images.map((url) => b64FromDataUrl(url)).sort())
+            }
+          }
+          gotB64.sort()
+          expect(gotB64, caseLabel + ' responses multiset').toEqual(expectedB64)
+          // tool 图片必须紧跟对应 function_call_output
+          for (const u of units) {
+            if (u.kind !== 'tool') continue
+            const fcoIdx = input.findIndex((it) => it['type'] === 'function_call_output' && it['call_id'] === u.callId)
+            expect(fcoIdx, caseLabel + ' fco ' + u.id).toBeGreaterThanOrEqual(0)
+            const nextContent = Array.isArray(input[fcoIdx + 1]?.['content']) ? (input[fcoIdx + 1]!['content'] as Array<Record<string, unknown>>) : []
+            const nextB64 = nextContent.filter((part) => part['type'] === 'input_image').map((part) => b64FromDataUrl(String(part['image_url'])))
+            expect(nextB64.slice().sort(), caseLabel + ' tool img after fco ' + u.id).toEqual(u.images.map((url) => b64FromDataUrl(url)).sort())
+          }
+        } else {
+          const contents = body['contents'] as Array<{ role: string; parts: Array<Record<string, unknown>> }>
+          const gotB64: string[] = []
+          const toolIdByCallId = new Map<string, string>()
+          for (const u of units) if (u.kind === 'tool') toolIdByCallId.set(u.callId, u.id)
+          for (const c of contents) {
+            const b64s: string[] = []
+            const markers: string[] = []
+            const toolIds: string[] = []
+            for (const part of c.parts) {
+              const inline = (part['inlineData'] ?? part['inline_data']) as { data?: string } | undefined
+              if (inline?.data) b64s.push(inline.data)
+              if (typeof part['text'] === 'string') markers.push(...markersIn(part['text']))
+              const fr = part['functionResponse'] as { id?: string } | undefined
+              if (typeof fr?.id === 'string' && fr.id !== '') {
+                const tid = toolIdByCallId.get(fr.id)
+                if (tid !== undefined) toolIds.push(tid)
+              }
+            }
+            gotB64.push(...b64s)
+            if (markers.length > 0) {
+              expect(markers.length, caseLabel + ' gemini marker count').toBe(1)
+              const u = unitById.get(markers[0]!)!
+              expect(u.kind).toBe('user')
+              const expectedForEntry = u.images.map((url) => b64FromDataUrl(url)).sort()
+              expect(b64s.slice().sort(), caseLabel + ' gemini user ' + u.id).toEqual(expectedForEntry)
+            } else if (toolIds.length > 0) {
+              const expectedForEntry = toolIds.flatMap((tid) => unitById.get(tid)!.images).map((url) => b64FromDataUrl(url)).sort()
+              expect(b64s.slice().sort(), caseLabel + ' gemini tool ' + toolIds.join(',')).toEqual(expectedForEntry)
+            } else if (b64s.length > 0) {
+              const owners = new Set(b64s.map(ownerOfB64))
+              expect(owners.size, caseLabel + ' gemini pure owners').toBe(1)
+              const u = unitById.get([...owners][0]!)!
+              expect(u.kind, caseLabel + ' gemini pure kind').toBe('pure')
+              expect(b64s.slice().sort(), caseLabel + ' gemini pure ' + u.id).toEqual(u.images.map((url) => b64FromDataUrl(url)).sort())
+            }
+          }
+          gotB64.sort()
+          expect(gotB64, caseLabel + ' gemini multiset').toEqual(expectedB64)
+        }
+      }
+    }
+  })
+
   it('目录拉取失败启用 30s 负缓存：连续两次 stream 只打 1 次目录接口且不触发 onCatalogLoaded', async () => {
     let chatModesCalls = 0
     const srv = createMockServer(async (url) => {
@@ -1602,6 +1873,60 @@ describe('Task 3：402 配额分类、状态透传、多模态精确对齐、目
     expect(textOf(r2)).toBe('你好')
     expect(chatModesCalls).toBe(1)
     expect(onCatalogLoaded).not.toHaveBeenCalled()
+  })
+
+  it('目录负缓存 30s 过期后自动重试；外部 abort 不写负缓存', async () => {
+    // ① 30s 过期后重新拉取（假定时器控制 Date.now）
+    vi.useFakeTimers()
+    try {
+      let chatModesCalls = 0
+      const srv = createMockServer(async (url) => {
+        if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-nc2', base_url: MAAS_BASE, expires_in: 3600 })
+        if (url.endsWith('/api/desktop/chat-modes')) {
+          chatModesCalls += 1
+          return jsonResponse({ error: 'down' }, 500)
+        }
+        return sseResponse(OAI_SSE)
+      })
+      const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: srv.fetchImpl })
+      await drain(adapter.stream(makeGenOptions('flash')))
+      expect(chatModesCalls).toBe(1)
+      await drain(adapter.stream(makeGenOptions('flash')))
+      expect(chatModesCalls).toBe(1)
+      await vi.advanceTimersByTimeAsync(31_000)
+      await drain(adapter.stream(makeGenOptions('flash')))
+      expect(chatModesCalls).toBe(2)
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // ② 外部 abort 不写负缓存：首次被外部取消后，下一次调用应重新拉取
+    let abortCalls = 0
+    const srv2 = createMockServer(async (url, init) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-nc3', base_url: MAAS_BASE, expires_in: 3600 })
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        abortCalls += 1
+        if (abortCalls === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            const sig = init.signal
+            if (sig?.aborted) { reject(new Error('aborted by caller')); return }
+            sig?.addEventListener('abort', () => reject(new Error('aborted by caller')), { once: true })
+          })
+        }
+        return jsonResponse({ catalog: [] })
+      }
+      return sseResponse(OAI_SSE)
+    })
+    const adapter2 = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: srv2.fetchImpl })
+    const ac = new AbortController()
+    const first = drain(adapter2.stream(makeGenOptions('flash', { signal: ac.signal })))
+    // 等 chat-modes 请求真正发出并挂起后再从外部 abort（否则 abort 发生在请求前，mock 不会收到）。
+    for (let i = 0; i < 200 && abortCalls === 0; i++) await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(abortCalls).toBe(1)
+    ac.abort()
+    await first.catch(() => undefined)
+    await drain(adapter2.stream(makeGenOptions('flash')))
+    expect(abortCalls).toBe(2)
   })
 
   it('目录拉取返回空列表回退兜底同样写 30s 负缓存', async () => {
@@ -1634,7 +1959,13 @@ describe('Task 3：402 配额分类、状态透传、多模态精确对齐、目
       })
       const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: srv.fetchImpl })
       const p = drain(adapter.stream(makeGenOptions('flash')))
-      await vi.advanceTimersByTimeAsync(10_000)
+      // 先推进到 7.9s 确认尚未超时（Spec 默认 8s，不是 5s）
+      await vi.advanceTimersByTimeAsync(7_900)
+      let settledEarly = false
+      void p.then(() => { settledEarly = true })
+      await Promise.resolve()
+      expect(settledEarly).toBe(false)
+      await vi.advanceTimersByTimeAsync(200)
       const chunks = await p
       expect(textOf(chunks)).toBe('你好')
       expect(chatModesCalls).toBe(1)
@@ -1665,16 +1996,7 @@ describe('Task 3：402 配额分类、状态透传、多模态精确对齐、目
 
   it('内部 broker 的 onHostAuthFailure 触发 options.refresh 并读取新 T1 完成换票', async () => {
     let t1Current = 't1-host-a'
-    let failMint = false
-    const srv = createMockServer(async (url, init) => {
-      if (url.endsWith('/api/desktop-sessions')) {
-        const auth = new Headers(init.headers).get('authorization')
-        if (failMint || auth !== 'Bearer t1-host-b') return jsonResponse({ error: 'bad t1' }, 401)
-        return jsonResponse({ access_token: 't2-ok-h', base_url: MAAS_BASE, expires_in: 3600 })
-      }
-      return sseResponse(OAI_SSE)
-    })
-    const refresh = vi.fn(async () => { t1Current = 't1-host-b'; failMint = false })
+    const refresh = vi.fn(async () => { t1Current = 't1-host-b' })
     // 用自定义 getAccessToken 让首次目录与首铸拿到 t1-host-a；首铸 401 时 broker 回调 onHostAuthFailure 触发 refresh
     let firstMintDone = false
     const srv2 = createMockServer(async (url, init) => {
@@ -1686,13 +2008,62 @@ describe('Task 3：402 配额分类、状态透传、多模态精确对齐、目
       }
       return sseResponse(OAI_SSE)
     })
-    void srv
-    void failMint
     const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => t1Current, refresh, fetchImpl: srv2.fetchImpl })
     const chunks = await drain(adapter.stream(makeGenOptions('flash')))
     expect(textOf(chunks)).toBe('你好')
     expect(refresh).toHaveBeenCalled()
     expect(t1Current).toBe('t1-host-b')
+  })
+
+  it('池模式 onHostAuthFailure：refresh 后按同一账号重读新 T1 并成功换票，绝不换号', async () => {
+    let t1Pool = 't1-pool-old'
+    const pool = {
+      findAccountIdByCredential: vi.fn(async (_p: string, token: string) => (token === t1Pool ? 'acc-1' : '')),
+      getAvailableAccount: vi.fn(async () => null as null | { entry: { id: string }; credential: QwenworkCredential }),
+      updateModelRateLimit: vi.fn(async (_id: string, _model: string, _resetAtMs: number) => {}),
+      resolveCredentialForAccount: vi.fn(async (_id: string) => ({
+        access_token: t1Pool,
+        refresh_token: 'rt-acc-1',
+        expires_at: Date.now() + 3600_000,
+        client_id: QWENWORK.clientId,
+        redirect_uri: QWENWORK.redirectUri,
+        site: 'cn',
+      })),
+    }
+    let mintCalls = 0
+    const srv = createMockServer(async (url, init) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        mintCalls += 1
+        const auth = new Headers(init.headers).get('authorization')
+        if (t1Pool !== 't1-pool-new' || auth !== 'Bearer ' + t1Pool) return jsonResponse({ error: 'expired t1' }, 401)
+        return jsonResponse({ access_token: 't2-pool-ok', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      return sseResponse(OAI_SSE)
+    })
+    const refresh = vi.fn(async (_forCredential?: QwenworkCredential) => { t1Pool = 't1-pool-new' })
+    const resolveCredential = vi.fn(async (): Promise<QwenworkCredential> => ({
+      access_token: 't1-pool-old',
+      refresh_token: 'rt-acc-1',
+      expires_at: Date.now() + 3600_000,
+      client_id: QWENWORK.clientId,
+      redirect_uri: QWENWORK.redirectUri,
+      site: 'cn',
+    }))
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential,
+      accountPool: pool as never,
+      currentAccountId: () => 'acc-1',
+      refresh,
+      fetchImpl: srv.fetchImpl,
+    })
+    const chunks = await drain(adapter.stream(makeGenOptions('flash')))
+    expect(textOf(chunks)).toBe('你好')
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(pool.resolveCredentialForAccount).toHaveBeenCalledWith('acc-1')
+    expect(pool.getAvailableAccount).not.toHaveBeenCalled()
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+    expect(mintCalls).toBeGreaterThanOrEqual(2)
   })
 
   it('T1 refresh 也失败时返回标准 auth 分类错误而非裸抛无 failureClass 错', async () => {

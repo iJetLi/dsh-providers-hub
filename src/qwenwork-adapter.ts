@@ -53,7 +53,7 @@ const DEFAULT_OPENAI_MAX_TOKENS = 16384
 const OPENAI_TIMEOUT_MS = 120_000
 const MAX_ACCOUNT_ROTATIONS = 8
 const RATE_LIMIT_COOLDOWN_MS = 5 * 60_000
-const CATALOG_FETCH_TIMEOUT_MS = 5_000
+const CATALOG_FETCH_TIMEOUT_MS = 8_000
 const CATALOG_NEGATIVE_CACHE_TTL_MS = 30_000
 
 /** 默认推理档位（避免给空 efforts 导致宿主 UNSUPPORTED_REASONING_EFFORT）。 */
@@ -69,7 +69,7 @@ type CatalogEntryView = {
   contextWindow?: number
 }
 
-type FailureClass = 'auth' | 'rate' | 'quota' | 'other'
+type FailureClass = 'auth' | 'rate' | 'context_exceeded' | 'quota' | 'other'
 
 class ClassifiedHttpError extends LlmError {
   readonly failureClass: FailureClass
@@ -84,7 +84,8 @@ class ClassifiedHttpError extends LlmError {
     super(message, code, { status: safeStatus, ...(retryAfterMs !== undefined ? { providerRetryAfterMs: retryAfterMs } : {}), ...(extra?.cause !== undefined ? { cause: extra.cause } : {}) })
     this.name = 'LlmError'
     this.failureClass = failureClass
-    this.status = status
+    // 顶层 status 与 failure.status 保持一致（都夹紧到 LlmError 合法区间）。
+    this.status = safeStatus
     if (retryAfterMs !== undefined) this.providerRetryAfterMs = retryAfterMs
   }
 }
@@ -153,16 +154,17 @@ function looksLikeQuotaText(text: string): boolean {
 /**
  * HTTP 非 2xx 归类。
  *
- * ⚠️ 顺序铁律（AGENTS 5.1）：**401/403 先判，恒归 auth**（不写冷却）；
+ * ⚠️ 顺序铁律（Spec T3.4）：**401/403 先判，恒归 auth**（不写冷却）；
  * **429 归 rate（5min）**，即使报文里带 `insufficient_quota` / 余额不足这类文案 ——
- * 429 说的是限流，按额度冻结一整天会把可用账号误锁。之后才轮到额度文案（402 / 4xx 业务码等）。
+ * 429 说的是限流，按额度冻结一整天会把可用账号误锁；随后是 context_exceeded（上下文超限文案），
+ * 之后才轮到额度文案（402 / 4xx 业务码等），最后 other。
  */
 export function classifyHttpFailure(status: number, bodyText: string): FailureClass {
   if (status === 401 || status === 403) return 'auth'
   if (status === 429) return 'rate'
+  if (isContextWindowExceededError(bodyText)) return 'context_exceeded'
   if (status === 402) return 'quota'
   if (looksLikeQuotaText(bodyText)) return 'quota'
-  if (status === 400 || (status >= 400 && status < 500)) return 'other'
   return 'other'
 }
 
@@ -174,6 +176,7 @@ export function classifyHttpFailure(status: number, bodyText: string): FailureCl
  * 也只收 `QUOTA_EXCEEDED`（否则「模型不存在」的 message 会被误当死模型）。
  */
 export function codeForFailure(cls: FailureClass, status: number): string {
+  if (cls === 'context_exceeded') return CONTEXT_WINDOW_EXCEEDED_CODE
   if (cls === 'quota') return 'QUOTA_EXCEEDED'
   if (cls === 'auth') return 'AUTH'
   if (cls === 'rate') return 'RATE_LIMIT'
@@ -197,16 +200,36 @@ export function classifyStreamError(error: unknown): FailureClass {
           ? String((error as { cause: { message: string } }).cause.message)
           : String(error ?? '')
   const status = extractRawStatus(error)
-  // 统一优先级：401/403 或明确 auth code 恒 auth > 429/RATE_LIMIT 恒 rate > 402/QUOTA 恒 quota > rate 文案 > other。
+  // 统一优先级（Spec T3.4）：401/403 或明确 auth code 恒 auth > 429/RATE_LIMIT 恒 rate
+  // > 上下文超限判据（context_exceeded）> 402/QUOTA 恒 quota > other。
   if (status === 401 || status === 403) return 'auth'
   if (effectiveCode === 'AUTH' || effectiveCode === 'UNAUTHORIZED' || effectiveCode === 'FORBIDDEN') return 'auth'
   if (status === 429) return 'rate'
   if (effectiveCode === 'RATE_LIMIT') return 'rate'
+  if (isContextWindowExceededError(`${effectiveCode} ${msg}`)) return 'context_exceeded'
   if (status === 402) return 'quota'
   if (effectiveCode === 'QUOTA' || effectiveCode === 'QUOTA_EXCEEDED' || looksLikeQuotaText(msg)) return 'quota'
-  const msgLower = String(msg).toLowerCase()
-  if (msgLower.includes('rate limit') || msgLower.includes('too many requests')) return 'rate'
+  // Spec T3.4 只把「status 429（或明确 RATE_LIMIT 码）」算 rate；
+  // 仅凭文案（rate limit / too many requests）不能升级为 rate（否则 400/500 文案会误触发换号与冷却）。
   return 'other'
+}
+
+/**
+ * 把流内/预检抛出的错误按统一分类器重包为分类错误（供首帧预拉与属性测试共用）。
+ * other 类原样返回（保留其原始 status / providerRetryAfterMs）。
+ */
+export function repackageStreamError(error: unknown, productId: string): unknown {
+  const failureClass = classifyStreamError(error)
+  if (failureClass === 'other') return error
+  const retryAfterMs = extractRetryAfterMs(error)
+  const status = extractStatus(error, failureClass)
+  return new ClassifiedHttpError(
+    `${productId}: ${error instanceof Error ? error.message : String(error)}`,
+    failureClass,
+    status,
+    codeForFailure(failureClass, status),
+    { cause: error, ...(retryAfterMs !== undefined ? { providerRetryAfterMs: retryAfterMs } : {}) },
+  )
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -392,7 +415,25 @@ export class QwenworkAdapter extends LlmAdapter {
                 await this.options.refresh!({ access_token: failedHost.token, refresh_token: '' } as QwenworkCredential)
                 let nextToken: string | undefined
                 if (poolMode) {
-                  nextToken = tokenProvider !== undefined ? await tokenProvider() : this.currentTokens.get(key)
+                  // 池模式：refresh 已按 failedHost.token 精确刷新对应账号，但 stream 的 tokenProvider
+                  // 只读 currentTokens（未重新解析）；必须按**同一账号 id** 重读新 T1 并写回，
+                  // 绝不调全局 resolveCredential 取别的账号 token。
+                  const pool = this.options.accountPool
+                  const reader = pool !== undefined && typeof (pool as { resolveCredentialForAccount?: unknown }).resolveCredentialForAccount === 'function'
+                    ? (pool as unknown as { resolveCredentialForAccount: (id: string) => Promise<{ access_token?: unknown } | undefined> }).resolveCredentialForAccount
+                    : undefined
+                  if (reader !== undefined) {
+                    try {
+                      const refreshed = await reader.call(pool, key)
+                      if (typeof refreshed?.access_token === 'string' && refreshed.access_token !== '') {
+                        nextToken = refreshed.access_token
+                        this.currentTokens.set(key, nextToken)
+                      }
+                    } catch { /* 读取失败按旧 token 处理 */ }
+                  }
+                  if (nextToken === undefined) {
+                    nextToken = tokenProvider !== undefined ? await tokenProvider() : this.currentTokens.get(key)
+                  }
                 } else if (this.getAccessToken !== undefined) {
                   nextToken = await this.getAccessToken()
                   if (nextToken !== undefined && nextToken !== '') this.currentTokens.set(this.accountKey, nextToken)
@@ -462,8 +503,10 @@ export class QwenworkAdapter extends LlmAdapter {
             redirect_uri: this.product.redirectUri,
             site: this.product.site,
           }
-          const fetcher = this.fetchForAccount(this.options.accountIdOverride ?? this.options.currentAccountId?.() ?? this.accountKey)
-          // 目录拉取独立超时保护（默认 5s），防止网关挂起阻塞首 token；外部 signal 一并尊重。
+          const fetchAccountId = this.options.accountIdOverride ?? this.options.currentAccountId?.() ?? this.accountKey
+          // 与 catalogBucket() 一致：空串回落到 accountKey，避免空串时跳过 fetchFor 回落全局 fetch。
+          const fetcher = this.fetchForAccount(fetchAccountId !== '' ? fetchAccountId : this.accountKey)
+          // 目录拉取独立超时保护（默认 8s，按 Spec T3.1），防止网关挂起阻塞首 token；外部 signal 一并尊重。
           // 用显式 setTimeout（而非 AbortSignal.timeout）以便测试假定时器可推进、且超时后必定清理。
           const timeoutController = new AbortController()
           const timeoutTimer = setTimeout(() => timeoutController.abort(new Error('catalog fetch timeout')), CATALOG_FETCH_TIMEOUT_MS)
@@ -673,12 +716,11 @@ export class QwenworkAdapter extends LlmAdapter {
     }
 
     // serializeMessages 借助 imageUrls 把 tool-result 内嵌图片 flush 到后续 user 消息；
-    // 再对转换后的 Anthropic messages 做 tool_result 内嵌图片/未识别 image_url 的后检查合并。
+    // toAnthropicMessages 再把 image_url 分支转成 Anthropic image block。
     const wire = serializeMessages(nonSystem as never, imageUrls)
     const anthroMessages = toAnthropicMessages(wire)
 
-    // 检查原始非 system 消息里的 tool-result 内嵌图：若 serializeMessages 已将其 flush 为独立/合并 user 图，
-    // toAnthropicMessages 已通过 image_url 分支转成 Anthropic image block；此处仅兜底 system 图片与多余未映射 image。
+    // 仅处理 system/developer 消息里收集到的图片：并入首条 user（无 user 时新起一条），不静默丢弃。
     if (systemImages.length > 0) {
       const firstUserIdx = anthroMessages.findIndex((m) => m.role === 'user')
       if (firstUserIdx === -1) {
@@ -853,11 +895,9 @@ export class QwenworkAdapter extends LlmAdapter {
       const text = await response.text().catch(() => '')
       const failureClass = classifyHttpFailure(response.status, text)
       const detail = errorDetail(text) || text.slice(0, 300) || response.statusText || '请求失败'
-      // 上下文超限必须报 CONTEXT_WINDOW_EXCEEDED（宿主 context-overflow 才认得），
-      // failureClass 保持 other：不换号、不写冷却。非 other（auth/rate/quota）不翻转。
-      const code = failureClass === 'other' && isContextWindowExceededError(text)
-        ? CONTEXT_WINDOW_EXCEEDED_CODE
-        : codeForFailure(failureClass, response.status)
+      // 统一走分类器：context_exceeded 由 codeForFailure 映射为 CONTEXT_WINDOW_EXCEEDED，
+      // 其余（auth/rate/quota/other）按类别映射。
+      const code = codeForFailure(failureClass, response.status)
       const retryAfterMs = retryAfterMsFromResponse(response.headers)
       throw new ClassifiedHttpError(`${this.product.id} MaaS 请求失败 (${response.status}): ${detail}`, failureClass, response.status, code, {
         ...(retryAfterMs !== undefined ? { providerRetryAfterMs: retryAfterMs } : {}),
@@ -871,26 +911,8 @@ export class QwenworkAdapter extends LlmAdapter {
       // 首块预拉：若首帧之前消费器就抛 AUTH/RATE_LIMIT/QUOTA，此时未向外 yield 任何 chunk，可安全换号。
       first = await iterator.next()
     } catch (error) {
-      // 非 2xx 预检异常或流内首帧错误
-      const failureClass = classifyStreamError(error)
-      const retryAfterMs = extractRetryAfterMs(error)
-      if (failureClass !== 'other') {
-        const status = extractStatus(error, failureClass)
-        throw new ClassifiedHttpError(`${this.product.id}: ${error instanceof Error ? error.message : String(error)}`, failureClass, status, codeForFailure(failureClass, status), {
-          cause: error,
-          ...(retryAfterMs !== undefined ? { providerRetryAfterMs: retryAfterMs } : {}),
-        })
-      }
-      const msg = error instanceof Error ? error.message : String(error)
-      // SSE 消费器（openai-compat / qwenwork-protocol 等）常把流内错误帧抛成 code='SERVER'，
-      // 这里统一把上下文超限重映射为宿主认识的 CONTEXT_WINDOW_EXCEEDED，failureClass 仍 other。
-      if (isContextWindowExceededError(msg)) {
-        throw new ClassifiedHttpError(`${this.product.id}: ${msg}`, 'other', extractStatus(error, 'context_exceeded'), CONTEXT_WINDOW_EXCEEDED_CODE, {
-          cause: error,
-          ...(retryAfterMs !== undefined ? { providerRetryAfterMs: retryAfterMs } : {}),
-        })
-      }
-      throw error
+      // 非 2xx 预检异常或流内首帧错误：统一走分类器重包（context_exceeded 也由分类器给出）。
+      throw repackageStreamError(error, this.product.id)
     }
     return { iterator, first, session }
   }
@@ -1001,7 +1023,8 @@ export class QwenworkAdapter extends LlmAdapter {
         if (options.signal?.aborted) throw error
 
         const failureClass: FailureClass | undefined = error instanceof ClassifiedHttpError ? error.failureClass : undefined
-        if (failureClass === undefined || failureClass === 'other') throw error
+        // other 与 context_exceeded 均不换号、不写冷却：直接抛给调用方。
+        if (failureClass === undefined || failureClass === 'other' || failureClass === 'context_exceeded') throw error
 
         // 非池模式（单凭据或探测模式）：不换号、不写 modelRateLimits。
         if (!canRotate || accountPool === undefined) throw error

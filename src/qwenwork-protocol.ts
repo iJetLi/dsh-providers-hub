@@ -984,8 +984,12 @@ export function buildQwenworkGeminiBody(options: GenerateOptions, model: string)
   const contents: Array<{ role: 'user' | 'model'; parts: GeminiPart[] }> = []
   const toolNameById = new Map<string, string>()
 
+  // 只有「含 functionResponse 且其余仅为内联图」的 parts 才算工具结果；
+  // 纯图 user（仅 inlineData）绝不能被误判成工具结果而与相邻 user 合并导致跨消息串图。
   const isToolResponseOnly = (parts: GeminiPart[]): boolean =>
-    parts.length > 0 && parts.every((part) => part.functionResponse !== undefined || part.inlineData !== undefined)
+    parts.length > 0
+    && parts.some((part) => part.functionResponse !== undefined)
+    && parts.every((part) => part.functionResponse !== undefined || part.inlineData !== undefined)
   const pushRole = (role: 'user' | 'model', parts: GeminiPart[]): void => {
     if (parts.length === 0) return
     const prev = contents[contents.length - 1]

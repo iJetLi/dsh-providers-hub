@@ -523,6 +523,22 @@ describe('buildQwenworkGeminiBody', () => {
     expect(JSON.stringify(gFirst)).toContain('Q0FBQQ==')
     expect(JSON.stringify(gFirst)).not.toContain('Q0JCUg==')
   })
+
+  it('相邻纯图 user 消息在 Gemini builder 中不合并（仅含 functionResponse 的工具结果才合并）', () => {
+    const i1 = 'data:image/png;base64,QUFB'
+    const i2 = 'data:image/png;base64,QkJC'
+    const messages = [
+      { role: 'user', content: [{ type: 'image', dataUrl: i1 }] },
+      { role: 'user', content: [{ type: 'image', dataUrl: i2 }] },
+    ] as unknown as GenerateOptions['messages']
+    const body = buildQwenworkGeminiBody(makeOptions({ messages }), 'gemini-3-pro')
+    const contents = body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>
+    expect(contents.map((c) => c.role)).toEqual(['user', 'user'])
+    const dataOf = (c: { parts: Array<Record<string, unknown>> }) =>
+      c.parts.map((p) => (p['inlineData'] as { data?: string } | undefined)?.data ?? '')
+    expect(dataOf(contents[0]!)).toEqual(['QUFB'])
+    expect(dataOf(contents[1]!)).toEqual(['QkJC'])
+  })
 })
 
 describe('consumeQwenworkGeminiSse', () => {
