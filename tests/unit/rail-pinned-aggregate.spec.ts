@@ -195,6 +195,9 @@ describe('侧栏按名称排序：地区判据（有牙）', () => {
     expect(railRegionRank({ label: 'AutoClaw (智谱)' })).toBe(1)
     expect(railRegionRank({ label: 'AutoClaw (国际版)' })).toBe(2)
     expect(railRegionRank({ label: 'MonkeyCode 国际站' })).toBe(2)
+    expect(railRegionRank({ label: 'Qoder' })).toBe(1)
+    expect(railRegionRank({ label: 'Qoder (国际版)' })).toBe(2)
+    expect(railRegionRank({ label: 'MonkeyCode (国际版)' })).toBe(2)
   })
 
   it('id 故意与期望相反：国内版仍在国际版前（删掉地区判据整行会变红）', () => {
@@ -260,6 +263,8 @@ describe('侧栏按名称排序：归一化 / 回退 / tie-break / 数字 / 大�
   it('「国际站」后缀剥除（归一后与国内站同名）', () => {
     expect(railName({ label: 'MonkeyCode 国际站' })).toBe('MonkeyCode')
     expect(railName({ label: 'MonkeyCode 国际站' })).toBe(railName({ label: 'MonkeyCode' }))
+    expect(railName({ label: 'MonkeyCode (国际版)' })).toBe('MonkeyCode')
+    expect(railName({ label: 'Qoder (国际版)' })).toBe(railName({ label: 'Qoder' }))
   })
 
   it('数字开头按整段前导数字作首键：2X 排在 10X 前面', () => {

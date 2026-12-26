@@ -140,15 +140,15 @@ const LOCK_EXECUTION_PATHS: Record<
     module: 'src/index.ts',
     spec: 'tests/unit/qoder-lock-wiring.spec.ts',
     drives: 'qoderLockedError',
-    anchor: "lockedError: qoderLockedError('Qoder'),",
+    anchor: "lockedError: qoderLockedError('Qoder (国际版)'),",
   },
   qodercn: {
     module: 'src/index.ts',
     spec: 'tests/unit/qoder-lock-wiring.spec.ts',
     drives: 'qoderLockedError',
     // ⚠️ 两站**共用** `qoderLockedError` 构造器，只差 `displayName` ⇒ 锚点必须
-    //    带各自的 `displayName` 才能区分「中国版接了」与「国际版接了」。
-    anchor: "lockedError: qoderLockedError('Qoder (中国版)'),",
+    //    带各自的 `displayName` 才能区分「国内版接了」与「国际版接了」。
+    anchor: "lockedError: qoderLockedError('Qoder'),",
   },
   // ⚠️ astudio（2026-10-20）：与 buddy 系四家**同一条**执行路径 ——
   //    `src/index.ts` 的 astudio 注册段接了 `createCredentialResolver` 的
@@ -166,14 +166,14 @@ const LOCK_EXECUTION_PATHS: Record<
   //    （`createCredentialResolver` 的 `kind: 'buddy'` 分支），但判别符号必须
   //    取 `minimaxLockedError` —— 两家共用它，写在 `src/index.ts` 里可出现两次，
   //    但至少证明本家的接线在（`buddyLockedError` 那种共用符号等于没点名）。
-  //    ⚠️ 两家的 `lockedError` 参数不同（`'MiniMax Code (中国版)'` /
+  //    ⚠️ 两家的 `lockedError` 参数不同（`'MiniMax Code'` /
   //    `'MiniMax Code (国际版)'`）—— 但本表只查符号存在，参数差异由
   //    `tests/unit/minimax-lock-wiring.spec.ts` 的源码级断言锁。
   minimax: {
     module: 'src/index.ts',
     spec: 'tests/unit/minimax-lock-wiring.spec.ts',
     drives: 'minimaxLockedError',
-    anchor: "lockedError: minimaxLockedError('MiniMax Code (中国版)', 'minimax'),",
+    anchor: "lockedError: minimaxLockedError('MiniMax Code', 'minimax'),",
   },
   minimaxintl: {
     module: 'src/index.ts',

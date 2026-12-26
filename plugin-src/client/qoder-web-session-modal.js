@@ -44,7 +44,7 @@ export function QoderWebSessionModal({ ctx, accountId, provider, hasSession, onC
     },
       React.createElement('div', { className: 'dim-jh-modalHead' },
         React.createElement('div', { className: 'dim-jh-modalTitle' },
-          isCn ? 'Qoder（中国版）网页会话' : 'Qoder 网页会话'),
+          isCn ? 'Qoder 网页会话' : 'Qoder (国际版) 网页会话'),
         React.createElement('span', { className: 'dim-jh-modalSubtitle' },
           hasSession ? '当前：已保存' : '当前：未设置'),
       ),

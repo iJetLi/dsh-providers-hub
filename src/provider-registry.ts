@@ -278,8 +278,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
   },
   {
     id: 'qoder',
-    label: 'Qoder',
-    displayName: 'Qoder',
+    label: 'Qoder (国际版)',
+    displayName: 'Qoder (国际版)',
     logoClass: 'qoder',
     credits: { balance: true, dailyCheckin: true },
     creditPackages: true,
@@ -343,8 +343,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
   },
   {
     id: 'qodercn',
-    label: 'Qoder (中国版)',
-    displayName: 'Qoder (中国版)',
+    label: 'Qoder',
+    displayName: 'Qoder',
     logoClass: 'qodercn',
     credits: { balance: true, dailyCheckin: true },
     creditPackages: true,
@@ -423,11 +423,11 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
   },
   {
     id: 'minimax',
-    // ⚠️ 2026-10-15 加国际版（`minimaxintl`）后必须带括注，否则左栏会出现
-    //    「MiniMax Code」+「MiniMax Code (国际版)」两条，用户看不出前者是国内站
-    //    （与 `Qoder (中国版)` / `WorkBuddy (国际版)` 的既有命名风格一致）。
-    label: 'MiniMax Code (中国版)',
-    displayName: 'MiniMax Code (中国版)',
+    // ⚠️ 2026-10-15 加国际版（`minimaxintl`）后曾带括注区分两站；2026-12 命名规范
+    //    统一后国内站不再带「(中国版)」后缀（与 `Qoder` / `WorkBuddy (国际版)`
+    //    的既有命名风格一致）。
+    label: 'MiniMax Code',
+    displayName: 'MiniMax Code',
     logoClass: 'minimax',
     credits: { balance: true, dailyCheckin: true },
     /**
@@ -1079,8 +1079,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
      *    积分 / 探测三条链路都按 provider id 取实例（与 minimaxintl 同型）。
      */
     id: 'monkeycodeintl',
-    label: 'MonkeyCode 国际站',
-    displayName: 'MonkeyCode 国际站',
+    label: 'MonkeyCode (国际版)',
+    displayName: 'MonkeyCode (国际版)',
     logoClass: 'monkeycode',
     credits: { balance: true, dailyCheckin: true },
     channel: true,
@@ -1264,8 +1264,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
   },
   {
     id: 'today',
-    label: 'Today (国内版)',
-    displayName: 'Today (国内版)',
+    label: 'Today',
+    displayName: 'Today',
     logoClass: 'today',
     credits: { balance: true, dailyCheckin: false },
     creditPackages: true,
@@ -1381,8 +1381,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
   {
     /** 千问办公国际站（qwenwork.ai，与国内站账号体系独立）。 */
     id: 'qwenworkintl',
-    label: '千问办公 (国际)',
-    displayName: '千问办公 (国际)',
+    label: '千问办公 (国际版)',
+    displayName: '千问办公 (国际版)',
     logoClass: 'qwenwork',
     credits: { balance: true, dailyCheckin: false, onboardingTasks: true },
     creditPackages: true,

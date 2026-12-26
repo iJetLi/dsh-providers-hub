@@ -132,7 +132,7 @@ export async function handleQoderRpc(
           return fail('缺少 accountId')
         }
         if (pool.listAccountsByProvider?.(QODER_CN.id)?.some((a) => a.id === req.accountId) === true) {
-          return fail('Qoder 中国版（qodercn）为国内渠道，直连即可，不支持配置代理')
+          return fail('Qoder（qodercn）为国内渠道，直连即可，不支持配置代理')
         }
         const raw = typeof req.proxy === 'string' ? req.proxy.trim() : ''
         if (raw.length === 0) {
@@ -208,7 +208,7 @@ export async function handleQoderRpc(
       case 'qoder.testProxy': {
         const req = payload as RpcQoderTestProxyRequest
         if (typeof req?.provider === 'string' && req.provider.trim() === QODER_CN.id) {
-          return fail('Qoder 中国版（qodercn）为国内渠道，直连即可，不支持配置代理')
+          return fail('Qoder（qodercn）为国内渠道，直连即可，不支持配置代理')
         }
         const rawTest = typeof req?.proxy === 'string' ? req.proxy.trim() : ''
         const isDirectTest = rawTest.toLowerCase() === 'direct'
@@ -255,7 +255,7 @@ export async function handleQoderRpc(
           return fail(
             `测试失败：${detail}`
             + `。探测目标是 ${product.openApiBase}；`
-            + '国际版可能在本机被 SNI 阻断（TCP 能连、TLS 握手被丢），也可能是本地代理/分流规则把它转给了不通的节点 —— 换条线路、清空代理重试，或改用中国版。',
+            + '国际版可能在本机被 SNI 阻断（TCP 能连、TLS 握手被丢），也可能是本地代理/分流规则把它转给了不通的节点 —— 换条线路、清空代理重试，或改用 Qoder（qodercn）。',
           )
         } finally {
           clearTimeout(timer)

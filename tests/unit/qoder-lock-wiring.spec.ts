@@ -215,11 +215,11 @@ describe('★ Qoder：`index.ts` 的接线（源码级，守纯文本形态的�
 
   it('★ 两处 `lockedError` 逐站点名（不得共用一句文案）', () => {
     // 两站账号不互通，用户要知道去**哪个面板**解锁。
+    expect(indexCode).toMatch(/lockedError:\s*qoderLockedError\('Qoder \(国际版\)'\)/)
     expect(indexCode).toMatch(/lockedError:\s*qoderLockedError\('Qoder'\)/)
-    expect(indexCode).toMatch(/lockedError:\s*qoderLockedError\('Qoder \(中国版\)'\)/)
-    // ⚠️ 反向：不得两家都传同一个 displayName（那会让中国版用户去国际版面找解锁）。
+    // ⚠️ 反向：不得两家都传同一个 displayName（那会让国际版用户去国内版面找解锁）。
     expect(indexCode, '两家不得共用同一个 displayName').not.toMatch(
-      /lockedError:\s*qoderLockedError\('Qoder'\),[\s\S]{0,2000}lockedError:\s*qoderLockedError\('Qoder'\),/,
+      /lockedError:\s*qoderLockedError\('Qoder \(国际版\)'\),[\s\S]{0,2000}lockedError:\s*qoderLockedError\('Qoder \(国际版\)'\),/,
     )
   })
 
@@ -229,8 +229,8 @@ describe('★ Qoder：`index.ts` 的接线（源码级，守纯文本形态的�
     //    （静默）。该形态由 `credential-resolver.spec.ts` 的「池命中时回报 token 账本」
     //    逐家驱动 `apply()` 守着（`qoder` / `qodercn` 都在那份名单里）。
     for (const [selector, display] of [
-      ['qoderBalanceSelector', "qoderLockedError('Qoder')"],
-      ['qoderCnBalanceSelector', "qoderLockedError('Qoder (中国版)')"],
+      ['qoderBalanceSelector', "qoderLockedError('Qoder (国际版)')"],
+      ['qoderCnBalanceSelector', "qoderLockedError('Qoder')"],
     ] as const) {
       const at = indexCode.indexOf(`selector: ${selector},`)
       expect(at, `找不到 selector: ${selector},`).toBeGreaterThan(-1)
@@ -266,8 +266,8 @@ describe('★ Qoder：`index.ts` 的接线（源码级，守纯文本形态的�
    */
   it('★ 两站都接限流判定（按渠道切片，不得用全局正则）', () => {
     for (const [selector, display] of [
-      ['qoderBalanceSelector', "qoderLockedError('Qoder')"],
-      ['qoderCnBalanceSelector', "qoderLockedError('Qoder (中国版)')"],
+      ['qoderBalanceSelector', "qoderLockedError('Qoder (国际版)')"],
+      ['qoderCnBalanceSelector', "qoderLockedError('Qoder')"],
     ] as const) {
       const at = indexCode.indexOf(`selector: ${selector},`)
       expect(at, `找不到 selector: ${selector},`).toBeGreaterThan(-1)
