@@ -181,6 +181,71 @@ describe('行为级：AutoclawAdapter 通过 CredentialPick.selection.accountId 
     ])
   })
 
+  /**
+   * ⚠️ 「续期没返回可用凭据 ⇒ 走 `resolveCredential` 兜底 ⇒ 它落到**固定 ref**（没回报
+   * accountId）」这条窄路径（PR #321 正向审计建议）：重发必须用**渠道池**，
+   * 不能 `?? accountId` 拿**原账号**的池去发默认 ref 的 token。
+   * 修前（`retrySelection.accountId ?? accountId`）这条会记录 `acc-a`。
+   */
+  it('★★ 兜底到固定 ref（selection 无 accountId）时重发必须用渠道池，不得串回原账号', async () => {
+    const usedFetcherIds: string[] = []
+    const sseOk = () => new Response(
+      `data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`,
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    )
+    let firstAttempt = true
+    const adapter = new AutoclawAdapter({
+      product: AUTOCLAW_INTL,
+      // 首次选中 acc-a；401 之后 `refresh` 明确「没续成」，兜底 resolver 也不回报 id
+      resolveCredential: async (_modelId, _sessionId, selection) => {
+        const isFirst = firstAttempt
+        firstAttempt = false
+        if (isFirst && selection) selection.accountId = 'acc-a'
+        return {
+          access_token: isFirst ? 'tok-a' : 'tok-default-ref',
+          refresh_token: 'rt',
+          expires_at: Date.now() + 3600_000,
+        }
+      },
+      refresh: async () => ({ access_token: '', refresh_token: 'rt', expires_at: 0 }),
+      fetchFor: (accountId) => (async (_input, init) => {
+        const auth = new Headers(init?.headers).get('X-Authorization') ?? ''
+        usedFetcherIds.push(accountId)
+        if (auth.includes('tok-a')) {
+          return new Response('{"error":"expired"}', { status: 401, headers: { 'content-type': 'application/json' } })
+        }
+        return sseOk()
+      }) as typeof fetch,
+    })
+    let out = ''
+    for await (const chunk of adapter.stream({
+      model: 'zai_auto',
+      sessionId: 'sess-x',
+      messages: [{ role: 'user', content: 'hi' }],
+    } as never)) {
+      if (chunk.type === 'text-delta') out += chunk.text
+    }
+    expect(out).toBe('ok')
+    expect(usedFetcherIds, '首次用 acc-a；兜底那次必须是渠道池（空串）')
+      .toEqual(['acc-a', ''])
+  })
+
+  /**
+   * ⚠️ 对抗审计 M4：把 `probeCredential` / `loadRemoteMeta` 收到的 pick **存进实例字段**
+   * （`this.lastMetaPick = pick`）就会跨调用共享 selection —— 这是并发串池的第二条路。
+   *
+   * 行为级很难构造（远端目录在同一实例里只会拉一次，第二次调用直接命中缓存），
+   * 所以用结构判据：适配器里**不得**把 `selection` 赋给任何实例/模块级字段。
+   */
+  it('★★ 适配器不得把 `selection` 存进实例字段（M4：跨调用共享 pick）', () => {
+    const adapterSrc = readFileSync(join(SRC_DIR, 'autoclaw-adapter.ts'), 'utf8')
+    const offenders = [...adapterSrc.matchAll(/this\.[A-Za-z_][\w]*\s*=\s*(?:selection|retrySelection|pick)\b/g)]
+      .map(m => m[0])
+    expect(offenders, `selection 必须是按调用独立的对象：\n${offenders.join('\n')}`).toEqual([])
+    // 也不许存进模块级变量（`let sharedPick` 之类）
+    expect(adapterSrc).not.toMatch(/^(?:let|var)\s+\w*(?:selection|pick)\w*\s*=/m)
+  })
+
   it('★ 远端目录拉取同样按 selection.accountId 取对应账号 fetcher', async () => {
     const metaFetchAccounts: string[] = []
     const adapter = new AutoclawAdapter({
@@ -204,6 +269,24 @@ describe('行为级：AutoclawAdapter 通过 CredentialPick.selection.accountId 
 })
 
 describe('源码级：apply()/RPC 的绑定点必须两站同源', () => {
+  it('★★ fetchFor 的箭头体只允许 use 形参 accountId（进程级变量改名也绕不过）', () => {
+    /**
+     * 对抗审计 M1b：把守卫写成「不得出现 `activeAutoclawAccountId` 这个名字」时，
+     * 变量**改名**（`lastAutoclawPool`）即绕过，而形态（闭包读进程级可变值）一模一样。
+     * ⇒ 判据改成**结构**：箭头体里除了入参 `accountId` 不得出现任何其它标识符。
+     */
+    const fetchForBodies = [...indexSrc.matchAll(/fetchFor:\s*\(accountId\)\s*=>\s*([^\n]+)/g)]
+      .map(m => m[1]!.trim().replace(/[,\s]+$/, ''))
+    expect(fetchForBodies.length, '两站应各有一条 fetchFor').toBeGreaterThanOrEqual(2)
+    const autoclawBodies = fetchForBodies.filter(body => /getChannelFetcher\(AUTOCLAW(?:_INTL)?\.id/.test(body))
+    expect(autoclawBodies.length, '两站各一条').toBe(2)
+    for (const body of autoclawBodies) {
+      // 只许「channel 常量 + 入参 accountId」；出现任何别的标识符（闭包变量）即红
+      expect(body, `fetchFor 体只能引用入参 accountId：${body}`)
+        .toMatch(/^getChannelFetcher\(AUTOCLAW(?:_INTL)?\.id,\s*accountId\)$/)
+    }
+  })
+
   it('★★ 两站 adapter 的 product 与 fetchFor 必须成对绑定，且不再使用进程级 activeAutoclawAccountId', () => {
     const pairs = [...indexSrc.matchAll(
       /product:\s*(AUTOCLAW(?:_INTL)?),[\s\S]{0,160}?fetchFor:\s*\(accountId\)\s*=>\s*getChannelFetcher\((AUTOCLAW(?:_INTL)?)\.id,\s*accountId\)/g,

@@ -60,7 +60,14 @@ export interface AutoclawAdapterOptions {
   /** 覆盖默认的 fetch（测试注入）。 */
   fetchImpl?: typeof fetch
   fetchFor?: (accountId: string) => typeof fetch
+  /**
+   * ⚠️ **生产已无接线**（PR #321 起）：`index.ts` 两站都不再传它 —— 并发池归属统一走
+   * 按调用独立的 `CredentialPick.selection.accountId`。本字段只留给嵌入方与单测
+   * （`autoclaw-intl-site.spec.ts` 仍在用），**不得**据它做「这是哪个账号」的判断，
+   * 它是进程级、会被并发覆盖的（这正是 #313 审计点出的串池来源）。
+   */
   currentAccountId?: () => string
+  /** 同上：静态覆盖值，生产未接线；仅嵌入方/测试用。 */
   accountIdOverride?: string
   /**
    * 凭据续期回调。
@@ -696,14 +703,31 @@ export class AutoclawAdapter extends LlmAdapter {
         const renewed = await this.options.refresh(credential)
         // ⚠️ 只有「形状可用」的返回值才采信：空 token 等于没续，
         //    交给下面的 `resolveCredential` 兜底（与旧行为一致）。
-        const retrySelection: CredentialPick = {}
-        const refreshed = renewed !== undefined && typeof renewed.access_token === 'string'
+        const usedRefreshResult = renewed !== undefined
+          && typeof renewed.access_token === 'string'
           && renewed.access_token.length > 0
+        const retrySelection: CredentialPick = {}
+        const refreshed = usedRefreshResult
           ? renewed
           : await this.resolveCredential(model, options.sessionId, retrySelection)
         if (refreshed && refreshed.access_token.length > 0) {
           credential = refreshed
-          const retryFetcher = this.fetchForAccount(retrySelection.accountId ?? accountId)
+          /**
+           * ⚠️⚠️ **重发用的池必须跟着「这次 token 是谁的」走**（PR #321 正向审计建议）。
+           *
+           * 两条路径语义不同：
+           * - `usedRefreshResult`：`refresh` 就着**本次用的凭据**续的 ⇒ 还是同一个号，
+           *   沿用 `accountId` 正确。
+           * - 走了 `resolveCredential` 兜底：它可能选了**另一个号**（`retrySelection.accountId`
+           *   有值 ⇒ 用它），也可能落到**固定 ref** 兜底（`selection.accountId` 为 undefined）。
+           *   后者若仍写 `?? accountId`，就会拿**原账号**的连接池去发**默认 ref** 的 token
+           *   —— 那正是本 PR 要消灭的串池形态，只是方向从「串到别的号」变成「串回原号」。
+           *   ⇒ 兜底分支没有 id 时用空串（渠道池），与「无账号上下文」的真实语义一致。
+           */
+          const retryAccountId = usedRefreshResult
+            ? accountId
+            : (retrySelection.accountId ?? '')
+          const retryFetcher = this.fetchForAccount(retryAccountId)
           const retryHeaders = buildAutoclawHeaders({
             product: this.product,
             accessToken: credential.access_token,
