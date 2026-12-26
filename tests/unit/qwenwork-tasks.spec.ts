@@ -260,7 +260,7 @@ describe('createQwenworkTaskCheckin', () => {
     if (res.kind === 'claimed') expect(res.credit).toBe(25)
   })
 
-  it('10) 连续 2 个任务轮询超时未完成（非 STARTED）→ 第 3 个任务不再发起写请求，返回 inactive', async () => {
+  it('10) 连续 2 个任务轮询超时未完成（非 STARTED）→ 第 3 个任务不再发起写请求，返回 failed', async () => {
     const h = makeHarness({ tasks: [] })
     h.spy.mockImplementation(async (input: unknown, init?: RequestInit) => {
       const url = String(input)
@@ -270,7 +270,11 @@ describe('createQwenworkTaskCheckin', () => {
       return jsonResponse({ task_id: url.split('/').pop(), latest_execution_status: 'RUNNING' })
     })
     const res = await h.checkin.claim(credential)
-    expect(res.kind).toBe('inactive')
+    expect(res.kind).toBe('failed')
+    if (res.kind === 'failed') {
+      expect(res.code).toBe(-1)
+      expect(res.message).toContain('上报后未确认完成')
+    }
     expect(h.posts()).toHaveLength(6)
     expect(h.posts().some((p) => p.url.includes('/t3/'))).toBe(false)
   })
@@ -403,5 +407,90 @@ describe('createQwenworkTaskCheckin', () => {
     const res = await h.checkin.claim(credential)
     expect(res.kind).toBe('claimed')
     expect(h.sleepSpy.mock.calls.map((c) => c[0])).not.toContain(2000)
+  })
+
+  it('21) 今日已完成 2 个（doneCount=2）→ 最多只完整执行 1 个新任务（3 个写 POST），coversToday=false', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('done1', { latest_execution_status: 'COMPLETED', can_execute: false }),
+        makeExecTask('done2', { latest_execution_status: 'COMPLETED', can_execute: false }),
+        makeExecTask('t1'),
+        makeExecTask('t2'),
+        makeExecTask('t3'),
+      ],
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('claimed')
+    if (res.kind === 'claimed') {
+      expect(res.credit).toBe(30)
+      expect(res.coversToday).toBe(false)
+    }
+    const posts = h.posts()
+    expect(posts).toHaveLength(3)
+    expect(posts.some((p) => p.url.includes('/done1/'))).toBe(false)
+    expect(posts.some((p) => p.url.includes('/done2/'))).toBe(false)
+    expect(posts.some((p) => p.url.includes('/t2/'))).toBe(false)
+    expect(posts.some((p) => p.url.includes('/t3/'))).toBe(false)
+  })
+
+  it('22) 本轮完成但途中撞 STARTED（limitReached=true）→ claimed 且 coversToday=true', async () => {
+    const h = makeHarness({
+      tasks: [makeExecTask('t1'), makeExecTask('t2'), makeExecTask('t3')],
+      pollScript: {
+        t1: [{ latest_execution_status: 'COMPLETED' }],
+        t2: [{ latest_execution_status: 'STARTED' }],
+      },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('claimed')
+    if (res.kind === 'claimed') {
+      expect(res.credit).toBe(30)
+      expect(res.coversToday).toBe(true)
+    }
+    expect(h.posts()).toHaveLength(6)
+  })
+
+  it('23) 本轮完成 1 个后其余未确认但未触顶（limitReached=false）→ claimed 且 coversToday=false', async () => {
+    const h = makeHarness({
+      tasks: [makeExecTask('t1'), makeExecTask('t2'), makeExecTask('t3')],
+      pollScript: {
+        t1: [{ latest_execution_status: 'COMPLETED' }],
+        t2: [{ latest_execution_status: 'RUNNING' }],
+        t3: [{ latest_execution_status: 'RUNNING' }],
+      },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('claimed')
+    if (res.kind === 'claimed') {
+      expect(res.credit).toBe(30)
+      expect(res.coversToday).toBe(false)
+      expect(res.delayedMessage).toContain('部分任务未成功')
+    }
+  })
+
+  it('24) 首个任务轮询超时未确认 → 立即返回 failed 且 errors 非空，不误判 inactive', async () => {
+    const h = makeHarness({
+      tasks: [makeExecTask('t1')],
+      pollScript: { t1: [{ latest_execution_status: 'RUNNING' }] },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('failed')
+    if (res.kind === 'failed') {
+      expect(res.code).toBe(-1)
+      expect(res.message).toContain('上报后未确认完成')
+    }
+    expect(h.posts()).toHaveLength(3)
+  })
+
+  it('25) 今日已完成 1 个、其余任务不可执行（executable 为空）→ 返回 inactive 保留后续补领', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('done1', { latest_execution_status: 'COMPLETED', can_execute: false }),
+        makeExecTask('desktop1', { extra: { allowed_platforms: ['desktop'] } }),
+      ],
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('inactive')
+    expect(h.posts()).toHaveLength(0)
   })
 })

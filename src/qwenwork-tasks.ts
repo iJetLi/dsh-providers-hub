@@ -34,6 +34,7 @@ export interface QwenworkTaskCheckin {
   claim(credential: unknown, call?: { readonly accountId?: string }): Promise<ClaimOutcome>
 }
 
+const DAILY_QUOTA = 3
 const QUOTA_FULL_MESSAGE = '今日 3 个任务奖励已全部领取（今日任务额度已满）'
 
 function isCheckinRecord(v: unknown): v is Record<string, unknown> {
@@ -141,7 +142,7 @@ export function createQwenworkTaskCheckin(
       // 只统计 EXECUTION 任务的已完成数，避免 REWARD_CLAIM 完成后（status=COMPLETED）占用每日 3 个额度
       const doneCount = taskRecords.filter((t) => t.task_type === 'EXECUTION' && isExecCompleted(t)).length
       const executable = taskRecords.filter(isBrowserExecutableExec)
-      if (doneCount >= 3) {
+      if (doneCount >= DAILY_QUOTA) {
         return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE }
       }
       if (executable.length === 0) {
@@ -160,7 +161,7 @@ export function createQwenworkTaskCheckin(
       let stopLoop = false
 
       for (const task of executable) {
-        if (stopLoop || limitReached || completedCount >= 3) break
+        if (stopLoop || limitReached || doneCount + completedCount >= DAILY_QUOTA) break
         const taskId = String(task.task_id ?? '')
         if (!taskId) continue
         if (attempted) await sleep(interTaskDelayMs)
@@ -289,6 +290,7 @@ export function createQwenworkTaskCheckin(
         if (authFailure) break
         if (limitReached) break
         if (!confirmed) {
+          errors.push(`${title}: 上报后未确认完成`)
           consecutiveUnconfirmed += 1
           unconfirmedTotal += 1
           if (consecutiveUnconfirmed >= 2) stopLoop = true
@@ -305,6 +307,7 @@ export function createQwenworkTaskCheckin(
           credit: completedPoints,
           streakDays: 0,
           isStreakDay: false,
+          coversToday: limitReached,
           delayedMessage: summaryText,
         }
       }
