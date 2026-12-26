@@ -12,14 +12,6 @@
 import { getChannelFetcher } from './channel-http-client.js'
 import type { ClaimOutcome } from './credits.js'
 
-/** 千问办公产品信息的最小结构化接口（上游 QWENWORK 常量天然兼容）。 */
-export interface QwenworkTasksProductLike {
-  readonly id: string
-  readonly origin: string
-  readonly gatewayBaseUrl: string
-  readonly userAgent: string
-}
-
 /** 千问办公每日任务（EXECUTION）签到选项。 */
 export interface QwenworkTaskCheckinOptions {
   readonly now?: () => number
@@ -40,6 +32,8 @@ export interface QwenworkTodayProgress {
   /** 仅当 quotaFull 为 true 时为 true（预检据此跳过写请求）。 */
   readonly coversToday: boolean
   readonly active: true
+  /** 今日完成数精确统计时的降级诊断（详情/会话查询失败、非 2xx、解析失败等），不参与 coversToday 判定。 */
+  readonly diagnostics?: readonly string[]
 }
 
 export interface QwenworkTaskCheckin {
@@ -72,6 +66,24 @@ function isCheckinRecord(v: unknown): v is Record<string, unknown> {
 
 function isExecCompleted(obj: unknown): boolean {
   return isCheckinRecord(obj) && (obj.latest_execution_status === 'COMPLETED' || obj.status === 'COMPLETED')
+}
+
+/**
+ * 解包任务/会话详情：顶层字段优先于 data 包裹层（Spec/简报解析顺序
+ * `body.latest_execution_status ?? body.data?.latest_execution_status ?? body.status ?? body.data?.status`）。
+ * 返回合并后的记录；响应不是对象（解析失败）时返回 undefined。
+ */
+function mergeDetailRecord(body: unknown): Record<string, unknown> | undefined {
+  if (!isCheckinRecord(body)) return undefined
+  const inner = isCheckinRecord(body.data) ? body.data : undefined
+  if (!inner) return body
+  const merged: Record<string, unknown> = { ...inner, ...body }
+  const resolvedStatus = body.latest_execution_status ?? inner.latest_execution_status ?? body.status ?? inner.status
+  if (resolvedStatus !== undefined) {
+    merged.latest_execution_status = resolvedStatus
+    merged.status = resolvedStatus
+  }
+  return merged
 }
 
 /** 任务奖励是否已结算（列表 completion_rewards 或 benefits 含正数 POINTS）。 */
@@ -219,14 +231,15 @@ export function createQwenworkTaskCheckin(
           return false
         }
         const body: unknown = await res.json().catch(() => undefined)
-        detail = isCheckinRecord(body) && isCheckinRecord(body.data)
-          ? body.data
-          : isCheckinRecord(body) ? body : undefined
+        detail = mergeDetailRecord(body)
       } catch (err) {
         diagnostics.push(`任务 ${taskId} 详情查询异常：${err instanceof Error ? err.message : String(err)}`)
         return false
       }
-      if (!detail) return false
+      if (!detail) {
+        diagnostics.push(`任务 ${taskId} 详情响应解析失败`)
+        return false
+      }
       const completedAtRaw = typeof detail.completed_at === 'string'
         ? detail.completed_at
         : typeof detail.finished_at === 'string' ? detail.finished_at : ''
@@ -235,7 +248,10 @@ export function createQwenworkTaskCheckin(
         if (Number.isFinite(ms)) return ms >= sinceMs
       }
       const sessionId = typeof detail.session_id === 'string' ? detail.session_id : ''
-      if (sessionId === '') return false
+      if (sessionId === '') {
+        diagnostics.push(`任务 ${taskId} 详情缺少 session_id`)
+        return false
+      }
       let createdAtMs = sessionCreatedCache.get(sessionId)
       if (createdAtMs === undefined) {
         try {
@@ -249,9 +265,7 @@ export function createQwenworkTaskCheckin(
             createdAtMs = null
           } else {
             const body: unknown = await res.json().catch(() => undefined)
-            const rec = isCheckinRecord(body) && isCheckinRecord(body.data)
-              ? body.data
-              : isCheckinRecord(body) ? body : undefined
+            const rec = mergeDetailRecord(body)
             const rawCreatedAt = rec && typeof rec.created_at === 'string' ? rec.created_at : ''
             const ms = rawCreatedAt === '' ? NaN : Date.parse(rawCreatedAt)
             createdAtMs = Number.isFinite(ms) ? ms : null
@@ -300,9 +314,19 @@ export function createQwenworkTaskCheckin(
     if (isQuotaFullSignal(listBody)) {
       return { active: true, doneToday: completedInList, quotaFull: true, coversToday: true }
     }
-    const { doneToday } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
+    const { doneToday, diagnostics } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
+    // 口径说明（I5）：满额判据用精确「今日完成数」doneToday >= 3，而不是列表里
+    // completedInList >= 3 && executable.length === 0 —— 列表中的历史 COMPLETED 任务会跨零点残留，
+    // 按字面条件会把昨天的完成误报成今日已满（导致当天不再重试补领）。
+    // doneToday 判定失败时保守不计入，绝不误报今日已满。
     const quotaFull = doneToday >= DAILY_QUOTA
-    return { active: true, doneToday, quotaFull, coversToday: quotaFull }
+    return {
+      active: true,
+      doneToday,
+      quotaFull,
+      coversToday: quotaFull,
+      ...(diagnostics.length > 0 ? { diagnostics } : {}),
+    }
   }
 
   const claim: QwenworkTaskCheckin['claim'] = async (credential, call) => {
@@ -346,7 +370,7 @@ export function createQwenworkTaskCheckin(
     if (isQuotaFullSignal(listBody)) {
       return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE, coversToday: true }
     }
-    const { doneToday } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
+    const { doneToday, diagnostics: todayDiagnostics } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
     if (doneToday >= DAILY_QUOTA) {
       return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE }
     }
@@ -367,6 +391,8 @@ export function createQwenworkTaskCheckin(
     let authFailure: { status: number; message: string } | undefined
     const errors: string[] = []
     const pollErrors: string[] = []
+    // 今日精确统计时的降级诊断（详情/会话查询失败等）并入错误来源，供返回 message 诊断参考。
+    for (const d of todayDiagnostics) pollErrors.push(d)
 
     const reservePost = (): boolean => {
       if (postWrites >= MAX_POST_WRITES) {
@@ -496,6 +522,8 @@ export function createQwenworkTaskCheckin(
       const baseMs = now()
       for (const offset of pollOffsetsMs) {
         if (offset > 0) await sleep(Math.max(0, baseMs + offset - now()))
+        let detail: Record<string, unknown> | undefined
+        let detailFailure: string | undefined
         try {
           const res = await doFetch(`${product.origin}/api/marketing/tasks/${encodeURIComponent(taskId)}`, {
             method: 'GET',
@@ -507,26 +535,62 @@ export function createQwenworkTaskCheckin(
             break
           }
           if (!res.ok) {
-            pollErrors.push(`任务 ${taskId} 详情查询失败（HTTP ${res.status}）`)
+            detailFailure = `任务 ${taskId} 详情查询失败（HTTP ${res.status}）`
+          } else {
+            const body: unknown = await res.json().catch(() => undefined)
+            detail = mergeDetailRecord(body)
+            if (isQuotaFullSignal(body)) {
+              limitReached = true
+              stopLoop = true
+              break
+            }
+            if (!detail) detailFailure = `任务 ${taskId} 详情响应解析失败`
+          }
+        } catch (err) {
+          detailFailure = `任务 ${taskId} 详情查询异常：${err instanceof Error ? err.message : String(err)}`
+        }
+        // I1：详情查询失败（非 2xx / 解析失败 / 异常）时回退查一次原列表接口，
+        // 从列表里找该 taskId 的状态作为本 offset 的判定；列表回退也失败才记 pollErrors。
+        if (!detail && detailFailure !== undefined) {
+          let fallbackRes: Response | undefined
+          try {
+            fallbackRes = await doFetch(listUrl, {
+              method: 'GET',
+              headers: authHeaders,
+              signal: AbortSignal.timeout(PRECHECK_TIMEOUT_MS),
+            })
+          } catch (err) {
+            pollErrors.push(detailFailure + `；列表回退异常：${err instanceof Error ? err.message : String(err)}`)
             continue
           }
-          const body: unknown = await res.json().catch(() => undefined)
-          const detail = isCheckinRecord(body) && isCheckinRecord(body.data)
-            ? body.data
-            : isCheckinRecord(body) ? body : undefined
-          if (isQuotaFullSignal(body)) {
+          if (fallbackRes.status === 401 || fallbackRes.status === 403) {
+            authFailure = { status: fallbackRes.status, message: `千问办公任务列表鉴权失败（HTTP ${fallbackRes.status}）` }
+            break
+          }
+          if (!fallbackRes.ok) {
+            pollErrors.push(detailFailure + `；列表回退失败（HTTP ${fallbackRes.status}）`)
+            continue
+          }
+          const fallbackBody: unknown = await fallbackRes.json().catch(() => undefined)
+          if (isQuotaFullSignal(fallbackBody)) {
             limitReached = true
             stopLoop = true
             break
           }
-          if (isExecCompleted(detail)) {
-            confirmed = true
-            confirmedDetail = detail
-            break
+          const listTask = extractTaskRecords(fallbackBody)
+            .find((t) => String(t.task_id ?? '') === taskId)
+          detail = listTask ? mergeDetailRecord(listTask) : undefined
+          if (!detail) {
+            pollErrors.push(detailFailure + `；列表回退未找到该任务`)
+            continue
           }
-        } catch (err) {
-          pollErrors.push(`任务 ${taskId} 详情查询异常：${err instanceof Error ? err.message : String(err)}`)
         }
+        if (isExecCompleted(detail)) {
+          confirmed = true
+          confirmedDetail = detail
+          break
+        }
+        if (detailFailure !== undefined) pollErrors.push(detailFailure)
       }
       if (authFailure) break
       if (limitReached) break

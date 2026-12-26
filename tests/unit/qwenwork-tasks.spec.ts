@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createQwenworkTaskCheckin, type QwenworkTasksProductLike } from '../../src/qwenwork-tasks.js'
+import { createQwenworkTaskCheckin } from '../../src/qwenwork-tasks.js'
 
-const product: QwenworkTasksProductLike = {
+const product: Parameters<typeof createQwenworkTaskCheckin>[0] = {
   id: 'qwenwork',
   origin: 'https://qwenwork.example.test',
   gatewayBaseUrl: 'https://gateway.example.test',
@@ -808,5 +808,126 @@ describe('createQwenworkTaskCheckin', () => {
         expect(id.startsWith('ex'), 'T-P4 polled non-exec ' + id).toBe(true)
       }
     }
+  })
+
+  it('33) I1：详情 GET 非 2xx 时回退查一次原列表接口，按列表该 taskId 状态判定完成', async () => {
+    let listCalls = 0
+    const calls: Array<{ url: string; method: string }> = []
+    const spy = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      calls.push({ url, method })
+      if (method === 'POST') return jsonResponse({})
+      if (url === LIST_URL) {
+        listCalls += 1
+        if (listCalls === 1) return jsonResponse({ tasks: [makeExecTask('t1')] })
+        // 回退列表查询：t1 已 COMPLETED
+        return jsonResponse({ tasks: [makeExecTask('t1', { latest_execution_status: 'COMPLETED' })] })
+      }
+      if (url === `${ORIGIN}/api/marketing/tasks/t1`) {
+        return jsonResponse({ message: 'upstream error' }, 502)
+      }
+      return jsonResponse({})
+    })
+    const checkin = createQwenworkTaskCheckin(product, spy as unknown as typeof fetch, {
+      now: () => 1_700_000_000_000,
+      sleep: async () => {},
+      interTaskDelayMs: 0,
+      pollOffsetsMs: [0, 1, 2],
+    })
+    const res = await checkin.claim(credential)
+    expect(res.kind).toBe('claimed')
+    if (res.kind === 'claimed') {
+      expect(res.credit).toBe(30)
+      expect(res.coversToday).not.toBe(true)
+    }
+    // 详情 GET 仅 1 次（首次即回退成功），列表回退 1 次（总列表 GET 2 次）
+    expect(calls.filter((c) => c.url === `${ORIGIN}/api/marketing/tasks/t1`)).toHaveLength(1)
+    expect(listCalls).toBe(2)
+  })
+
+  it('34) I1：详情 GET 非 2xx 且列表回退也失败时，记 pollErrors 并继续下一个 offset', async () => {
+    let listCalls = 0
+    let detailCalls = 0
+    const spy = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (method === 'POST') return jsonResponse({})
+      if (url === LIST_URL) {
+        listCalls += 1
+        if (listCalls === 1) return jsonResponse({ tasks: [makeExecTask('t1')] })
+        return jsonResponse({ message: 'list down' }, 500)
+      }
+      if (url === `${ORIGIN}/api/marketing/tasks/t1`) {
+        detailCalls += 1
+        // 第 1 个 offset 详情 500 + 列表回退 500；第 2 个 offset 详情 COMPLETED
+        if (detailCalls === 1) return jsonResponse({ message: 'detail down' }, 500)
+        return jsonResponse({ latest_execution_status: 'COMPLETED' })
+      }
+      return jsonResponse({})
+    })
+    const checkin = createQwenworkTaskCheckin(product, spy as unknown as typeof fetch, {
+      now: () => 1_700_000_000_000,
+      sleep: async () => {},
+      interTaskDelayMs: 0,
+      pollOffsetsMs: [0, 1, 2],
+    })
+    const res = await checkin.claim(credential)
+    expect(res.kind).toBe('claimed')
+    expect(detailCalls).toBe(2)
+    expect(listCalls).toBe(2)
+  })
+
+  it('35) I3：详情同时含顶层状态与 data 对象时顶层优先（顶层 COMPLETED 判完成，顶层 STARTED 不误判完成）', async () => {
+    const hTopCompleted = makeHarness({
+      tasks: [makeExecTask('t1')],
+      pollScript: {
+        t1: [{ latest_execution_status: 'COMPLETED', data: { latest_execution_status: 'STARTED' } }],
+      },
+    })
+    const res1 = await hTopCompleted.checkin.claim(credential)
+    expect(res1.kind).toBe('claimed')
+
+    const hTopStarted = makeHarness({
+      tasks: [makeExecTask('t1')],
+      pollScript: {
+        t1: [{ latest_execution_status: 'STARTED', data: { latest_execution_status: 'COMPLETED' } }],
+      },
+    })
+    const res2 = await hTopStarted.checkin.claim(credential)
+    expect(res2.kind).toBe('failed')
+  })
+
+  it('36) I5：列表 3 个昨日 COMPLETED（会话昨天）且仍有可执行任务 → status().coversToday=false，不误报满额', async () => {
+    const nowMs = new Date('2026-12-26T10:00:00+08:00').getTime()
+    const yesterdayMs = new Date('2026-12-25T18:09:41.774+08:00').getTime()
+    const doneTask = (id: string) => makeExecTask(id, {
+      latest_execution_status: 'COMPLETED',
+      can_execute: false,
+      completion_rewards: { points: 30 },
+    })
+    const listTasks = [doneTask('old1'), doneTask('old2'), doneTask('old3'), makeExecTask('new1')]
+    const spy = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (method === 'POST') throw new Error('status() must never issue POST: ' + url)
+      if (url === LIST_URL) return jsonResponse({ tasks: listTasks })
+      if (url.includes('/api/marketing/tasks/old')) {
+        return jsonResponse({ session_id: 'sess-' + url.split('/').pop() })
+      }
+      if (url.includes('/api/chat-sessions/')) {
+        return jsonResponse({ created_at: new Date(yesterdayMs).toISOString() })
+      }
+      return jsonResponse({})
+    })
+    const checkin = createQwenworkTaskCheckin(product, spy as unknown as typeof fetch, {
+      now: () => nowMs,
+      sleep: async () => {},
+      interTaskDelayMs: 0,
+    })
+    const st = await checkin.status(credential)
+    expect(st.doneToday).toBe(0)
+    expect(st.quotaFull).toBe(false)
+    expect(st.coversToday).toBe(false)
   })
 })

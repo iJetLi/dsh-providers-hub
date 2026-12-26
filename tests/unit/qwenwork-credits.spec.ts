@@ -414,6 +414,184 @@ describe('fetchQwenworkBalanceDetailed', () => {
     expect(result.balance!.total).toBe(0)
     expectConservation(result.balance!)
   })
+
+  it('19. Spec L101：无时区 YYYY-MM-DD HH:mm:ss 的 valid_to 按 +08:00 解析（带时区 ISO 仍走 Date.parse）', async () => {
+    const wallets = clone(walletsFixture) as any
+    wallets.data.daily_credits.total_balance = 0
+    wallets.data.monthly_credits.total_balance = 100
+    wallets.data.longterm_credits.total_balance = 0
+    wallets.data.active_wallets.wallets = [
+      { balance: 100, valid_to: '2099-01-01 00:00:00' },
+    ]
+    wallets.data.active_wallets.total = 1
+    const result = await fetchQwenworkBalanceDetailed(product, credential, defaultFetcherFor(wallets))
+    expect(result.balance).not.toBeNull()
+    const active = result.balance!.packages.filter((p) => p.active)
+    expect(active).toHaveLength(1)
+    expect(active[0].deductionEndTime).toBe(Date.parse('2099-01-01T00:00:00+08:00'))
+    expectConservation(result.balance!)
+  })
+
+  it('20. Spec L100：回退三档包继承各档位非过期钱包的最大 deductionEndTime，过期钱包不参与继承', async () => {
+    const wallets = clone(walletsFixture) as any
+    const futureA = '2099-01-01T00:00:00+08:00'
+    const futureB = '2099-06-01T00:00:00+08:00'
+    const futureC = '2099-09-01T00:00:00+08:00'
+    const past = '2020-01-01T00:00:00+08:00'
+    wallets.data.active_wallets.wallets = [
+      { balance: 10, valid_to: futureA, period_type: 'monthly_credits' },
+      { balance: 20, valid_to: futureB, period_type: 'monthly_credits' },
+      { balance: 5, valid_to: futureC, period_type: 'monthly_credits' },
+      { balance: 50, valid_to: past, period_type: 'monthly_credits' },
+      { balance: 30, valid_to: futureC, period_type: 'longterm_credits' },
+      { balance: 70, valid_to: past, period_type: 'longterm_credits' },
+    ]
+    wallets.data.active_wallets.total = 6
+    // 明细活跃和 65 与三档 800 严重不一致 ⇒ 走回退三档包
+    wallets.data.daily_credits.total_balance = 0
+    wallets.data.monthly_credits.total_balance = 500
+    wallets.data.longterm_credits.total_balance = 300
+    const result = await fetchQwenworkBalanceDetailed(product, credential, defaultFetcherFor(wallets))
+    expect(result.balance).not.toBeNull()
+    const monthly = result.balance!.packages.find((p) => p.name.includes('月度'))!
+    const longterm = result.balance!.packages.find((p) => p.name.includes('长期'))!
+    expect(monthly.deductionEndTime).toBe(Date.parse(futureC))
+    expect(monthly.expiryUnknown).toBeUndefined()
+    expect(longterm.deductionEndTime).toBe(Date.parse(futureC))
+    expect(longterm.expiryUnknown).toBeUndefined()
+    // 回退路径 packages 全为 active 包（无 inactive 包），守恒口径为 active 包之和 === total
+    const activeSum = result.balance!.packages.filter((p) => p.active).reduce((s, p) => s + p.remaining, 0)
+    expect(Math.abs(activeSum - result.balance!.total)).toBeLessThan(0.01)
+    expect(result.balance!.expiredTotal).toBe(120)
+  })
+})
+
+describe('积分属性测试（Spec L114，固定种子 PRNG 10,000 轮）', () => {
+  function mulberry32(seed: number): () => number {
+    let a = seed >>> 0
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0
+      let t = a
+      t = Math.imul(t ^ (t >>> 15), t | 1)
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    }
+  }
+
+  it('10,000 轮随机钱包/三档：totalKnown 恒 false、余额守恒、过期钱包不复活为 NEVER', async () => {
+    const rand = mulberry32(20261226)
+    const realNow = Date.now()
+    const DAY = 86_400_000
+    const tiers = ['daily_credits', 'monthly_credits', 'longterm_credits'] as const
+    for (let iter = 0; iter < 10_000; iter++) {
+      const walletCount = Math.floor(rand() * 5)
+      const wallets: Record<string, unknown>[] = []
+      for (let i = 0; i < walletCount; i++) {
+        const roll = rand()
+        const balance = roll < 0.1 ? 0 : roll < 0.2 ? -5 : Math.round(rand() * 5000) / 10
+        const timeRoll = rand()
+        let validTo: unknown
+        if (timeRoll < 0.35) validTo = new Date(realNow - DAY * (1 + rand() * 30)).toISOString()
+        else if (timeRoll < 0.85) validTo = new Date(realNow + DAY * (1 + rand() * 60)).toISOString()
+        else if (timeRoll < 0.92) validTo = new Date(realNow + DAY * (1 + rand() * 60)).toISOString().replace('T', ' ').replace(/\..*Z$/, '')
+        else validTo = rand() < 0.5 ? null : 'not-a-date'
+        const w: Record<string, unknown> = { balance, valid_to: validTo }
+        if (rand() < 0.6) w.period_type = tiers[Math.floor(rand() * 3)]!
+        wallets.push(w)
+      }
+      const tierVals: Record<string, unknown> = {}
+      for (const key of tiers) {
+        const r = rand()
+        tierVals[key] = r < 0.08 ? undefined : r < 0.12 ? 'oops' : Math.round(rand() * 5000) / 10
+      }
+      const reportedTotal = rand() < 0.15 ? wallets.length + Math.floor(rand() * 3) : wallets.length
+      const payload = {
+        code: 'ok',
+        data: {
+          active_wallets: { wallets, total: reportedTotal },
+          daily_credits: { total_balance: tierVals.daily_credits },
+          monthly_credits: { total_balance: tierVals.monthly_credits },
+          longterm_credits: { total_balance: tierVals.longterm_credits },
+        },
+      }
+      const fetcher = makeFetcher((url) => {
+        if (url.includes('/api/v1/adapter/user/wallets')) return jsonResponse(payload)
+        return jsonResponse({ code: 'ok', data: { plan: {} } })
+      })
+      const result = await fetchQwenworkBalanceDetailed(product, credential, fetcher)
+      if (result.balance === null) {
+        // 三档全缺（全 undefined / 非数字）时返回 null 错误，属合法分支
+        const anyFinite = tiers.some((k) => typeof tierVals[k] === 'number' && Number.isFinite(tierVals[k] as number))
+        expect(anyFinite, 'unexpected null balance at iter ' + iter).toBe(false)
+        continue
+      }
+      const balance = result.balance
+      // ① 所有输出 package 的 totalKnown 恒为 false
+      for (const p of balance.packages) {
+        expect(p.totalKnown, 'totalKnown at iter ' + iter).toBe(false)
+        expect(Number.isFinite(p.remaining), 'finite remaining at iter ' + iter).toBe(true)
+      }
+      // 期望路径与余额
+      const tierTotal = tiers.reduce((s, k) => {
+        const v = tierVals[k]
+        return s + (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+      }, 0)
+      let activeSum = 0
+      let expiredSum = 0
+      let detailTrusted = true
+      const tierActiveMax: Record<string, number> = {}
+      for (const w of wallets) {
+        const b = w.balance as number
+        if (!(typeof b === 'number' && Number.isFinite(b)) || b <= 0) {
+          if (!(typeof b === 'number' && Number.isFinite(b))) detailTrusted = false
+          continue
+        }
+        const endMs = typeof w.valid_to === 'string' ? (w.valid_to.includes(' ') && !/[Zz]|[+-]\d{2}:\d{2}$/.test(w.valid_to) ? Date.parse(w.valid_to.replace(' ', 'T') + '+08:00') : Date.parse(w.valid_to)) : Number.NaN
+        if (!Number.isFinite(endMs)) {
+          detailTrusted = false
+          continue
+        }
+        if (endMs > realNow) {
+          activeSum += b
+          const tier = w.period_type as string | undefined
+          if (tier !== undefined) tierActiveMax[tier] = Math.max(tierActiveMax[tier] ?? 0, endMs)
+        } else {
+          expiredSum += b
+        }
+      }
+      const truncated = reportedTotal > wallets.length
+      const tolerance = Math.max(0.01, tierTotal * 1e-4)
+      const direct = detailTrusted && !truncated && (tierTotal <= 0 || activeSum > 0)
+        && (Math.abs(activeSum - tierTotal) <= tolerance || Math.abs(activeSum + expiredSum - tierTotal) <= tolerance)
+      const expectedTotal = direct
+        ? activeSum
+        : (expiredSum > 0 ? Math.max(0, tierTotal - Math.min(expiredSum, tierTotal)) : tierTotal)
+      // ② 各包 remaining 之和与对应路径期望余额守恒
+      const activePkgSum = balance.packages.filter((p) => p.active).reduce((s, p) => s + p.remaining, 0)
+      expect(Math.abs(balance.total - expectedTotal), 'total at iter ' + iter + ' direct=' + direct).toBeLessThan(0.01)
+      expect(Math.abs(activePkgSum - balance.total), 'active sum at iter ' + iter + ' direct=' + direct).toBeLessThan(0.01)
+      expect(balance.expiredTotal, 'expiredTotal at iter ' + iter).toBeCloseTo(expiredSum, 6)
+      // ③ 过期钱包不会变成 NEVER 到期时间（不复活成 active:true / 继承已过期时刻）
+      for (const p of balance.packages) {
+        if (p.active && p.deductionEndTime !== undefined) {
+          expect(p.deductionEndTime, 'active pkg expired at iter ' + iter).toBeGreaterThan(realNow)
+        }
+      }
+      if (!direct) {
+        // 回退路径：有活跃钱包的档位必须继承其最大 deductionEndTime，绝不留 expiryUnknown；无活跃钱包的档位不得继承过期时刻
+        for (const pkg of balance.packages) {
+          const kind = pkg.name.includes('每日') ? 'daily_credits' : pkg.name.includes('月度') ? 'monthly_credits' : 'longterm_credits'
+          const expectedEnd = tierActiveMax[kind]
+          if (expectedEnd !== undefined) {
+            expect(pkg.deductionEndTime, 'inherit end at iter ' + iter).toBe(expectedEnd)
+            expect(pkg.expiryUnknown, 'inherit expiryUnknown at iter ' + iter).toBeUndefined()
+          } else {
+            expect(pkg.deductionEndTime, 'no inherited end at iter ' + iter).toBeUndefined()
+          }
+        }
+      }
+    }
+  })
 })
 
 describe('★ ⑥ expiryUnknown 包的折算口径（已接受取舍的锁定）', () => {

@@ -54,11 +54,41 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
 }
 
+/** 无时区日期时间（YYYY-MM-DD HH:mm:ss 或 T 分隔）：上游部分字段不带偏移，需显式按东八区解析。 */
+const LOCAL_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/
+
 function parseTimeMs(value: unknown): number | undefined {
   if (typeof value !== 'string' || value.trim() === '') return undefined
-  const ms = Date.parse(value)
+  const trimmed = value.trim()
+  const local = LOCAL_DATETIME_RE.exec(trimmed)
+  if (local) {
+    // 无 Z / ±HH:mm 后缀 ⇒ 按 +08:00（东八区）解析，避免在非 UTC+8 机器上偏移 8 小时。
+    const frac = (local[7] ?? '0').padEnd(3, '0').slice(0, 3)
+    const ms = Date.parse(
+      local[1] + '-' + local[2] + '-' + local[3] + 'T' + local[4] + ':' + local[5] + ':' + (local[6] ?? '00') + '.' + frac + '+08:00',
+    )
+    return Number.isFinite(ms) ? ms : undefined
+  }
+  const ms = Date.parse(trimmed)
   return Number.isFinite(ms) ? ms : undefined
 }
+
+/** 钱包记录里可能携带的档位标识字段（真机样本缺省；兼容上游补充字段时用于回退继承到期时间）。 */
+const TIER_FIELD_KEYS = ['period_type', 'periodType', 'wallet_type', 'walletType', 'credit_type', 'creditType', 'bucket', 'type', 'kind'] as const
+
+function walletTierOf(record: Record<string, unknown>): 'daily' | 'monthly' | 'longterm' | undefined {
+  for (const key of TIER_FIELD_KEYS) {
+    const v = record[key]
+    if (typeof v !== 'string') continue
+    const s = v.toLowerCase()
+    if (s.includes('daily') || s === 'day') return 'daily'
+    if (s.includes('monthly') || s.includes('month')) return 'monthly'
+    if (s.includes('longterm') || s.includes('long_term') || s.includes('long-term') || s.includes('permanent')) return 'longterm'
+  }
+  return undefined
+}
+
+type TierEnds = { daily?: number; monthly?: number; longterm?: number }
 
 function gatewayHeaders(
   product: QwenworkCreditsProductLike,
@@ -156,12 +186,22 @@ function buildTierFallbackPackages(
   tiers: Array<{ label: string; value: unknown; kind: 'daily' | 'monthly' | 'longterm' }>,
   monthlyRefreshMs: number | undefined,
   now: number,
+  tierMaxEnds?: TierEnds,
 ): CreditPackage[] {
   const packages: CreditPackage[] = []
   for (const tier of tiers) {
     // 原本缺失或非有限数字的档位跳过，不生成「月度积分 0」之类的假包。
     if (!isFiniteNumber(tier.value)) continue
     const pkg = basePackage(tier.label, tier.value, true)
+    // 规格 L100：回退三档包时，若明细能读到该档位非过期钱包的最大 deductionEndTime，
+    // 继承该到期时间（不标 expiryUnknown），避免有明确到期信息的额度被折算成 NEVER；
+    // 读不到（真机钱包无档位字段）或该档位已无活跃钱包时才保持原回退语义。
+    const inheritedEnd = tierMaxEnds?.[tier.kind]
+    if (inheritedEnd !== undefined && inheritedEnd > now) {
+      pkg.deductionEndTime = inheritedEnd
+      packages.push(pkg)
+      continue
+    }
     // ⚠️ 上游 credit-expiry.js 分桶事实：没有 deductionEndTime 的包一律进 permanent 桶，
     // expiryUnknown: true 只附加「到期未知」子量、不改桶归属（展示层显示「到期未知」）。
     // ⚠️ 聚合侧的已知取舍（与 marvis / agnescode **同格且已被用户接受**）：
@@ -199,6 +239,10 @@ interface WalletScanResult {
   readonly packages: CreditPackage[]
   readonly activeSum: number
   readonly expiredSum: number
+  /** 各档位非过期钱包的最大 deductionEndTime（仅当钱包记录带可识别档位字段时可得）。 */
+  readonly tierMaxEnds: TierEnds
+  /** 明细可信且对账在容差内（直接路径命中）；否则回退三档包。 */
+  readonly directHit: boolean
   readonly detailTrusted: boolean
   readonly truncated: boolean
   readonly nonEmptyOk: boolean
@@ -229,6 +273,7 @@ function scanWallets(data: Record<string, unknown>, now: number): WalletScanResu
 
   const activePackages: CreditPackage[] = []
   const allPackages: CreditPackage[] = []
+  const tierMaxEnds: TierEnds = {}
   let expiredSum = 0
   let detailTrusted = rawWallets !== undefined && !truncated
 
@@ -251,6 +296,11 @@ function scanWallets(data: Record<string, unknown>, now: number): WalletScanResu
         pkg.deductionEndTime = endMs
         activePackages.push(pkg)
         allPackages.push(pkg)
+        const tierKind = walletTierOf(record)
+        if (tierKind !== undefined) {
+          const prev = tierMaxEnds[tierKind]
+          if (prev === undefined || endMs > prev) tierMaxEnds[tierKind] = endMs
+        }
       } else {
         expiredSum += balance
         // 已过期钱包保留为 active:false 的失效包（保留真实 remaining，供展示与对账），
@@ -264,7 +314,13 @@ function scanWallets(data: Record<string, unknown>, now: number): WalletScanResu
 
   const activeSum = activePackages.reduce((s, p) => s + p.remaining, 0)
   const nonEmptyOk = tierTotal <= 0 || activePackages.length > 0
-  return { tiers, tierTotal, activePackages, packages: allPackages, activeSum, expiredSum, detailTrusted, truncated, nonEmptyOk }
+  const tolerance = Math.max(0.01, tierTotal * 1e-4)
+  const directHit = detailTrusted
+    && !truncated
+    && nonEmptyOk
+    && (Math.abs(activeSum - tierTotal) <= tolerance
+      || Math.abs(activeSum + expiredSum - tierTotal) <= tolerance)
+  return { tiers, tierTotal, activePackages, packages: allPackages, activeSum, expiredSum, tierMaxEnds, directHit, detailTrusted, truncated, nonEmptyOk }
 }
 
 function buildFallbackBalance(
@@ -272,8 +328,8 @@ function buildFallbackBalance(
   monthlyRefreshMs: number | undefined,
   now: number,
 ): CreditBalance {
-  const { tiers, tierTotal, expiredSum } = scan
-  const packages = buildTierFallbackPackages(tiers, monthlyRefreshMs, now)
+  const { tiers, tierTotal, expiredSum, tierMaxEnds } = scan
+  const packages = buildTierFallbackPackages(tiers, monthlyRefreshMs, now, tierMaxEnds)
   const usableTotal = expiredSum > 0
     ? Math.max(0, tierTotal - Math.min(expiredSum, tierTotal))
     : tierTotal
@@ -333,14 +389,7 @@ export async function fetchQwenworkBalanceDetailed(
     return { balance: null, error: '查询 QwenWork 积分失败：响应缺少三档积分余额字段' }
   }
 
-  const tolerance = Math.max(0.01, scan.tierTotal * 1e-4)
-  if (
-    scan.detailTrusted &&
-    !scan.truncated &&
-    scan.nonEmptyOk &&
-    (Math.abs(scan.activeSum - scan.tierTotal) <= tolerance ||
-      Math.abs(scan.activeSum + scan.expiredSum - scan.tierTotal) <= tolerance)
-  ) {
+  if (scan.directHit) {
     return {
       balance: {
         total: scan.activeSum,
