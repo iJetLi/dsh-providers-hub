@@ -377,6 +377,64 @@ describe('请求级换号与冷却', () => {
     expect(failure.message).not.toContain('所有账号均不可用')
   })
 
+  /**
+   * ⚠️ 对抗审计：上面的参数错判据原来跑在**全量 body** 上，于是
+   * `stackTrace` 里出现 `InvalidParameterException` 的**真 5xx 抖动**也会被判成参数错
+   * ⇒ 不换号 + `INVALID_REQUEST`（不可重试）⇒ 池里有好号也用不上，还告诉用户「参数有问题」。
+   * 现在要求与 `max_tokens` / `range of` / `should be` / `参数` 共现，这条用来锁住不误伤。
+   */
+  /**
+   * ⚠️ 对抗审计：`502 + "maximum context length is 1048576 tokens"` 原来判 `SERVER`
+   * ⇒ 换号 + 宿主重试 5 轮 + **不触发溢出压缩**（长对话永远失败，且和参数错是同一形态）。
+   * 现在 5xx 包裹的上下文超限与 400 同源处理：`CONTEXT_WINDOW_EXCEEDED` + **不换号**。
+   */
+  it('★★ 502 包裹的上下文超限 ⇒ CONTEXT_WINDOW_EXCEEDED 且不换号（要触发溢出压缩）', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse(
+      '{"error":{"message":"This model\'s maximum context length is 1048576 tokens. However, you requested 1200000 tokens."}}',
+      502,
+    ))
+    const adapter = makeAdapter({
+      slots: async () => [slot('acc-1', CRED1), slot('acc-2', CRED2)],
+      accountPool: fakePool() as never,
+      fetchImpl: fetchImpl as never,
+    })
+    const failure = await failureOf(adapter.stream(request()))
+    expect(fetchImpl, '上下文超限换号无益，只能打一次').toHaveBeenCalledTimes(1)
+    expect(failure.code).toBe('CONTEXT_WINDOW_EXCEEDED')
+  })
+
+  it('★★ 502 但只是 stackTrace 里带 InvalidParameterException（真 5xx 抖动）⇒ 必须换号且仍报 SERVER', async () => {
+    const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const key = (init?.headers as Record<string, string>)['x-api-key']
+      return key === KEY1
+        ? jsonResponse(
+          '{"stackTrace":["x.InvalidParameterException: boom"],"message":"Internal Server Error"}',
+          502,
+        )
+        : sseResponse(SSE_OK)
+    })
+    const adapter = makeAdapter({
+      slots: async () => [slot('acc-1', CRED1), slot('acc-2', CRED2)],
+      accountPool: fakePool() as never,
+      fetchImpl: fetchImpl as never,
+    })
+    const chunks = await drain(adapter.stream(request()))
+    expect(chunks.length, '换到第二个账号后应当真的成功').toBeGreaterThan(0)
+    expect(fetchImpl, '真 5xx 抖动必须换号').toHaveBeenCalledTimes(2)
+  })
+
+  it('★ 502 + 纯 5xx（无参数特征词）⇒ 仍按 SERVER 换号（与参数错对拍）', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse('{"error":"upstream unavailable"}', 502))
+    const adapter = makeAdapter({
+      slots: async () => [slot('acc-1', CRED1), slot('acc-2', CRED2)],
+      accountPool: fakePool() as never,
+      fetchImpl: fetchImpl as never,
+    })
+    const failure = await failureOf(adapter.stream(request()))
+    expect(fetchImpl, '两个账号都要试过').toHaveBeenCalledTimes(2)
+    expect(failure.code).toBe('SERVER')
+  })
+
   it('★★ 200 但正文是「积分已耗尽」的 JSON ⇒ 仍要换号（不能一律抛）', async () => {
     const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
       const key = (init?.headers as Record<string, string>)['x-api-key']

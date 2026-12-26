@@ -285,6 +285,15 @@ revision`，12 个提交与「删了 `monkeycode-http.ts`」都**无法复现**�
 | codearts | `deepseek-v4.1-flash` / `deepseek-v4-pro` | 128,000 |
 | codearts | `deepseek-v4-flash` | 50,000 |
 | raccoon | `sn-deepseek-v4-1-flash` | 65,536（远上报 100,000，网关硬校验 `1..65536`） |
+
+> ⚠️ **未验证的同族条目**（2026-12-27 双审记录）：不带前缀的 `deepseek-v4-flash`（按积分计费）
+> 与 `monkeycode-basic/deepseek-v4-flash` 在目录里指向**同一个上游模型**（前缀只决定计费池），
+> 而 issue #116 的证据是「上限**逐模型**」而不是「逐路由」（同档的 `basic/deepseek-flash`
+> 128k 就过）。⇒ 该条目**大概率也应是 65,536**，但本轮**没有凭据可探**（本机无 `MONKEYCODE_ACCOUNT_*`），
+> 所以保持 128,000 不动 —— **不要把它当已知安全值**。有账号时一条探测即可定：
+> 用该条目发 `max_tokens=65537`，回 `InvalidParameter: Range of max_tokens should be [1, 65536]` 即坐实。
+> 同族嫌疑还有 `monkeycode-pro/deepseek-v4-pro` / `monkeycode-ultra/deepseek-v4-pro` / `deepseek-v4-pro`
+> （v4-**pro**，与 v4-flash 不同模型，**不能**由 flash 的结论外推）。
 | baizhi | 4 条 deepseek | **同一提交已补声明**（100,000），且 qwen 系列按上游硬限 65,536/32,768 单独声明 |
 
 ### 复现/取证方法

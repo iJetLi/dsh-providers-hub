@@ -353,11 +353,18 @@ export class MonkeycodeAdapter extends LlmAdapter {
          */
         const overContext = /maximum context length|context length is|too many tokens/i
           .test(errorText)
+        /**
+         * ⚠️ **5xx 包裹的上下文超限也必须翻成 `CONTEXT_WINDOW_EXCEEDED`**
+         *（2026-12-27 对抗审计实测：`502 + "maximum context length is 1048576"` 原来判
+         * `SERVER` ⇒ 换号 + 重试 5 轮 + **不触发溢出压缩**，长对话永远失败的同一形态）。
+         * 判据与 400 同源（网关把上游 400 包成 5xx），漏一个词就是一条永不恢复的路。
+         */
+        const contextOverflow = overContext && (response.status === 400 || response.status >= 500)
         // 5xx 只有在正文是上游参数错时才会归 `other`（见 `classifyMonkeycodeFailure`）。
         const wrappedParameterError = response.status >= 500 && lastFailure === 'other'
         lastError = new LlmError(
           `monkeycode: HTTP ${response.status}${errorText === '' ? '' : ` — ${errorText.slice(0, 500)}`}`,
-          overContext && response.status === 400
+          contextOverflow
             ? 'CONTEXT_WINDOW_EXCEEDED'
             : response.status === 402
               ? 'QUOTA_EXCEEDED'
@@ -371,7 +378,8 @@ export class MonkeycodeAdapter extends LlmAdapter {
         )
         // ⚠️ 参数错（400/422 等 `other`）换谁的号都一样错 —— 直接抛，别打遍整池。
         //    历史上这里无条件 continue，一个 max_tokens=0 就能把整条渠道判死。
-        if (!shouldRotateMonkeycodeAccount(lastFailure)) throw lastError
+        //    上下文超限同理：换谁的号都一样超，而且换号会**丢掉溢出压缩**的机会。
+        if (contextOverflow || !shouldRotateMonkeycodeAccount(lastFailure)) throw lastError
         continue
       }
 
