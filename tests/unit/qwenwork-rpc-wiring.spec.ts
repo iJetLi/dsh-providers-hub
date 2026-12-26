@@ -87,29 +87,45 @@ function setup(): Harness {
     openBrowser: () => true,
   })
 
+  // ⚠️ 零真实网络：默认把 globalThis.fetch 换成直接抛错的守卫桩（PAT 用例会再用
+  //    vi.stubGlobal('fetch', ...) 覆盖成 mock 响应）；网页/删号用例不经过任何 HTTP。
+  vi.stubGlobal('fetch', async (url: string | URL) => {
+    throw new Error('unexpected real network in qwenwork-rpc-wiring test: ' + String(url))
+  })
+
   const flows: FlowStub[] = []
-  const startLogin = auth.startLogin.bind(auth)
-  auth.startLogin = ((options?: Parameters<typeof auth.startLogin>[0]) => {
-    const raw = startLogin(options)
+  // ⚠️ 完全替换 startLogin，绝不调用真实 QwenworkAuth.startLogin（它会启动真实
+  //    deviceToken/poll 轮询并对 gateway.qwenwork.cn 发起出站请求）。
+  auth.startLogin = ((_options?: Parameters<typeof auth.startLogin>[0]) => {
     let settle!: (c: QwenworkCredential) => void
     let fail!: (e: unknown) => void
     const result = new Promise<QwenworkCredential>((res, rej) => { settle = res; fail = rej })
+    result.catch(() => {})
     let settlePersisted!: (v: { credential: QwenworkCredential; refName: string; accountId?: string }) => void
-    const persisted = new Promise<{ credential: QwenworkCredential; refName: string; accountId?: string }>((res) => {
+    let failPersisted!: (e: unknown) => void
+    const persisted = new Promise<{ credential: QwenworkCredential; refName: string; accountId?: string }>((res, rej) => {
       settlePersisted = res
+      failPersisted = rej
     })
-    const close = vi.fn(() => { raw.close() })
+    persisted.catch(() => {})
+    const close = vi.fn()
     const f: FlowStub = {
-      loginUrl: raw.loginUrl,
+      loginUrl: 'https://login.example.test/qw',
       result,
       persisted,
       close,
-      settle,
-      fail,
+      settle: (cred) => {
+        settle(cred)
+        settlePersisted({ credential: cred, refName: _options?.refName ?? '', ...(_options?.accountId !== undefined ? { accountId: _options.accountId } : {}) })
+      },
+      fail: (err) => {
+        fail(err)
+        failPersisted(err)
+      },
       settlePersisted,
     }
     flows.push(f)
-    return { loginUrl: raw.loginUrl, close, result, persisted }
+    return { loginUrl: f.loginUrl, close, result, persisted }
   }) as typeof auth.startLogin
 
   let handler: ((req: Request) => Promise<Response>) | undefined

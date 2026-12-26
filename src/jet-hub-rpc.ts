@@ -6110,6 +6110,10 @@ function registerJetHubEndpoints(
           const reqExtra = req as { token?: unknown; pat?: string }
           const patValue = [reqExtra.pat, reqExtra.token, req.password].find((v): v is string => typeof v === 'string' && v.trim() !== '')?.trim() ?? ''
           const qwMode: 'pat' | 'local' | 'web' = patValue !== '' || rawMode === 'pat' ? 'pat' : (rawMode === 'local' || rawMode === 'local-browser' || rawMode === 'desktop' || rawMode === 'magpie-import') ? 'local' : 'web'
+          // 同身份卡反查（防御兜底）：底层 saveLoginCredential 正常已合并并回填，仅当
+          // 传入 refName/accountId 未命中时按 user_id/sub 再扫一遍池内同 provider 条目；
+          // 单次登录仅在异常兜底路径调用，非热路径，遍历条目逐条 currentCredential 的
+          // 异步读开销可接受（通常池内仅个位数账号）。
           const findAccountByIdentity = async (cred: QwenworkCredential, excludeId?: string): Promise<ProviderAccountEntry | undefined> => {
             const uid = (cred.user_id ?? cred.sub ?? '').trim()
             if (uid === '') return undefined
@@ -6126,6 +6130,8 @@ function registerJetHubEndpoints(
               const cred = qwMode === 'pat'
                 ? await qwAuth.loginWithPat(patValue, { pool, refName, accountId: id })
                 : await qwAuth.importDesktopLogin({ pool, refName, accountId: id })
+              // 优先本次传入的占位 id（saveLoginCredential 按 options.accountId 建/更卡），
+              // 其次同 refName 条目（命中身份合并时实际落库的旧卡），最后按同身份反查兜底。
               const realEntry = pool.findAccount(id)
                 ?? pool.listAccountsByProvider(qwProduct.id).find((item) => item.credentialRef === refName)
                 ?? await findAccountByIdentity(cred)

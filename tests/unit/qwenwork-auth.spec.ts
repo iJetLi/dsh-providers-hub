@@ -756,10 +756,12 @@ describe('QwenworkAuth 千问网页登录 RPC 收口', () => {
       logger: { warn: () => {}, info: () => {}, debug: () => {} },
       emit: () => {},
     }
+    // ⚠️ officeace 必须给空桩：loginCredentialLanded 会读 auths.officeace.readCredential，
+    //    auths.officeace 为 undefined 时属性取值抛错会被判成 'unknown'，failLogin 走「不删占位」安全腿。
     registerJetHubRpc(
       rpcCtx as never,
       pool,
-      { qwenwork: qwAuth, qwenworkintl: qwAuth } as never,
+      { qwenwork: qwAuth, qwenworkintl: qwAuth, officeace: {} } as never,
       undefined,
     )
     const h = handler
@@ -775,7 +777,7 @@ describe('QwenworkAuth 千问网页登录 RPC 收口', () => {
     return { pool, creds, call }
   }
 
-  it('RPC 1: 网页登录合并先写旧卡再删占位；旧卡写失败时不删占位、不误删旧卡凭据', async () => {
+  it('RPC 1: 网页登录 persisted 失败时按凭据是否落库走 failLogin 保护；合并到旧卡时先删占位再记重定向', async () => {
     const qw = makeQwAuthStub()
     const { pool, creds, call } = setupRpc(qw.stub)
     const oldRef = 'QWENWORK_EXISTING_CARD'
@@ -783,36 +785,36 @@ describe('QwenworkAuth 千问网页登录 RPC 收口', () => {
     await creds.set(oldRef, JSON.stringify(oldCred))
     await pool.addAccount({ id: 'old-card', provider: 'qwenwork', nickname: '旧卡', enabled: true, credentialRef: oldRef, createdAt: Date.now(), refreshable: true })
 
-    // 场景 A：旧卡 updateAccount 写失败 → 不删占位、不误删凭据、不报成功重定向
-    const origUpdate = pool.updateAccount.bind(pool)
-    pool.updateAccount = (async (id: string, patch: Partial<ProviderAccountEntry>) => {
-      if (id === 'old-card') throw new Error('disk full on update')
-      return origUpdate(id, patch)
-    }) as typeof pool.updateAccount
-
+    // 场景 A1：persisted reject 且占位凭据已落库 → failLogin 判成功：不删占位、不误删旧卡凭据
     const first = await call('account.create', { provider: 'qwenwork', mode: 'browser' })
     expect(first.ok).toBe(true)
     const placeholderId = (first.value as { accountId: string }).accountId
     expect(placeholderId).not.toBe('old-card')
     const phEntry = pool.findAccount(placeholderId)!
-    // 模拟 persistLoginResult 已把占位凭据落库（loginCredentialLanded 应为 true）
     await creds.set(phEntry.credentialRef, JSON.stringify(makeCred({ user_id: 'u-1', access_token: 'at-from-second' })))
-    qw.flows[0].settle(makeCred({ user_id: 'u-1', access_token: 'at-from-second' }))
+    qw.flows[0].fail(new Error('账号池写回异常但凭据已落库'))
     await new Promise(r => setTimeout(r, 30))
-    // 新契约：合并判定与落库由 QwenworkAuth.saveLoginCredential 完成；persisted 未指向旧卡时 RPC 层不删占位
     expect(pool.findAccount(placeholderId)).toBeDefined()
     expect(pool.findAccount('old-card')).toBeDefined()
-    const pollFail = await call('login.poll', { accountId: placeholderId })
-    expect(pollFail.value).toMatchObject({ done: true, success: true })
+    const pollLanded = await call('login.poll', { accountId: placeholderId })
+    expect(pollLanded.value).toMatchObject({ done: true, success: true })
 
-    // 场景 B：persisted 指向旧卡（ref 不同）→ 删占位 → 记重定向 → login.poll 命中重定向成功
-    pool.updateAccount = origUpdate
+    // 场景 A2：persisted reject 且占位凭据未落库 → failLogin 记终态并清理占位，poll 报失败原因
     const second = await call('account.create', { provider: 'qwenwork', mode: 'browser' })
     const ph2 = (second.value as { accountId: string }).accountId
-    qw.flows[1].settle(makeCred({ user_id: 'u-1', access_token: 'at-merged-new' }), { refName: oldRef, accountId: 'old-card' })
+    qw.flows[1].fail(new Error('登录落库失败：网络中断'))
     await vi.waitFor(() => { expect(pool.findAccount(ph2)).toBeUndefined() })
+    const pollFailed = await call('login.poll', { accountId: ph2 })
+    expect(pollFailed.value).toMatchObject({ done: true, success: false })
+    expect(String((pollFailed.value as { error?: string }).error ?? '')).toContain('登录落库失败')
+
+    // 场景 B：persisted 指向旧卡（ref 不同）→ 删占位 → 记重定向 → login.poll 命中重定向成功
+    const third = await call('account.create', { provider: 'qwenwork', mode: 'browser' })
+    const ph3 = (third.value as { accountId: string }).accountId
+    qw.flows[2].settle(makeCred({ user_id: 'u-1', access_token: 'at-merged-new' }), { refName: oldRef, accountId: 'old-card' })
+    await vi.waitFor(() => { expect(pool.findAccount(ph3)).toBeUndefined() })
     expect(JSON.parse(creds.store.get(oldRef)!).access_token).toBe('at-merged-new')
-    const pollOk = await call('login.poll', { accountId: ph2 })
+    const pollOk = await call('login.poll', { accountId: ph3 })
     expect(pollOk.value).toMatchObject({ done: true, success: true })
   })
 
