@@ -2008,8 +2008,15 @@ function httpErrorCode(status: number, body: string): string {
  * 或线上针对特定模型调优。在每次 stream() 调用时读取，避免模块顶层常量
  * 在 import 时定型导致测试中设置环境变量不生效。
  */
+export const BUDDY_DEFAULT_HEADER_TIMEOUT_MS = 240_000
+
 function resolveFirstTokenTimeoutMs(): number {
   return Number.parseInt(process.env.DSH_BUDDY_SSE_FIRST_TOKEN_TIMEOUT_MS ?? '', 10) || 120_000
+}
+function resolveHeaderTimeoutMs(): number {
+  const raw = Number.parseInt(process.env.DSH_BUDDY_HEADER_TIMEOUT_MS ?? '', 10)
+  if (Number.isFinite(raw) && raw > 0) return raw
+  return Math.max(resolveFirstTokenTimeoutMs(), BUDDY_DEFAULT_HEADER_TIMEOUT_MS)
 }
 function resolveChunkTimeoutMs(): number {
   return Number.parseInt(process.env.DSH_BUDDY_SSE_CHUNK_TIMEOUT_MS ?? '', 10) || 120_000
@@ -4292,20 +4299,38 @@ export class BuddyAdapter extends LlmAdapter {
     // 必须用 set 覆盖（attributionHeaders() 注入的框架 UA 键为小写，
     // 但 Headers 键大小写不敏感，set 能正常覆盖）。
     headers.set('User-Agent', resolveUserAgent(this.product, options.model))
+    const headerBudgetMs = resolveHeaderTimeoutMs()
+    const headerController = new AbortController()
+    const headerTimer = setTimeout(() => {
+      headerController.abort()
+    }, headerBudgetMs)
+    ;(headerTimer as unknown as { unref?: () => void }).unref?.()
+    const headerSignal = options.signal === undefined
+      ? headerController.signal
+      : AbortSignal.any([options.signal, headerController.signal])
     try {
       const activeFetcher = this.fetcherForAccount(accountId)
       return await activeFetcher(`${this.product.endpoint}/v2/chat/completions`, {
         method: 'POST',
         headers,
         body,
-        signal: options.signal,
+        signal: headerSignal,
       })
     } catch (error) {
+      if (headerController.signal.aborted && options.signal?.aborted !== true) {
+        throw new LlmError(
+          `${this.product.id}: 等待响应头超时（${Math.round(headerBudgetMs / 1000)}s 内未收到任何响应头）`,
+          'TIMEOUT',
+          { cause: error as Error },
+        )
+      }
       if (options.signal?.aborted) throw error
       if (isTransportError(error)) {
         throw new LlmError(`${this.product.id}: transport error: ${errorMessage(error)}`, 'TRANSPORT', { cause: error as Error })
       }
       throw error
+    } finally {
+      clearTimeout(headerTimer)
     }
   }
 

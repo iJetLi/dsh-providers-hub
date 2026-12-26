@@ -98,6 +98,7 @@ export interface OpenAiGatewayOptions {
    * 的回归用例不可能真等 30s。它不是面向用户的配置项，插件调用方不传。
    */
   bodyReadDeadlineMs?: number
+  sseKeepaliveIntervalMs?: number
   home?: string
   env?: NodeJS.ProcessEnv
   logger?: GatewayLogger
@@ -181,6 +182,8 @@ export interface OpenAiGateway {
  * —— `tests/unit/openai-gateway-server.spec.ts` 有一条纯算术用例锁住这个关系。
  */
 export const BODY_LIMIT = 300 * 1024 * 1024
+
+export const SSE_KEEPALIVE_INTERVAL_MS = 15_000
 
 /**
  * 请求体读取的**总时长** deadline（毫秒）。
@@ -445,6 +448,7 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
   const key = apiKey.value
   const bodyLimit = options.maxBodyBytes ?? BODY_LIMIT
   const bodyDeadlineMs = options.bodyReadDeadlineMs ?? BODY_READ_DEADLINE_MS
+  const sseKeepaliveMs = options.sseKeepaliveIntervalMs ?? SSE_KEEPALIVE_INTERVAL_MS
   const logger = options.logger ?? defaultLogger
   let server: Server | undefined
   /**
@@ -749,6 +753,53 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
       connection: 'keep-alive',
       'access-control-allow-origin': '*',
     })
+    response.flushHeaders?.()
+  }
+
+  const pipeSseEvents = async (
+    events: AsyncIterable<string>,
+    response: ServerResponse,
+    signal: AbortSignal,
+  ): Promise<boolean> => {
+    let interrupted = false
+    let closed = false
+    let keepaliveTimer: ReturnType<typeof setTimeout> | undefined
+    const clearKeepalive = (): void => {
+      if (keepaliveTimer !== undefined) {
+        clearTimeout(keepaliveTimer)
+        keepaliveTimer = undefined
+      }
+    }
+    const scheduleKeepalive = (): void => {
+      clearKeepalive()
+      if (closed || sseKeepaliveMs <= 0) return
+      keepaliveTimer = setTimeout(() => {
+        keepaliveTimer = undefined
+        if (closed || signal.aborted || response.destroyed || response.writableEnded) return
+        try {
+          response.write(': keepalive\n\n')
+          scheduleKeepalive()
+        } catch {
+          closed = true
+        }
+      }, sseKeepaliveMs)
+      ;(keepaliveTimer as unknown as { unref?: () => void }).unref?.()
+    }
+    scheduleKeepalive()
+    try {
+      for await (const event of events) {
+        if (signal.aborted || response.destroyed) {
+          interrupted = true
+          break
+        }
+        response.write(event)
+        scheduleKeepalive()
+      }
+      return interrupted
+    } finally {
+      closed = true
+      clearKeepalive()
+    }
   }
 
   /**
@@ -828,14 +879,11 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
         //
         // 多数客户端读到一个就结束、能容忍重复；但严格按协议解析的实现会把它当
         // 异常收尾。两个端点必须**同口径**（都是「只在真被打断时才补」）。
-        let interrupted = false
-        for await (const event of toOpenAiSse(stream, undefined, fullId, makeSuggestion(fullId))) {
-          if (signal.aborted || response.destroyed) {
-            interrupted = true
-            break
-          }
-          response.write(event)
-        }
+        const interrupted = await pipeSseEvents(
+          toOpenAiSse(stream, undefined, fullId, makeSuggestion(fullId)),
+          response,
+          signal,
+        )
         // 只在**真的被打断**（网关换绑/关闭）时补发终止帧：
         // 否则客户端收到**没有 `data: [DONE]` 的半截 SSE**，严格按 OpenAI 协议
         // 解析的客户端会把这次收尾当成**异常截断**（它等的正是 `[DONE]`）。
@@ -911,14 +959,11 @@ export function createOpenAiGateway(options: OpenAiGatewayOptions): OpenAiGatewa
         //
         // ⚠️ 这个坑极易误导排查：原注释写的是「被 abort 时补发」——读起来像条件
         //   已经存在，而代码里没有。**注释描述意图，不等于实现了意图。**
-        let interrupted = false
-        for await (const event of toResponsesSse(stream, responseId, fullId, body, makeSuggestion(fullId))) {
-          if (signal.aborted || response.destroyed) {
-            interrupted = true
-            break
-          }
-          response.write(event)
-        }
+        const interrupted = await pipeSseEvents(
+          toResponsesSse(stream, responseId, fullId, body, makeSuggestion(fullId)),
+          response,
+          signal,
+        )
         // 只在**真的被打断**时补发终止事件（原意图完整保留）：否则客户端会停在
         // 一个没有终止事件的半截流上。Responses 的流必须以 `response.completed`
         // 或 `response.failed` 之一结束（见 `responses.ts` 的注释）。
