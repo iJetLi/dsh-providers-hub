@@ -13899,14 +13899,37 @@ function registerJetHubEndpoints(
         if (typeof req.enabled !== 'boolean') {
           return { ok: false, error: { code: 'bad-request', message: '非空布尔 enabled 必填' } }
         }
-        await pool.setAnalyzeImageEnabled(req.enabled)
-        // ⚠️⚠️ **必须显式通知注册层**（2026-12-26 真实缺陷的修法）：
-        // 摘除包装与 execute 兜底虽然每次现读，但**注入上下文的工具声明**来自
-        // 注册表（`systemPrompt.assemble` 的 `assembly.tools`）—— 只改开关不注销，
-        // 模型仍会被告知「有这个工具」（且 `buildRequest` 会追加
-        // `tool-addition`/`tool-removal` 的 developer/message 提醒）。
-        // 故这里必须让 `installAnalyzeImage` 的订阅者真正注册/注销一次。
-        notifyAnalyzeImageEnabledChanged()
+        /**
+         * ⚠️⚠️ **通知注册层必须放在 `finally`**（正向审计 2026-12-26）：
+         * `AccountPool.setAnalyzeImageEnabled` 是「**先翻内存缓存、再 await 落盘**」，
+         * 落盘失败时缓存已经翻面。若通知只写在 await 之后，失败那次就成了
+         * 「缓存=关、注册表=仍注册」的半个状态 —— 正是本 PR 要消灭的形态。
+         * 放 finally 后，注册表永远跟着**缓存**（而非落盘结果）走。
+         */
+        let saveError: unknown
+        try {
+          await pool.setAnalyzeImageEnabled(req.enabled)
+        } catch (error) {
+          saveError = error
+        } finally {
+          // ⚠️⚠️ **必须显式通知注册层**（2026-12-26 真实缺陷的修法）：
+          // 摘除包装与 execute 兜底虽然每次现读，但**注入上下文的工具声明**来自
+          // 注册表（`systemPrompt.assemble` 的 `assembly.tools`，PTC 模式下还有
+          // `tools:sdk` 提示段）—— 只改开关不注销，模型仍会被告知「有这个工具」。
+          // 故这里必须让 `installAnalyzeImage` 的订阅者真正注册/注销一次。
+          notifyAnalyzeImageEnabledChanged()
+        }
+        if (saveError !== undefined) {
+          return {
+            ok: false,
+            error: {
+              code: 'server-error',
+              message: `开关已在本进程生效，但落盘失败（重启后会回到旧值）：${
+                saveError instanceof Error ? saveError.message : String(saveError)
+              }`,
+            },
+          }
+        }
         ctx.logger.info(
           `[jet-hub] ${req.enabled ? '打开' : '关闭'}analyzeImage 识图工具`
           + `${req.enabled ? '' : '（该工具全局不启用：所有渠道的工具表不再注入，直调兜底拒绝）'}`,

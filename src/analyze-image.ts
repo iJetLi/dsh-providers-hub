@@ -384,18 +384,22 @@ export function installAnalyzeImage(
         log?.info?.(`[codearts-auth] ${ANALYZE_IMAGE_TOOL} 已注册。`)
       } else if (!shouldRegister && registered) {
         // ⚠️ 必须调 disposer 真正撤销：只置状态位会让工具留在注册表里。
+        // ⚠️⚠️ **注销失败时必须保留 `registered = true`**（正向审计 2026-12-26）：
+        //    宿主对「同名已注册」是**抛错**（不是覆盖），若失败后仍把状态位清成 false，
+        //    用户再打开开关会 `register()` 撞名抛错（被 notify 的 catch 吞掉）⇒ 开关显示
+        //    「开」而工具永久缺席，没有任何自救路径。保留 true 则下次通知会再试一次注销。
         try {
           disposeTool?.()
+          disposeTool = undefined
+          registered = false
           log?.info?.(
             `[codearts-auth] ${ANALYZE_IMAGE_TOOL} 已按设置关闭并从注册表注销（对话里不再出现该工具）。`,
           )
         } catch (error) {
           log?.info?.(
-            `[codearts-auth] ${ANALYZE_IMAGE_TOOL} 注销失败：${String(error)}`,
+            `[codearts-auth] ${ANALYZE_IMAGE_TOOL} 注销失败（保留已注册状态，下次通知重试）：${String(error)}`,
           )
         }
-        disposeTool = undefined
-        registered = false
       }
     }
 

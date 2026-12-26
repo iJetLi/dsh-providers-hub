@@ -278,8 +278,18 @@ export function codeartsVisionModel(): string {
 // `systemPrompt.assemble()` 从 **tool registry**（`ToolStep.capture` →
 // `tools.getAll(agent)`）编译而来，**在适配器 dispatch 之前就已定稿**；
 // `dsh-llm` 的 `dispatch(options)` 拿到的 `options.tools` 只是它的下游副本。
-// 更关键的是 `buildRequest` 还会据工具表变化给会话追加 `developer/message`
-//（`tool-addition` / `tool-removal`）—— 这条**本身就是注入上下文的提醒**。
+// 真正致命的另一条是 **PTC 的 `tools:sdk` 系统提示段**（2026-12-26 正向审计补正）：
+// `dsh-tool-registry-ptc` 把该 scope 的**全部注册**渲染成
+// `interface ToolArgsMap { analyzeImage: … }` + description 直接进 system prompt。
+// ⇒ 在 PTC 模式下，「注册着但从 `options.tools` 摘掉」会让模型在**系统提示里**看到
+// 这个名字与入参，却发不出这个工具 —— 正是用户报的形态；原生注册表
+//（`dsh-tool-registry-native`）不注入提示段，所以该缺陷在 PTC 下才致命，
+// 这也解释了「只改适配器层」在不同人机器上表现不一致。
+//
+// ⚠️ **不要**再用「`buildRequest` 会追加 `developer/message`」当论据：那条只在
+// **工具表真的变化**时才追加，而「只摘 `options.tools`、不动注册表」恰恰不会让它变化
+//（`currentNames` 同样取自注册表）⇒ 拿它论证「strip-only 不够」方向是反的。
+// `request/header` 记录同理：只摘 `options.tools` 不会改它。
 //
 // 症状（用户实测）：「设置里关了开关，会话里模型仍被告知有 `analyzeImage` 可用」。
 //
@@ -354,7 +364,20 @@ export function resetAnalyzeImageEnabledReader(): void {
  * 缺席就静默砍掉在用的能力。
  */
 export function analyzeImageGloballyEnabled(): boolean {
-  return analyzeImageEnabledReader === undefined ? true : analyzeImageEnabledReader() !== false
+  if (analyzeImageEnabledReader === undefined) return true
+  try {
+    return analyzeImageEnabledReader() !== false
+  } catch {
+    /**
+     * ⚠️⚠️ **读取器在每条 LLM 请求的热路径上**（`withRoutedProvider` 是每个 provider 的
+     * `prepareCall` / `stream` 外层），而它的实现是 `pool.analyzeImageEnabled()` →
+     * `ensureLoaded()` → `store.load()`，设计上**会抛**（读盘失败 / state.json 损坏）。
+     * 不兜住的话，一次读盘失败会从「识图不可用」升级成「**所有渠道的每条请求**都在
+     * 适配器入口抛异常」（正向审计 2026-12-26）。方向与「未接线恒启用」一致：
+     * 宁可多挂一个工具，也不能让整条推理链断掉。
+     */
+    return true
+  }
 }
 
 /**

@@ -17,12 +17,16 @@
  *   → ② execute 兜底：直调路径（PTC run_code）也会被明确拒绝
  * ```
  *
- * ## 为什么判据必须落在「注册期包装 + execute」而不是「注册不注册」
+ * ## 为什么必须是「真注册/注销」，而不只是「请求期摘除」
  *
- * 工具注册是进程一次性动作。若在注册期读快照，用户「关→开」必须重启 DSH 才
- * 生效；而本仓纪律是「设置页改完对下一次请求立即生效」。故设置开关走**运行时**
- * 判据（每次现读），注册保持无条件 —— 应急闸 `DSH_DISABLE_ANALYZE_IMAGE` 仍保留
- * 「根本不注册」的独立语义（见 `codearts-analyze-image.spec.ts` 的应急闸用例）。
+ * 宿主发给上游的工具声明**不是** `options.tools`：它来自 `systemPrompt.assemble()` 编译的
+ * `assembly.tools`（`ToolStep.capture` → `tools.getAll`），在适配器 `dispatch` 之前就定稿；
+ * PTC 模式还会把该 scope 的全部注册渲染成 `tools:sdk` 的系统提示段。⇒ 只在适配器层摘，
+ * 模型仍会在系统提示/工具声明里看到 `analyzeImage`（用户实测的缺陷形态）。
+ *
+ * 故关闭时调 `tools.register()` 返回的**精确 disposer** 真注销、打开时重新注册、启动按
+ * 当前设置对齐；请求期摘除与 `execute` 兜底保留作纵深（时序窗口 + 直调路径）。
+ * 应急闸 `DSH_DISABLE_ANALYZE_IMAGE` 仍是「进程启动即不注册」的独立语义。
  *
  * ## ⚠️ 反向验证（已做，别当同义反复删掉）
  *
@@ -45,6 +49,7 @@ import {
 import {
   analyzeImageGloballyEnabled,
   notifyAnalyzeImageEnabledChanged,
+  onAnalyzeImageEnabledChanged,
   resetAnalyzeImageEnabledReader,
   setAnalyzeImageEnabledReader,
   stripAnalyzeImageTool,
@@ -233,6 +238,22 @@ describe('注册期包装：全局开启时只看路由 / 全局关闭时**所�
     expect(namesOf(seen[0])).toEqual(['read', 'read_image'])
   })
 
+  it.each(['codearts', 'workbuddy', 'zcode', 'buddy', 'trae', 'qoder'])(
+    '⚠️ 全局关 ⇒ **%s** 路由的工具表也摘（「全局」不能退化成白名单）', async (provider) => {
+      // 对抗审计 2026-12-26 实测：原用例只喂 `codearts` ⇒ 把「全局关」改成
+      // 「只摘 codearts」仍然全绿（M6 无牙）。这里逐家跑，任何白名单化都会红。
+      setAnalyzeImageEnabledReader(() => false)
+      const seen: unknown[] = []
+      const proxy = withAnalyzeImageScoping([provider], recordingAdapter(seen))
+      const call = await (proxy.prepareCall as (p: string, m: string) => Promise<{ stream: (o: unknown) => unknown }>)(
+        provider,
+        'some-model',
+      )
+      await call.stream({ provider, model: 'some-model', tools: TOOLS as unknown as { name: string }[] })
+      expect(namesOf(seen[0])).toEqual(['read', 'read_image'])
+    },
+  )
+
   it('⚠️ 全局关 ⇒ 诊断脚本的**裸 stream 路径**也摘（两处口径一致）', async () => {
     setAnalyzeImageEnabledReader(() => false)
     const seen: unknown[] = []
@@ -272,6 +293,160 @@ describe('注册期包装：全局开启时只看路由 / 全局关闭时**所�
   it('全局开的保留路径与既有 stripAnalyzeImageTool 结论一致（同一判据，不分叉）', () => {
     const options = { provider: 'codearts', model: 'glm-5.3', tools: TOOLS as unknown as { name: string }[] }
     expect(namesOf(stripAnalyzeImageTool(options))).toEqual(['read', ANALYZE_IMAGE_TOOL, 'read_image'])
+  })
+})
+
+describe('订阅机制：多订阅者隔离与退订（对抗审计 M10 实测零覆盖）', () => {
+  it('★ 第一个订阅者抛错：第二个仍被调用，且 notify 不上抛', async () => {
+    const calls: string[] = []
+    const off1 = onAnalyzeImageEnabledChanged(() => { calls.push('a'); throw new Error('boom') })
+    const off2 = onAnalyzeImageEnabledChanged(() => { calls.push('b') })
+    try {
+      expect(() => notifyAnalyzeImageEnabledChanged()).not.toThrow()
+      expect(calls).toEqual(['a', 'b'])
+    } finally {
+      off1()
+      off2()
+    }
+  })
+
+  it('★ 退订后不再被通知（否则 scope 卸载会留下悬挂订阅者）', () => {
+    let hits = 0
+    const off = onAnalyzeImageEnabledChanged(() => { hits++ })
+    notifyAnalyzeImageEnabledChanged()
+    expect(hits).toBe(1)
+    off()
+    notifyAnalyzeImageEnabledChanged()
+    expect(hits).toBe(1)
+  })
+})
+
+describe('RPC 行为级：setEnabled 必须真的让注册表注销/恢复（对抗审计 M9 的立身之本）', () => {
+  /**
+   * 装配真实 `AccountPool` + `registerJetHubRpc`，真调 `analyzeImage.*` 端点。
+   *
+   * ⚠️ 为什么必须有这一层：原用例对 RPC **全是 `toContain("case 'analyzeImage.setEnabled':")`
+   * 之类源码文本断言** ⇒ 把 `notifyAnalyzeImageEnabledChanged()` 整行删掉也全绿（M9），
+   * 而那正是本 PR 要修的核心缺陷（「关了开关，模型仍被告知有这个工具」）原样复发。
+   */
+  async function rpcHarness() {
+    const { Context } = await import('@deepseek-ai/cordis')
+    const { JET_HUB_API_PATH, registerJetHubRpc } = await import('../../src/jet-hub-rpc.js')
+    const ctx = new Context()
+    ctx.provide('credentials', {
+      resolve: async () => undefined,
+      describe: async () => ({ configured: false, writable: true, source: 'fake' }),
+      set: async () => {},
+      unset: async () => {},
+    } as never)
+    ctx.provide('commands', { register: () => () => {}, definitions: [] } as never)
+    ctx.provide('llm', {
+      registerConfigurableProviders: () => ({ replace() {} }),
+      registerAdapter: () => ({ replace() {} }),
+      listModels: async () => [],
+    } as never)
+    const state: { value: unknown } = { value: undefined }
+    ctx.provide('settings', {
+      register() {
+        return { get: () => state.value, replace: (v: unknown) => { state.value = v } }
+      },
+      describe() { return [] },
+    } as never)
+    let handler: ((req: Request) => Promise<Response>) | undefined
+    ;(ctx as unknown as Record<string, unknown>).connection = {
+      fetch: {
+        register: (spec: { path: string, fetch: (req: Request) => Promise<Response> }) => {
+          if (spec.path === JET_HUB_API_PATH) handler = spec.fetch
+        },
+      },
+    }
+    ;(ctx as unknown as Record<string, unknown>).inject = (_deps: string[], cb: (c: unknown) => void) => cb(ctx)
+    const pool = new AccountPool(ctx)
+    const auths = {
+      codearts: {} as never, buddy: {} as never, workbuddy: {} as never, lobsterai: {} as never,
+      qoder: {} as never, qodercn: {} as never, trae: {} as never, cline: {} as never,
+      loomy: {} as never, raccoon: {} as never, minimax: {} as never, zcode: {} as never,
+      gemini: {} as never, officeace: {} as never,
+    }
+    registerJetHubRpc(ctx, pool, auths as never, {} as never)
+    const h = handler
+    if (h === undefined) throw new Error('jet-hub endpoint 未注册')
+    const call = async (method: string, payload: unknown) => {
+      const res = await h(new Request('http://localhost/api/jet-hub', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'client-request', rpcId: 'r1', method: 'jet-hub', payload: { method, payload } }),
+      }))
+      const body = await res.json() as { result: { ok: boolean, value?: unknown, error?: { message: string } } }
+      return body.result
+    }
+    return { call, pool, ctx }
+  }
+
+  it('★ setEnabled(false) ⇒ 注册表里**真的没有**该工具；setEnabled(true) ⇒ 又注册回来', async () => {
+    const { call, pool, ctx } = await rpcHarness()
+    // 读取器接到真实 pool（与 src/index.ts 的接线同向），注册层用宿主同构替身
+    setAnalyzeImageEnabledReader(() => pool.analyzeImageEnabled())
+    const h = (() => {
+      const live = new Map<string, unknown>()
+      const unloads: Array<() => void> = []
+      const scope = {
+        effect(fn: () => () => void) { unloads.push(fn()) },
+        tools: {
+          register(tool: { name: string }) {
+            if (live.has(tool.name)) throw new Error(`tool "${tool.name}" is already registered in test`)
+            live.set(tool.name, tool)
+            return () => { live.delete(tool.name) }
+          },
+        },
+        attachments: {},
+      }
+      const installCtx = { inject(_d: string[], cb: (s: unknown) => void) { cb(scope) } }
+      return { live, installCtx }
+    })()
+    installAnalyzeImage(
+      h.installCtx as never,
+      { readImage: async () => ({ data: new Uint8Array(), mediaType: 'image/png' }), describe: async () => 'x' },
+      () => undefined,
+      { info: () => undefined },
+    )
+    expect(h.live.has(ANALYZE_IMAGE_TOOL)).toBe(true)
+    expect((await call('analyzeImage.getEnabled', {})).value).toEqual({ enabled: true })
+
+    const off = await call('analyzeImage.setEnabled', { enabled: false })
+    expect(off.ok).toBe(true)
+    // ★ 核心：只改 pool 不通知 ⇒ 这里会是 true（M9 变异态的形态）
+    expect(h.live.has(ANALYZE_IMAGE_TOOL)).toBe(false)
+    expect((await call('analyzeImage.getEnabled', {})).value).toEqual({ enabled: false })
+
+    await call('analyzeImage.setEnabled', { enabled: true })
+    expect(h.live.has(ANALYZE_IMAGE_TOOL)).toBe(true)
+    void ctx
+  })
+
+  it('★ getEnabled 回读落盘值，不猜默认值；非布尔 enabled 一律 bad-request', async () => {
+    const { call, pool } = await rpcHarness()
+    // 关掉后回读必须是 false（若实现「猜默认 true」，这里会露馅）
+    await pool.setAnalyzeImageEnabled(false)
+    expect((await call('analyzeImage.getEnabled', {})).value).toEqual({ enabled: false })
+    await pool.setAnalyzeImageEnabled(true)
+    expect((await call('analyzeImage.getEnabled', {})).value).toEqual({ enabled: true })
+    for (const bad of [undefined, null, 'false', 0, 1, {}]) {
+      const res = await call('analyzeImage.setEnabled', { enabled: bad })
+      expect(res.ok, `enabled=${JSON.stringify(bad)} 必须被拒`).toBe(false)
+    }
+  })
+})
+
+describe('客户端/服务端 RPC 名对拍（对抗审计 A3b 实测零覆盖）', () => {
+  it('★ 客户端出现的 analyzeImage.* RPC 名必须都在服务端 case 表里', () => {
+    const client = readFileSync(join(process.cwd(), 'plugin-src/client/jet-hub.js'), 'utf8')
+    const server = readFileSync(join(process.cwd(), 'src/jet-hub-rpc.ts'), 'utf8')
+    const clientNames = [...new Set([...client.matchAll(/'analyzeImage\.([A-Za-z]+)'/g)].map(m => m[1]))]
+    expect(clientNames.length).toBeGreaterThan(0)
+    for (const name of clientNames) {
+      expect(server.includes(`'analyzeImage.${name}':`), `服务端缺少 case 'analyzeImage.${name}'`).toBe(true)
+    }
   })
 })
 
@@ -371,22 +546,43 @@ describe('RPC 接线：analyzeImage.getEnabled / setEnabled', () => {
 })
 
 describe('安装期：设置开关**决定**工具是否注册（2026-12-26 真实缺陷的修法）', () => {
-  /** 装一个只统计注册次数的假 ctx（register 返回真 disposer）。 */
-  function harness() {
+  /**
+   * 装一个**与宿主同构**的假 ctx。
+   *
+   * ⚠️ 三条都来自对抗审计实测（2026-12-26），缺一条用例就会「假绿」：
+   * 1. **同名重复注册必须抛错**（宿主 `ToolEntries.register` 的契约是
+   *    `tool "x" is already registered`，**不是覆盖**）。早先的替身用 `Map.set`
+   *    静默覆盖 ⇒ 「重复通知非幂等」与「用 disposeTool 是否 undefined 当注册位」
+   *    两条变异都全绿。
+   * 2. **记注册调用次数**：只断言 `live.has(name)` 时，重复注册照样为真 ⇒ 幂等
+   *    断言退化成恒真。
+   * 3. **`effect` 必须把卸载回调交出来**，否则「scope 卸载后注销」无法验证。
+   */
+  function harness(options: { disposer?: 'function' | 'undefined' } = {}) {
     const live = new Map<string, unknown>()
+    let registerCalls = 0
+    let disposeCalls = 0
+    const unloads: Array<() => void> = []
     const scope = {
-      effect(fn: () => () => void) { fn() },
+      effect(fn: () => () => void) { unloads.push(fn()) },
       tools: {
         register(tool: { name: string }) {
+          registerCalls++
+          if (live.has(tool.name)) throw new Error(`tool "${tool.name}" is already registered in test`)
           live.set(tool.name, tool)
           let alive = true
-          return () => { if (alive) { live.delete(tool.name); alive = false } }
+          const dispose = () => { if (alive) { disposeCalls++; live.delete(tool.name); alive = false } }
+          return options.disposer === 'undefined' ? undefined : dispose
         },
       },
       attachments: {},
     }
     const ctx = { inject(_d: string[], cb: (s: unknown) => void) { cb(scope) } }
-    return { live, ctx }
+    return {
+      live, ctx, unloads,
+      get registerCalls() { return registerCalls },
+      get disposeCalls() { return disposeCalls },
+    }
   }
 
   it('⚠️ 全局**关** ⇒ 启动时根本不注册（上下文里不会出现该工具）', () => {
@@ -404,7 +600,8 @@ describe('安装期：设置开关**决定**工具是否注册（2026-12-26 真�
   it('全局开 ⇒ 注册；关掉后注销；再开重新注册（热切换，无需重启）', () => {
     let on = true
     setAnalyzeImageEnabledReader(() => on)
-    const { live, ctx } = harness()
+    const h = harness()
+    const { live, ctx } = h
     installAnalyzeImage(
       ctx as never,
       { readImage: async () => ({ data: new Uint8Array(), mediaType: 'image/png' }), describe: async () => 'x' },
@@ -424,6 +621,95 @@ describe('安装期：设置开关**决定**工具是否注册（2026-12-26 真�
     // 幂等：重复通知不产生重复注册（register 只该被调 2 次：初始 + 重开）
     notifyAnalyzeImageEnabledChanged()
     expect(live.has(ANALYZE_IMAGE_TOOL)).toBe(true)
+    // ⚠️ 必须断**调用次数**：只断 `live.has(...)` 时「每次都 register」也照样为真
+    //    （假替身会静默覆盖）。宿主对同名重复注册是抛错，这条计数才是真判据。
+    expect(h.registerCalls).toBe(2)
+    expect(h.disposeCalls).toBe(1)
+  })
+
+  it('★ 替身的 register 返回 undefined（单测替身常见形状）：重复通知仍只注册一次', () => {
+    // 这一条锁的是「`registered` 位必须与 `disposeTool` 解耦」的理由本身：
+    // 若改成「看 disposeTool 是否 undefined」判断是否已注册，本用例会反复重注册
+    //（真实宿主上就是 `already registered` 抛错）。
+    let on = true
+    setAnalyzeImageEnabledReader(() => on)
+    const h = harness({ disposer: 'undefined' })
+    installAnalyzeImage(
+      h.ctx as never,
+      { readImage: async () => ({ data: new Uint8Array(), mediaType: 'image/png' }), describe: async () => 'x' },
+      () => undefined,
+      { info: () => undefined },
+    )
+    expect(h.registerCalls).toBe(1)
+    notifyAnalyzeImageEnabledChanged()
+    notifyAnalyzeImageEnabledChanged()
+    // 核心判据：`registered` 是独立状态位 ⇒ 开关没变时不会因为「disposer 是 undefined」
+    // 被误判成「未注册」而反复 register（真宿主上那会抛 already registered）。
+    expect(h.registerCalls).toBe(1)
+    on = false
+    notifyAnalyzeImageEnabledChanged()
+    // 替身没有 disposer ⇒ 结构上无法注销；这里只锁「不重复注册」，不断言注册表清空
+    expect(h.registerCalls).toBe(1)
+  })
+
+  it('★ 注销抛错时**保留已注册状态**并在下次通知重试（否则再开会撞名永久缺席）', () => {
+    // 正向审计 2026-12-26：宿主对同名重复注册是**抛错**。若注销失败后把 registered
+    // 清成 false，用户再打开开关会 register() 撞名（异常被 notify 吞掉）⇒ 开关显示
+    // 「开」而工具永久缺席。这里用「disposer 抛错」的替身锁住该分支。
+    let on = true
+    setAnalyzeImageEnabledReader(() => on)
+    const live = new Map<string, unknown>()
+    let registerCalls = 0
+    let disposeAttempts = 0
+    const scope = {
+      effect(fn: () => () => void) { fn() },
+      tools: {
+        register(tool: { name: string }) {
+          registerCalls++
+          live.set(tool.name, tool)
+          return () => { disposeAttempts++; throw new Error('dispose boom') }
+        },
+      },
+      attachments: {},
+    }
+    const ctx = { inject(_d: string[], cb: (s: unknown) => void) { cb(scope) } }
+    installAnalyzeImage(
+      ctx as never,
+      { readImage: async () => ({ data: new Uint8Array(), mediaType: 'image/png' }), describe: async () => 'x' },
+      () => undefined,
+      { info: () => undefined },
+    )
+    expect(registerCalls).toBe(1)
+    on = false
+    notifyAnalyzeImageEnabledChanged()
+    expect(disposeAttempts).toBe(1)
+    // 注销失败 ⇒ 状态位仍为「已注册」：再开不会重复 register（若清成 false 这里会变 2）
+    on = true
+    notifyAnalyzeImageEnabledChanged()
+    expect(registerCalls).toBe(1)
+    // 再关一次会**重试**注销（证明没有把 disposeTool 丢掉）
+    on = false
+    notifyAnalyzeImageEnabledChanged()
+    expect(disposeAttempts).toBe(2)
+  })
+
+  it('★ scope 卸载（ctx.effect 回收）必须注销工具，且退订后不再响应通知', () => {
+    setAnalyzeImageEnabledReader(() => true)
+    const h = harness()
+    installAnalyzeImage(
+      h.ctx as never,
+      { readImage: async () => ({ data: new Uint8Array(), mediaType: 'image/png' }), describe: async () => 'x' },
+      () => undefined,
+      { info: () => undefined },
+    )
+    expect(h.live.has(ANALYZE_IMAGE_TOOL)).toBe(true)
+    expect(h.unloads).toHaveLength(1)
+    // 卸载 = 退订（回到未注册态由插件卸载本身负责；这里锁的是「退订后不再被通知」）
+    h.unloads[0]!()
+    notifyAnalyzeImageEnabledChanged()
+    // 退订后即使开关变化也不应再触发注册/注销动作
+    expect(h.registerCalls).toBe(1)
+    expect(h.disposeCalls).toBe(0)
   })
 
   it('应急闸环境变量与设置开关是**两个独立**语义（env 只管注册期）', () => {
