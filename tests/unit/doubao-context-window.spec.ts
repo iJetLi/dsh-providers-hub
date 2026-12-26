@@ -21,8 +21,14 @@
  * ⇒ 正确形态是 issue 自己说的：**远端真实值优先，缺失时走保守兜底**。
  */
 import { describe, expect, it, vi } from 'vitest'
-import { DOUBAO_CONTEXT_WINDOW_FALLBACK, DoubaoAdapter } from '../../src/doubao-adapter.js'
+import {
+  DOUBAO_CONTEXT_WINDOW_FALLBACK,
+  DOUBAO_INPUT_TOO_LONG_CODE,
+  DoubaoAdapter,
+  estimateDoubaoBodyTokens,
+} from '../../src/doubao-adapter.js'
 import { doubaoTotalWindowSize } from '../../src/doubao-upstream.js'
+import { LlmError } from '../../src/llm-error-compat.js'
 
 function makeAdapter(): DoubaoAdapter {
   return new DoubaoAdapter({
@@ -104,5 +110,44 @@ describe('★★ doubaoTotalWindowSize（解析上游 model_extra_params）', ()
     expect(doubaoTotalWindowSize({ total_window_size: -1 })).toBeUndefined()
     expect(doubaoTotalWindowSize({ total_window_size: 'abc' })).toBeUndefined()
     expect(doubaoTotalWindowSize('not-an-object')).toBeUndefined()
+  })
+})
+
+describe('★★★ 豆包上游错误 613020001 在超长输入下归因 CONTEXT_WINDOW_EXCEEDED', () => {
+  const errFrame = `id: 1\nevent: SSE_ERROR\ndata: ${JSON.stringify({ code: DOUBAO_INPUT_TOO_LONG_CODE, message: '' })}\n\n`
+
+  async function runWithText(text: string): Promise<unknown> {
+    const adapter = new DoubaoAdapter({
+      credentialRef: { name: 'DOUBAO_ACCOUNT_TEST' } as never,
+      slots: async () => [{ accountId: 'a1', credential: { cookie: 'sessionid=fake', sgcookie: 's' } as never }],
+      fetchImpl: vi.fn(async () => new Response(errFrame, { status: 200 })) as never,
+    } as never)
+    try {
+      for await (const _ of adapter.stream({
+        provider: 'doubao',
+        model: 'person-glm-5-3-flash-261111',
+        messages: [{ role: 'user', content: [{ type: 'text', text }] }] as never,
+      } as never)) {
+      }
+      return undefined
+    } catch (error) {
+      return error
+    }
+  }
+
+  it('超长输入命中 613020001 ⇒ 抛 CONTEXT_WINDOW_EXCEEDED 而非 SERVER', async () => {
+    const hugeText = 'a'.repeat(420_000)
+    expect(estimateDoubaoBodyTokens(hugeText)).toBeGreaterThanOrEqual(100_000)
+    const err = await runWithText(hugeText)
+    expect(err).toBeInstanceOf(LlmError)
+    expect((err as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
+    expect((err as LlmError).message).toContain(String(DOUBAO_INPUT_TOO_LONG_CODE))
+  })
+
+  it('短输入命中 613020001 ⇒ 保持 SERVER，不误触发压缩', async () => {
+    const err = await runWithText('hello')
+    expect(err).toBeInstanceOf(LlmError)
+    expect((err as LlmError).code).toBe('SERVER')
+    expect((err as LlmError).message).toContain(String(DOUBAO_INPUT_TOO_LONG_CODE))
   })
 })

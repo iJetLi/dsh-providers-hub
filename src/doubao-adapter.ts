@@ -129,6 +129,14 @@ export const DOUBAO_DISPLAY_NAME = '豆包（Doubao）'
  */
 export const DOUBAO_CONTEXT_WINDOW_FALLBACK = 128_000
 
+export const DOUBAO_INPUT_TOO_LONG_CODE = 613020001
+
+export const DOUBAO_LIKELY_CONTEXT_LIMIT_TOKENS = 96_000
+
+export function estimateDoubaoBodyTokens(body: string): number {
+  return Math.ceil(body.length / 4)
+}
+
 export const DOUBAO_FALLBACK_MODELS: readonly DoubaoRemoteModel[] = [
   { key: '0', name: '豆包 快速', modeId: '1', tags: [] },
 
@@ -1365,6 +1373,19 @@ export class DoubaoAdapter extends LlmAdapter {
               },
             )
             break
+          }
+          if (streamError.code === DOUBAO_INPUT_TOO_LONG_CODE) {
+            const estimatedTokens = estimateDoubaoBodyTokens(body)
+            const modelWindow = remote.contextWindow ?? DOUBAO_CONTEXT_WINDOW_FALLBACK
+            const threshold = Math.min(Math.floor(modelWindow * 0.75), DOUBAO_LIKELY_CONTEXT_LIMIT_TOKENS)
+            if (estimatedTokens >= threshold) {
+              deleteDoubaoConversation(conversationKey)
+              throw new LlmError(
+                `豆包：输入约 ${Math.round(estimatedTokens / 1000)}k token，超过模型上下文窗口限制（上游 ${streamError.code}${detail}）`,
+                'CONTEXT_WINDOW_EXCEEDED',
+                { status: 413 },
+              )
+            }
           }
           throw new LlmError(`豆包：上游错误 ${streamError.code}${detail}`, 'SERVER')
         }

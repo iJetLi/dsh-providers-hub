@@ -233,6 +233,39 @@ export const AGGREGATE_CAPABILITY_FAILURE_TTL_MS = 30_000
  */
 export const AGGREGATE_CONTEXT_WINDOW_DEGRADED_TTL_MS = 30_000
 
+export const AGGREGATE_CONTEXT_OVERFLOW_TTL_MS = 10 * 60_000
+
+function measureTokenChars(value: unknown, acc: { total: number; cjk: number }): void {
+  if (typeof value === 'string') {
+    acc.total += value.length
+    for (let i = 0; i < value.length; i += 1) {
+      const code = value.charCodeAt(i)
+      if (code >= 0x4e00 && code <= 0x9fff) acc.cjk += 1
+    }
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) measureTokenChars(item, acc)
+    return
+  }
+  if (value !== null && typeof value === 'object') {
+    const rec = value as Record<string, unknown>
+    if (rec.type === 'image') return
+    for (const [k, v] of Object.entries(rec)) {
+      if (k === 'data' || k === 'dataUrl' || k === 'base64') continue
+      measureTokenChars(v, acc)
+    }
+  }
+}
+
+export function estimateAggregateInputTokens(options: Pick<GenerateOptions, 'system' | 'messages' | 'tools'>): number {
+  const acc = { total: 0, cjk: 0 }
+  if (options.system !== undefined) measureTokenChars(options.system, acc)
+  if (Array.isArray(options.messages)) measureTokenChars(options.messages, acc)
+  if (Array.isArray(options.tools)) measureTokenChars(options.tools, acc)
+  return Math.floor((acc.total - acc.cjk) / 4 + acc.cjk / 2)
+}
+
 /**
  * **冷帧**（目录尚未推导出来）时 `resolveModel` 声明的上下文窗口。
  *
@@ -724,6 +757,8 @@ export class AggregateAdapter extends LlmAdapter {
    * 成功）的 TTL 必须比正常判决短得多，见那里的注释。
    */
   private readonly contextWindowCache = new Map<string, ContextWindowEntry>()
+
+  private readonly contextOverflowByCandidate = new Map<string, { tokens: number; at: number }>()
 
   constructor(private readonly ctx: Context, private readonly options: AggregateAdapterOptions) {
     super()
@@ -1438,6 +1473,7 @@ export class AggregateAdapter extends LlmAdapter {
     // 用户看到的窗口与压缩阈值**长期错误**（本适配器刚修的就是这类缺陷）。
     this.capabilityCache.clear()
     this.contextWindowCache.clear()
+    this.contextOverflowByCandidate.clear()
     this.capabilityFailureCache.clear()
     this.capabilityInFlight.clear()
     // ⚠️ 空候选成因也随目录失效：它记的是「上一次为什么没有候选」，而目录一变
@@ -2595,22 +2631,27 @@ export class AggregateAdapter extends LlmAdapter {
         // 带图判定必须在闭包里做：`prepareCall` 只拿到 provider/model，拿不到
         // `options.messages`。⚠️ 用与宿主 capability 同一函数（含 tool-result 递归）。
         const hasImage = options.messages.some((message) => contentHasImage(message.content))
-        if (!hasImage) return this.dispatch(targets, options, model)
-        if (imageTargets.length === 0) {
-          // 全池都不支持图片：**如实报错**，不把图降级成文字占位（后者会让模型
-          // 「看到一张图被抹掉」却不知道用户发了什么，属静默丢数据）。
-          throw new LlmError(
-            `aggregate: 「${model}」的候选渠道都不支持图片输入。`
-            + '请换一个支持图片的模型，或去掉图片后重试。',
-            'INVALID_REQUEST',
+        let baseTargets: readonly DispatchTarget[] = targets
+        if (hasImage) {
+          if (imageTargets.length === 0) {
+            // 全池都不支持图片：**如实报错**，不把图降级成文字占位（后者会让模型
+            // 「看到一张图被抹掉」却不知道用户发了什么，属静默丢数据）。
+            throw new LlmError(
+              `aggregate: 「${model}」的候选渠道都不支持图片输入。`
+              + '请换一个支持图片的模型，或去掉图片后重试。',
+              'INVALID_REQUEST',
+            )
+          }
+          // 带图时只用声明支持图片的候选（顺序仍是临期升序）。
+          this.ctx.logger?.warn?.(
+            `[aggregate] 带图请求：改用支持图片的 ${imageTargets.length} 个候选`
+            + `（共 ${targets.length} 个），首个为 ${imageTargets[0]!.provider}（${imageTargets[0]!.realId}）`,
           )
+          baseTargets = imageTargets
         }
-        // 带图时只用声明支持图片的候选（顺序仍是临期升序）。
-        this.ctx.logger?.warn?.(
-          `[aggregate] 带图请求：改用支持图片的 ${imageTargets.length} 个候选`
-          + `（共 ${targets.length} 个），首个为 ${imageTargets[0]!.provider}（${imageTargets[0]!.realId}）`,
-        )
-        return this.dispatch(imageTargets, options, model)
+        const estimatedTokens = estimateAggregateInputTokens(options)
+        const activeTargets = this.filterByContextWindow(baseTargets, estimatedTokens)
+        return this.dispatch(activeTargets, options, model, estimatedTokens)
       },
     }
   }
@@ -2917,10 +2958,12 @@ export class AggregateAdapter extends LlmAdapter {
     )
     const targets: DispatchTarget[] = picked.map((candidate, index) => {
       const capability = capabilities[index]!
-      // ⚠️ 只取 `DispatchTarget` 需要的两项：`capability` 上的 `contextWindow` /
-      //    `resolved` 是本适配器内部的推导中间量，摊进目标对象只会在日志与
-      //    序列化里留下无意义的字段（`resolved` 尤其容易被误读成「这次请求成功了」）。
-      return { ...candidate, efforts: capability.efforts, imageCapable: capability.imageCapable }
+      return {
+        ...candidate,
+        efforts: capability.efforts,
+        imageCapable: capability.imageCapable,
+        ...(capability.contextWindow !== undefined ? { contextWindow: capability.contextWindow } : {}),
+      }
     })
     // ⚠️ 只在**非空**时写缓存：空候选通常意味着「所有渠道都不可用」——那是**瞬时**
     // 状态（如额度刚好用尽、账号正在限流），缓存 60 秒会让用户在这期间即使恢复了
@@ -3636,6 +3679,48 @@ export class AggregateAdapter extends LlmAdapter {
    * 拦下 `UNSUPPORTED_REASONING_EFFORT`。故复用仓库既有的
    * {@link translateReasoningEffort}：不可表达时**不下发该字段**而非抛错。
    */
+  private rememberContextOverflow(provider: string, realId: string, estimatedTokens: number): void {
+    if (estimatedTokens <= 0) return
+    const now = this.options.now?.() ?? Date.now()
+    const key = `${provider}\u0000${realId}`
+    const prev = this.contextOverflowByCandidate.get(key)
+    const tokens = prev !== undefined && now - prev.at < AGGREGATE_CONTEXT_OVERFLOW_TTL_MS
+      ? Math.min(prev.tokens, estimatedTokens)
+      : estimatedTokens
+    this.contextOverflowByCandidate.set(key, { tokens, at: now })
+  }
+
+  private exceedsCandidateWindow(target: DispatchTarget, estimatedTokens: number, now: number): boolean {
+    if (estimatedTokens <= 0) return false
+    if (target.contextWindow !== undefined && estimatedTokens > target.contextWindow) return true
+    const key = `${target.provider}\u0000${target.realId}`
+    const overflow = this.contextOverflowByCandidate.get(key)
+    if (overflow !== undefined) {
+      if (now - overflow.at < AGGREGATE_CONTEXT_OVERFLOW_TTL_MS) {
+        if (estimatedTokens >= overflow.tokens) return true
+      } else {
+        this.contextOverflowByCandidate.delete(key)
+      }
+    }
+    return false
+  }
+
+  private filterByContextWindow(
+    targets: readonly DispatchTarget[],
+    estimatedTokens: number,
+  ): readonly DispatchTarget[] {
+    if (estimatedTokens <= 0 || targets.length <= 1) return targets
+    const now = this.options.now?.() ?? Date.now()
+    const fitting = targets.filter((target) => !this.exceedsCandidateWindow(target, estimatedTokens, now))
+    if (fitting.length === 0 || fitting.length === targets.length) return targets
+    this.ctx.logger?.warn?.(
+      `[aggregate] 长上下文请求（约 ${Math.round(estimatedTokens / 1000)}k token）：跳过 `
+      + `${targets.length - fitting.length} 个上下文窗口不足的候选，`
+      + `改用 ${fitting.length} 个匹配候选（首个为 ${fitting[0]!.provider}（${fitting[0]!.realId}））`,
+    )
+    return fitting
+  }
+
   private dispatch(
     targets: readonly DispatchTarget[],
     options: GenerateOptions,
@@ -3644,6 +3729,7 @@ export class AggregateAdapter extends LlmAdapter {
      * 记录**归属**（P3：徽标按虚拟模型分别记忆，规格 §6.3 的 P3「每虚拟模型一条」）。
      */
     modelKey: string,
+    estimatedTokens = 0,
   ): AsyncIterable<StreamChunk> {
     const self = this
     return (async function* () {
@@ -4036,6 +4122,9 @@ export class AggregateAdapter extends LlmAdapter {
             )
             throw error
           }
+          if (error instanceof LlmError && error.code === 'CONTEXT_WINDOW_EXCEEDED' && estimatedTokens > 0) {
+            self.rememberContextOverflow(target.provider, target.realId, estimatedTokens)
+          }
           if (index + 1 < targets.length) {
             self.ctx.logger?.warn?.(
               `[aggregate] ${target.provider}（${target.realId}）失败，切换下一个候选：${String(error)}`,
@@ -4101,6 +4190,7 @@ interface DispatchTarget extends RankedCandidate {
    * 与全仓「未知不编造」一致。
    */
   imageCapable: boolean
+  contextWindow?: number
 }
 
 /**
