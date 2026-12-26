@@ -83,7 +83,8 @@ export function DoubaoCookieModal({ onClose, onImportCookie, importing, importEr
   React.createElement('div', { className: 'dim-jh-modalActions' },
     React.createElement('button', {
       type: 'button',
-      className: 'dim-jh-btn dim-jh-btnPrimary',
+      className: 'dim-jh-btn',
+      'data-kind': 'primary',
       disabled: !ready,
       onClick: () => { if (ready && onImportCookie) onImportCookie(cookieText.trim()) },
     }, importing ? '导入中…' : '导入账号'),

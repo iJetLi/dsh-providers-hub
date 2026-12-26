@@ -20,7 +20,6 @@ import {
 import {
   probeAutoclawLocalCredential,
   refreshAutoclawToken,
-  testAutoclawConnection,
   sendAutoclawVerificationCode,
   loginAutoclawWithCode,
   startAutoclawSmsLoginFlow,

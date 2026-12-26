@@ -68,7 +68,8 @@ export function MarvisLoginModal({ error, busy, onQq, onWechat, onImport, onClos
   React.createElement('div', { className: 'dim-jh-modalActions' },
     React.createElement('button', {
       type: 'button',
-      className: 'dim-jh-btn dim-jh-btnPrimary',
+      className: 'dim-jh-btn',
+      'data-kind': 'primary',
       disabled: !!busy,
       onClick: () => { if (onQq) onQq() },
     }, busy ? '处理中…' : 'QQ 登录'),
