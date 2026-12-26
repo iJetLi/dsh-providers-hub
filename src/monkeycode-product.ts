@@ -122,7 +122,7 @@ export const MONKEYCODE: MonkeycodeProduct = {
 }
 
 /**
- * MonkeyCode 国际站的产品常量。
+ * MonkeyCode 国际站的产品常量（展示名 `MonkeyCode (国际版)`）。
  *
  * ⚠️ **契约同构但未真机验证**：`proxy.monkeycode-ai.net/v1/models` 实测同样
  * 返回 405（与国内站逐字节一致的行为），`/api/v1/users/models` 同样要求登录，
@@ -132,7 +132,7 @@ export const MONKEYCODE: MonkeycodeProduct = {
  */
 export const MONKEYCODE_INTL: MonkeycodeProduct = {
   id: 'monkeycodeintl',
-  displayName: 'MonkeyCode 国际版',
+  displayName: 'MonkeyCode (国际版)',
   gatewayBaseUrl: 'https://proxy.monkeycode-ai.net/v1',
   gatewayMessagesPath: '/messages',
   platformBaseUrl: 'https://monkeycode-ai.net',

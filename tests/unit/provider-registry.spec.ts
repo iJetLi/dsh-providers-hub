@@ -161,6 +161,33 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
     expect(descriptorOf('buddy')?.label).toBe('CodeBuddy (腾讯)')
     expect(descriptorOf('nope')).toBeUndefined()
   })
+
+  it('★ 渠道命名规范：去国内地域后缀、国际版后缀统一为 (国际版)、双站排序国内在前', async () => {
+    for (const d of PROVIDER_REGISTRY) {
+      expect(d.label, `${d.id} 不得含国内地域后缀或不统一国际后缀`).not.toMatch(/\((中国版|国内版|国际)\)|国际站/)
+    }
+    const intlIds = [
+      'workbuddy', 'qoder', 'minimaxintl', 'autoclawintl',
+      'monkeycodeintl', 'agnescodeintl', 'todayintl', 'qwenworkintl', 'magicrewintl',
+    ]
+    for (const id of intlIds) {
+      expect(descriptorOf(id)?.label, `${id} 必须以 (国际版) 结尾`).toMatch(/ \(国际版\)$/)
+    }
+    const { buildRailSections } = await import('../../plugin-src/client/provider-toggle.js')
+    const sorted = buildRailSections(PROVIDER_REGISTRY, {}).channels.map((p: { id: string }) => p.id)
+    const pairs: Array<[string, string]> = [
+      ['qodercn', 'qoder'],
+      ['minimax', 'minimaxintl'],
+      ['today', 'todayintl'],
+      ['monkeycode', 'monkeycodeintl'],
+      ['agnescode', 'agnescodeintl'],
+      ['autoclaw', 'autoclawintl'],
+      ['qwenwork', 'qwenworkintl'],
+    ]
+    for (const [cn, intl] of pairs) {
+      expect(sorted.indexOf(cn), `${cn} 必须排在 ${intl} 之前`).toBeLessThan(sorted.indexOf(intl))
+    }
+  })
 })
 
 describe('★★ 同族两站必须成对同构（国内站 / 国际站）', () => {

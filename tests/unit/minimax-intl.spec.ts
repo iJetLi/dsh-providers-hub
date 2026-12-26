@@ -121,9 +121,8 @@ function recorder(response: () => Response): { seen: string[]; fetcher: typeof f
 describe('★ 双站点产品配置：两站只差声明的那几个字段', () => {
   it('中国版：id / 展示名 / 主机 / region / ref 前缀', () => {
     expect(MINIMAX.id).toBe('minimax')
-    // ⚠️ 加国际站后展示名**必须带括注** —— 否则左栏会是
-    // 「MiniMax Code」+「MiniMax Code (国际版)」，用户看不出前者是国内站。
-    expect(MINIMAX.displayName).toBe('MiniMax Code (中国版)')
+    // ⚠️ 加国际站后展示名曾带括注区分两站；命名规范统一后国内站不带后缀。
+    expect(MINIMAX.displayName).toBe('MiniMax Code')
     expect(MINIMAX.accountHost).toBe('https://account.minimax.cn')
     expect(MINIMAX.apiHost).toBe('https://agent.minimax.cn')
     expect(MINIMAX.region).toBe('cn')
@@ -176,7 +175,7 @@ describe('★ 双站点产品配置：两站只差声明的那几个字段', () 
   })
 
   it('registry 里两站各占一条，且能力声明相同（余额 + 每日签到）', () => {
-    expect(descriptorOf('minimax')?.label).toBe('MiniMax Code (中国版)')
+    expect(descriptorOf('minimax')?.label).toBe('MiniMax Code')
     expect(descriptorOf('minimaxintl')?.label).toBe('MiniMax Code (国际版)')
     expect(descriptorOf('minimaxintl')?.logoClass).toBe('minimaxintl')
     expect(descriptorOf('minimaxintl')?.settingsNamespace).toBe('llm-minimaxintl')

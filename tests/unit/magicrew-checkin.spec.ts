@@ -613,7 +613,7 @@ describe('★★ MAGICREW_INTL 的字段值（国际站不能照抄国内站的�
   it('webOrigin / host / displayName 三项都与国内站不同', () => {
     expect(MAGICREW_INTL.webOrigin).toBe('https://www.magicrew.ai')
     expect(MAGICREW_INTL.host).toBe('https://magic-service.magicrew.ai')
-    expect(MAGICREW_INTL.displayName).toBe('MagiCrew')
+    expect(MAGICREW_INTL.displayName).toBe('MagiCrew (国际版)')
     // 反向自检：三项都不得等于国内站的值（复制粘贴错误会三处同时错）。
     expect(MAGICREW_INTL.webOrigin).not.toBe(MAGICREW.webOrigin)
     expect(MAGICREW_INTL.host).not.toBe(MAGICREW.host)

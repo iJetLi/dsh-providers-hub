@@ -23,6 +23,7 @@
  * ```
  * 'CodeArts (华为云)' → ['CodeArts', '华为云']
  * 'MiniMax Code'     → ['MiniMax Code']        // 无括注
+ * 'Qoder'             → ['Qoder']               // 无括注主名
  * 'Qoder (中国版)'    → ['Qoder']               // 「中国版」被排除，见下
  * ```
  *

@@ -36,7 +36,7 @@ export function TodayCookieModal({
 }) {
   const isIntl = provider === 'todayintl'
   const siteUrl = isIntl ? 'https://today.ai' : 'https://todayai.cn'
-  const siteLabel = isIntl ? 'Today (国际版)' : 'Today (国内版)'
+  const siteLabel = isIntl ? 'Today (国际版)' : 'Today'
 
   const [mode, setMode] = React.useState('cookie')
   const [cookieText, setCookieText] = React.useState('')

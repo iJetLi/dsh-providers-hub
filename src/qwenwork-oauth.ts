@@ -686,7 +686,7 @@ export async function importQwenworkDesktopCredential(
   if (!authFile || !localStateFile) {
     const dirs = product.desktopUserDataDirs.map((d) => `%APPDATA%\\${d}`).join(' 或 ')
     const hint = product.site === 'cn'
-      ? '（若本机只装了国际站桌面端，请改用「千问办公国际版」渠道导入或网页授权 / PAT 登录）'
+      ? '（若本机只装了国际站桌面端，请改用「千问办公 (国际版)」渠道导入或网页授权 / PAT 登录）'
       : ''
     return { ok: false, reason: `未在${dirs} 找到桌面端 auth-v2.dat 与 Local State 文件：请确认本机已安装并登录对应站点的千问办公桌面端${hint}` }
   }

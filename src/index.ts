@@ -3422,7 +3422,7 @@ export function apply(ctx: Context): void {
         balance: {
           kind: 'buddy',
           selector: qoderBalanceSelector,
-          lockedError: qoderLockedError('Qoder'),
+          lockedError: qoderLockedError('Qoder (国际版)'),
           reportPickedAccount: true,
           // ⚠️ 免费模型**必须**跳过「锁定 + 临期积分」这道门（与 buddy / trae
           //    同因，见 `credential-resolver.ts:359-365` 的长注释）：
@@ -3486,7 +3486,7 @@ export function apply(ctx: Context): void {
   // tool_calls、错误帧不抛错）修两遍。
   // 服务名由 `${product.id}Auth` 派生，注册为 `ctx.qodercnAuth`（product id
   // `qodercn` 全小写、不带连字符 —— 按变量名驼峰惯例拼会得到大小写不符的名字）。
-  // 不注册斜杠命令：入口在 Jet Hub 的「Qoder (中国版)」面板。
+  // 不注册斜杠命令：入口在 Jet Hub 的「Qoder」面板（qodercn，国际版为 `Qoder (国际版)`）。
   const qoderCn = new QoderAuth(ctx, { product: QODER_CN })
   const qoderCnAdapter = registerQoderLlm(ctx, {
     credentialRef: credentialRef(QODER_CN.defaultCredentialRef),
@@ -3522,7 +3522,7 @@ export function apply(ctx: Context): void {
         balance: {
           kind: 'buddy',
           selector: qoderCnBalanceSelector,
-          lockedError: qoderLockedError('Qoder (中国版)'),
+          lockedError: qoderLockedError('Qoder'),
           reportPickedAccount: true,
           // 同国际版：免费模型不受「锁定永久积分」约束（判据在适配器里）。
           isFreeModel: (modelId) => qoderCnAdapter.isFreeModel(modelId),
@@ -4219,7 +4219,7 @@ export function apply(ctx: Context): void {
         balance: {
           kind: 'buddy',
           selector: minimaxBalanceSelector,
-          lockedError: minimaxLockedError('MiniMax Code (中国版)', 'minimax'),
+          lockedError: minimaxLockedError('MiniMax Code', 'minimax'),
           // ⚠️ 本家没有模型级免费概念（产品表零 `isFree` 字段，上游目录也不返回）。
           isFreeModel: NO_FREE_MODEL,
           /**

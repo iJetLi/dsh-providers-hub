@@ -6971,7 +6971,7 @@ function ProviderPanel({
         return;
       }
       await loadAccounts();
-      setProbeNotice({ tone: 'ok', text: `已从本机浏览器导入${provider === 'magicrewintl' ? 'MagiCrew 国际版' : '超级麦吉'}账号。`, details: [] });
+      setProbeNotice({ tone: 'ok', text: `已从本机浏览器导入${provider === 'magicrewintl' ? 'MagiCrew (国际版)' : '超级麦吉'}账号。`, details: [] });
     } catch (caught) {
       // ⚠️ 错误**留在弹窗内**（同 submitOpencodeEntry）：把整个账号列表切成
       //    错误态会让用户刚看的说明与失败原因一起消失，只能刷新重试。
@@ -9781,7 +9781,7 @@ function BaizhiLoginModal({ error, busy, onBrowse, onManual, onClose }) {
   );
 }
 function MonkeycodeLoginModal({ provider, error, busy, onBrowse, onManual, onClose }) {
-  const siteName = provider === 'monkeycodeintl' ? 'MonkeyCode 国际站' : 'MonkeyCode';
+  const siteName = provider === 'monkeycodeintl' ? 'MonkeyCode (国际版)' : 'MonkeyCode';
   return React.createElement('div', {
       className: 'dim-jh-modalOverlay',
       onClick: (e) => {
