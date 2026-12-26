@@ -10,6 +10,10 @@ import { createHash } from 'node:crypto'
 import { codeartsImagePart, codeartsVisionModel, registerCodeArtsLlm, PROVIDER as CODEARTS_PROVIDER } from './llm-adapter.js'
 // ⚠️ `analyzeImage`：让纯文本模型也能看图（2026-10-21）。模块头有完整判据链。
 import { installAnalyzeImage } from './analyze-image.js'
+// ⚠️ `analyzeImage` 的全局开关读取器接线（设置页开关 ⇄ 逐请求摘除）：判据与
+//    运行时执行点都在 `codearts-vision.ts`（叶子模块，不能 import pool，故由本
+//    接线层单向灌入读取器）。
+import { setAnalyzeImageEnabledReader } from './codearts-vision.js'
 import { selectPrewarmProviders, startCatalogPrewarm } from './catalog-prewarm.js'
 import { broadcastCatalogChanged } from './catalog-broadcast.js'
 import { registerBuddyLlm } from './buddy-adapter.js'
@@ -1405,6 +1409,11 @@ export function apply(ctx: Context): void {
 
   const service = new CodeArtsAuth(ctx)
   const pool = new AccountPool(ctx)
+  // ⚠️ `analyzeImage` 全局开关（设置页 ⇄ 运行时）：传**函数**不是快照 ——
+  //    摘除包装与工具 execute 兜底在**每次请求**上现读，设置页切换立即生效，
+  //    无需重启（与 `setRequestIntervalConfigSource` / `nativeWebSearchEnabled`
+  //    同一条「每次现读」约定）。
+  setAnalyzeImageEnabledReader(() => pool.analyzeImageEnabled())
   /**
    * 渠道级 / 模型级主动请求间隔（GitHub issue #230）：配置来源接到
    * `AccountPool` 的既有设置读取上（**不新开存储**）。

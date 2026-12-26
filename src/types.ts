@@ -2412,6 +2412,30 @@ export interface RpcNativeSearchSetEnabledResponse {
   enabled: boolean
 }
 
+/** RPC: 「analyzeImage 识图工具」总开关的读取响应。 */
+export interface RpcAnalyzeImageGetEnabledResponse {
+  /**
+   * `true`（默认）= `analyzeImage` 按既有行为注册并注入 codearts 文本模型的路由；
+   * `false` = 工具全局不启用（逐请求从所有渠道的工具表里摘掉，execute 兜底拒绝）。
+   */
+  enabled: boolean
+}
+
+/** RPC: 「analyzeImage 识图工具」总开关写入请求。 */
+export interface RpcAnalyzeImageSetEnabledRequest {
+  enabled: boolean
+}
+
+/**
+ * RPC: 「analyzeImage 识图工具」总开关写入响应。
+ *
+ * ⚠️ 回传的是**落盘后重读的值**，不是请求里的值 —— 与 `gateway.setEnabled`
+ * 同取向：客户端一律以后端回传为准，不做乐观更新。
+ */
+export interface RpcAnalyzeImageSetEnabledResponse {
+  enabled: boolean
+}
+
 /** RPC: 「ZCode 会话负载均衡」开关的读取响应。 */
 export interface RpcSessionBalanceGetEnabledResponse {
   /**

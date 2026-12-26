@@ -496,6 +496,16 @@ export class AccountPool {
    */
   private sessionBalanceCache = true
   /**
+   * 「analyzeImage 识图工具」总开关的进程内副本。
+   *
+   * 缺键语义是**启用**（与 {@link nativeWebSearchCache} 同一方向）：本功能先于
+   * 开关上线，默认开才与升级前行为一致。
+   *
+   * ⚠️ 与 {@link nativeWebSearchCache} 同级、**不需要**独立文档：丢失本键的唯一
+   * 后果是回到启用，用户再关一次即可。
+   */
+  private analyzeImageCache = true
+  /**
    * 「严格手动顺序」开关表的进程内副本（{@link StrictManualOrderMap}）。
    *
    * 缺键语义是**关闭**（= 升级前行为：先按积分到期档位、档内才看手动顺序）。
@@ -729,6 +739,8 @@ export class AccountPool {
       this.nativeWebSearchCache = state.nativeWebSearchEnabled !== false
       // 会话负载均衡开关同理：老文档没有该键 → 保持默认启用。
       this.sessionBalanceCache = state.sessionBalanceEnabled !== false
+      // analyzeImage 识图工具开关同理：老文档没有该键 → 保持默认启用。
+      this.analyzeImageCache = state.analyzeImageEnabled !== false
       // 面板入口同理：老文档没有该键（或值是脏值）→ 回到默认「仅侧栏」。
       // 过一遍 sanitize：store 层的 load 已归一，这里再判一次是因为老契约
       // 后端可能绕过 schema 直接给出原始文档。
@@ -884,6 +896,10 @@ export class AccountPool {
         //    漏键会让用户明确关闭的「会话负载均衡」在任何一次其它写入时被抹掉，
         //    重启后静默回到开启。
         sessionBalanceEnabled: this.sessionBalanceCache,
+        // ⚠️ **必须带上本键**（与 `nativeWebSearchEnabled` 同一个整体替换陷阱）：
+        //    漏键会让用户明确关闭的「analyzeImage 识图工具」在任何一次其它写入时
+        //    被抹掉，重启后静默回到启用。
+        analyzeImageEnabled: this.analyzeImageCache,
         // ⚠️ **必须带上本键**（与上面几个新键是同一个 `replace` 整体替换陷阱）：
         //    漏键 ⇒ 用户开过的「严格手动顺序」在**任何**一次其它写入时被抹掉，
         //    重启后静默回到余额分档优先（用户只看到「拖拽又不灵了」）。
@@ -1573,6 +1589,40 @@ export class AccountPool {
     this.loaded = true
     if (this.store.kind === 'memory') {
       this.ctx.logger?.warn?.('[jet-hub] 无持久化后端，原生搜索开关仅本次会话有效')
+      return
+    }
+    await this.queueStoreSave()
+  }
+
+  /**
+   * 「analyzeImage 识图工具」总开关当前是否启用。
+   *
+   * 缺键语义为**启用**（见 {@link analyzeImageCache}）。
+   *
+   * ⚠️ 调用方（`codearts-vision.ts` 的进程级读取器 ⇒ 逐请求摘除包装与工具
+   * `execute` 兜底）**必须每次现读**，不能缓存返回值：用户随时可能在 Jet Hub
+   * 设置页切换（与 {@link nativeWebSearchEnabled} 同一条约定）。
+   */
+  analyzeImageEnabled(): boolean {
+    this.ensureLoaded()
+    return this.analyzeImageCache
+  }
+
+  /**
+   * 打开/关闭「analyzeImage 识图工具」并落盘。
+   *
+   * 关闭后该工具**全局不启用**：适配器层的逐请求摘除包装会把 `analyzeImage`
+   * 从**所有**路由（含 codearts）的工具表里摘掉，模型在工具表里看不到它；
+   * 工具自身的 `execute` 也兜底拒绝（覆盖不经过摘除包装的直调路径）。
+   * 两侧都是每次现读 ⇒ 热切换立即生效，无需重启。
+   */
+  async setAnalyzeImageEnabled(enabled: boolean): Promise<void> {
+    this.ensureLoaded()
+    if (this.analyzeImageCache === enabled) return
+    this.analyzeImageCache = enabled
+    this.loaded = true
+    if (this.store.kind === 'memory') {
+      this.ctx.logger?.warn?.('[jet-hub] 无持久化后端，analyzeImage 开关仅本次会话有效')
       return
     }
     await this.queueStoreSave()

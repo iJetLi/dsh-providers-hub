@@ -258,6 +258,105 @@ export function codeartsVisionModel(): string {
   return CODEARTS_VISION_MODEL
 }
 
+// ===== 「analyzeImage 识图工具」全局开关（2026-12-26 用户要求）=====
+//
+// ⚠️ **为什么住在这个叶子模块**：本模块是「无依赖叶子」，而开关的消费方
+//（**注册/注销**、逐请求摘除包装 {@link withAnalyzeImageScoping}、工具自身
+// `execute` 兜底）都需要读它；开关的**权威数据**在 `AccountPool`（持久化设置），
+// 直接 import 会成环。故沿用本模块 {@link setCodeartsImageModels} 的既有先例：
+// **运行时可变的进程级状态住在叶子模块，由接线层（`src/index.ts`）单向灌入**。
+//
+// ⚠️ **读取器必须每次现读**（与 `nativeWebSearchEnabled` 同一条约定）：
+// `src/index.ts` 传入的是 `() => pool.analyzeImageEnabled()` 这个**函数**，不是
+// 布尔快照 —— 用户随时可能在 Jet Hub 设置页切换。
+//
+// ⚠️⚠️ **必须动注册，不能只摘 `options.tools`**（2026-12-26 真实缺陷）：
+//
+// 曾以为「逐请求摘掉 `options.tools` 里的这一项」就等于工具对模型不可见 —— **错**。
+// 宿主请求里的工具表**不是** `options.tools`，而是 agent-loop 的
+// `buildRequest(config, preparedCall, assembly.tools)`：`assembly.tools` 由
+// `systemPrompt.assemble()` 从 **tool registry**（`ToolStep.capture` →
+// `tools.getAll(agent)`）编译而来，**在适配器 dispatch 之前就已定稿**；
+// `dsh-llm` 的 `dispatch(options)` 拿到的 `options.tools` 只是它的下游副本。
+// 更关键的是 `buildRequest` 还会据工具表变化给会话追加 `developer/message`
+//（`tool-addition` / `tool-removal`）—— 这条**本身就是注入上下文的提醒**。
+//
+// 症状（用户实测）：「设置里关了开关，会话里模型仍被告知有 `analyzeImage` 可用」。
+//
+// ⇒ 关闭的唯一正确做法是**真的不注册**：`tools.register()` 返回精确 disposer
+//（宿主契约），关掉时调它撤销注册、打开时重新注册。见
+// `analyze-image.ts` 的 {@link installAnalyzeImage}。
+//
+// 另外两道判据**保留**（纵深防御，不是替代）：
+// ① 逐请求摘除（{@link withAnalyzeImageScoping} 的全局关分支）—— 覆盖「刚关掉、
+//    本轮会话的工具表已固化」这类时序窗口，以及非本插件注册的 provider；
+// ② 工具 `execute` 兜底 —— 覆盖 PTC `run_code` 之类直接点名调用的路径。
+// 环境变量闸 `DSH_DISABLE_ANALYZE_IMAGE` 仍是「进程启动即不注册」的应急语义。
+
+/** 全局开关读取器；`undefined` = 未接线（默认恒启用，与升级前行为一致）。 */
+let analyzeImageEnabledReader: (() => boolean) | undefined
+
+/**
+ * 开关**变化**的订阅者（注册层用：关掉要注销、打开要重新注册）。
+ *
+ * ⚠️ 为什么需要它：注册是**一次性**动作，而设置页随时可能改。读取器只能回答
+ * 「现在开不开」，无法通知「刚变了」。故另开一条轻量订阅：`src/index.ts` 在
+ * 设置写入后调 {@link notifyAnalyzeImageEnabledChanged}，注册层据此增删工具。
+ */
+const analyzeImageEnabledListeners = new Set<() => void>()
+
+/**
+ * 订阅「开关变化」（返回退订函数）。
+ *
+ * 注册层订阅它来做真正的注册/注销；写入方（`src/jet-hub-rpc.ts` 的
+ * `analyzeImage.setEnabled`）调 {@link notifyAnalyzeImageEnabledChanged}。
+ */
+export function onAnalyzeImageEnabledChanged(listener: () => void): () => void {
+  analyzeImageEnabledListeners.add(listener)
+  return () => { analyzeImageEnabledListeners.delete(listener) }
+}
+
+/**
+ * 通知所有订阅者「开关刚变了」（由设置写入路径调用）。
+ *
+ * ⚠️ 单个订阅者抛错**不得**影响其余订阅者，也不得上抛到 RPC —— 设置已经落盘成功，
+ * 因注册层异常而报「保存失败」会让用户以为没生效。
+ */
+export function notifyAnalyzeImageEnabledChanged(): void {
+  for (const listener of [...analyzeImageEnabledListeners]) {
+    try {
+      listener()
+    } catch {
+      /* 订阅者各自的失败自行记日志；这里只保证不互相牵连。 */
+    }
+  }
+}
+
+/**
+ * 灌入全局开关读取器（由 `src/index.ts` 在 `apply()` 里调用一次）。
+ *
+ * ⚠️ 传**函数**不是快照：见上方「读取器必须每次现读」的说明。
+ */
+export function setAnalyzeImageEnabledReader(reader: () => boolean): void {
+  analyzeImageEnabledReader = reader
+}
+
+/** 清掉读取器（**仅供单测隔离**；生产不要调用）。 */
+export function resetAnalyzeImageEnabledReader(): void {
+  analyzeImageEnabledReader = undefined
+  analyzeImageEnabledListeners.clear()
+}
+
+/**
+ * 「analyzeImage 识图工具」全局开关当前是否启用。
+ *
+ * 未接线（单测 / 极早期）时恒为 `true` —— 宁可多挂一个工具，也不能因为接线
+ * 缺席就静默砍掉在用的能力。
+ */
+export function analyzeImageGloballyEnabled(): boolean {
+  return analyzeImageEnabledReader === undefined ? true : analyzeImageEnabledReader() !== false
+}
+
 /**
  * 「专用 VL 模型」的 id 形态：`VL` 作为独立的一段（`kimi-k2.6-vl` / `Qwen3-VL-235B`）。
  *
@@ -331,6 +430,29 @@ export function shouldOfferAnalyzeImage(
   return !isVision(model)
 }
 
+/**
+ * 把 `analyzeImage` 从工具表里**无条件**摘掉（纯函数；不判路由）。
+ *
+ * ⚠️ 这是 {@link stripAnalyzeImageTool} 的「无条件」半边，二者共用同一段摘除
+ * 实现（唯一实现，避免两处判据漂移）；全局开关关闭时由
+ * {@link withAnalyzeImageScoping} 对**所有**路由走本函数。
+ *
+ * ⚠️ 三条纪律与 {@link stripAnalyzeImageTool} 完全一致：
+ * 1. **不原地改**调用方的对象与数组；只在真的要摘时才产生新对象；
+ * 2. **该保留时返回同一个对象**（引用相等）；
+ * 3. **只动这一个名字**，其余工具逐字透传。
+ */
+export function stripAnalyzeImageToolEverywhere<T extends AnalyzeImageScopedOptions>(options: T): T {
+  // ⚠️ `options?.tools` 容忍 undefined（宿主极小概率直传空）：此时无事可摘，
+  //    原样返回 —— 与 `withRoutedProvider` 对空 options 的透传取向一致。
+  const tools = options?.tools
+  if (tools === undefined || tools.length === 0) return options
+  const kept = tools.filter((tool) => tool?.name !== ANALYZE_IMAGE_TOOL)
+  // 本来就没有这一项 ⇒ 不要为了「空操作」制造新对象
+  if (kept.length === tools.length) return options
+  return { ...options, tools: kept }
+}
+
 /** {@link stripAnalyzeImageTool} 读到的字段（`GenerateOptions` 的最小形状）。 */
 export interface AnalyzeImageScopedOptions {
   readonly provider?: string
@@ -353,12 +475,7 @@ export interface AnalyzeImageScopedOptions {
  */
 export function stripAnalyzeImageTool<T extends AnalyzeImageScopedOptions>(options: T): T {
   if (shouldOfferAnalyzeImage(options.provider, options.model)) return options
-  const tools = options.tools
-  if (tools === undefined || tools.length === 0) return options
-  const kept = tools.filter((tool) => tool?.name !== ANALYZE_IMAGE_TOOL)
-  // 本来就没有这一项 ⇒ 不要为了「空操作」制造新对象
-  if (kept.length === tools.length) return options
-  return { ...options, tools: kept }
+  return stripAnalyzeImageToolEverywhere(options)
 }
 
 /** {@link withAnalyzeImageScoping} 需要的适配器形状（只声明用到的成员）。 */
@@ -424,6 +541,14 @@ export function withAnalyzeImageScoping<T extends object>(
     options: AnalyzeImageScopedOptions,
     preparedProvider: unknown,
   ): AnalyzeImageScopedOptions => {
+    // ⚠️ **全局开关关闭 ⇒ 任何路由都摘**（无条件）：这是「analyzeImage 识图工具」
+    //    设置开关的运行时执行点 —— 每次请求现读（热切换立即生效），不再看路由。
+    //    ⚠️ 放在路由判断**之前**：关闭时连 codearts 路由也要摘，且不需要 provider
+    //    归属（摘除本身不依赖路由），也别为它制造 `{...options}` 浅拷贝。
+    if (!analyzeImageGloballyEnabled()) {
+      if (options === undefined || options === null) return options as AnalyzeImageScopedOptions
+      return stripAnalyzeImageToolEverywhere(options)
+    }
     if (typeof options?.provider === 'string' && options.provider.length > 0) {
       return stripAnalyzeImageTool(options)
     }

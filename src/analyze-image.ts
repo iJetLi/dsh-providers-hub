@@ -52,6 +52,8 @@ import { codeartsVisionModel } from './llm-adapter.js'
 import {
   ANALYZE_IMAGE_TOOL,
   shouldOfferAnalyzeImage,
+  analyzeImageGloballyEnabled,
+  onAnalyzeImageEnabledChanged,
 } from './codearts-vision.js'
 
 export { ANALYZE_IMAGE_TOOL, shouldOfferAnalyzeImage }
@@ -75,9 +77,19 @@ const ANALYZE_PROMPT = [
   '只描述你实际看到的内容；看不清就直说看不清，不要编造。',
 ].join('\n')
 
-/** `tools.register` 的最小形状（本插件不依赖 `dsh-tools`，见模块头）。 */
+/**
+ * `tools.register` 的最小形状（本插件不依赖 `dsh-tools`，见模块头）。
+ *
+ * ⚠️ **`register()` 必须返回 disposer**（宿主契约：`register(tool): () => void`，
+ * 返回的就是撤销该工具（含其 guidance section）的**精确** disposer）。
+ * 设置页的「analyzeImage 识图工具」开关靠它做真正的注册/注销 —— 见下方
+ * {@link installAnalyzeImage} 的模块头「为什么必须动注册」。
+ *
+ * ⚠️ 宿主真实返回值是函数；但本仓库的单测替身可能 `return undefined`，
+ * 故类型上放宽为可选，接线处再判。
+ */
 interface ToolRegistrar {
-  register(tool: unknown): void
+  register(tool: unknown): (() => void) | undefined
   get?(name: string, scope?: unknown): unknown
 }
 
@@ -284,6 +296,8 @@ export function installAnalyzeImage(
   ctx.inject(['tools', 'attachments'], (scope) => {
     const tools = (scope as unknown as { tools: ToolRegistrar }).tools
     if (tools === undefined || typeof tools.register !== 'function') return
+
+    // ⚠️⚠️ 应急闸（环境变量）是**进程级**的：设了就整个生命周期都不注册，不看设置开关。
     if (analyzeImageDisabledByEnv()) {
       // ⚠️ 必须**留一条日志**：否则「工具不见了」与「注册静默失败」两种形态同形，
       //    而后者正是本工具栽过一次的坑（`tools.register()` 中断 ⇒ 零日志）。
@@ -292,66 +306,107 @@ export function installAnalyzeImage(
       )
       return
     }
-    tools.register(defineToolLiteral({
-      name: ANALYZE_IMAGE_TOOL,
-      description:
-        'Analyse image or images the user attached in this turn and return a text description '
-        + '(OCR text, objects, layout, colors). Use it when the current model cannot read images '
-        + 'directly and the user attached a picture.',
-      // ⚠️⚠️ 这里**必须**是完整的空对象 schema `{type:'object',properties:{}}`，
-      //    **不能**写 `{}`（2026-10-23 真实报障，buddy/workbuddy 每轮 400）。
-      //
-      //    取证链：① 落盘 `request/header` 里 280 个工具**唯一**一个 parameters
-      //    不是 `{type:'object',…}` 的就是本工具；② 同会话同一份 283 工具清单，
-      //    qoder/codearts/loomy 全部正常、只有 buddy/workbuddy 硬 400；③ 真机 A/B
-      //    （`scripts/probe-buddy-tool-schema.mts`）：同账号同消息，`{}` → 400
-      //    `invalid function call parameters`，`{type:'object',properties:{}}` → 200，
-      //    两站各自复现；④ 整份 280 工具清单原样 400、只改这一个 schema 就 200。
-      //
-      //    上游原文把「工具定义的参数结构不合规」直接点了名：
-      //    `{"code":11129,"msg":"invalid function call parameters"}`。
-      //    ⚠️ 宿主校验器 `assertSupportedJsonSchema({})` **不报错** —— 「宿主接受」
-      //    与「上游接受」是两件事，别再用宿主那一格当证据。
-      parameters: { type: 'object', properties: {} },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            description: { type: 'string' },
+
+    /**
+     * 当前注册出来的工具的**精确 disposer**（`tools.register()` 的返回值）。
+     *
+     * ⚠️ 不能用「disposer 是否为 undefined」判断「是否已注册」：宿主契约返回函数，
+     * 但单测替身可能 `return undefined` —— 那样会被误判成「未注册」而反复重注册。
+     * 故另用 {@link registered} 这个**独立的**状态位。
+     */
+    let disposeTool: (() => void) | undefined
+    /** 是否已注册（与 `disposeTool` 是否为 undefined 解耦，理由见上）。 */
+    let registered = false
+
+    /**
+     * 按**当前设置**对齐注册状态（幂等）。
+     *
+     * ⚠️⚠️ 这是「设置页开关」唯一的正经执行点（2026-12-26 用户实测缺陷）：
+     * 只摘适配器层的 `options.tools` **改不到注入上下文的工具声明** —— 宿主的
+     * 工具表来自 `systemPrompt.assemble()` 编译的 `assembly.tools`（tool registry），
+     * 且 `buildRequest` 会据工具表变化追加 `tool-addition` / `tool-removal` 的
+     * `developer/message`。详见 `codearts-vision.ts` 的模块头长注释。
+     */
+    const syncRegistration = (): void => {
+      const shouldRegister = analyzeImageGloballyEnabled()
+      if (shouldRegister && !registered) {
+        disposeTool = tools.register(defineToolLiteral({
+          name: ANALYZE_IMAGE_TOOL,
+          description:
+            'Analyse image or images the user attached in this turn and return a text description '
+            + '(OCR text, objects, layout, colors). Use it when the current model cannot read images '
+            + 'directly and the user attached a picture.',
+          // ⚠️⚠️ 这里**必须**是完整的空对象 schema `{type:'object',properties:{}}`，
+          //    **不能**写 `{}`（2026-10-23 真实报障，buddy/workbuddy 每轮 400）。
+          //    取证链见 `codearts-vision.ts` 模块头与 `docs/agent-notes/providers-trae.md`。
+          parameters: { type: 'object', properties: {} },
+          output: {
+            schema: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                description: { type: 'string' },
+              },
+              // ⚠️⚠️ `required` 是 **object 节点**的关键字，取值是**字符串数组**；
+              //   写在 `type: 'string'` 的子节点上不合法（Gitee IKPZW7）。
+              required: ['description'],
+            },
+            // ⚠️⚠️ `output.render` 的返回契约是 `ContentBlock[]`，**不是字符串**
+            //   （Gitee IL3R2D）：PTC 的 `commit()` 直接对 `parked.result.content`
+            //   调 `.some()`，返回字符串 ⇒ `TypeError` ⇒ 宿主 fatal。
+            render: (_args: unknown, value: { description: string }): Array<{ type: 'text'; text: string }> => [
+              { type: 'text', text: value.description },
+            ],
           },
-          // ⚠️⚠️ `required` 是 **object 节点**的关键字，取值是**字符串数组**；
-          //   写在 `type: 'string'` 的子节点上不合法。宿主
-          //   `dsh-tools/lib/index.js` 的 `checkSchemaNode()` 有一张
-          //   「关键字 → 允许类型」对照表（`required: ['object']`），逐节点检查后抛
-          //   `JsonSchemaError: schema.properties.description.required is not supported
-          //   on type "string"` ⇒ `tools.register()` 整个中断 ⇒ 工具不可用
-          //   （Gitee IKPZW7，2026-10-23；症状是启动日志一条 error、工具静默消失）。
-          required: ['description'],
-        },
-        // ⚠️⚠️ `output.render` 的返回契约是 `ContentBlock[]`，**不是字符串**
-        //   （Gitee IL3R2D）：DSH 的 `dsh-tool-registry-ptc` 在 `commit()` 里直接对
-        //   `parked.result.content` 调 `.some()`；返回字符串 ⇒
-        //   `TypeError: parked.result.content.some is not a function` ⇒ 宿主 fatal、
-        //   当前轮 disposed。在 `run_code`（PTC）里调一次 analyzeImage 即可触发。
-        render: (_args: unknown, value: { description: string }): Array<{ type: 'text'; text: string }> => [
-          { type: 'text', text: value.description },
-        ],
-      },
-      isConcurrencySafe: () => false,
-      async execute(_args: unknown, exec: AnalyzeExec) {
-        // ⚠️ 逐次再判一次路由：工具在列表里存在 ≠ 当前模型还需要它。
-        //    （VL 模型自己就能看图，给它这个工具是多余的一次往返。）
-        const route = routeOf(exec)
-        if (!shouldOfferAnalyzeImage(route?.provider, route?.model)) {
-          throw new Error(
-            `${ANALYZE_IMAGE_TOOL}: 当前模型（${route?.provider ?? '?'}/${route?.model ?? '?'}）`
-            + '不需要这个工具 —— 它能直接读图，或不属于 codearts。',
+          isConcurrencySafe: () => false,
+          async execute(_args: unknown, exec: AnalyzeExec) {
+            // ⚠️ 全局开关兜底：注册已随开关注销，这里是 PTC `run_code` 之类
+            //    直接点名调用路径的最后闸门（判据与 `codearts-vision.ts` 同源）。
+            if (!analyzeImageGloballyEnabled()) {
+              throw new Error(
+                `${ANALYZE_IMAGE_TOOL}: 已在 Jet Hub 设置中关闭（识图工具总开关）。`
+                + '如需使用，请在 Jet Hub 设置页重新打开「analyzeImage 识图工具」。',
+              )
+            }
+            // ⚠️ 逐次再判一次路由：工具在列表里存在 ≠ 当前模型还需要它。
+            //    （VL 模型自己就能看图，给它这个工具是多余的一次往返。）
+            const route = routeOf(exec)
+            if (!shouldOfferAnalyzeImage(route?.provider, route?.model)) {
+              throw new Error(
+                `${ANALYZE_IMAGE_TOOL}: 当前模型（${route?.provider ?? '?'}/${route?.model ?? '?'}）`
+                + '不需要这个工具 —— 它能直接读图，或不属于 codearts。',
+              )
+            }
+            return { description: await runAnalyzeImage(exec, deps) }
+          },
+        }))
+        registered = true
+        log?.info?.(`[codearts-auth] ${ANALYZE_IMAGE_TOOL} 已注册。`)
+      } else if (!shouldRegister && registered) {
+        // ⚠️ 必须调 disposer 真正撤销：只置状态位会让工具留在注册表里。
+        try {
+          disposeTool?.()
+          log?.info?.(
+            `[codearts-auth] ${ANALYZE_IMAGE_TOOL} 已按设置关闭并从注册表注销（对话里不再出现该工具）。`,
+          )
+        } catch (error) {
+          log?.info?.(
+            `[codearts-auth] ${ANALYZE_IMAGE_TOOL} 注销失败：${String(error)}`,
           )
         }
-        return { description: await runAnalyzeImage(exec, deps) }
-      },
-    }))
+        disposeTool = undefined
+        registered = false
+      }
+    }
+
+    // 启动即对齐一次（关闭态下根本不注册 ⇒ 不存在「先注册再撤」的窗口）。
+    syncRegistration()
+    // 设置页每次切换都会通知；同步执行，保证下一次 `systemPrompt.assemble()` 已生效。
+    const off = onAnalyzeImageEnabledChanged(syncRegistration)
+    // ⚠️ 订阅必须随 scope 卸载回收（本仓纪律：自建监听一律挂卸载钩子）。
+    if (typeof (scope as { effect?: unknown }).effect === 'function') {
+      ;(scope as unknown as { effect: (fn: () => () => void) => void }).effect(() => off)
+    }
   })
 }
 

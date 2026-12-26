@@ -114,6 +114,7 @@ import { WIRED_EXPIRY_PROVIDERS } from './aggregate-expiry.js'
 //   接线清单与理由见 `src/model-catalog.ts` 的 `invalidateCatalogCache` 注释。
 import { AGGREGATE_PROVIDER } from './aggregate-adapter.js'
 import { invalidateCatalogCache } from './model-catalog.js'
+import { notifyAnalyzeImageEnabledChanged } from './codearts-vision.js'
 // ⚠️ 类型导入：`promotionCandidates()` 的返回形状住在 `promotion-tooltip.ts`（与展示层
 //    共用同一份类型，避免「服务端一套、客户端一套」的漂移）。该模块**零 DOM、
 //    零网络**，宿主侧与浏览器侧都 import 它。
@@ -487,6 +488,9 @@ import type {
   RpcNativeSearchGetEnabledResponse,
   RpcNativeSearchSetEnabledRequest,
   RpcNativeSearchSetEnabledResponse,
+  RpcAnalyzeImageGetEnabledResponse,
+  RpcAnalyzeImageSetEnabledRequest,
+  RpcAnalyzeImageSetEnabledResponse,
   RpcReasoningDefaultGetEnabledResponse,
   RpcReasoningDefaultSetEnabledRequest,
   RpcReasoningDefaultSetEnabledResponse,
@@ -13874,6 +13878,40 @@ function registerJetHubEndpoints(
           + `${req.enabled ? '' : '（所有渠道改用 DeepSeek 官方搜索）'}`,
         )
         const value: RpcNativeSearchSetEnabledResponse = { enabled: pool.nativeWebSearchEnabled() }
+        return { ok: true, value }
+      }
+
+      // ── 「analyzeImage 识图工具」总开关（Jet Hub 设置页的开关）──
+      //
+      // 语义：**开**（默认）= `analyzeImage` 按既有行为注册并注入 codearts 文本
+      // 模型的路由；**关** = 工具全局不启用 —— 逐请求从**所有**渠道的工具表里
+      // 摘掉（`codearts-vision.ts` 的 `withRoutedProvider` 全局关分支），工具自身
+      // `execute` 兜底拒绝。两侧都每次现读 ⇒ 热切换立即生效，无需重启。
+      case 'analyzeImage.getEnabled': {
+        const value: RpcAnalyzeImageGetEnabledResponse = { enabled: pool.analyzeImageEnabled() }
+        return { ok: true, value }
+      }
+
+      case 'analyzeImage.setEnabled': {
+        const req = payload as RpcAnalyzeImageSetEnabledRequest
+        // ⚠️ 与 `gateway.setEnabled` 同约定：**不做默认值猜测** ——
+        // 默认成 true 会静默打开用户特意关闭的开关。
+        if (typeof req.enabled !== 'boolean') {
+          return { ok: false, error: { code: 'bad-request', message: '非空布尔 enabled 必填' } }
+        }
+        await pool.setAnalyzeImageEnabled(req.enabled)
+        // ⚠️⚠️ **必须显式通知注册层**（2026-12-26 真实缺陷的修法）：
+        // 摘除包装与 execute 兜底虽然每次现读，但**注入上下文的工具声明**来自
+        // 注册表（`systemPrompt.assemble` 的 `assembly.tools`）—— 只改开关不注销，
+        // 模型仍会被告知「有这个工具」（且 `buildRequest` 会追加
+        // `tool-addition`/`tool-removal` 的 developer/message 提醒）。
+        // 故这里必须让 `installAnalyzeImage` 的订阅者真正注册/注销一次。
+        notifyAnalyzeImageEnabledChanged()
+        ctx.logger.info(
+          `[jet-hub] ${req.enabled ? '打开' : '关闭'}analyzeImage 识图工具`
+          + `${req.enabled ? '' : '（该工具全局不启用：所有渠道的工具表不再注入，直调兜底拒绝）'}`,
+        )
+        const value: RpcAnalyzeImageSetEnabledResponse = { enabled: pool.analyzeImageEnabled() }
         return { ok: true, value }
       }
 

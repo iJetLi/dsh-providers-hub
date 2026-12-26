@@ -14962,7 +14962,42 @@ export function JetHubPage({ rpcCall }) {
               : null,
             React.createElement('p', { className: 'dim-jh-settingsNote' },
               '开启后思考更充分，但思考 token 计入输出、与正文共享额度，'
-              + '长回答更早触顶、首字更慢。感觉太慢可以关掉这一项。')))));
+              + '长回答更早触顶、首字更慢。感觉太慢可以关掉这一项。')),
+          // ⑥ analyzeImage 识图工具总开关（2026-12-26 用户要求）。
+          //
+          // ⚠️ 与「渠道原生搜索」同构：不做乐观更新、读取失败降级为默认值
+          //（开）并给出失败提示（与思考强度同一取向）、切换失败回读对齐。
+          React.createElement('div', { className: 'dim-jh-settingsSection' },
+            React.createElement('div', { className: 'dim-jh-settingsSectionTitle' }, 'analyzeImage 识图工具'),
+            React.createElement('label', {
+              className: analyzeImageFailed
+                ? 'dim-jh-settingsToggleLine dim-jh-settingsToggleLineFailed'
+                : 'dim-jh-settingsToggleLine',
+              title: (analyzeImageFailed
+                ? '⚠️ 开关状态读取失败（多为宿主还在运行旧代码），当前显示的是默认值（开启）。'
+                  + '请完全退出并重新打开 DSH 后再试。'
+                : 'analyzeImage：让纯文本模型也能看图的识图工具（图片经识图模型两段式中转）。'
+                  + '关闭后该工具全局不启用：所有渠道的工具表都不再注入它，模型看不到也无法调用。'),
+            },
+              React.createElement('input', {
+                type: 'checkbox',
+                className: 'dim-jh-switch',
+                checked: analyzeImageOn,
+                // 与「渠道原生搜索」同取向：读取失败时**不禁用**，让用户仍能切一次
+                //（切一次成功就说明宿主其实是新的，失败提示自然消失）。
+                disabled: analyzeImageBusy,
+                onChange: (event) => void toggleAnalyzeImage(event.target.checked),
+              }),
+              React.createElement('span', { className: 'dim-jh-settingsToggleText' },
+                '启用 analyzeImage 识图工具（让纯文本模型也能看图）')),
+            analyzeImageFailed
+              ? React.createElement('div', { className: 'dim-jh-settingsInlineFail', role: 'alert' },
+                '⚠️ 读取不到开关状态（宿主可能仍在运行旧代码）。请完全退出并重新打开 DSH。')
+              : null,
+            React.createElement('p', { className: 'dim-jh-settingsNote' },
+              '开（默认）：codearts 的纯文本模型可以借助该工具识图，与现在的行为一致。'
+              + '关：工具全局不启用 —— 所有渠道发给上游的工具表不再包含 analyzeImage，'
+              + '模型看不到它；已注册的直调路径也会被明确拒绝。')))));
           // 模型同步已移到「网关」面板（2026-11-11，用户实测设置在弹窗里找不到）：
           // 同步的就是网关的模型目录，入口跟着目录走才符合直觉。
   }
@@ -15089,6 +15124,55 @@ export function JetHubPage({ rpcCall }) {
   }, [rpcCall, loadReasoningDefaultStatus]);
 
   React.useEffect(() => { void loadReasoningDefaultStatus(); }, [loadReasoningDefaultStatus]);
+
+  /**
+   * 「analyzeImage 识图工具」总开关（2026-12-26 用户要求）。
+   *
+   * 与 {@link toggleNativeSearch} / `toggleReasoningDefault` **逐字同构**：
+   * 不做乐观更新、读取失败降级为默认值（开）并标记失败、切换失败时回读一次
+   * 与服务端对齐。
+   *
+   * ⚠️ 默认 `true` 而不是 `false`：本功能先于开关上线，读取未回来之前显示「开」
+   * 才与用户此刻的实际体验一致（显示「关」会让他以为功能已经没了）。
+   */
+  const [analyzeImageOn, setAnalyzeImageOn] = React.useState(true);
+  const [analyzeImageBusy, setAnalyzeImageBusy] = React.useState(false);
+  const [analyzeImageFailed, setAnalyzeImageFailed] = React.useState(false);
+
+  const loadAnalyzeImageStatus = React.useCallback(async () => {
+    try {
+      const res = await rpcCall('analyzeImage.getEnabled', {});
+      if (!mounted.current) return;
+      setAnalyzeImageOn(res?.enabled !== false);
+      setAnalyzeImageFailed(false);
+    } catch (caught) {
+      // ⚠️ 宿主可能还是旧代码（没有这条 RPC）⇒ 记 warn 并保留默认「开」，
+      //    不要弹错误：功能本身照常在跑（旧宿主里它是硬编码开启的）。
+      console.warn('[jet-hub] load analyzeImage status failed:', caught);
+      if (!mounted.current) return;
+      setAnalyzeImageOn(true);
+      setAnalyzeImageFailed(true);
+    }
+  }, [rpcCall]);
+
+  const toggleAnalyzeImage = React.useCallback(async (nextEnabled) => {
+    setAnalyzeImageBusy(true);
+    try {
+      const res = await rpcCall('analyzeImage.setEnabled', { enabled: nextEnabled });
+      if (!mounted.current) return;
+      setAnalyzeImageOn(res?.enabled !== false);
+      setAnalyzeImageFailed(false);
+    } catch (caught) {
+      console.error('[jet-hub] toggle analyzeImage failed:', caught);
+      if (!mounted.current) return;
+      // 保留原状态：重新拉一次以确保与服务端一致。
+      await loadAnalyzeImageStatus();
+    } finally {
+      if (mounted.current) setAnalyzeImageBusy(false);
+    }
+  }, [rpcCall, loadAnalyzeImageStatus]);
+
+  React.useEffect(() => { void loadAnalyzeImageStatus(); }, [loadAnalyzeImageStatus]);
 
   /**
    * 「新建账号时自动打开浏览器授权页」开关的写入（2026-11-23）。

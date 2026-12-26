@@ -599,6 +599,21 @@ export interface JetHubState {
    */
   sessionBalanceEnabled?: boolean
   /**
+   * 「analyzeImage 识图工具」总开关（2026-12-26 用户要求）。
+   *
+   * 语义：**开**（默认）= `analyzeImage` 工具按既有行为注册并随 codearts 文本模型
+   * 的请求注入工具表；**关** = 该工具**全局不启用** —— 逐请求从**所有**渠道的
+   * 工具表里摘掉（不只非 codearts 路由），工具自身 `execute` 也兜底拒绝。
+   *
+   * ⚠️ 缺键语义为**启用**：本功能先于开关存在，默认开才与用户升级前看到的、
+   * 已经在用的效果一致 —— 反过来（默认关）等于悄悄把在用的能力撤销了。
+   *
+   * ⚠️ 与 `nativeWebSearchEnabled` 同级、**可以**住在这里：老版本代码整体重写
+   * `state.json` 时丢掉本键，后果仅是**回到启用**，用户再关一次即可（可逆、
+   * 且方向保守：不会静默改掉任何已发出的请求行为）。
+   */
+  analyzeImageEnabled?: boolean
+  /**
    * 「轮换起点」：某 provider 在某**会话**下指定的起始账号。
    *
    * 语义：**只把选号轮换的起点挪到该账号**，不改任何选号策略 ——
@@ -876,6 +891,9 @@ export const jetHubSchema = Schema.object({
   // 「ZCode 会话负载均衡」：默认开启（2026-10-30 用户要求）。关闭 = ZCode
   // 回到「手动顺序首个可用账号」的既有语义。判据在 sanitizeSessionBalanceEnabled。
   sessionBalanceEnabled: Schema.boolean().default(true),
+  // 「analyzeImage 识图工具」总开关：默认开启（功能先于开关上线）。
+  // 取值合法性由 sanitizeAnalyzeImageEnabled 在读写两侧统一判。
+  analyzeImageEnabled: Schema.boolean().default(true),
   // 「严格手动顺序」：**默认关闭**（= 升级前行为：余额分档优先、档内看手动顺序）。
   // ⚠️ 用 `Schema.dict(Schema.any())` 与 `providerClosed` 同款：schema 只负责类型，
   // 取值合法性由 `sanitizeStrictManualOrder` 在**读写两侧**统一判（老契约后端不
@@ -1002,6 +1020,21 @@ export function sanitizeNativeWebSearchEnabled(raw: unknown): boolean {
  * 不是用户意图。
  */
 export function sanitizeSessionBalanceEnabled(raw: unknown): boolean {
+  return raw !== false
+}
+
+/**
+ * 归一化「analyzeImage 识图工具」总开关（{@link JetHubState.analyzeImageEnabled}）。
+ *
+ * 判据与 {@link sanitizeNativeWebSearchEnabled} **逐字同构**（`raw !== false`）：
+ * 只有显式 `false` 才算关闭，其余（缺键 / `true` / 字符串 / 对象 / 数组）一律按
+ * 启用处理。
+ *
+ * ⚠️ 方向不能反。文档缺失、被手工编辑成脏值、或老版本代码整体重写时丢了本键，
+ * 都必须**回到默认启用** —— 本功能先于开关上线，默认关会让所有老用户升级后
+ * 识图工具静默消失，只会看到「模型突然看不了图」，却不知道是自己没开过开关。
+ */
+export function sanitizeAnalyzeImageEnabled(raw: unknown): boolean {
   return raw !== false
 }
 
@@ -1888,6 +1921,7 @@ class SettingsStore implements JetHubStore {
         gatewayAllowLan?: unknown
         nativeWebSearchEnabled?: unknown
         sessionBalanceEnabled?: unknown
+        analyzeImageEnabled?: unknown
         strictManualOrder?: unknown
         creditWindows?: unknown
         subagentAssignments?: unknown
@@ -1923,6 +1957,8 @@ class SettingsStore implements JetHubStore {
       nativeWebSearchEnabled: sanitizeNativeWebSearchEnabled(value.nativeWebSearchEnabled),
       // 老文档没这个键 → 启用（2026-10-30 用户要求的默认方向）。
       sessionBalanceEnabled: sanitizeSessionBalanceEnabled(value.sessionBalanceEnabled),
+      // 老文档没这个键 → 启用（功能先于开关上线，默认开才与升级前行为一致）。
+      analyzeImageEnabled: sanitizeAnalyzeImageEnabled(value.analyzeImageEnabled),
       // 老文档没这个键 → 空表（= 全部走余额分档，升级前行为）。
       strictManualOrder: sanitizeStrictManualOrder(value.strictManualOrder),
       // 老文档没这个键 → 空表（= 全部回落环境变量/默认）。
@@ -1990,6 +2026,10 @@ class SettingsStore implements JetHubStore {
       //    `replace` 整体替换陷阱）：漏键会让用户明确关闭的「ZCode 会话负载
       //    均衡」在任何一次其它写入时被抹掉，重启后**静默回到开启**。
       sessionBalanceEnabled: state.sessionBalanceEnabled !== false,
+      // ⚠️ **必须带上本键**（与 `nativeWebSearchEnabled` 同因，是同一个
+      //    `replace` 整体替换陷阱）：漏键会让用户明确关闭的「analyzeImage 识图
+      //    工具」在任何一次其它写入时被抹掉，重启后**静默回到启用**。
+      analyzeImageEnabled: state.analyzeImageEnabled !== false,
       // ⚠️⚠️ **必须带上本键**（与前几个新键是**同一个** `replace` 整体替换陷阱）：
       //    漏键 ⇒ 用户开过的「严格手动顺序」在**任何**一次其它写入（改账号 / 改黑名单
       //    / 改网关 / 拖顺序 / 切面板入口）时被抹掉，重启后**静默回到余额分档优先**。
@@ -2408,6 +2448,7 @@ class FileStore implements JetHubStore {
         gatewayAllowLan?: unknown
         nativeWebSearchEnabled?: unknown
         sessionBalanceEnabled?: unknown
+        analyzeImageEnabled?: unknown
         strictManualOrder?: unknown
         creditWindows?: unknown
         subagentAssignments?: unknown
@@ -2451,6 +2492,8 @@ class FileStore implements JetHubStore {
         nativeWebSearchEnabled: sanitizeNativeWebSearchEnabled(value.nativeWebSearchEnabled),
         // 老文档没这个键 → 启用，与升级前行为一致。
         sessionBalanceEnabled: sanitizeSessionBalanceEnabled(value.sessionBalanceEnabled),
+        // 老文档没这个键 → 启用（功能先于开关上线，默认开才与升级前行为一致）。
+        analyzeImageEnabled: sanitizeAnalyzeImageEnabled(value.analyzeImageEnabled),
         // 老文档没这个键 → 空表（= 全部走余额分档，与升级前行为一致）。
         strictManualOrder: sanitizeStrictManualOrder(value.strictManualOrder),
         // 老文档没这个键 → 空表（= 全部回落环境变量/默认）。
@@ -2569,6 +2612,8 @@ class FileStore implements JetHubStore {
         nativeWebSearchEnabled: true,
         // 同上：恢复出的文档不含会话负载均衡开关信息 → 启用（与全新安装一致）。
         sessionBalanceEnabled: true,
+        // 同上：恢复出的文档不含 analyzeImage 开关信息 → 启用（与全新安装一致）。
+        analyzeImageEnabled: true,
         // 同上：恢复出的文档不含严格手动顺序信息 → 空表（与全新安装一致）。
         strictManualOrder: {},
         creditWindows: {},
