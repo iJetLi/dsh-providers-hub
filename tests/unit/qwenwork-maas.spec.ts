@@ -882,4 +882,44 @@ describe('Task 2 修复契约：默认超时 / 401 T1 自愈 / code / invalidate
           : 'unknown'
     expect(h['x-mm-device-type']).toBe(expected)
   })
+
+  it('Fix Round 1：TTL 秒/毫秒判定（ttl/expires_in 及 <100000 按秒）与 ttl_ms 异常小值夹紧 30000ms', async () => {
+    const now = 1_700_000_000_000
+    type TtlCase = 'clamp' | 'ttl_3600' | 'ttl_90000' | 'ttl_120000' | 'expires_7200' | 'ttlms_1800'
+    let mode: TtlCase = 'clamp'
+    const { fetchImpl } = makeFetchMock(() => {
+      const base = 'https://maas-ttl2.example.com'
+      if (mode === 'clamp') return jsonResponse({ access_token: 't2-c1', base_url: base, ttl_ms: 500 })
+      if (mode === 'ttl_3600') return jsonResponse({ access_token: 't2-c2', base_url: base, ttl: 3600 })
+      if (mode === 'ttl_90000') return jsonResponse({ access_token: 't2-c3', base_url: base, ttl: 90_000 })
+      if (mode === 'ttl_120000') return jsonResponse({ access_token: 't2-c4', base_url: base, ttl: 120_000 })
+      if (mode === 'expires_7200') return jsonResponse({ access_token: 't2-c5', base_url: base, expires_in: 7200 })
+      return jsonResponse({ access_token: 't2-c6', base_url: base, ttl_ms: 1800 })
+    })
+    const broker = makeBroker({ fetchImpl, now: () => now })
+
+    const c1 = await broker.resolve('fix-ttl-clamp')
+    expect(c1.ttlMs).toBe(30_000)
+    expect(c1.expiresAtMs).toBe(now + 30_000)
+
+    mode = 'ttl_3600'
+    const c2 = await broker.resolve('fix-ttl-3600')
+    expect(c2.ttlMs).toBe(3_600_000)
+
+    mode = 'ttl_90000'
+    const c3 = await broker.resolve('fix-ttl-90000')
+    expect(c3.ttlMs).toBe(90_000_000)
+
+    mode = 'ttl_120000'
+    const c4 = await broker.resolve('fix-ttl-120000')
+    expect(c4.ttlMs).toBe(120_000)
+
+    mode = 'expires_7200'
+    const c5 = await broker.resolve('fix-ttl-expires-7200')
+    expect(c5.ttlMs).toBe(7_200_000)
+
+    mode = 'ttlms_1800'
+    const c6 = await broker.resolve('fix-ttlms-1800')
+    expect(c6.ttlMs).toBe(1800)
+  })
 })

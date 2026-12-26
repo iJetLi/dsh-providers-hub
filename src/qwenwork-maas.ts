@@ -175,15 +175,24 @@ function resolveGatewayOrigin(hostEndpoint: string, fallbackGateway: string): st
   return fallbackGateway.replace(/\/+$/, '')
 }
 
-/** 兼容 ttl_ms、ttlMs（毫秒）与 ttl、expires_in（秒，<=86400 视为秒）。 */
+const MIN_TTL_MS = 30_000
+/** 非 *_ms 键名的 TTL 数值低于该阈值时按秒解释（>= 阈值视为已是毫秒）。 */
+const TTL_SECONDS_THRESHOLD = 100_000
+
+/**
+ * 兼容 ttl_ms、ttlMs（毫秒）与 ttl、expires_in（非 *_ms 键名）。
+ * 单位归一：来源键名非 *_ms 且数值 < 100000 时按秒转毫秒（如 ttl: 90000 → 90000000ms），
+ * >= 100000 视为毫秒保持（如 ttl: 120000 → 120000ms）。
+ * 明确的 ttl_ms/ttlMs 若数值异常小（< 1000）夹紧到 MIN_TTL_MS，防止 1.8s 过度轮换。
+ */
 function extractTtlMs(payload: unknown): number | undefined {
-  const ttlMsField = positiveNumber(unwrapField(payload, 'ttl_ms'))
-  if (ttlMsField !== undefined) return ttlMsField
-  const camelTtl = positiveNumber(unwrapField(payload, 'ttlMs'))
-  if (camelTtl !== undefined) return camelTtl
+  for (const key of ['ttl_ms', 'ttlMs']) {
+    const ms = positiveNumber(unwrapField(payload, key))
+    if (ms !== undefined) return ms < 1000 ? MIN_TTL_MS : ms
+  }
   for (const key of ['expires_in', 'ttl']) {
-    const sec = positiveNumber(unwrapField(payload, key))
-    if (sec !== undefined) return sec <= 86_400 ? sec * 1000 : sec
+    const value = positiveNumber(unwrapField(payload, key))
+    if (value !== undefined) return value < TTL_SECONDS_THRESHOLD ? value * 1000 : value
   }
   return undefined
 }
