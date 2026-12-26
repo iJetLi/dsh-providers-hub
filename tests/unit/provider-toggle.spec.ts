@@ -453,7 +453,8 @@ describe('供应商开关的接线（源码级回归）', () => {
       .toMatch(/^provider === 'minimaxintl'\s*\?\s*React\.createElement\('div',\s*\{\s*className: 'dim-jh-probeNotice'\s*\}/)
     expect(notice, '说明不得设 data-tone').not.toContain("'data-tone'")
     expect(notice, '说明必须提及地理分流与代理配置')
-      .toMatch(/MiniMax 国际站按出口 IP 所在国家\/地区分流/)
+      // PR #317 统一展示名：与 `src/minimax.ts` 的 `describeMinimaxGeoRoute` 同口径
+      .toMatch(/MiniMax Code \(国际版\)按出口 IP 所在国家\/地区分流/)
     expect(notice, '说明必须给出代理出口切换路径')
       .toContain('请通过「渠道代理」、账号卡片「代理」或「设置 → 网络与代理」将出口切换至海外 IP。')
     expect(notice, '说明不得出现 Markdown 星号').not.toContain('**')

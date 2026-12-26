@@ -2483,7 +2483,7 @@ export function apply(ctx: Context): void {
           `${displayName}：无法确认是否有可用账号。已锁定永久积分，而本次余额查询未能全部完成`
           + `（${foldReasonErrors(reason.errors)}）。这些账号**可能仍有**「${days} 天内到期」`
           + '的积分 —— 请重试，或在 Jet Hub 的对应面板检查凭据是否失效。'
-          + '⚠️ **国际站**另有地理分流风险：`agent.minimax.io` 会按出口 IP 把大陆来源'
+          + '⚠️ **国际版**另有地理分流风险：`agent.minimax.io` 会按出口 IP 把大陆来源'
           + ' 307 到中国站，而中国站不认国际站 token ⇒ 表现为余额查询恒失败'
           + '（issue IKMEVG）；请通过代理将出口 IP 切换到海外（右上角「渠道代理」、'
           + '账号卡片「代理」或「设置 → 网络与代理」）。',

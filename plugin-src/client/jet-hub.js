@@ -8184,7 +8184,7 @@ function ProviderPanel({
       React.createElement('span', { className: 'dim-jh-providerSwitchThumb' }))),
       provider === 'minimaxintl'
         ? React.createElement('div', { className: 'dim-jh-probeNotice' },
-            'MiniMax 国际站按出口 IP 所在国家/地区分流：出口 IP 被判成中国区（内网或无法解析的地址同样会被判成中国区）时，请求会被重定向到中国站，导致「余额查询失败」「模型不可用」（凭据本身正常）。请通过「渠道代理」、账号卡片「代理」或「设置 → 网络与代理」将出口切换至海外 IP。')
+            'MiniMax Code (国际版)按出口 IP 所在国家/地区分流：出口 IP 被判成中国区（内网或无法解析的地址同样会被判成中国区）时，请求会被重定向到中国站，导致「余额查询失败」「模型不可用」（凭据本身正常）。请通过「渠道代理」、账号卡片「代理」或「设置 → 网络与代理」将出口切换至海外 IP。')
         : null,
       // ⚠️ 2026-10-26 用户要求「信息应该在按钮行上方行，而不是下方行」：
       //    面板级状态提示（探测结果 / 锁定状态 / 领取结果 / 新手任务 / 登录链接 /
