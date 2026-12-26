@@ -17,7 +17,6 @@ import {
 import {
   AUTOCLAW_REFRESH_PATH,
   AUTOCLAW_REFRESH_FALLBACK_PATH,
-  AUTOCLAW_MODEL_CONFIG_PATH,
   AUTOCLAW_REQUEST_TIMEOUT_MS,
   calculateAutoclawSign,
   cleanBearerToken,
@@ -825,43 +824,6 @@ export async function refreshAutoclawToken(
   }
 
   throw lastError ?? new Error('AutoClaw token refresh failed on all endpoints')
-}
-
-/**
- * 校验 AutoClaw 凭据是否连通可用。
- */
-export async function testAutoclawConnection(
-  accessToken: string,
-  options?: {
-    product?: AutoclawProduct
-    fetchImpl?: typeof fetch
-    accountId?: string
-  },
-): Promise<boolean> {
-  const product = options?.product ?? AUTOCLAW
-  const fetcher = options?.fetchImpl ?? getChannelFetcher(product.id, options?.accountId ?? '')
-  const ts = Math.floor(Date.now() / 1000).toString()
-  const sign = calculateAutoclawSign(product.appId, ts, product.appKey)
-  const cleanAccess = cleanBearerToken(accessToken)
-
-  const url = `${product.apiBase}${AUTOCLAW_MODEL_CONFIG_PATH}`
-  try {
-    const resp = await fetcher(url, {
-      method: 'GET',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Auth-Appid': product.appId,
-        'X-Auth-TimeStamp': ts,
-        'X-Auth-Sign': sign,
-        'X-Authorization': `Bearer ${cleanAccess}`,
-      },
-      signal: AbortSignal.timeout(15_000),
-    })
-
-    return resp.ok
-  } catch {
-    return false
-  }
 }
 
 // ── 手机短信验证码快速登录模式 ──
