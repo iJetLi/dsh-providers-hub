@@ -261,7 +261,7 @@ export function MinimaxIntlProxyModal({ ctx, accountId, onClose, ...props }) {
   return React.createElement(AccountProxyModal, {
     ...props, provider: 'minimaxintl', accountId, onClose,
     title: '设置 MiniMax Code (国际版) 出口代理',
-    hint: 'MiniMax Code (国际版)按出口 IP 分流：中国大陆来源会被转到中国站，而中国站不认国际版账号。',
+    hint: 'MiniMax Code (国际版) 按出口 IP 分流：中国大陆来源会被转到中国站，而中国站不认国际版账号。',
     onSave: (proxy) => ctx.rpc({ method: 'minimaxintl.setProxy', payload: { accountId, proxy } }),
     onTest: (proxy) => ctx.rpc({ method: 'minimaxintl.testProxy', payload: { proxy } }),
     formatResult: (r) => ({

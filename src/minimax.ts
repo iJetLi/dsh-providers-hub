@@ -634,7 +634,7 @@ export function isMinimaxGeoRoute(
  *   ⇒ 有业务错误原文时，**它必须出现在文案里**。
  */
 export function describeMinimaxGeoRoute(detail?: string): string {
-  const base = 'MiniMax Code (国际版)按**出口 IP 所在区域**分流：当前出口 IP 被判成中国区'
+  const base = 'MiniMax Code (国际版) 按**出口 IP 所在区域**分流：当前出口 IP 被判成中国区'
     + '（内网或无法解析的地址也会被判成中国区），请求已被重定向到中国站 —— '
     + '这不是凭据问题。'
     + '请通过代理把出口 IP 切换到海外：可在右上角「渠道代理」、账号卡片「代理」'

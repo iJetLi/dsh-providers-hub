@@ -4495,7 +4495,7 @@ export class AccountPool {
     next[idx] = entry
     await this.writeAccounts(next)
     this.ctx.logger?.info?.(
-      `[jet-hub] 账号 ${accountId} MiniMax Code (国际版)代理 → ${proxyLogText(proxy)}`,
+      `[jet-hub] 账号 ${accountId} MiniMax Code (国际版) 代理 → ${proxyLogText(proxy)}`,
     )
   }
 
