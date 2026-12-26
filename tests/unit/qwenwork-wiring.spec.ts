@@ -129,6 +129,7 @@ describe('F1 index.ts 千问 getAccessToken 与 refresh 回调（行为级）', 
     })
 
     const prevGatewayEnv = process.env.DSH_OPENAI_GATEWAY_ENABLED
+      const prevStateDirEnv = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_OPENAI_GATEWAY_ENABLED = '0'
     try {
       for (const [product, refPrefix, site] of [
@@ -206,6 +207,8 @@ describe('F1 index.ts 千问 getAccessToken 与 refresh 回调（行为级）', 
     } finally {
       if (prevGatewayEnv === undefined) delete process.env.DSH_OPENAI_GATEWAY_ENABLED
       else process.env.DSH_OPENAI_GATEWAY_ENABLED = prevGatewayEnv
+      if (prevStateDirEnv === undefined) delete process.env.DSH_JET_HUB_STATE_DIR
+      else process.env.DSH_JET_HUB_STATE_DIR = prevStateDirEnv
       for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
     }
   }, 60000)

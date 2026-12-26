@@ -375,7 +375,7 @@ export function buildQwenworkResponsesBody(
   if (typeof options.temperature === 'number' && Number.isFinite(options.temperature)) {
     body.temperature = options.temperature
   }
-  // 对齐 openai-responses.ts:366-381（statelessReasoningSummary 路径）：reasoningEffort 有值时写 reasoning。
+  // 对齐参考实现 Responses 转换的 statelessReasoningSummary 路径：reasoningEffort 有值时写 reasoning。
   if (options.reasoningEffort !== undefined) {
     body.reasoning = { effort: options.reasoningEffort, summary: 'auto' }
   }
@@ -741,7 +741,7 @@ export async function* consumeQwenworkResponsesSse(
           const name = asNonEmptyString(item.name) ?? ''
           const slot = tracker.createToolBlock(callId, name)
           indexSlot(slot, itemId ?? itemIdStr, callId, outputIndex)
-          // 参考 openai-responses.ts:255-263：output_item.added 不预置 item.arguments，
+          // 参考 Responses 协议的 output_item.added 语义：output_item.added 不预置 item.arguments，
           // 避免与后续 function_call_arguments.delta 重复拼接；完整参数以 delta 累积、done/completed 兜底。
           if (name !== '') {
             sawToolCalls = true
@@ -881,7 +881,7 @@ function extractGeminiReplayParts(replayState: unknown): GeminiPart[] | undefine
 }
 
 /**
- * 参考 gemini.ts:241-279 buildThinkingConfig 移植。
+ * 移植自参考实现的 buildThinkingConfig。
  * `isReasoning`：参考由目录推理标记传入；本模块入参无该字段，当 `options.reasoningEffort` 显式给出或
  * 模型名属于 gemini 系（gemini-2.5* / gemini-3* 等）时视为推理模型——此时缺省 effort 在参考映射表里
  * default 分支为 `includeThoughts: true`（2.5 为 thinkingBudget 16000，3+ 为 thinkingLevel 'high'）。

@@ -446,6 +446,8 @@ describe('createQwenworkTaskCheckin', () => {
     if (res.kind === 'claimed') {
       expect(res.credit).toBe(30)
       expect(res.coversToday).toBe(true)
+      expect(res.delayedMessage).toContain('今日额度已满')
+      expect(res.delayedMessage).not.toContain('部分任务未成功')
     }
     expect(h.posts()).toHaveLength(6)
   })
