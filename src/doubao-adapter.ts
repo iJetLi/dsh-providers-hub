@@ -75,6 +75,7 @@ import {
 import { createDsmlMarkerNormalizer } from './sse.js'
 import { normalizeHarnessMessages, type HarnessMessageLike } from './message-shape.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
+import { reportLedgerAccount } from './token-ledger.js'
 import { parseDoubaoCredential, type DoubaoCredential } from './doubao.js'
 import {
   buildDoubaoToolContract,
@@ -170,6 +171,9 @@ export interface DoubaoAdapterOptions {
   readonly uploadImages?: DoubaoImageUploader
   /** 仅单测注入。 */
   readonly fetchImpl?: typeof fetch
+  readonly now?: () => number
+  readonly rateLimitCooldownMs?: number
+  readonly rateLimitRetryDelayMs?: number
 }
 
 /** 解析一个字节流为 ByteDance 三行帧的事件序列。 */
@@ -235,6 +239,31 @@ export function doubaoTextDeltaOf(data: string): string {
  * 接入会话复用后这一格**必然发生**：会话过期、用户在网页端删掉它、或换设备。
  */
 export const DOUBAO_CONVERSATION_GONE_CODE = 718013001
+export const DOUBAO_RATE_LIMIT_CODE = 710022004
+export const DOUBAO_RATE_LIMIT_COOLDOWN_MS = 60_000
+export const DOUBAO_RATE_LIMIT_RETRY_DELAY_MS = 1_500
+
+export function isDoubaoStreamRateLimited(error: { code: number; message: string }): boolean {
+  if (error.code === DOUBAO_RATE_LIMIT_CODE) return true
+  return /rate\s*limit|too\s*many\s*requests|请求过于频繁|频率限制|人数过多/i.test(error.message)
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'))
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    ;(timer as unknown as { unref?: () => void }).unref?.()
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new DOMException('The operation was aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 /**
  * ★★ 从 `SSE_ACK` 帧里取 `ack_client_meta.conversation_id`（issue #194）。
@@ -720,6 +749,47 @@ export class DoubaoAdapter extends LlmAdapter {
   private readonly catalogGate: RemoteCatalogGate
   private readonly catalog: ModelCatalog
   private readonly sessionQueues = new Map<string, Promise<void>>()
+  private readonly rateLimitCooldowns = new Map<string, number>()
+
+  private nowMs(): number {
+    return this.options.now?.() ?? Date.now()
+  }
+
+  private rateLimitCooldownMs(): number {
+    const v = this.options.rateLimitCooldownMs
+    return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : DOUBAO_RATE_LIMIT_COOLDOWN_MS
+  }
+
+  private rateLimitRetryDelayMs(): number {
+    const v = this.options.rateLimitRetryDelayMs
+    return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : DOUBAO_RATE_LIMIT_RETRY_DELAY_MS
+  }
+
+  private cooldownKey(accountId: string, modelKey: string): string {
+    return `${accountId}\0${modelKey}`
+  }
+
+  private remainingCooldownMs(accountId: string, modelKey: string): number {
+    const key = this.cooldownKey(accountId, modelKey)
+    const until = this.rateLimitCooldowns.get(key)
+    if (until === undefined) return 0
+    const remain = until - this.nowMs()
+    if (remain <= 0) {
+      this.rateLimitCooldowns.delete(key)
+      return 0
+    }
+    return remain
+  }
+
+  private markSlotRateLimited(accountId: string, modelKey: string): void {
+    const cooldownMs = this.rateLimitCooldownMs()
+    if (cooldownMs <= 0) return
+    this.rateLimitCooldowns.set(this.cooldownKey(accountId, modelKey), this.nowMs() + cooldownMs)
+  }
+
+  private clearSlotRateLimit(accountId: string, modelKey: string): void {
+    this.rateLimitCooldowns.delete(this.cooldownKey(accountId, modelKey))
+  }
   private remoteModels: readonly DoubaoRemoteModel[] = DOUBAO_FALLBACK_MODELS
   private remoteModelsLoaded = false
 
@@ -1013,14 +1083,54 @@ export class DoubaoAdapter extends LlmAdapter {
     const hasTools = tools.length > 0
     // 这一轮真正发给豆包的契约签名：随 SSE_ACK 写进会话缓存，供下一轮判断是否可省略。
     const toolContractSignature = doubaoDeclaredToolsSignature(tools)
-    const slots = await this.options.slots()
-    if (slots.length === 0) {
+    const allSlots = await this.options.slots()
+    if (allSlots.length === 0) {
       throw new LlmError('豆包：还没有可用的账号。请在 Jet Hub 的豆包卡片上扫码登录。', 'MISSING_CREDENTIAL')
     }
+    const validSlots = allSlots.filter(
+      (slot) => typeof slot.credential.cookie === 'string' && slot.credential.cookie.length > 0,
+    )
+    const activeSlots: DoubaoSlot[] = []
+    let minRemainMs = Number.POSITIVE_INFINITY
+    for (const slot of validSlots) {
+      const remain = this.remainingCooldownMs(slot.accountId, remote.key)
+      if (remain > 0) {
+        if (remain < minRemainMs) minRemainMs = remain
+      } else {
+        activeSlots.push(slot)
+      }
+    }
+    if (validSlots.length > 0 && activeSlots.length === 0) {
+      const waitMs = Number.isFinite(minRemainMs) ? Math.max(1_000, minRemainMs) : this.rateLimitCooldownMs()
+      const waitSec = Math.max(1, Math.ceil(waitMs / 1000))
+      throw new LlmError(
+        `豆包：模型 ${remote.key} 全部账号正在限流冷却中（约 ${waitSec} 秒后自动恢复）`,
+        'RATE_LIMIT',
+        { status: 429, providerRetryAfterMs: waitMs },
+      )
+    }
+
+    const attemptSlots = activeSlots.length > 0 ? activeSlots : allSlots
+    const cooldownMs = this.rateLimitCooldownMs()
+    const retryDelayMs = this.rateLimitRetryDelayMs()
     let lastError: LlmError | undefined
-    for (const slot of slots) {
+    const rateLimitedSlots: DoubaoSlot[] = []
+    let retriedAfterBackoff = false
+
+    for (let slotIndex = 0; ; slotIndex += 1) {
+      let slot: DoubaoSlot
+      if (slotIndex < attemptSlots.length) {
+        slot = attemptSlots[slotIndex]!
+      } else if (!retriedAfterBackoff && rateLimitedSlots.length > 0) {
+        retriedAfterBackoff = true
+        await sleepAbortable(retryDelayMs, options.signal)
+        slot = rateLimitedSlots[0]!
+      } else {
+        break
+      }
       options.signal?.throwIfAborted()
       if (typeof slot.credential.cookie !== 'string' || slot.credential.cookie.length === 0) continue
+      reportLedgerAccount(DOUBAO_PROVIDER, slot.accountId)
       /**
        * ★★ **每个账号用自己的会话缓存**（2026-11-29，issue #194）。
        *
@@ -1130,8 +1240,15 @@ export class DoubaoAdapter extends LlmAdapter {
           lastError = new LlmError(
             `豆包：上游返回 HTTP ${response.status}${suffix}`,
             code,
-            { status: response.status },
+            {
+              status: response.status,
+              ...(response.status === 429 && cooldownMs > 0 ? { providerRetryAfterMs: cooldownMs } : {}),
+            },
           )
+          if (response.status === 429) {
+            this.markSlotRateLimited(slot.accountId, remote.key)
+            if (!retriedAfterBackoff) rateLimitedSlots.push(slot)
+          }
           continue
         }
         raw = await response.text()
@@ -1173,6 +1290,7 @@ export class DoubaoAdapter extends LlmAdapter {
       const frames = parseDoubaoFrames(raw)
       const tracker = new DoubaoTextTracker()
       const chunks: StreamChunk[] = []
+      let streamRateLimitedError: LlmError | undefined
       for (const frame of frames) {
         /**
          * ★★ **`SSE_ACK` 里回传的 `conversation_id` 必须存下来**（2026-11-29，issue #194）。
@@ -1231,9 +1349,29 @@ export class DoubaoAdapter extends LlmAdapter {
               'INVALID_REQUEST',
             )
           }
+          if (isDoubaoStreamRateLimited(streamError)) {
+            streamRateLimitedError = new LlmError(
+              `豆包：上游限流（${streamError.code}${detail}）`,
+              'RATE_LIMIT',
+              {
+                status: 429,
+                ...(cooldownMs > 0 ? { providerRetryAfterMs: cooldownMs } : {}),
+              },
+            )
+            break
+          }
           throw new LlmError(`豆包：上游错误 ${streamError.code}${detail}`, 'SERVER')
         }
         for (const chunk of tracker.push(frame)) chunks.push(chunk)
+      }
+      if (streamRateLimitedError !== undefined) {
+        lastError = streamRateLimitedError
+        this.markSlotRateLimited(slot.accountId, remote.key)
+        if (!retriedAfterBackoff) rateLimitedSlots.push(slot)
+        continue
+      }
+      if (retriedAfterBackoff) {
+        this.clearSlotRateLimit(slot.accountId, remote.key)
       }
       if (remote.key.startsWith('person-') && tracker.modelChoice === 'default') {
         deleteDoubaoConversation(conversationKey)
