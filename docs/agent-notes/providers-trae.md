@@ -1791,7 +1791,7 @@ token；该脚本是本地草稿、未入库）：
   3. **不写限流冷却**：`recordsTraeRateLimit('access-rejected') === false`，`TRAE_COOLDOWN_MS['access-rejected'] = 0`（防未知类别 1 小时兜底）；`isTraeTerminalError('access-rejected') === false`（不拉黑账号、不影响续期）。
   4. **错误码与文案说真话**：抛 `LlmError(..., 'INVALID_REQUEST', { status: 422 })`（经 `./llm-error-compat.js`）。
      - **为什么不用 `AUTH`**：`code === 'AUTH'` 会触发宿主 `failureMessage` 把 message 整体替换为「API 密钥无效/请登录」（`docs/agent-notes/client-ui.md` 红线）。
-     - **为什么不用 `RATE_LIMIT` / 429 / 不写「限流」字样**：`DEFAULT_RETRYABLE_CODES` 含 `RATE_LIMIT`（宿主默认自动重试 5 次），`rate-limit-resume.ts` 与 `account-probe.ts` 的正则**不认否定句**（写「非限流」也会命中！），会触发自动续跑与探测风暴。故文案刻意不含 `限流/受限/解禁/重置/配额/额度/rate limit/throttl` 等词，只陈述「上游拒绝了该端点的对话请求（HTTP 403 access_rejected），这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复；请升级到包含此修复的插件版本」。
+     - **为什么不用 `RATE_LIMIT` / 429 / 不写「限流」字样**：`DEFAULT_RETRYABLE_CODES` 含 `RATE_LIMIT`（宿主默认自动重试 5 次），`rate-limit-resume.ts` 与 `account-probe.ts` 的正则**不认否定句**（写「非限流」也会命中！），会触发自动续跑与探测风暴。故文案刻意不含 `限流/受限/解禁/重置/配额/额度/rate limit/throttl` 等词，只陈述「上游拒绝了该端点的对话请求（HTTP 403 access_rejected），这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复」。**尾句已于 2026-12-26（issue #301）改写**：不再写「请升级到包含此修复的插件版本」——那针对的是 12-23 旧端点关闭那一代原因，对已是最新版的用户纯属误导；现改为「上游网关的请求形状校验」+ 请反馈「插件版本 / 模型 / 发生时间 / 原文」，详见下面的 #301 一节。
      - **网关出口实情**：`failureToOpenAiError` 保留 `status: 422`，但 `type` 是 `server_error`（**不是** `invalid_request_error`），`code` 为 `INVALID_REQUEST`；`normalizeUpstreamFailure` 因 `looksLikeMissingModel` 为 false 原样透传。用例直接断言 `gw.status` / `gw.body.error.type` / `gw.body.error.code` 与 `norm.type`。
 
 ### 测试与反向验证
@@ -1810,6 +1810,39 @@ token；该脚本是本地草稿、未入库）：
 - M16/M19 的原「重装 Response」经查是**死代码**（该响应在未命中端点拒绝后会随 refresh 重发被覆盖，失败路径只读 `response.status`）⇒ 按简化方案**删除**，不再有可变异点；保留 P9 锁「401 → refresh → resolveCredential 为空 ⇒ 抛 AUTH 且 `failure.status` 仍是 401」。
 - 未纳入本轮（记录为后续）：401/403 预读 `response.text()` 没有空闲超时/大小上限（P8：body 永不结束时会在预读处挂住）；`{"message":"not access_rejected"}` 仍因子串命中（否定句未收紧，word boundary 也解决不了否定）。
 - PR2（`create_agent_task` 主通道）在此之上把主对话切到官方客户端协议 `/api/agent/v3/create_agent_task`；PR1 合入后即使回退旧通道也能立刻给出真实原因而不是假 `AUTH` 和 60s 冷却。**两个 PR 均已合入 master**（#293 → `c5f87062`，#294 → `1844c277`）：默认走新通道，`DSH_TRAE_CHAT_TRANSPORT=legacy` 可回退。
+
+## 2026-12-26 起的新关卡：缺 `X-Helios` / `X-Medusa` 就被 `access_rejected [U002]`（issue #301）
+
+- **现象**：`create_agent_task` 返回 `HTTP 403 {"code":4011,"message":"access_rejected [U002]"}`（48 字节普通 JSON，非 SSE），在进入模型之前就被拒。旧 `llm_utils_chat` 同一时刻也 403。
+- **本机 A/B（4 个 CN 账号，`kimi-k3.2-flash`，2026-12-26）**：
+
+| 出站头 | 结果 |
+|---|---|
+| 都不带（修前 `buildAgentTaskHeaders`） | **403** `4011 access_rejected [U002]` |
+| 只带 `X-Helios` | **403** |
+| 只带 `X-Medusa` | **403** |
+| 两个都带、值为任意非空串（`1:abc:def` / `mabc`、随机 hex、`12345` / `67890`） | **200 SSE**（4/4 账号恢复） |
+| 两个都带、值为**空串** | **403**（空串等同缺失） |
+
+- **修法**（`src/trae-agent-task.ts` 的 `buildAgentTaskHeaders`）：每次请求生成非空值 —
+  `X-Helios` = `1:<hex>:<hex>`、`X-Medusa` = `m<hex>`（trace 语义，与 `X-Custom-Trace-Id` 同批）。
+  上游当前**只校验存在且非空**，不校验格式；若将来校验格式，只改这两行。
+- `plainApiHeaders`（图片上传 / commit 等非流式 JSON 接口）复用同一构造函数 ⇒ 两个头自动覆盖；有单测锁住。
+- **旧 `llm_utils_chat` 即使补上这两个头仍 403**（本机实测）⇒ 文档与报错文案都**不得**再把 `DSH_TRAE_CHAT_TRANSPORT=legacy` 当逃生通道。
+- **`access_rejected` 的报错尾句已改**（issue #301 报障者被旧文案误导去反复升级）：不再写「请升级到包含此修复的插件版本」，改为「上游网关的请求形状校验（不是凭证失效）」+ 请反馈「插件版本 / 模型 / 时间 / 原文」。
+- **取值形状未验证，只验了存在性**：`1:<hex>:<hex>` / `m<hex>` 取自 magpie#2998 的实测值，
+  **官方客户端真实取值未取到**（桌面端无可搜索字面量，可能由原生层注入）。已证事实只有：
+  存在 + 非空即过（`1:abc:def`、`12345`、4KB 的 `aaa…` 全 200；空串 403；非 ASCII 客户端就发不出）。
+  实现里与 `X-Custom-Trace-Id` **同源**生成（同一 trace/span），是为了「万一上游将来把
+  `X-Helios` 与 `Traceparent` 关联校验」时天然对得上 —— 这是**推测性加固，不是已验证契约**。
+- **`get_resource_upload_url` 实测并不校验这两头**（带 / 不带都 200）。所以 `plainApiHeaders` 覆盖它
+  的价值是「与流式端点保持一致、上游一并收紧时不用再改」，**不是当前必需**；上线前已确认无回归。
+  `commit_resource_upload_result` 与真正发往对象存储的 PUT 未真机（缺真实图片/账号），
+  其中 PUT 用的是另一套最小头（不带这两头）。
+- **两头只属于 `create_agent_task` 网关，不得下沉到 `traeSOLOHeaders`**：legacy `llm_utils_chat`、
+  签到、SOLO 端点共用后者，而 legacy 带不带都 403。有单测断言 `traeSOLOHeaders()` 结果不含这两头。
+- 未复现 dsh-connect-trae 报告的 `available_tool_list` 数量门槛：本机 0 / 1 / 9 / 12 / 16 个工具全部 200（该门槛与本插件的请求形状无关）。
+- 守卫：`tests/unit/trae-agent-task.spec.ts` 断言两个头存在、非空、形状、每次请求重算，且图片上传路径同样带；`tests/unit/trae-access-rejected.spec.ts` 断言尾句不含「升级」且含「请求形状校验 / 插件版本 / 模型」。
 
 ## `create_agent_task` 默认对话通道与回退开关（2026-12-24，issue #292 PR2）
 

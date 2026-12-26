@@ -167,6 +167,23 @@ export function buildAgentTaskHeaders(
     'X-User-Region': 'CN',
     'X-Harness': '1',
     'X-Bridge-Transport': 'aha',
+    /**
+     * 2026-12-26 起上游网关新增的**SDK 请求头校验**（GitHub #301）。
+     *
+     * 缺任一个 → `HTTP 403 {"code":4011,"message":"access_rejected [U002]"}`，
+     * 在进入模型之前就被拒（不是凭证失效、刷新/重登都无效）。本机 4 个 CN 账号 A/B 实测：
+     * 都不带 ⇒ 403；只带 `X-Helios` 或只带 `X-Medusa` ⇒ 403；**两个都带（非空）⇒ 200 SSE**。
+     * 值为空串等同缺失（实测 `''` 仍 403），故这里必须给非空值。
+     *
+     * 取值：上游**只校验「存在且非空」**（本机实测任意值均可：`1:abc:def` / `mabc` / `12345` /
+     * 随机 hex 都过；空串等同缺失）。形状 `1:<x>:<y>` / `m<x>` 来自
+     * [magpie-community/plugins#2998](https://github.com/magpie-community/plugins/issues/2998) 的实测值，
+     * **官方客户端真实取值未取到**（桌面端没有可搜索的字面量，可能由原生层注入）⇒ 这里按 trace 语义
+     * 与 `X-Custom-Trace-Id` **同源**生成：`X-Helios` 复用同一 `trace`/`span`，`X-Medusa` 取 trace 前缀。
+     * 这样若上游将来把 `X-Helios` 与 `Traceparent` 关联校验，天然对得上；若改成校验别的格式，只改这两行。
+     */
+    'X-Helios': `1:${trace}:${span}`,
+    'X-Medusa': 'm' + trace.slice(0, 16),
     'X-Agent-Host-Type': '0',
     'X-Lgw-Req-Sdk-Type': '3',
     'X-Custom-Trace-Id': trace,
