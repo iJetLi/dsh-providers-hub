@@ -11,7 +11,7 @@
 
 import { describe, expect, it, vi } from 'vitest'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { TraeAdapter, estimateTraeInputTokens, retryAccessRejectedWithNewConversation, summarizeTraeRequestShape, TRAE_LIKELY_CONTEXT_LIMIT_TOKENS } from '../../src/trae-adapter.js'
+import { TraeAdapter, estimateTraeInputTokens, estimateTraeMessageTokens, retryAccessRejectedWithNewConversation, summarizeTraeRequestShape, TRAE_LIKELY_CONTEXT_LIMIT_TOKENS } from '../../src/trae-adapter.js'
 import { TRAE } from '../../src/trae-product.js'
 import { classifyTraeError, isTraeEndpointRejection, shouldRotateTraeAccount } from '../../src/trae-errors.js'
 import { traeCooldownFor } from '../../src/trae-cooldown-table.js'
@@ -76,13 +76,26 @@ describe('GitHub #303：超长输入 + access_rejected ⇒ 归上下文超限（
       .toBeLessThan(TRAE_LIKELY_CONTEXT_LIMIT_TOKENS)
   })
 
-  it('★ 估算把 tools 也算进去（工具表本身占十几 k，漏算会漏判）', () => {
+  it('★★ 闸门只看 messages：tools 再大也不算（2026-12-27 三次对照修正）', () => {
+    /**
+     * 实测（本机，真实 CN 账号）：
+     * - 480KB 文本 + **600KB tools**（body 4385KB）→ **200**；
+     * - 1000KB tools + messages 只 'hi'（≈256k token）→ **200**；
+     * - 但 **512KB 文本**（body 只有 3421KB）→ **403**。
+     * ⇒ 闸门是 **messages/query 文本长度**，不是 body 体积、也不是总 token。
+     *
+     * `estimateTraeInputTokens` 仍然把 tools 算进去（用于**形状摘要**，那里需要总规模）；
+     * 但**判「是否上下文超限」必须用 messages-only**，否则「工具很多、消息很少」的会话
+     * 会把一次真正的端点拒绝误判成超限、触发无谓压缩。
+     */
     const messages = [{ role: 'user', content: 'x'.repeat(400 * 1024) }]
-    const tools = Array.from({ length: 40 }, (_, i) => ({
-      name: 'tool_' + i, description: 'd'.repeat(300), parameters: { type: 'object', properties: {} },
+    const tools = Array.from({ length: 400 }, (_, i) => ({
+      name: 'tool_' + i, description: 'd'.repeat(1000), parameters: { type: 'object', properties: {} },
     }))
-    expect(estimateTraeInputTokens({ messages, tools }))
-      .toBeGreaterThan(estimateTraeInputTokens({ messages }))
+    expect(estimateTraeInputTokens({ messages, tools })).toBeGreaterThan(estimateTraeMessageTokens({ messages }))
+    // 工具再大也不改变「messages-only」的结论
+    expect(estimateTraeMessageTokens({ messages, tools } as never))
+      .toBe(estimateTraeMessageTokens({ messages }))
   })
 
   it('★★ 超长输入 + 403 access_rejected ⇒ CONTEXT_WINDOW_EXCEEDED（不是终态 INVALID_REQUEST）', async () => {

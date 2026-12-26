@@ -891,6 +891,42 @@ export function estimateTraeInputTokens(openaiBody: {
  * 压缩重试能自救；而判成 `INVALID_REQUEST` 是**终态**（宿主不压缩、不重试），
  * 用户只能手动开新会话。
  */
+/**
+ * 只估算 **messages** 的 token（不含 tools）。
+ *
+ * ## 为什么要区分（2026-12-27 本机三次对照，把上一轮的结论修正了）
+ *
+ * | 请求 | body | ≈messages token | 结果 |
+ * |---|---|---|---|
+ * | 400KB 文本，8 工具 | 2678KB | ≈100k | 200 |
+ * | 480KB 文本，8 工具 | ≈3.0MB | ≈120k | 200 |
+ * | **512KB 文本，8 工具** | 3421KB | **≈128k** | **403 `[U001]`** |
+ * | 480KB 文本 + **600KB tools** | **4385KB** | ≈120k | **200** |
+ * | 1000KB **tools 全塞满**（messages 只 'hi'） | 1977KB | ≈0k | **200**（≈256k token 也过） |
+ *
+ * ⇒ ① **不是 body 体积闸门**（4.4MB 的请求能过，3.4MB 的被拒）；
+ *   ② **不是总 token 闸门**（25 万 token 的工具表也能过）；
+ *   ③ 是 **messages/query 文本长度**的闸门（480KB 过、512KB 拒）。
+ *
+ * 这同时解释了 GitHub #303 第二位报障者（@Serika987）的数据：他 `usage.inputTokens`
+ * 到 143k 仍成功、163k 的下一步 ~195k 才 403 —— 因为 `inputTokens` **含工具定义**，
+ * 而闸门只看 messages；他的 185 个工具占了那几十 k。
+ *
+ * ⇒ 判据用 messages-only，别把 tools 算进来（算进来会在「工具很多、消息很少」的会话里
+ *   把一次真正的端点拒绝误判成上下文超限，进而触发无谓的压缩）。
+ */
+export function estimateTraeMessageTokens(openaiBody: { messages?: unknown }): number {
+  const charsOf = (value: unknown): number => {
+    if (typeof value === 'string') return value.length
+    if (Array.isArray(value)) return value.reduce<number>((sum, item) => sum + charsOf(item), 0)
+    if (value !== null && typeof value === 'object') {
+      return Object.values(value as Record<string, unknown>).reduce<number>((sum, item) => sum + charsOf(item), 0)
+    }
+    return 0
+  }
+  return Math.ceil(charsOf(openaiBody.messages) / 4)
+}
+
 export const TRAE_LIKELY_CONTEXT_LIMIT_TOKENS = 110_000
 
 export function summarizeTraeRequestShape(
@@ -1847,7 +1883,7 @@ export class TraeAdapter extends LlmAdapter {
         if (!continueAfterRetry) {
           // GitHub #303：输入明显超过实测窗口 ⇒ 归「上下文超限」（宿主会压缩重试），
           // 而不是终态的 INVALID_REQUEST。
-          const estimated = estimateTraeInputTokens(openaiBody)
+          const estimated = estimateTraeMessageTokens(openaiBody)
           if (estimated >= TRAE_LIKELY_CONTEXT_LIMIT_TOKENS) {
             throw traeContextOverflowError(options.model, preRefreshText, estimated)
           }
@@ -1946,7 +1982,7 @@ export class TraeAdapter extends LlmAdapter {
             response = await this.send(credential, openaiBody, { ...options, sessionId: freshSessionId as unknown as typeof options.sessionId })
             continue
           }
-          const estimated = estimateTraeInputTokens(openaiBody)
+          const estimated = estimateTraeMessageTokens(openaiBody)
           if (estimated >= TRAE_LIKELY_CONTEXT_LIMIT_TOKENS) {
             throw traeContextOverflowError(options.model, text, estimated)
           }
