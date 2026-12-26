@@ -2,7 +2,7 @@
  * 国内渠道额度与临期折算数据面隔离守卫。
  *
  * 验证在配置全局代理 + 注入 `NODE_USE_ENV_PROXY=1` + 非测试环境下包装 `globalThis.fetch` 时：
- * 所有国内渠道（含 `agnescode` / `today` / `minimax` / `buddy` / `magicrew` / `codearts` / `doubao`）
+ * 所有国内渠道（含 `agnescode` / `today` / `minimax` / `buddy` / `magicrew` / `codearts` / `doubao` / `autoclaw`）
  * 的额度、状态、签到与折算链路全部通过 `getChannelFetcher` → `channelFetch` 的隔离直连池出网，
  * 零调用全局 `globalThis.fetch`，且传递给 `proxyFetch` 的代理参数恒为 `undefined`。
  */
@@ -32,6 +32,8 @@ import { closeAllChannelTransports } from '../../src/channel-http-client.js'
 import { loadNetworkConfig, setActiveNetworkConfig } from '../../src/network-config.js'
 import { createProviderCredits } from '../../src/provider-credits.js'
 import { createProviderExpiry } from '../../src/provider-expiry.js'
+// PR #313：直调**未注入 fetcher** 的原始函数，专测「兜底也必须走隔离池」这条腿
+import { fetchAutoclawBalanceDetailed } from '../../src/autoclaw-credits.js'
 
 describe('国内渠道额度与折算隔离守卫', () => {
   const originalFetch = globalThis.fetch
@@ -83,6 +85,8 @@ describe('国内渠道额度与折算隔离守卫', () => {
     const magicCred = { jwt: 'jwt-magic', organizationCode: 'org-1' }
     const caCred = { access_key_id: 'ak-1', secret_access_key: 'sk-1' }
     const dbCred = { cookie: 'sessionid=db-1' }
+    // PR #313：国内站 autoclaw 也从裸 `globalThis.fetch` 迁到了隔离直连池 —— 正是本守卫要锁的形态
+    const acCred = { access_token: 'tok-autoclaw', refresh_token: 'rt-autoclaw', expires_at: Date.now() + 3600_000 }
 
     await credits.agnescode.fetchBalanceDetailed!(agnesCred, callCtx)
     await credits.today.fetchBalanceDetailed!(todayCred, callCtx)
@@ -97,6 +101,14 @@ describe('国内渠道额度与折算隔离守卫', () => {
     await credits.codearts.fetchBalanceDetailed!(caCred, callCtx)
     await credits.codearts.claim!(caCred, { ...entry, provider: 'codearts' }, callCtx)
     await credits.doubao.fetchBalanceDetailed!(dbCred, callCtx)
+    await credits.autoclaw.fetchBalanceDetailed!(acCred, callCtx)
+    /**
+     * ⚠️ 这一行是**关键**：`provider-credits` 现在会显式注入 `fetcher`，所以上面那行
+     * 走的不是「函数自身的兜底」。而兜底才是「哪天谁忘了注入」时的安全网 ——
+     * 它必须是 `getChannelFetcher` 而不是 `globalThis.fetch`。
+     * 变异实测：把兜底改回全局 fetch，**只有这一条**会红。
+     */
+    await fetchAutoclawBalanceDetailed(acCred, {})
 
     const expiryCtx = { accountId: 'domestic-acc-1' } as never
     await expiry.agnescode.credentialExpiry(agnesCred, expiryCtx)
@@ -104,6 +116,7 @@ describe('国内渠道额度与折算隔离守卫', () => {
     await expiry.buddy.credentialExpiry(buddyCred, expiryCtx)
     await expiry.magicrew.credentialExpiry(magicCred, expiryCtx)
     await expiry.minimax.credentialExpiry(mmCred, expiryCtx)
+    await expiry.autoclaw.credentialExpiry(acCred, expiryCtx)
 
     expect(globalFetchCalls).toEqual([])
     expect(proxyFetchCalls.length).toBeGreaterThanOrEqual(15)
@@ -113,5 +126,6 @@ describe('国内渠道额度与折算隔离守卫', () => {
     expect(proxyFetchCalls.some((call) => call.url.includes('/minimax-cloud/'))).toBe(true)
     expect(proxyFetchCalls.some((call) => call.url.includes('copilot.tencent.com'))).toBe(true)
     expect(proxyFetchCalls.some((call) => call.url.includes('doubao.com'))).toBe(true)
+    expect(proxyFetchCalls.some((call) => call.url.includes('autoclaw'))).toBe(true)
   })
 })
