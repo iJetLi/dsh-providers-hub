@@ -356,6 +356,27 @@ describe('请求级换号与冷却', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2)
   })
 
+  it('★★ 502 包着上游 InvalidParameter ⇒ 按参数错处理：不换号、报 INVALID_REQUEST（issue #116）', async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse(
+        '{"error":{"message":"InvalidParameter: Range of max_tokens should be [1, 65536]"}}',
+        502,
+      ),
+    )
+    const pool = fakePool()
+    const adapter = makeAdapter({
+      slots: async () => [slot('acc-1', CRED1), slot('acc-2', CRED2)],
+      accountPool: pool as never,
+      fetchImpl: fetchImpl as never,
+    })
+    const failure = await failureOf(adapter.stream(request()))
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+    expect(failure.code).toBe('INVALID_REQUEST')
+    expect(failure.message).toContain('Range of max_tokens should be [1, 65536]')
+    expect(failure.message).not.toContain('所有账号均不可用')
+  })
+
   it('★★ 200 但正文是「积分已耗尽」的 JSON ⇒ 仍要换号（不能一律抛）', async () => {
     const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
       const key = (init?.headers as Record<string, string>)['x-api-key']
@@ -429,11 +450,10 @@ describe('目录', () => {
    * ⇒ 思考把预算烧光、正文 0 字、`turn/end: max-tokens`
    * （2026-11-07 真机会话 `session-3b0f49c4` 取证）。
    */
-  it('★★ deepseek 系下发 defaultMaxTokens = 128000，且不写进 context（宿主会丢）', async () => {
+  it('★★ deepseek 系（basic/deepseek-v4-flash 除外）下发 defaultMaxTokens = 128000，且不写进 context（宿主会丢）', async () => {
     const adapter = makeAdapter()
     for (const id of [
       'monkeycode-basic/deepseek-flash',
-      'monkeycode-basic/deepseek-v4-flash',
       'monkeycode-pro/deepseek-flash',
       'monkeycode-pro/deepseek-v4-pro',
       'monkeycode-ultra/deepseek-v4-pro',
@@ -448,6 +468,12 @@ describe('目录', () => {
       // 多写的键会被宿主 `normalizeModelInfo` 白名单重建时静默丢掉。
       expect(Object.keys(resolved.context ?? {}).sort()).toEqual(['contextWindow'])
     }
+  })
+
+  it('★★ basic/deepseek-v4-flash 单独下发 65536（上游硬限 [1, 65536]，发 128000 恒 502，issue #116）', async () => {
+    const resolved = await makeAdapter().resolveModel(MONKEYCODE.id, 'monkeycode-basic/deepseek-v4-flash')
+    expect(resolved.defaultMaxTokens).toBe(65_536)
+    expect(Object.keys(resolved.context ?? {}).sort()).toEqual(['contextWindow'])
   })
 
   it('★ glm-5 不声明输出上限（没有探测证据就不编造）', async () => {

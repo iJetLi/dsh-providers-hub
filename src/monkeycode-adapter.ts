@@ -43,6 +43,7 @@
  *   `dsh-llm-retry` 的 `DEFAULT_RETRYABLE_CODES`，被自动重试 5 次，
  *   把一个「端点返回了 JSON」的错误放大成 5 个）；
  * - 402 ⇒ `QUOTA_EXCEEDED`；
+ * - 5xx 但正文是上游参数错（分类为 `other`）⇒ `INVALID_REQUEST`（同样是为了不被自动重试）；
  * - 其余按 `httpErrorCode(status)`。
  *
  * @module src/monkeycode-adapter.ts
@@ -352,11 +353,15 @@ export class MonkeycodeAdapter extends LlmAdapter {
          */
         const overContext = /maximum context length|context length is|too many tokens/i
           .test(errorText)
+        // 5xx 只有在正文是上游参数错时才会归 `other`（见 `classifyMonkeycodeFailure`）。
+        const wrappedParameterError = response.status >= 500 && lastFailure === 'other'
         lastError = new LlmError(
           `monkeycode: HTTP ${response.status}${errorText === '' ? '' : ` — ${errorText.slice(0, 500)}`}`,
           overContext && response.status === 400
             ? 'CONTEXT_WINDOW_EXCEEDED'
-            : response.status === 402 ? 'QUOTA_EXCEEDED' : httpErrorCode(response.status),
+            : response.status === 402
+              ? 'QUOTA_EXCEEDED'
+              : wrappedParameterError ? 'INVALID_REQUEST' : httpErrorCode(response.status),
           { status: response.status },
         )
         await this.markLimited(slot, lastFailure, options.model)

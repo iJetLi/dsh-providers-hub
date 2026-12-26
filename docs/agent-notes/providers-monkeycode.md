@@ -235,7 +235,7 @@ revision`，12 个提交与「删了 `monkeycode-http.ts`」都**无法复现**�
 
 ### 修法（2026-11-07 已实施：`maxTokens: 128_000`）
 
-在 `MONKEYCODE_GATEWAY_MODELS` 的 8 条 deepseek 条目上补
+在 `MONKEYCODE_GATEWAY_MODELS` 的 8 条 deepseek 条目上补（其中一条后来下调，见下文例外）
 `maxTokens: MONKEYCODE_MAX_OUTPUT_TOKENS`（= `128_000`），`glm-5` 仍按
 「未知就省略」不声明；适配器 `toCatalogEntry` 透传到 `CatalogEntry.maxTokens`
 ⇒ `model-catalog.ts` 映射成 `defaultMaxTokens` ⇒ 宿主带
@@ -258,6 +258,19 @@ revision`，12 个提交与「删了 `monkeycode-http.ts`」都**无法复现**�
 ⚠️ **这个方法只能证明「参数被接受」**，不能证明「模型真能产出 128k 正文」——
 要证明后者得跑一次长生成。本字段的用途是「默认输出预算」（DSH 用它 seed
 `max_tokens`），被接受即可达成本次修复目标。
+
+**例外：`monkeycode-basic/deepseek-v4-flash` 声明 65,536**（issue #116，报障人直连
+网关实测，basic 账号）。上限是**逐模型**的，不能把 `deepseek-flash` 的探测结果套过来：
+
+| 模型 | 65,536 | 65,537 | 128,000 |
+|---|---|---|---|
+| `monkeycode-basic/deepseek-v4-flash` | 200 | 502 | 502 |
+| `monkeycode-basic/deepseek-flash` | 200 | — | 200 |
+
+502 的正文是上游 `InvalidParameter: Range of max_tokens should be [1, 65536]`，即网关把
+参数错包成了 5xx。`classifyMonkeycodeFailure` 对含 `InvalidParameter` 的 5xx 归 `other`
+（不换号），适配器对外报 `INVALID_REQUEST`（不会被自动重试）。
+不带前缀的 `deepseek-v4-flash` **未测**，仍声明 128,000。
 
 ⚠️ 未采取的修法：只把兜底常量 `MONKEYCODE_DEFAULT_MAX_TOKENS` 提到 8192/128k
 是治标 —— 请求头仍会丢 `maxTokens`、仍没有 `adapterDefaults` 每步重算的保护。

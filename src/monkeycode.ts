@@ -310,8 +310,8 @@ export function monkeycodeHeaders(
  * - `quota`：402 或文案含「积分已耗尽」⇒ 这个号今天已经没钱了；
  * - `rate`：429；
  * - `auth`：401 / 403（含网关签名错与 basic 账号访问 pro 前缀）；
- * - `server`：5xx（且正文里没有额度/限流字样）⇒ 上游侧故障，换号可能成功；
- * - `other`：其余（4xx 参数错、网络错）—— 换谁都一样错。
+ * - `server`：5xx（且正文里没有额度/限流/参数错字样）⇒ 上游侧故障，换号可能成功；
+ * - `other`：其余（4xx 参数错、被网关包成 5xx 的参数错、网络错）—— 换谁都一样错。
  */
 export type MonkeycodeFailureClass = 'quota' | 'rate' | 'auth' | 'server' | 'other'
 
@@ -350,6 +350,8 @@ export function classifyMonkeycodeFailure(
    * （仍会换号，但不写冷却），对外错误码也变成 `SERVER` 而不是 `QUOTA_EXCEEDED`。
    * 现在先认文案，认不出来才按 5xx 归 `server`。
    */
+  // ⚠️ 网关会把上游的 400 `InvalidParameter` 包成 502（issue #116）⇒ 仍是参数错，换号无用。
+  if (text.includes('invalidparameter')) return 'other'
   if (status >= 500) return 'server'
   return 'other'
 }
