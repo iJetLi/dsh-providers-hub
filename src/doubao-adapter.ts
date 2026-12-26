@@ -75,6 +75,7 @@ import {
 import { createDsmlMarkerNormalizer } from './sse.js'
 import { normalizeHarnessMessages, type HarnessMessageLike } from './message-shape.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
+import { RATE_TEXT } from './rate-limit-resume.js'
 import { reportLedgerAccount } from './token-ledger.js'
 import { parseDoubaoCredential, type DoubaoCredential } from './doubao.js'
 import {
@@ -245,7 +246,12 @@ export const DOUBAO_RATE_LIMIT_RETRY_DELAY_MS = 1_500
 
 export function isDoubaoStreamRateLimited(error: { code: number; message: string }): boolean {
   if (error.code === DOUBAO_RATE_LIMIT_CODE) return true
-  return /rate\s*limit|too\s*many\s*requests|请求过于频繁|频率限制|人数过多/i.test(error.message)
+  /**
+   * ⚠️ 文案判据**复用 `rate-limit-resume.ts` 的 `RATE_TEXT`**（全仓唯一一份），
+   * 再补一个豆包特有的「人数过多」。别在这里另写一条更窄的正则 —— 那会让
+   * 同一句「当前模型限流中」在适配器判 `SERVER`、在宿主判 `rate`（§5.1 的同型复发）。
+   */
+  return RATE_TEXT.test(error.message) || /人数过多/.test(error.message)
 }
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
