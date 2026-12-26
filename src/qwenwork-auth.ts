@@ -542,10 +542,12 @@ export class QwenworkAuth extends Service {
   /**
    * 读取一份可用凭据：若快过期且可刷新，先触发一次续期后重读；仍不可用则抛错。
    */
-  async getUsableCredential(refName: string): Promise<QwenworkCredential> {
+  async getUsableCredential(refName: string, accountId?: string): Promise<QwenworkCredential> {
     let cred = await this.currentCredential(refName)
     if (cred && !isUsableQwenworkCredential(cred) && cred.refresh_token) {
-      await this.refreshAccount(refName)
+      // ⚠️ 必须透传 accountId（PR #311 正向审计）：漏传时 `refreshAccount` 只能按**渠道**取
+      //    fetcher ⇒ 用户给这个账号配的「账号级代理」在续期这条窄路径上被静默降级成渠道级。
+      await this.refreshAccount(refName, undefined, accountId)
       cred = await this.currentCredential(refName)
     }
     if (!cred || !isUsableQwenworkCredential(cred)) {
@@ -632,7 +634,7 @@ export class QwenworkAuth extends Service {
       if (first?.credentialRef) {
         accountId = first.id
         try {
-          credential = await this.getUsableCredential(first.credentialRef)
+          credential = await this.getUsableCredential(first.credentialRef, accountId)
         } catch {
           credential = await this.currentCredential(first.credentialRef)
         }
@@ -666,7 +668,7 @@ export class QwenworkAuth extends Service {
       broker = new QwenworkMaasSessionBroker({
         product: this.product,
         getHostToken: async () => {
-          const cred = await this.getUsableCredential(refName)
+          const cred = await this.getUsableCredential(refName, accountId)
           return {
             token: cred.access_token,
             accountKey: cred.user_id ?? cred.sub ?? cred.access_token.slice(0, 16),

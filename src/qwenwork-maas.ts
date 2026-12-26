@@ -28,7 +28,12 @@ export interface MaasSessionCredential {
 
 /** 与 QwenworkProduct 结构兼容的最小产品配置（避免并行任务文件耦合）。 */
 export interface QwenworkMaasProductLike {
-  id?: string
+  /**
+   * 渠道 id（**必填**）：`pickFetch` 的最后一道兜底按它取隔离池。
+   * ⚠️ 可选会给「少传一个 `fetchImpl`」留出静默回落到 `globalThis.fetch` 的口子 ——
+   * 那正是本 PR 在消的东西（README 红线：严禁也不读取 `HTTP_PROXY`，必须走隔离池）。
+   */
+  id: string
   gatewayBaseUrl: string
   clientVersion: string
   userAgent: string
@@ -216,8 +221,8 @@ export class QwenworkMaasSessionBroker {
   private pickFetch(endpoint: string): typeof fetch {
     if (this.options.fetchForEndpoint) return this.options.fetchForEndpoint(endpoint)
     if (this.options.fetchImpl) return this.options.fetchImpl
-    if (this.options.product.id) return getChannelFetcher(this.options.product.id)
-    return globalThis.fetch.bind(globalThis)
+    // 到这一步 `product.id` 已是必填 ⇒ 永远走隔离池，不再有裸 fetch 兜底。
+    return getChannelFetcher(this.options.product.id)
   }
 
   private cacheKey(host: HostTokenInfo, sessionUuid: string): string {

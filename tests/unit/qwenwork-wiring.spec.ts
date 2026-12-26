@@ -12,7 +12,7 @@ import { providerOfAccountRef } from '../../src/jet-hub-store.js'
 import { createProviderCredits } from '../../src/provider-credits.js'
 import { createProviderOnboarding } from '../../src/provider-onboarding.js'
 import { QWENWORK, QWENWORKINTL, type QwenworkProduct } from '../../src/qwenwork-product.js'
-import { exchangeQwenworkPat, refreshQwenworkCredential } from '../../src/qwenwork-oauth.js'
+import { exchangeQwenworkPat, pollQwenworkDeviceToken, refreshQwenworkCredential } from '../../src/qwenwork-oauth.js'
 import { QwenworkAuth } from '../../src/qwenwork-auth.js'
 import { QwenworkMaasSessionBroker } from '../../src/qwenwork-maas.js'
 import { QwenworkAdapter } from '../../src/qwenwork-adapter.js'
@@ -80,6 +80,39 @@ describe('★ index.ts / jet-hub-rpc.ts 接线', () => {
   it('account.create 有千问分支，SELF_HEAL_REFRESHABLE_PROVIDERS 含两 id', () => {
     expect(rpcSrc).toMatch(/provider === QWENWORK\.id \|\| provider === QWENWORKINTL\.id/)
     expect(rpcSrc).toMatch(/SELF_HEAL_REFRESHABLE_PROVIDERS[\s\S]{0,600}QWENWORK\.id/)
+  })
+})
+
+/**
+ * 对抗审计（2026-12-26）指出的一条**互相补偿链**：`getBroker(accountIdOverride)` →
+ * `fetchForAccount` 把「与自身 accountKey 相同且未显式指定」的 id 归零成 `''` →
+ * `index.ts` 的 `accountId || entry?.id || ''` 再把 `''` 兜回该账号 id。
+ * 三者**成对存在**才能保证「探测/非轮换模式下 MaaS 会话仍走账号级代理」；
+ * 单独改任一处都不会有测试红（M9/M10/M12 实测全绿）。
+ *
+ * 这条守卫是**源码级**的，专门锁「三处必须同时改」这个约束：
+ * 行为级很难构造（需要同时命中三条分支），而漏改一处的后果是静默降级到渠道池。
+ */
+describe('★ qwenwork 探测路径的「账号级代理」三处补偿必须成对（源码级）', () => {
+  it('★★ index.ts 两站 probeById 都必须传入 entry.id 并把空串兜回账号 id', () => {
+    for (const channel of ['QWENWORK', 'QWENWORKINTL']) {
+      expect(indexSrc, `${channel} 的 fetchFor 必须把空串兜回 entry.id`)
+        .toContain(`getChannelFetcher(${channel}.id, accountId || entry?.id || '')`)
+    }
+    // MaaS 探测的 accountIdOverride 必须来自 entry.id（否则 broker 键退化成 'default'，
+    //  MaaS 会话就会用渠道池而不是账号池）。⚠️ 不写成「probeById … accountIdOverride」的
+    //  邻接正则：两者之间隔着 2000+ 字符的构造代码，邻接断言会假红。
+
+    // ⚠️ 断言**两处**（qwenwork / qwenworkintl 各一），不能只 toContain ——
+    // 只留一处仍会长绿，而少的那一站会静默退回渠道池（本仓「漏接一家」的经典形态）。
+    const overrideCount = indexSrc.split('accountIdOverride: entry.id').length - 1
+    expect(overrideCount, '两站的 MaaS 探测都必须传 accountIdOverride: entry.id').toBe(2)
+  })
+
+  it('★★ adapter 必须把「与自身 accountKey 相同且未显式指定」的 id 归零成空串', () => {
+    const adapterSrc = readFileSync(join(SRC_DIR, 'qwenwork-adapter.ts'), 'utf8')
+    expect(adapterSrc)
+      .toContain('accountId === this.accountKey && this.options.accountKey === undefined ? \'\' : accountId')
   })
 })
 
@@ -187,6 +220,105 @@ describe('★ qwenworkintl 三级代理接入与全链路隔离连接池', () =>
     expect(proxiedUrls.some((u) => u.includes('/api/v1/deviceToken/refresh'))).toBe(true)
     expect(proxiedUrls.some((u) => u.includes('/api/desktop-sessions'))).toBe(true)
     expect(proxiedUrls.some((u) => u.includes('/api/desktop/chat-modes'))).toBe(true)
+  })
+
+  /**
+   * 正向审计（2026-12-26）点名的**第五条腿**：扫码登录的「设备授权轮询」
+   * （`/api/v1/deviceToken/poll`）。上面两条用例覆盖了 PAT 兑换、续期、目录、MaaS 会话，
+   * 但 `startLogin` 里「恒传 `fetcherFor(accountId)`」这一步没有代理级断言 ——
+   * 把它改回 `globalThis.fetch` 也没有用例会红。
+   *
+   * 判据：product 的 `gatewayBaseUrl` 是不可解析的 `.invalid` 域名 ⇒ 只要请求绕过隔离池
+   * 就必然连不上；能拿到代理返回的 token，就等于证明了「确实经 qwenworkintl 渠道代理出网」。
+   */
+  it('★ 设备授权轮询（deviceToken/poll）也走 qwenworkintl 渠道代理', async () => {
+    const hits: string[] = []
+    const nonce = 'nonce-from-proxy'
+    const proxy = await startProxy((req, res) => {
+      const target = req.url ?? ''
+      hits.push(target)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ data: { device_token: 't-poll-proxied', nonce } }))
+    })
+    setActiveNetworkConfig(loadNetworkConfig({ env: { C2A_PROXY_QWENWORKINTL: proxy.url } }))
+    const httpIntlProduct: QwenworkProduct = {
+      ...QWENWORKINTL,
+      origin: 'http://qwenwork.invalid',
+      gatewayBaseUrl: 'http://gateway.qwenwork.invalid',
+    }
+    const credential = await pollQwenworkDeviceToken({
+      product: httpIntlProduct,
+      nonce,
+      verifier: 'verifier-x',
+      intervalMs: 5,
+      timeoutMs: 5_000,
+    })
+    expect(credential.access_token).toBe('t-poll-proxied')
+    expect(hits.some((u) => u.includes('/api/v1/deviceToken/poll'))).toBe(true)
+  })
+
+  /**
+   * 对抗审计 M16 实测出的**真实退化且零守卫**的一条：
+   * 把 `startLogin` 的 `fetchImpl: this.fetcherFor(options?.accountId)` 退回 PR 前形态
+   * （条件透传 / 只在有 fetchImpl 时传），扫码登录的设备轮询就会**从账号级代理悄悄掉回
+   * 渠道级代理** —— 行为确实变了，但 12 个 qwenwork spec 全绿。
+   *
+   * 判据：账号代理与渠道代理各起一个真实 HTTP 服务；`startLogin({accountId})` 后
+   * `/api/v1/deviceToken/poll` 必须只出现在**账号**代理的命中日志里，渠道代理 0 命中。
+   */
+  it('★ startLogin({accountId}) 的设备轮询必须走**账号级**代理（渠道代理 0 命中）', async () => {
+    const channelHits: string[] = []
+    const accountHits: string[] = []
+    const respond = (log: string[]): RequestListener => (req, res) => {
+      const target = req.url ?? ''
+      log.push(target)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      if (target.includes('/api/v1/deviceToken/poll')) {
+        res.end(JSON.stringify({ data: { device_token: 't-login-proxied' } }))
+        return
+      }
+      res.end(JSON.stringify({ ok: true }))
+    }
+    const channelProxy = await startProxy(respond(channelHits))
+    const accountProxy = await startProxy(respond(accountHits))
+    setActiveNetworkConfig(loadNetworkConfig({
+      env: {
+        C2A_PROXY_QWENWORKINTL: channelProxy.url,
+        C2A_PROXY_QWENWORKINTL_ACCOUNT_ACCT_1: accountProxy.url,
+      },
+    }))
+    const httpIntlProduct: QwenworkProduct = {
+      ...QWENWORKINTL,
+      origin: 'http://qwenwork.invalid',
+      gatewayBaseUrl: 'http://gateway.qwenwork.invalid',
+    }
+    const kv = new Map<string, string>()
+    const auth = new QwenworkAuth(new Context(), {
+      product: httpIntlProduct,
+      store: {
+        resolve: async (ref) => {
+          const v = kv.get(String(ref))
+          return v === undefined ? undefined : { value: v }
+        },
+        set: async (ref, value) => { kv.set(String(ref), value) },
+        unset: async (ref) => { kv.delete(String(ref)) },
+      },
+      warnImpl: () => {},
+    })
+    const handle = auth.startLogin({ accountId: 'acct-1', openBrowser: () => false } as never)
+    try {
+      const deadline = Date.now() + 4_000
+      while (Date.now() < deadline
+        && !accountHits.some(u => u.includes('/api/v1/deviceToken/poll'))) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 10))
+      }
+      expect(accountHits.some(u => u.includes('/api/v1/deviceToken/poll')),
+        '账号级代理必须收到设备轮询').toBe(true)
+      expect(channelHits.filter(u => u.includes('/api/v1/deviceToken/poll')),
+        '渠道级代理不得收到设备轮询（账号 > 渠道）').toEqual([])
+    } finally {
+      handle.close()
+    }
   })
 
   it('QwenworkAuth 与账号级代理覆盖（账号 > 渠道）在 PAT、续期、目录与 MaaS 路径全链路生效', async () => {
