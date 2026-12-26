@@ -44,7 +44,7 @@ export function QoderWebSessionModal({ ctx, accountId, provider, hasSession, onC
     },
       React.createElement('div', { className: 'dim-jh-modalHead' },
         React.createElement('div', { className: 'dim-jh-modalTitle' },
-          isCn ? 'Qoder（中国版）网页会话' : 'Qoder 网页会话'),
+          isCn ? 'Qoder 网页会话' : 'Qoder (国际版) 网页会话'),
         React.createElement('span', { className: 'dim-jh-modalSubtitle' },
           hasSession ? '当前：已保存' : '当前：未设置'),
       ),
@@ -81,7 +81,8 @@ export function QoderWebSessionModal({ ctx, accountId, provider, hasSession, onC
         }, '清除会话') : null,
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: busy || cookie.trim().length === 0,
           onClick: () => save(cookie),
         }, busy ? '校验中…' : '校验并保存'),

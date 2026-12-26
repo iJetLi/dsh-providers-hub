@@ -161,6 +161,60 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
     expect(descriptorOf('buddy')?.label).toBe('CodeBuddy (腾讯)')
     expect(descriptorOf('nope')).toBeUndefined()
   })
+
+  it('★ 渠道命名规范：去国内地域后缀、国际版后缀统一为 (国际版)、双站排序国内在前', async () => {
+    /**
+     * ⚠️ **`label` 与 `displayName` 必须同时判**（2026-12-27 对抗审计 M3/M13 实测）：
+     * 只判 `label` 时，把 `magicrewintl.displayName` 改回 `MagiCrew`（与 label 分叉）
+     * 全仓 17642 条用例零红 —— 而 `displayName` 会被写进 `nickname`、进 UI。
+     */
+    for (const d of PROVIDER_REGISTRY) {
+      for (const [field, value] of [['label', d.label], ['displayName', d.displayName]] as const) {
+        if (typeof value !== 'string' || value.length === 0) continue
+        expect(value, `${d.id} 的 ${field} 不得含国内地域后缀或不统一国际后缀`)
+          .not.toMatch(/\((中国版|国内版|国际)\)|国际站/)
+      }
+    }
+    /**
+     * ⚠️ intl 名单**从 registry 派生**，不再手抄（手抄是必然漂移的快照；本仓纪律）。
+     * 派生规则：`id` 以 `intl` 结尾，另加两个**历史特例**（id 早于 `intl` 约定）：
+     * `workbuddy`（CodeBuddy 的国际版）与 `qoder`（Qoder 的国际版，国内版叫 `qodercn`）。
+     * ⚠️ 特例只有这两个；新增国际渠道请直接用 `<name>intl` 命名，别再往这里加。
+     */
+    const derivedIntl = PROVIDER_REGISTRY
+      .map(d => d.id)
+      .filter(id => id.endsWith('intl') || id === 'workbuddy' || id === 'qoder')
+    expect(derivedIntl.length, '派生出的国际版条目数应 ≥ 9').toBeGreaterThanOrEqual(9)
+    for (const id of derivedIntl) {
+      expect(descriptorOf(id)?.label, `${id} 必须以 (国际版) 结尾`).toMatch(/ \(国际版\)$/)
+      expect(descriptorOf(id)?.displayName, `${id} 的 displayName 也必须以 (国际版) 结尾`)
+        .toMatch(/ \(国际版\)$/)
+    }
+    /**
+     * ⚠️ **反向断言**（M4 无牙的直接原因）：非国际条目**不得**带 `(国际版)`。
+     * 少了这条，给单站渠道（例如 `codearts`）加个 `(国际版)` 全仓零红。
+     */
+    for (const d of PROVIDER_REGISTRY) {
+      if (derivedIntl.includes(d.id)) continue
+      expect(d.label, `${d.id} 不是国际站，不得带 (国际版)`).not.toMatch(/\(国际版\)/)
+      expect(d.displayName ?? '', `${d.id} 的 displayName 不得带 (国际版)`)
+        .not.toMatch(/\(国际版\)/)
+    }
+    const { buildRailSections } = await import('../../plugin-src/client/provider-toggle.js')
+    const sorted = buildRailSections(PROVIDER_REGISTRY, {}).channels.map((p: { id: string }) => p.id)
+    const pairs: Array<[string, string]> = [
+      ['qodercn', 'qoder'],
+      ['minimax', 'minimaxintl'],
+      ['today', 'todayintl'],
+      ['monkeycode', 'monkeycodeintl'],
+      ['agnescode', 'agnescodeintl'],
+      ['autoclaw', 'autoclawintl'],
+      ['qwenwork', 'qwenworkintl'],
+    ]
+    for (const [cn, intl] of pairs) {
+      expect(sorted.indexOf(cn), `${cn} 必须排在 ${intl} 之前`).toBeLessThan(sorted.indexOf(intl))
+    }
+  })
 })
 
 describe('★★ 同族两站必须成对同构（国内站 / 国际站）', () => {

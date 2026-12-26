@@ -97,11 +97,13 @@ describe('autoclaw（内部私有转发，形态不同）', () => {
   })
 
   it('★ 内部转发时带上 sessionId', () => {
-    expect(source).toMatch(/this\.options\.resolveCredential\(modelId,\s*sessionId\)/)
+    // PR #321 起第三参是 `selection: CredentialPick`（并发隔离），sessionId 仍是第二参
+    expect(source).toMatch(/this\.options\.resolveCredential\(modelId,\s*sessionId(?:,\s*selection)?\)/)
   })
 
   it('★ stream 调用处传 options.sessionId', () => {
-    expect(source).toMatch(/this\.resolveCredential\(model,\s*options\.sessionId\)/)
+    // PR #321：`stream()` 里同样带上按调用独立的 `selection`（第三参）
+    expect(source).toMatch(/this\.resolveCredential\(model,\s*options\.sessionId(?:,\s*selection)?\)/)
   })
 })
 

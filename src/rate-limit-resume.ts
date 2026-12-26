@@ -152,7 +152,17 @@ const MAX_RECENT = 20
  * 「频率限制 / 请求过于频繁」这类**同义词** ⇒ 一条真实的限流报错在结构化码与
  * 文案两处双双落空（教训：兜底正则要照真机原文写）。
  */
-const RATE_TEXT = /限流|受限|解禁|频率限制|频率超出|使用量已超出|请求过于频繁|too\s+many\s+requests|rate[\s_-]?limit|frequency\s+limit|usage\s+exceeds|throttl/i
+/**
+ * 「限流」文案判据 —— **全仓唯一一份**。
+ *
+ * ⚠️ 2026-12-27 审计：`doubao-adapter` 曾自己写了一份更窄的正则
+ *（`rate limit|too many requests|请求过于频繁|频率限制|人数过多`），缺 `限流|受限|throttl|
+ * frequency limit|usage exceeds` ⇒ 上游若回「当前模型限流中」，适配器判 `SERVER`
+ *（宿主白重试 5 次、每次都真打上游），而宿主 `classifyRateLimitFailure` 判 `rate`
+ *（按 3 次自动续跑）—— **同一报文两处不同结论**（AGENTS.md §5.1 的同型复发）。
+ * ⇒ 导出给适配器复用，别再各写一份。
+ */
+export const RATE_TEXT = /限流|受限|解禁|频率限制|频率超出|使用量已超出|请求过于频繁|too\s+many\s+requests|rate[\s_-]?limit|frequency\s+limit|usage\s+exceeds|throttl/i
 
 /** 「额度真的耗尽」的兜底（**不是**限流，等到解禁也不会好）。 */
 const QUOTA_TEXT = /14018|credits?\s+exhausted|配额|额度|积分(不足|耗尽|用尽)|余额(不足|耗尽)|insufficient\s+(quota|balance|credits?)|quota\s+(exceeded|exhausted)|out\s+of\s+credits?/i

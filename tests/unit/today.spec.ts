@@ -1379,7 +1379,8 @@ describe('TodayAuth 认证服务与元数据对账', () => {
     // 无池、无凭据
     expect(await auth.status()).toEqual({ configured: false, refreshable: false })
     expect(await auth.checkExpired()).toBe(true)
-    await expect(auth.refresh()).rejects.toThrow(/Today \(国内版\)/)
+    // PR #317 统一展示名：`today` 的 label 去掉了地域后缀 ⇒ 文案里只剩 `Today`
+    await expect(auth.refresh()).rejects.toThrow(/Today：/)
 
     // 放入合法单凭据后可通过
     creds.set('TODAY_SESSION', JSON.stringify(makeCred('single.sig', 'cn')))

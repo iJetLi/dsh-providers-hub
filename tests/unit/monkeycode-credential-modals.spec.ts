@@ -106,7 +106,7 @@ function findNode(value: unknown, pick: (node: RenderedNode) => boolean): Render
 function clickPrimary(): void {
   const button = findNode(
     lastTree,
-    (node) => node.type === 'button' && node.props.className === 'dim-jh-btn dim-jh-btnPrimary',
+    (node) => node.type === 'button' && node.props.className === 'dim-jh-btn' && node.props['data-kind'] === 'primary',
   )
   expect(button, '弹窗里必须有一颗主按钮').toBeDefined()
   const onClick = button?.props.onClick as (() => void) | undefined

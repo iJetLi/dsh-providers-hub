@@ -58,7 +58,7 @@ import * as React from 'react'
  */
 function siteOf(provider) {
   return provider === 'monkeycodeintl'
-    ? { name: 'MonkeyCode 国际站', base: 'https://monkeycode-ai.net' }
+    ? { name: 'MonkeyCode (国际版)', base: 'https://monkeycode-ai.net' }
     : { name: 'MonkeyCode', base: 'https://monkeycode-ai.com' }
 }
 
@@ -247,7 +247,8 @@ export function MonkeycodeKeyModal({
           onClick: () => { if (onClose) onClose() },
         }, '取消'),
         React.createElement('button', {
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           type: 'button',
           disabled: busy ? 'disabled' : undefined,
           onClick: submit,

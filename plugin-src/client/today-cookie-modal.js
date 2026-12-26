@@ -7,6 +7,7 @@
  */
 
 import * as React from 'react'
+import { planTodayCookieSubmit, planTodayOtpSend, planTodayOtpVerify, todayShowOtpTab, todaySiteOf } from './today-cookie-modal-plan.js'
 
 /**
  * Today 账号登录 / 更新 Cookie 弹窗组件。
@@ -34,9 +35,7 @@ export function TodayCookieModal({
   onClose,
   onDismissError,
 }) {
-  const isIntl = provider === 'todayintl'
-  const siteUrl = isIntl ? 'https://today.ai' : 'https://todayai.cn'
-  const siteLabel = isIntl ? 'Today (国际版)' : 'Today (国内版)'
+  const { isIntl, siteUrl, siteLabel } = todaySiteOf(provider)
 
   const [mode, setMode] = React.useState('cookie')
   const [cookieText, setCookieText] = React.useState('')
@@ -45,21 +44,20 @@ export function TodayCookieModal({
   const [otpSent, setOtpSent] = React.useState(false)
   const [sendingOtp, setSendingOtp] = React.useState(false)
 
-  const showOtpTab = isIntl && !editing
+  const showOtpTab = todayShowOtpTab(provider, editing)
 
   const submitCookie = () => {
-    const trimmed = cookieText.trim()
-    if (trimmed.length === 0 || busy) return
-    if (onSubmitCookie) onSubmitCookie(trimmed)
+    const value = planTodayCookieSubmit({ cookieText, busy })
+    if (value !== null && onSubmitCookie) onSubmitCookie(value)
   }
 
   const handleSendOtp = async () => {
-    if (!onSendOtp || sendingOtp || busy) return
-    const trimmedEmail = email.trim()
-    if (trimmedEmail.length === 0) return
+    if (!onSendOtp) return
+    const target = planTodayOtpSend({ email, sendingOtp, busy })
+    if (target === null) return
     setSendingOtp(true)
     try {
-      await onSendOtp(trimmedEmail)
+      await onSendOtp(target)
       setOtpSent(true)
     } finally {
       setSendingOtp(false)
@@ -67,131 +65,166 @@ export function TodayCookieModal({
   }
 
   const submitOtp = () => {
-    if (!onVerifyOtp || busy) return
-    const trimmedEmail = email.trim()
-    const trimmedOtp = otp.trim()
-    if (trimmedEmail.length === 0 || trimmedOtp.length === 0) return
-    onVerifyOtp(trimmedEmail, trimmedOtp)
+    if (!onVerifyOtp) return
+    const plan = planTodayOtpVerify({ email, otp, busy })
+    if (plan === null) return
+    onVerifyOtp(plan.email, plan.otp)
+  }
+
+  const close = () => {
+    if (!busy && !sendingOtp && onClose) onClose()
   }
 
   return React.createElement('div', {
     className: 'dim-jh-modalOverlay',
-    onClick: (e) => { if (e.target === e.currentTarget && !busy && !sendingOtp && onClose) onClose() },
+    onClick: (e) => { if (e.target === e.currentTarget) close() },
+    onKeyDown: (e) => { if (e.key === 'Escape') close() },
   },
   React.createElement('div', {
-    className: 'dim-jh-modal',
+    className: 'dim-jh-modal dim-jh-todayModal',
     role: 'dialog',
     'aria-modal': 'true',
     'aria-label': (editing ? '更新 ' : '添加 ') + siteLabel + ' 账号',
-    style: { maxWidth: '500px' },
   },
   React.createElement('div', { className: 'dim-jh-modalHead' },
     React.createElement('div', { className: 'dim-jh-modalTitle' },
-      (editing ? '更新 Cookie · ' : '登录 ') + siteLabel),
+      React.createElement('strong', null, (editing ? '更新 Cookie · ' : '登录 ') + siteLabel),
+      React.createElement('span', { className: 'dim-jh-modalSubtitle' }, siteUrl),
+    ),
+    React.createElement('button', {
+      type: 'button',
+      className: 'dim-jh-btn',
+      disabled: !!busy || !!sendingOtp,
+      onClick: close,
+    }, '关闭'),
   ),
-  React.createElement('div', { className: 'dim-jh-modalBody', style: { textAlign: 'left' } },
-    showOtpTab ? React.createElement('div', { style: { display: 'flex', gap: '8px', marginBottom: '10px' } },
-      React.createElement('button', {
-        type: 'button',
-        className: 'dim-jh-btn' + (mode === 'cookie' ? ' dim-jh-btnPrimary' : ''),
-        disabled: busy || sendingOtp,
-        onClick: () => {
-          setMode('cookie')
-          if (error && onDismissError) onDismissError()
-        },
-      }, '粘贴 Cookie（推荐）'),
-      React.createElement('button', {
-        type: 'button',
-        className: 'dim-jh-btn' + (mode === 'otp' ? ' dim-jh-btnPrimary' : ''),
-        disabled: busy || sendingOtp,
-        onClick: () => {
-          setMode('otp')
-          if (error && onDismissError) onDismissError()
-        },
-      }, '邮箱验证码'),
-    ) : null,
-    mode === 'cookie' || !showOtpTab
-      ? React.createElement(React.Fragment, null,
-        React.createElement('p', { className: 'dim-jh-modalHint' },
-          editing
-            ? '请重新在浏览器登录 ' + siteUrl + '，将最新的 __Secure-better-auth.session_token 或 Cookie 头粘贴到下方：'
-            : '请先在浏览器登录 ' + siteUrl + '，按 F12 → Application → Cookies，复制 __Secure-better-auth.session_token 的值（也支持整段 Cookie: 头或 Copy as cURL / fetch）：'),
-        !isIntl && !editing
-          ? React.createElement('p', { className: 'dim-jh-hint', style: { marginTop: '4px' } },
-            '提示：国内版 todayai.cn 已停用邮箱验证码登录，请使用粘贴 Cookie；且国内版与国际版 Cookie 互不通用。')
-          : null,
-        React.createElement('textarea', {
-          value: cookieText,
-          rows: 5,
-          autoFocus: true,
-          placeholder: '__Secure-better-auth.session_token=…（或直接粘贴值 / Cookie: … / Copy as cURL）',
-          onChange: (e) => {
-            setCookieText(e.target.value)
+  React.createElement('div', { className: 'dim-jh-modalBody' },
+    React.createElement('section', { className: 'dim-jh-todaySection' },
+      React.createElement('div', { className: 'dim-jh-todaySectionTitle' },
+        editing
+          ? '更新浏览器 Cookie'
+          : (showOtpTab ? '选择登录方式' : '粘贴浏览器 Cookie')),
+      showOtpTab ? React.createElement('div', { className: 'dim-jh-todayTabs', role: 'tablist', 'aria-label': '登录方式' },
+        React.createElement('button', {
+          type: 'button',
+          role: 'tab',
+          'aria-selected': mode === 'cookie',
+          'data-active': mode === 'cookie' ? 'true' : 'false',
+          className: 'dim-jh-btn dim-jh-todayTab',
+          disabled: busy || sendingOtp,
+          onClick: () => {
+            setMode('cookie')
             if (error && onDismissError) onDismissError()
           },
-          style: {
-            width: '100%',
-            boxSizing: 'border-box',
-            marginTop: '8px',
-            fontFamily: 'monospace',
-            fontSize: '12px',
-            resize: 'vertical',
+        }, '粘贴 Cookie（推荐）'),
+        React.createElement('button', {
+          type: 'button',
+          role: 'tab',
+          'aria-selected': mode === 'otp',
+          'data-active': mode === 'otp' ? 'true' : 'false',
+          className: 'dim-jh-btn dim-jh-todayTab',
+          disabled: busy || sendingOtp,
+          onClick: () => {
+            setMode('otp')
+            if (error && onDismissError) onDismissError()
           },
-        }),
-      )
-      : React.createElement('div', { className: 'dim-jh-formRows' },
-        React.createElement('p', { className: 'dim-jh-modalHint' },
-          '输入 ' + siteUrl + ' 注册邮箱，点击发送验证码后填入收到的 OTP 验证码：'),
-        React.createElement('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
-          React.createElement('input', {
-            type: 'email',
-            className: 'dim-jh-input',
-            value: email,
-            // ⚠️ 不要写成 `<local>@<domain>` 形态 —— `repo-pii-guard` 会把任何邮箱形态
-            //    判成真实账号（本仓没有「纯示例邮箱」这一说，2026-11-27 实测被拦）。
-            placeholder: '请输入邮箱地址',
-            autoFocus: true,
-            style: { flex: 1 },
-            onChange: (e) => {
-              setEmail(e.target.value)
-              if (error && onDismissError) onDismissError()
-            },
-          }),
-          React.createElement('button', {
-            type: 'button',
-            className: 'dim-jh-btn',
-            disabled: sendingOtp || busy || email.trim().length === 0,
-            onClick: () => void handleSendOtp(),
-          }, sendingOtp ? '发送中…' : (otpSent ? '重新发送' : '发送验证码')),
+        }, '邮箱验证码'),
+      ) : null,
+      mode === 'cookie' || !showOtpTab
+        ? React.createElement(React.Fragment, null,
+          React.createElement('div', { className: 'dim-jh-todayExplain' },
+            React.createElement('p', null,
+              editing
+                ? '请重新在浏览器登录 ' + siteUrl + '，将最新的 __Secure-better-auth.session_token 或 Cookie 头粘贴到下方：'
+                : '请先在浏览器登录 ' + siteUrl + '，按 F12 → Application → Cookies，复制 __Secure-better-auth.session_token 的值（也支持整段 Cookie: 头或 Copy as cURL / fetch）：'),
+            !isIntl && !editing
+              ? React.createElement('p', { className: 'dim-jh-todayNotice' },
+                '提示：国内版 todayai.cn 已停用邮箱验证码登录，请使用粘贴 Cookie；且国内版与国际版 Cookie 互不通用。')
+              : null,
+          ),
+          React.createElement('div', { className: 'dim-jh-todayField' },
+            React.createElement('label', { className: 'dim-jh-todayFieldLabel' }, '会话 Cookie'),
+            React.createElement('textarea', {
+              className: 'dim-jh-input dim-jh-todayTextarea',
+              value: cookieText,
+              rows: 5,
+              autoFocus: true,
+              placeholder: '__Secure-better-auth.session_token=…（或直接粘贴值 / Cookie: … / Copy as cURL）',
+              onChange: (e) => {
+                setCookieText(e.target.value)
+                if (error && onDismissError) onDismissError()
+              },
+            }),
+          ),
+        )
+        : React.createElement(React.Fragment, null,
+          React.createElement('div', { className: 'dim-jh-todayExplain' },
+            React.createElement('p', null,
+              '输入 ' + siteUrl + ' 注册邮箱，点击发送验证码后填入收到的 OTP 验证码：'),
+          ),
+          React.createElement('div', { className: 'dim-jh-todayField' },
+            React.createElement('label', { className: 'dim-jh-todayFieldLabel' }, '注册邮箱'),
+            React.createElement('div', { className: 'dim-jh-todayOtpRow' },
+              React.createElement('input', {
+                type: 'email',
+                className: 'dim-jh-input',
+                value: email,
+                // ⚠️ 不要写成 `<local>@<domain>` 形态 —— `repo-pii-guard` 会把任何邮箱形态
+                //    判成真实账号（本仓没有「纯示例邮箱」这一说，2026-11-27 实测被拦）。
+                placeholder: '请输入邮箱地址',
+                autoFocus: true,
+                onChange: (e) => {
+                  setEmail(e.target.value)
+                  if (error && onDismissError) onDismissError()
+                },
+              }),
+              React.createElement('button', {
+                type: 'button',
+                className: 'dim-jh-btn',
+                disabled: sendingOtp || busy || email.trim().length === 0,
+                onClick: () => void handleSendOtp(),
+              }, sendingOtp ? '发送中…' : (otpSent ? '重新发送' : '发送验证码')),
+            ),
+          ),
+          otpSent
+            ? React.createElement('p', { className: 'dim-jh-todaySuccess' }, '验证码已发送，请查收邮件。')
+            : null,
+          React.createElement('div', { className: 'dim-jh-todayField' },
+            React.createElement('label', { className: 'dim-jh-todayFieldLabel' }, '邮箱验证码（OTP）'),
+            React.createElement('input', {
+              type: 'text',
+              className: 'dim-jh-input',
+              value: otp,
+              placeholder: '请输入 6 位邮箱验证码',
+              onChange: (e) => {
+                setOtp(e.target.value)
+                if (error && onDismissError) onDismissError()
+              },
+              onKeyDown: (e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  submitOtp()
+                }
+              },
+            }),
+          ),
         ),
-        otpSent
-          ? React.createElement('p', { className: 'dim-jh-hint' }, '验证码已发送，请查收邮件。')
-          : null,
-        React.createElement('input', {
-          type: 'text',
-          className: 'dim-jh-input',
-          value: otp,
-          placeholder: '邮箱验证码（OTP）',
-          onChange: (e) => {
-            setOtp(e.target.value)
-            if (error && onDismissError) onDismissError()
-          },
-          onKeyDown: (e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault()
-              submitOtp()
-            }
-          },
-        }),
-      ),
-    error
-      ? React.createElement('p', { className: 'dim-jh-error', role: 'alert' }, error)
-      : null,
+      error
+        ? React.createElement('p', { className: 'dim-jh-todayError', role: 'alert' }, error)
+        : null,
+    ),
   ),
   React.createElement('div', { className: 'dim-jh-modalActions' },
     React.createElement('button', {
       type: 'button',
-      className: 'dim-jh-btn dim-jh-btnPrimary',
+      className: 'dim-jh-btn',
+      disabled: !!busy || !!sendingOtp,
+      onClick: close,
+    }, '取消'),
+    React.createElement('button', {
+      type: 'button',
+      className: 'dim-jh-btn',
+      'data-kind': 'primary',
       disabled: busy || sendingOtp || (mode === 'otp' && showOtpTab
         ? (email.trim().length === 0 || otp.trim().length === 0)
         : cookieText.trim().length === 0),
@@ -200,12 +233,6 @@ export function TodayCookieModal({
         else submitCookie()
       },
     }, busy ? (editing ? '更新中…' : '验证中…') : (editing ? '更新' : '确定')),
-    React.createElement('button', {
-      type: 'button',
-      className: 'dim-jh-btn',
-      disabled: !!busy || !!sendingOtp,
-      onClick: () => { if (onClose) onClose() },
-    }, '取消'),
   )))
 }
 

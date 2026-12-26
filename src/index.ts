@@ -2483,7 +2483,7 @@ export function apply(ctx: Context): void {
           `${displayName}：无法确认是否有可用账号。已锁定永久积分，而本次余额查询未能全部完成`
           + `（${foldReasonErrors(reason.errors)}）。这些账号**可能仍有**「${days} 天内到期」`
           + '的积分 —— 请重试，或在 Jet Hub 的对应面板检查凭据是否失效。'
-          + '⚠️ **国际站**另有地理分流风险：`agent.minimax.io` 会按出口 IP 把大陆来源'
+          + '⚠️ **国际版**另有地理分流风险：`agent.minimax.io` 会按出口 IP 把大陆来源'
           + ' 307 到中国站，而中国站不认国际站 token ⇒ 表现为余额查询恒失败'
           + '（issue IKMEVG）；请通过代理将出口 IP 切换到海外（右上角「渠道代理」、'
           + '账号卡片「代理」或「设置 → 网络与代理」）。',
@@ -3422,7 +3422,7 @@ export function apply(ctx: Context): void {
         balance: {
           kind: 'buddy',
           selector: qoderBalanceSelector,
-          lockedError: qoderLockedError('Qoder'),
+          lockedError: qoderLockedError('Qoder (国际版)'),
           reportPickedAccount: true,
           // ⚠️ 免费模型**必须**跳过「锁定 + 临期积分」这道门（与 buddy / trae
           //    同因，见 `credential-resolver.ts:359-365` 的长注释）：
@@ -3486,7 +3486,7 @@ export function apply(ctx: Context): void {
   // tool_calls、错误帧不抛错）修两遍。
   // 服务名由 `${product.id}Auth` 派生，注册为 `ctx.qodercnAuth`（product id
   // `qodercn` 全小写、不带连字符 —— 按变量名驼峰惯例拼会得到大小写不符的名字）。
-  // 不注册斜杠命令：入口在 Jet Hub 的「Qoder (中国版)」面板。
+  // 不注册斜杠命令：入口在 Jet Hub 的「Qoder」面板（qodercn，国际版为 `Qoder (国际版)`）。
   const qoderCn = new QoderAuth(ctx, { product: QODER_CN })
   const qoderCnAdapter = registerQoderLlm(ctx, {
     credentialRef: credentialRef(QODER_CN.defaultCredentialRef),
@@ -3522,7 +3522,7 @@ export function apply(ctx: Context): void {
         balance: {
           kind: 'buddy',
           selector: qoderCnBalanceSelector,
-          lockedError: qoderLockedError('Qoder (中国版)'),
+          lockedError: qoderLockedError('Qoder'),
           reportPickedAccount: true,
           // 同国际版：免费模型不受「锁定永久积分」约束（判据在适配器里）。
           isFreeModel: (modelId) => qoderCnAdapter.isFreeModel(modelId),
@@ -4219,7 +4219,7 @@ export function apply(ctx: Context): void {
         balance: {
           kind: 'buddy',
           selector: minimaxBalanceSelector,
-          lockedError: minimaxLockedError('MiniMax Code (中国版)', 'minimax'),
+          lockedError: minimaxLockedError('MiniMax Code', 'minimax'),
           // ⚠️ 本家没有模型级免费概念（产品表零 `isFree` 字段，上游目录也不返回）。
           isFreeModel: NO_FREE_MODEL,
           /**
@@ -4612,10 +4612,9 @@ export function apply(ctx: Context): void {
     }),
   })
   const autoclaw = new AutoclawAuth(ctx)
-  let activeAutoclawAccountId = ''
   const autoclawAdapter = registerAutoclawLlm(ctx, {
     resolveCredential: createCredentialResolver<AutoclawCredential>(
-      { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { activeAutoclawAccountId = id ?? ''; if (id !== undefined) reportLedgerAccount(AUTOCLAW.id, id) } },
+      { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { if (id !== undefined) reportLedgerAccount(AUTOCLAW.id, id) } },
       {
         product: AUTOCLAW,
         // ⚠️ 2026-10-21：改用上面共用的 `resolveAutoclawCredentialByRef`
@@ -4661,7 +4660,6 @@ export function apply(ctx: Context): void {
     ),
     product: AUTOCLAW,
     fetchFor: (accountId) => getChannelFetcher(AUTOCLAW.id, accountId),
-    currentAccountId: () => activeAutoclawAccountId,
     // ⚠️⚠️ **必须接 `readImage`**（2026-10-17 审计 P0 修复）。
     //    `zai_auto-fast` 的 `supportsImage: true` 有实测依据
     //    （`docs/autoclaw-models.md:42`：AutoClaw 体系内唯一支持图文多模态
@@ -4803,10 +4801,9 @@ export function apply(ctx: Context): void {
   //    （见 `AUTOCLAW_INTL` 的注释与 `src/autoclaw-oauth.ts`），
   //    ⚠️ **不是** `login.startOAuth` 分支 —— 原先这里预告的形态是错的。
   const autoclawIntl = new AutoclawAuth(ctx, { product: AUTOCLAW_INTL })
-  let activeAutoclawIntlAccountId = ''
   const autoclawIntlAdapter = registerAutoclawLlm(ctx, {
     resolveCredential: createCredentialResolver<AutoclawCredential>(
-      { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { activeAutoclawIntlAccountId = id ?? ''; if (id !== undefined) reportLedgerAccount(AUTOCLAW_INTL.id, id) } },
+      { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { if (id !== undefined) reportLedgerAccount(AUTOCLAW_INTL.id, id) } },
       {
         product: AUTOCLAW_INTL,
         // ⚠️ 与国内版共用同一个解析器（两站凭据形状逐字相同）。
@@ -4830,7 +4827,6 @@ export function apply(ctx: Context): void {
     //    查不到自己的账号（本插件在 workbuddy 上踩过同类坑）。
     product: AUTOCLAW_INTL,
     fetchFor: (accountId) => getChannelFetcher(AUTOCLAW_INTL.id, accountId),
-    currentAccountId: () => activeAutoclawIntlAccountId,
     readImage: makeReadImage(ctx),
     // ⚠️⚠️ 同国内版（2026-10-23 迁移）：黑名单与关闭意图由共享骨架从账号池读。
     //    两个站点**各一条** `accountPool`，漏一处即该站静默失效（本仓库的既有纪律）。
