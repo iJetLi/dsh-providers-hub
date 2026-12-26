@@ -26,7 +26,34 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const hub = readFileSync(resolve(HERE, '../../plugin-src/client/jet-hub.js'), 'utf8')
+const CLIENT_DIR = resolve(HERE, '../../plugin-src/client')
+const hub = readFileSync(resolve(CLIENT_DIR, 'jet-hub.js'), 'utf8')
+
+/**
+ * 递归列出客户端源码文件。
+ *
+ * ⚠️ 2026-12-27 对抗审计 P0：这条守卫原来**只读 `jet-hub.js`**，而 `plugin-src/client/`
+ * 下有 57 个文件 —— 等于替另外 56 个发「假的安全感」。实测：把 `dim-jh-zzzDeadClass`
+ * 塞进 `qiniu-key-modal.js` 全绿，塞进 `jet-hub.js` 才红。商户弹窗/代理弹窗这些
+ * **恰好都是本 PR 改过的文件**，所以必须扫全目录。
+ */
+function clientSources(dir: string = CLIENT_DIR): Array<{ name: string, src: string }> {
+  const out: Array<{ name: string, src: string }> = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = resolve(dir, entry.name)
+    if (entry.isDirectory()) {
+      out.push(...clientSources(full))
+      continue
+    }
+    if (!/\.(?:js|jsx|ts|mjs)$/.test(entry.name)) continue
+    // 样式表本身不是 markup，跳过
+    if (entry.name === 'jet-hub-styles.js') continue
+    out.push({ name: entry.name, src: readFileSync(full, 'utf8') })
+  }
+  return out
+}
+
+const CLIENT_SOURCES = clientSources()
 const styleFile = readFileSync(resolve(HERE, '../../plugin-src/client/jet-hub-styles.js'), 'utf8')
 /** 剥掉注释：注释里会**特意**写出历史类名（防 grep 误伤，本仓踩过多次）。 */
 const css = styleFile.replace(/\/\*[\s\S]*?\*\//g, '')
@@ -37,6 +64,19 @@ const css = styleFile.replace(/\/\*[\s\S]*?\*\//g, '')
  * ⚠️ 只许**减少**，不许因为「新加了一个没样式的类」而往这里加 —— 那样这条守卫就退化成
  * 「把缺口登记成白名单」。真要加，请在 PR 里说明为什么它不需要样式。
  */
+/**
+ * ⚠️ `dim-jh-global-*` 这一族是 **DOM id**（`id: 'dim-jh-global-proxy'` + 测试里
+ * `getElementById`），不是 class —— 裸字符串启发式会把它们一并扫进来。
+ * 单列一张表，避免每次都被当成「死类」误报。
+ */
+const DOM_ID_STRINGS = new Set([
+  'dim-jh-global-impact-title',
+  'dim-jh-global-noproxy',
+  'dim-jh-global-noproxy-hint',
+  'dim-jh-global-proxy',
+  'dim-jh-global-proxy-hint',
+])
+
 const STYLELESS_BY_DESIGN = new Set([
   'dim-jh-aggTitleRow',
   'dim-jh-checkinJitter',
@@ -48,17 +88,34 @@ const STYLELESS_BY_DESIGN = new Set([
   'dim-jh-quotaLoadCol',
   'dim-jh-quotaTokensCol',
   'dim-jh-railAction',
+  /**
+   * ⚠️ 以下 3 条是**把扫描面从 `jet-hub.js` 扩到整个 `plugin-src/client/` 之后才显影**的
+   * 既存缺口（2026-12-27 对抗审计发现，均非本 PR 引入）。**登记而不是修**：
+   * 它们目前靠父级布局/相邻元素样式工作，补样式属视觉变更，应另开 PR 并在真机确认。
+   */
+  'dim-jh-fieldRow',
+  'dim-jh-modalFoot',
+  'dim-jh-radio',
 ])
 
-function classesUsedInMarkup(): Set<string> {
-  const used = new Set<string>()
-  for (const m of hub.matchAll(/className:\s*'([^']+)'/g)) {
-    for (const token of m[1].split(/\s+/)) if (token.startsWith('dim-jh-')) used.add(token)
+function classesUsedInMarkup(): Map<string, string[]> {
+  /** 类名 → 使用它的文件名列表（报错时能直接指到文件，不必再 grep）。 */
+  const used = new Map<string, string[]>()
+  const note = (token: string, file: string): void => {
+    const files = used.get(token) ?? []
+    if (!files.includes(file)) files.push(file)
+    used.set(token, files)
   }
-  // 也覆盖数组拼接 / 模板里的裸字符串（`'dim-jh-a dim-jh-b'`）
-  for (const m of hub.matchAll(/'((?:dim-jh-[\w-]+\s*)+)'/g)) {
-    for (const token of m[1].split(/\s+/)) if (token.startsWith('dim-jh-')) used.add(token)
+  for (const { name, src } of CLIENT_SOURCES) {
+    for (const m of src.matchAll(/className:\s*'([^']+)'/g)) {
+      for (const token of m[1].split(/\s+/)) if (token.startsWith('dim-jh-')) note(token, name)
+    }
+    // 也覆盖数组拼接 / 模板里的裸字符串（`'dim-jh-a dim-jh-b'`）
+    for (const m of src.matchAll(/'((?:dim-jh-[\w-]+\s*)+)'/g)) {
+      for (const token of m[1].split(/\s+/)) if (token.startsWith('dim-jh-')) note(token, name)
+    }
   }
+  for (const id of DOM_ID_STRINGS) used.delete(id)
   return used
 }
 
@@ -67,9 +124,10 @@ const definedInStyles = (className: string): boolean =>
 
 describe('markup ↔ 样式表：每个 dim-jh-* 类都必须真的被样式化', () => {
   it('★★ 没有「用了但没定义」的类（新增类漏样式 / 改名漏改 / 容器类退回旧类 一网打尽）', () => {
-    const missing = [...classesUsedInMarkup()]
-      .filter(className => !definedInStyles(className))
-      .filter(className => !STYLELESS_BY_DESIGN.has(className))
+    const missing = [...classesUsedInMarkup().entries()]
+      .filter(([className]) => !definedInStyles(className))
+      .filter(([className]) => !STYLELESS_BY_DESIGN.has(className))
+      .map(([className, files]) => `${className}  (${files.join(', ')})`)
       .sort()
     expect(missing, `以下类在 markup 里被使用但样式表里没有定义：\n${missing.join('\n')}`).toEqual([])
   })
@@ -79,13 +137,60 @@ describe('markup ↔ 样式表：每个 dim-jh-* 类都必须真的被样式化'
     expect(stale, `以下类已经有样式了，请从 STYLELESS_BY_DESIGN 删掉：\n${stale.join('\n')}`).toEqual([])
   })
 
-  it('★★ 全仓客户端源码不得再使用无定义的 dim-jh-btnPrimary（应统一使用 data-kind="primary"）', () => {
+  it('★★ 客户端源码（`plugin-src/client/` 顶层 `*.js`）不得再使用无定义的 dim-jh-btnPrimary', () => {
+    // ⚠️ 扫描边界如实写明：**只扫顶层 `*.js`**（该目录目前没有子目录、也没有 `.mjs`）。
+    //    写成「全仓」会让后人以为覆盖了 `src/` 与子目录 —— 那是另一种静默失效。
     const clientDir = resolve(HERE, '../../plugin-src/client')
     const offenders = readdirSync(clientDir)
       .filter((name) => name.endsWith('.js'))
       .filter((name) => readFileSync(resolve(clientDir, name), 'utf8').includes('dim-jh-btnPrimary'))
       .sort()
     expect(offenders).toEqual([])
+  })
+})
+
+describe('按钮主样式必须在样式表里真的存在（不只是取符合法）', () => {
+  /**
+   * 对抗审计 S2：把 `.dim-jh-btn[data-kind="primary"]` 的**主声明整条删掉**，
+   * 5 个相关 spec + 全量 793 项**全绿** —— 也就是说「主按钮会变蓝」这件事**零守卫**。
+   * 上面那条只校验「取值有对应的选择器出现」，这条要求它**带真实声明且走主题变量**。
+   */
+  it('★★ `.dim-jh-btn[data-kind="primary"]` 必须存在，且背景/前景都走主题变量', () => {
+    const rule = /\.dim-jh-btn\[data-kind="primary"\]\s*\{([^}]*)\}/.exec(css)
+    expect(rule, '缺少主按钮样式规则').not.toBeNull()
+    const body = rule![1]!
+    expect(body, '主按钮背景必须走主题变量（深色主题可跟随）').toMatch(/background:\s*var\(/)
+    expect(body, '主按钮前景必须走主题变量').toMatch(/color:\s*var\(/)
+  })
+})
+
+describe('`data-kind` 的取值必须在样式表里有定义', () => {
+  /**
+   * ## 为什么需要（PR #327 正向审计 S3）
+   *
+   * 本 PR 修的是「用了 `dim-jh-btnPrimary` 这个**没有定义**的类」。同一条缺陷的另一半是
+   * 「用了 `data-kind` 一个**没有定义**的取值」—— 例如把 `'primary'` 写成 `'primry'`，
+   * 编译器不管、样式不命中、按钮静默失去主按钮外观，而**没有任何用例会红**。
+   *
+   * 判据：客户端源码里所有**字面量**取值（`'data-kind': 'x'` / `data-kind="x"`）都必须在
+   * 样式表里存在 `[data-kind="x"]` 规则。三元表达式产出的值（`x ? 'primary' : undefined`）
+   * 里的字面量同样会被这条正则抓到 —— 那正是我们要的覆盖。
+   */
+  it('★★ 每个 `data-kind` 字面量取值都必须有对应样式规则', () => {
+    const clientDir = resolve(HERE, '../../plugin-src/client')
+    const files = readdirSync(clientDir).filter((name) => name.endsWith('.js'))
+    const used = new Set<string>()
+    for (const name of files) {
+      const src = readFileSync(resolve(clientDir, name), 'utf8')
+      for (const m of src.matchAll(/['"]data-kind['"]\s*:\s*'([\w-]+)'/g)) used.add(m[1]!)
+      for (const m of src.matchAll(/data-kind\s*=\s*"([\w-]+)"/g)) used.add(m[1]!)
+    }
+    expect(used.size, '扫描器应至少解析出 primary').toBeGreaterThan(0)
+    const undefinedKinds = [...used]
+      .filter((kind) => !new RegExp(`\\[data-kind=["']${kind}["']\\]`).test(css))
+      .sort()
+    expect(undefinedKinds, `以下 data-kind 取值没有对应样式（会静默失去外观）：\n${undefinedKinds.join('\n')}`)
+      .toEqual([])
   })
 })
 
