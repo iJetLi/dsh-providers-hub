@@ -96,7 +96,7 @@ export function parseQwenworkCredential(raw: string | undefined): QwenworkCreden
       access_token: o['access_token'],
       refresh_token: typeof o['refresh_token'] === 'string' ? o['refresh_token'] : '',
       expires_at: expiresAt,
-      client_id: typeof o['client_id'] === 'string' && o['client_id'] !== '' ? o['client_id'] : QWENWORK.clientId,
+      client_id: typeof o['client_id'] === 'string' && o['client_id'] !== '' ? o['client_id'] : (site === 'intl' ? QWENWORKINTL.clientId : QWENWORK.clientId),
       redirect_uri: typeof o['redirect_uri'] === 'string' && o['redirect_uri'] !== '' ? o['redirect_uri'] : (site === 'intl' ? QWENWORKINTL.redirectUri : QWENWORK.redirectUri),
       site,
     }

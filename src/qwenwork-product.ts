@@ -54,11 +54,16 @@ const CN_FALLBACK_MODELS: readonly QwenworkFallbackModel[] = [
 
 // 国际站离线兜底清单：仅在网络不可达/拉取失败时兜底展示，在线时完全采信远端目录、不做本地白名单裁剪。
 const INTL_FALLBACK_MODELS: readonly QwenworkFallbackModel[] = [
-  { id: 'qwork-auto', name: 'Auto', protocol: 'openai/chat-completions', supportsImage: true, supportsReasoning: true, contextWindow: 1000000 },
-  { id: 'flash', name: 'Flash', protocol: 'openai/chat-completions', supportsImage: true, supportsReasoning: true, contextWindow: 1000000 },
-  { id: 'pro', name: 'Pro', protocol: 'openai/chat-completions', supportsImage: true, supportsReasoning: true, contextWindow: 1000000 },
-  { id: 'qwen4-max', name: 'Qwen4-Max', protocol: 'anthropic/messages', supportsImage: true, supportsReasoning: true, contextWindow: 1000000 },
-  { id: 'qwen3.8-flash', name: 'Qwen3.8-Flash', protocol: 'openai/chat-completions', supportsImage: true, supportsReasoning: true, contextWindow: 1000000 },
+  { id: 'qwen3.8-flash', name: 'Qwen3.8-Flash', protocol: 'openai/chat-completions', rateMultiplier: 0.1, supportsImage: true, supportsReasoning: true, contextWindow: 1000000 },
+  { id: 'glm-5.3', name: 'GLM-5.3', protocol: 'openai/chat-completions', rateMultiplier: 1.2, supportsImage: false, supportsReasoning: true, contextWindow: 1000000 },
+  { id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol', protocol: 'openai/chat-completions', rateMultiplier: 2.4, supportsImage: true, supportsReasoning: true, contextWindow: 400000 },
+  { id: 'qwen3.8-max', name: 'Qwen3.8-Max', protocol: 'openai/chat-completions', rateMultiplier: 1.8, supportsImage: true, supportsReasoning: true, contextWindow: 1000000 },
+  { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', protocol: 'openai/chat-completions', rateMultiplier: 0.1, supportsImage: true, supportsReasoning: true, contextWindow: 1000000 },
+  { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash', protocol: 'openai/chat-completions', rateMultiplier: 0.2, supportsImage: false, supportsReasoning: true, contextWindow: 1000000 },
+  { id: 'kimi-k3.1-pro', name: 'Kimi-K3.1-Pro', protocol: 'openai/chat-completions', rateMultiplier: 2.4, supportsImage: true, supportsReasoning: true, contextWindow: 1000000 },
+  { id: 'qwen4-max', name: 'Qwen4-Max', protocol: 'anthropic/messages', rateMultiplier: 1.6, supportsImage: true, supportsReasoning: true, contextWindow: 1000000 },
+  { id: 'minimax-m4', name: 'MiniMax-M4', protocol: 'anthropic/messages', rateMultiplier: 0.64, supportsImage: false, supportsReasoning: true, contextWindow: 500000 },
+  { id: 'minimax-m3.1-flash', name: 'MiniMax-M3.1-Flash', protocol: 'anthropic/messages', rateMultiplier: 0.8, supportsImage: true, supportsReasoning: true, contextWindow: 1000000 },
 ]
 
 export const QWENWORK: QwenworkProduct = {

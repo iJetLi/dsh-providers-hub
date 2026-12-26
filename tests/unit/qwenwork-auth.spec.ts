@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { AccountPool } from '../../src/account-pool.js'
 import type { ProviderAccountEntry } from '../../src/types.js'
 import { QWENWORK, QWENWORKINTL, type QwenworkProduct } from '../../src/qwenwork-product.js'
-import type { QwenworkCatalogModel, QwenworkCredential } from '../../src/qwenwork.js'
+import type { QwenworkCredential } from '../../src/qwenwork.js'
 import { QwenworkAuth } from '../../src/qwenwork-auth.js'
 import { JET_HUB_API_PATH, registerJetHubRpc } from '../../src/jet-hub-rpc.js'
 
@@ -404,7 +404,7 @@ describe('QwenworkAuth 登录与凭据读取', () => {
     await vi.waitFor(() => expect(data.has('QWENWORK_ACCOUNT_WEB')).toBe(true))
     expect(JSON.parse(data.get('QWENWORK_ACCOUNT_WEB')!).refresh_token).toBe('web-rt')
 
-    const cred2 = await auth.login({ refName: 'QWENWORK_ACCOUNT_WEB2', pool, accountId: 'web-acc-2' })
+    const cred2 = await auth.startLogin({ refName: 'QWENWORK_ACCOUNT_WEB2', pool, accountId: 'web-acc-2' }).result
     expect(cred2.access_token).toBe('web-at')
     expect(JSON.parse(data.get('QWENWORK_ACCOUNT_WEB2')!).refresh_token).toBe('web-rt')
     expect(openBrowser).toHaveBeenCalled()
@@ -452,61 +452,22 @@ describe('QwenworkAuth 登录与凭据读取', () => {
     await expect(auth.getUsableCredential('QWENWORK_DEAD')).rejects.toThrow(/不可用|过期|登录/)
   })
 
-  it('13. refresh() / status() / checkExpired() / logout() 基于默认凭据工作', async () => {
+  it('13. refresh() 与 logout() 基于默认凭据工作（logout 清理凭据后 currentCredential 为空）', async () => {
     const ref = QWENWORK.defaultCredentialRef
     const { ctx, data } = makeCtx({ [ref]: makeCred({ expires_at: Date.now() + 2 * 3600_000, nickname: '小红' }) })
     const fetchImpl = vi.fn(async () => jsonRes({ token: 'at-r-default', expires_in: 3600 }))
     const auth = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: fetchImpl as unknown as typeof fetch })
     cleanups.push(() => auth.stop())
 
-    expect(await auth.checkExpired()).toBe(false)
-    expect(await auth.status()).toMatchObject({ loggedIn: true, nickname: '小红' })
+    expect((await auth.currentCredential(ref))?.nickname).toBe('小红')
     await auth.saveCredential(ref, makeCred({ expires_at: Date.now() + 60_000 }))
     await auth.refresh()
     expect(fetchImpl).toHaveBeenCalledTimes(1)
 
     await auth.logout()
     expect(data.has(credentialRef(ref))).toBe(false)
-    expect((await auth.status()).loggedIn).toBe(false)
-    expect(await auth.checkExpired()).toBe(true)
+    expect(await auth.currentCredential(ref)).toBeUndefined()
   })
-})
-
-describe('QwenworkAuth 定时调度、目录与 MaaS 会话', () => {
-  it('14. scheduleRefresh 定时触发续期，stop() 后不再触发', async () => {
-    vi.useFakeTimers()
-    const ref = QWENWORK.defaultCredentialRef
-    const { ctx } = makeCtx({ [ref]: makeCred({ expires_at: Date.now() + 60_000 }) })
-    const fetchImpl = vi.fn(async () => jsonRes({ token: 'at-timer', expires_in: 3600 }))
-    const auth = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: fetchImpl as unknown as typeof fetch })
-    auth.scheduleRefresh(1000)
-    await vi.advanceTimersByTimeAsync(3500)
-    expect(fetchImpl.mock.calls.length).toBeGreaterThanOrEqual(1)
-    const countAtStop = fetchImpl.mock.calls.length
-    auth.stop()
-    await vi.advanceTimersByTimeAsync(10_000)
-    expect(fetchImpl.mock.calls.length).toBe(countAtStop)
-  })
-
-  it('15. fetchModels 远端成功采信远端，失败回退 product.fallbackModels 并 warn', async () => {
-    const ref = QWENWORK.defaultCredentialRef
-    const { ctx } = makeCtx({ [ref]: makeCred({ expires_at: Date.now() + 2 * 3600_000 }) })
-    const okFetch = vi.fn(async () => jsonRes({ catalog: [{ key: 'qwen4-max', name: 'Qwen4-Max', enable: true }] }))
-    const auth = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: okFetch as unknown as typeof fetch })
-    cleanups.push(() => auth.stop())
-    const models = await auth.fetchModels()
-    expect(models.some((m: QwenworkCatalogModel) => m.id === 'qwen4-max')).toBe(true)
-
-    const warnImpl = vi.fn()
-    const failFetch = vi.fn(async () => { throw new Error('network down') })
-    const auth2 = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: failFetch as unknown as typeof fetch, warnImpl })
-    cleanups.push(() => auth2.stop())
-    const fallback = await auth2.fetchModels()
-    expect(fallback.length).toBe(QWENWORK.fallbackModels.length)
-    expect(fallback[0]).toMatchObject({ id: QWENWORK.fallbackModels[0].id })
-    expect(warnImpl).toHaveBeenCalled()
-  })
-
 })
 
 describe('QwenworkAuth Fix Round 1 契约守卫', () => {
@@ -846,5 +807,198 @@ describe('QwenworkAuth 千问网页登录 RPC 收口', () => {
     await new Promise(r => setTimeout(r, 20))
     expect(creds.store.get(entry2.credentialRef)).toBeDefined()
     expect(pool.findAccount(acc2)).toBeDefined()
+  })
+})
+
+describe('QwenworkAuth Task 4 墓碑代次、落库去重与死方法收敛', () => {
+  it('26. 登录在途期间 invalidateRef 删号后，迟到的授权完成落库被拒绝且凭据与池条目不复活', async () => {
+    const ref = 'QWENWORK_ACCOUNT_A1'
+    let pollCount = 0
+    let releasePoll!: () => void
+    const gate = new Promise<void>((resolve) => { releasePoll = resolve })
+    const fetchImpl = vi.fn(async (url: unknown) => {
+      if (String(url).includes('/api/v1/deviceToken/poll')) {
+        pollCount += 1
+        if (pollCount === 1) return jsonRes({}, 404)
+        await gate
+        return jsonRes({ token: 'late-at', refresh_token: 'late-rt', expires_in: 3600, user_id: 'u-late' })
+      }
+      return jsonRes({}, 404)
+    })
+    const { ctx, data } = makeCtx()
+    const { pool, accounts } = makePool([])
+    accounts.push({ id: 'a1', provider: 'qwenwork', credentialRef: ref, enabled: true } as ProviderAccountEntry)
+    const auth = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: fetchImpl as unknown as typeof fetch, openBrowser: () => true, pollIntervalMs: 5 })
+    cleanups.push(() => auth.stop())
+
+    const h = auth.startLogin({ pool, accountId: 'a1', refName: ref })
+    await vi.waitFor(() => expect(pollCount).toBeGreaterThanOrEqual(2))
+    const invalidating = auth.invalidateRef(ref)
+    releasePoll()
+    await invalidating
+    await expect(h.persisted).rejects.toThrow(/已被删除或登出|放弃迟到凭据写入|已取消|登录已取消/)
+    expect(data.has(credentialRef(ref))).toBe(false)
+    expect(await auth.currentCredential(ref)).toBeUndefined()
+    expect(accounts.filter(a => a.credentialRef === ref)).toHaveLength(1)
+    expect(accounts[0]?.expiresAt).toBeUndefined()
+    h.close()
+  })
+
+  it('27. invalidateRef 调用在途登录句柄的 close 中止轮询（pending sleep 立即中断）', async () => {
+    let polls = 0
+    const fetchImpl = vi.fn(async (url: unknown, init?: RequestInit) => {
+      if (String(url).includes('/api/v1/deviceToken/poll')) {
+        polls += 1
+        return await new Promise<Response>((resolve, reject) => {
+          const signal = init?.signal
+          const timer = setTimeout(() => resolve(jsonRes({}, 404)), 60_000)
+          signal?.addEventListener('abort', () => {
+            clearTimeout(timer)
+            reject(new Error('aborted by close'))
+          }, { once: true })
+        })
+      }
+      return jsonRes({}, 404)
+    })
+    const { ctx, data } = makeCtx()
+    const auth = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: fetchImpl as unknown as typeof fetch, openBrowser: () => true, pollIntervalMs: 5 })
+    cleanups.push(() => auth.stop())
+
+    const h = auth.startLogin({ refName: 'QWENWORK_ACCOUNT_ABORT' })
+    await vi.waitFor(() => expect(polls).toBe(1))
+    await auth.invalidateRef('QWENWORK_ACCOUNT_ABORT')
+    await expect(h.result).rejects.toThrow()
+    expect(data.size).toBe(0)
+    h.close()
+  })
+
+  it('28. saveLoginCredential 同身份连续 10 次落库池内同身份条目数恒为 1 且 token 为最新', async () => {
+    const { ctx, data } = makeCtx()
+    const { pool, addAccount, accounts } = makePool([])
+    const auth = new QwenworkAuth(ctx, { product: QWENWORK })
+    cleanups.push(() => auth.stop())
+
+    let expectedRef = ''
+    for (let i = 0; i < 10; i += 1) {
+      const res = await auth.saveLoginCredential(makeCred({ user_id: 'user-same', access_token: `at-${i}`, refresh_token: `rt-${i}`, nickname: `昵称${i}` }), { pool })
+      if (i === 0) expectedRef = res.refName
+      expect(res.refName).toBe(expectedRef)
+      expect(accounts).toHaveLength(1)
+    }
+    expect(addAccount).toHaveBeenCalledTimes(1)
+    const stored = JSON.parse(data.get(credentialRef(expectedRef))!) as QwenworkCredential
+    expect(stored.access_token).toBe('at-9')
+    expect(accounts[0]?.expiresAt).toBe(stored.expires_at)
+  })
+
+  it('29. 卡 A 在 refA，卡 B 凭据带 refName=refA 且不带 accountId 落库时不覆盖 refA，卡 B 落到新 ref', async () => {
+    const refA = 'QWENWORK_ACCOUNT_REF_A'
+    const { ctx, data } = makeCtx({ [refA]: makeCred({ user_id: 'user-a', access_token: 'at-a', refresh_token: 'rt-a' }) })
+    const { pool, accounts } = makePool([{ id: 'card-a', credentialRef: refA }])
+    const auth = new QwenworkAuth(ctx, { product: QWENWORK })
+    cleanups.push(() => auth.stop())
+
+    const resB = await auth.saveLoginCredential(makeCred({ user_id: 'user-b', access_token: 'at-b', refresh_token: 'rt-b' }), { pool, refName: refA })
+    expect(resB.refName).not.toBe(refA)
+    expect(JSON.parse(data.get(credentialRef(refA))!).access_token).toBe('at-a')
+    expect(JSON.parse(data.get(credentialRef(resB.refName))!).access_token).toBe('at-b')
+    expect(accounts).toHaveLength(2)
+    expect(accounts.find(a => a.id === 'card-a')?.credentialRef).toBe(refA)
+    expect(resB.accountId).toBeDefined()
+    expect(resB.accountId).not.toBe('card-a')
+  })
+
+  it('30. 身份命中另一张已有卡时 saveLoginCredential 返回已有卡 accountId 并写已有卡 ref 而非覆盖 byId 卡', async () => {
+    const refA = 'QWENWORK_ACCOUNT_REF_A'
+    const refB = 'QWENWORK_ACCOUNT_REF_B'
+    const { ctx, data } = makeCtx({
+      [refA]: makeCred({ user_id: 'user-a', access_token: 'at-a-old' }),
+      [refB]: makeCred({ user_id: 'user-b', access_token: 'at-b-keep' }),
+    })
+    const { pool } = makePool([
+      { id: 'card-a', credentialRef: refA },
+      { id: 'card-b', credentialRef: refB },
+    ])
+    const auth = new QwenworkAuth(ctx, { product: QWENWORK })
+    cleanups.push(() => auth.stop())
+
+    const res = await auth.saveLoginCredential(makeCred({ user_id: 'user-a', access_token: 'at-a-new' }), { pool, accountId: 'card-b' })
+    expect(res.accountId).toBe('card-a')
+    expect(res.refName).toBe(refA)
+    expect(JSON.parse(data.get(credentialRef(refA))!).access_token).toBe('at-a-new')
+    expect(JSON.parse(data.get(credentialRef(refB))!).access_token).toBe('at-b-keep')
+  })
+
+  it('31. logout 委托 invalidateRef 递增代次并清理凭据，重新 loginWithPat 显式新登录可清除墓碑恢复写入', async () => {
+    const ref = QWENWORK.defaultCredentialRef
+    const { ctx, data } = makeCtx({ [ref]: makeCred({ access_token: 'at-init', user_id: 'u-pat' }) })
+    const fetchImpl = vi.fn(async () => jsonRes({ token: 'at-pat-2', refresh_token: 'rt-pat-2', expires_in: 3600, user_id: 'u-pat' }))
+    const auth = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: fetchImpl as unknown as typeof fetch })
+    cleanups.push(() => auth.stop())
+
+    await auth.logout({ refName: ref })
+    expect(data.has(credentialRef(ref))).toBe(false)
+    // 带删除前旧代次快照写入被墓碑/代次拒绝
+    await expect(auth.saveLoginCredential(makeCred({ access_token: 'at-stale' }), { refName: ref, expectedGeneration: 0 })).rejects.toThrow()
+    expect(data.has(credentialRef(ref))).toBe(false)
+
+    const patCred = await auth.loginWithPat('pat-fresh', { refName: ref })
+    expect(patCred.access_token).toBe('at-pat-2')
+    expect(JSON.parse(data.get(credentialRef(ref))!).access_token).toBe('at-pat-2')
+  })
+
+  it('32. startLogin 返回的句柄包含 persisted Promise 且 result 与其 credential 一致', async () => {
+    const { ctx, data } = makeCtx()
+    const { pool } = makePool([])
+    const fetchImpl = vi.fn(async (url: unknown) => {
+      if (String(url).includes('/api/v1/deviceToken/poll')) {
+        return jsonRes({ token: 'web-at-p', refresh_token: 'web-rt-p', expires_in: 3600, user_id: 'u-web' })
+      }
+      return jsonRes({}, 404)
+    })
+    const auth = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: fetchImpl as unknown as typeof fetch, openBrowser: () => true })
+    cleanups.push(() => auth.stop())
+
+    const h = auth.startLogin({ pool, refName: 'QWENWORK_ACCOUNT_PERS' })
+    expect(h.persisted).toBeInstanceOf(Promise)
+    const [cred, persisted] = await Promise.all([h.result, h.persisted!])
+    expect(persisted.credential).toBe(cred)
+    expect(persisted.refName).toBe('QWENWORK_ACCOUNT_PERS')
+    expect(JSON.parse(data.get(credentialRef('QWENWORK_ACCOUNT_PERS'))!).access_token).toBe('web-at-p')
+  })
+
+  it('33. 死方法已从 QwenworkAuth 原型移除，框架契约方法保留', () => {
+    const { ctx } = makeCtx()
+    const auth = new QwenworkAuth(ctx, { product: QWENWORK })
+    cleanups.push(() => auth.stop())
+    expect('login' in auth).toBe(false)
+    expect('scheduleRefresh' in auth).toBe(false)
+    expect('status' in auth).toBe(false)
+    expect('checkExpired' in auth).toBe(false)
+    expect('fetchModels' in auth).toBe(false)
+    expect(typeof auth.refreshAll).toBe('function')
+    expect(typeof auth.refreshAccountCredential).toBe('function')
+    expect(typeof auth.saveLoginCredential).toBe('function')
+    expect(typeof auth.invalidateRef).toBe('function')
+  })
+
+  it('34. 刷新写回前核对目标卡 credentialRef 仍指向 refName，未传 accountId 时自动同步同 ref 池条目 expiresAt', async () => {
+    const ref = 'QWENWORK_SHARED_REF'
+    const { ctx } = makeCtx({ [ref]: makeCred({ expires_at: Date.now() + 60_000, refresh_token: 'rt-sync' }) })
+    const { pool, accounts, updateAccount } = makePool([
+      { id: 't1', credentialRef: ref },
+      { id: 't2', credentialRef: ref },
+    ])
+    const fetchImpl = vi.fn(async () => {
+      accounts.find(a => a.id === 't2')!.credentialRef = 'QWENWORK_OTHER_REF'
+      return jsonRes({ token: 'at-sync', refresh_token: 'rt-sync-2', expires_in: 3600 })
+    })
+    const auth = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: fetchImpl as unknown as typeof fetch })
+    cleanups.push(() => auth.stop())
+
+    await auth.refreshAccount(ref, pool)
+    const updatedIds = updateAccount.mock.calls.map((c) => c[0])
+    expect(updatedIds).toContain('t1')
+    expect(updatedIds).not.toContain('t2')
   })
 })

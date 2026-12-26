@@ -14,14 +14,12 @@ import { Service, type Context } from '@deepseek-ai/cordis'
 import { credentialRef, type CredentialRef } from '@deepseek-ai/dsh-credentials'
 import type { AccountPool } from './account-pool.js'
 import { shouldRefreshNow, syncAccountExpiry, type ExpiryAccessors } from './expiry-sync.js'
-import { ownAccountPool, resolveServiceName } from './service-name.js'
+import { resolveServiceName } from './service-name.js'
 import { isTerminalRefreshFailure } from './refresh-failure.js'
 import { QWENWORK, type QwenworkProduct } from './qwenwork-product.js'
 import {
-  fetchQwenworkCatalog,
   isUsableQwenworkCredential,
   parseQwenworkCredential,
-  type QwenworkCatalogModel,
   type QwenworkCredential,
 } from './qwenwork.js'
 import {
@@ -42,11 +40,13 @@ declare module '@deepseek-ai/cordis' {
 
 /** 登录成功后用于落库与回填账号池的可选上下文。 */
 export interface QwenworkLoginTargetOptions {
-  refName?: string
-  accountId?: string
-  pool?: AccountPool
+  readonly refName?: string
+  readonly accountId?: string
+  readonly pool?: AccountPool
+  /** 登录句柄启动时的目标 ref 代次快照；不一致或带墓碑时拒绝迟到落库。 */
+  readonly expectedGeneration?: number
   /** 透传给底层登录流的开窗函数（默认已自动调起系统浏览器，Task 9 切勿重复开）。 */
-  openBrowser?: (url: string) => boolean | Promise<boolean>
+  readonly openBrowser?: (url: string) => boolean | Promise<boolean>
 }
 
 export interface QwenworkAuthOptions {
@@ -72,7 +72,7 @@ export interface QwenworkAuthOptions {
     product: QwenworkProduct,
     options?: { fetchImpl?: typeof fetch },
   ) => Promise<{ ok: boolean; credential?: QwenworkCredential; reason?: string }>
-  /** 定时续期间隔（默认 30 分钟）。 */
+  /** 已废弃（定时续期已移除，保留仅为向后兼容调用方传参）。 */
   refreshIntervalMs?: number
 }
 
@@ -121,16 +121,18 @@ export class QwenworkAuth extends Service {
   private readonly pollIntervalMs?: number
   private readonly pollTimeoutMs?: number
   private readonly importDesktopImpl: NonNullable<QwenworkAuthOptions['importDesktopImpl']>
-  private readonly refreshIntervalMs: number
 
   /** 同一 ref 的续期在途单飞（并发调用方把各自 pool/accountId 合入 targets 共享结果）。 */
   private readonly inflightRefreshes = new Map<string, RefreshFlight>()
-  private timer: ReturnType<typeof setTimeout> | undefined
   private stopped = false
   /** 实例活跃标志（仅 stop() 关闭；logout 只按 ref 代次标记，不再永久关闭实例）。 */
   private active = true
   /** 按 ref 记录单调递增的代次：logout 或重新登录落库时递增，阻止旧代次迟到写回。 */
   private readonly refGeneration = new Map<string, number>()
+  /** 已删除/登出的 ref 墓碑：阻止删号后迟到的登录或刷新写回；显式新登录可清除。 */
+  private readonly revokedRefs = new Set<string>()
+  /** 按目标 ref 跟踪在途登录句柄，删号时主动 close 中止轮询。 */
+  private readonly loginHandlesByRef = new Map<string, Set<QwenworkLoginFlowHandle>>()
   constructor(ctx: Context, options: QwenworkAuthOptions)
   constructor(ctx: Context, options?: QwenworkAuthOptions)
   constructor(ctx: Context, options: QwenworkAuthOptions = { product: QWENWORK }) {
@@ -147,7 +149,6 @@ export class QwenworkAuth extends Service {
     this.pollTimeoutMs = options.pollTimeoutMs
     this.importDesktopImpl = options.importDesktopImpl
       ?? ((p, opts) => importQwenworkDesktopCredential(p, opts))
-    this.refreshIntervalMs = options.refreshIntervalMs ?? 30 * 60_000
   }
 
   private warn(message: string): void {
@@ -190,7 +191,7 @@ export class QwenworkAuth extends Service {
   }
 
   private isRefWriteBlocked(refName: string, generation: number): boolean {
-    return this.stopped || this.currentGeneration(refName) !== generation
+    return this.stopped || this.currentGeneration(refName) !== generation || this.revokedRefs.has(refName)
   }
 
   /** 从凭据库读取指定 ref 的凭据；不存在或损坏时返回 undefined。site 兜底为本实例站点。 */
@@ -246,15 +247,17 @@ export class QwenworkAuth extends Service {
   }
 
   /**
-   * 把登录结果落库，并按传入的 pool/accountId 登记或回填账号池条目。
-   * - refName 优先级：显式 options.refName > accountId 命中条目的 credentialRef > 同身份既有条目 credentialRef > 派生默认 ref。
-   * - 显式 refName 与 accountId 命中条目的 credentialRef 不一致时抛错，绝不写两套。
-   * - 同 user_id/sub 的既有账号直接复用（写回其 credentialRef、回填昵称/有效期），不重复 addAccount。
+   * 统一登录落库出口（PAT / 桌面导入 / 网页授权共用）：
+   * - 代次/墓碑守卫：传入 `expectedGeneration` 时，若当前代次不符或 ref 已被删除/登出则抛错，绝不写库或动池。
+   * - 未传 `expectedGeneration`（显式新登录）：清除该 ref 墓碑并 bump 新代次，使旧在途续期失效。
+   * - 防跨身份改绑与身份去重：
+   *   - 若命中其它卡持有的同一身份（`identityMatch`），写到该卡 ref 并只更新该卡，绝不覆盖传入的 `byId` 卡；
+   *   - 否则按 `refName` / `byId.credentialRef` / 派生 ref 选择目标；若该 ref 已被不同身份有效凭据占用且未指定 `byId`，改用独立随机 ref。
    */
-  private async persistLoginResult(
+  async saveLoginCredential(
     credential: QwenworkCredential,
     options?: QwenworkLoginTargetOptions,
-  ): Promise<{ credential: QwenworkCredential; refName: string }> {
+  ): Promise<{ credential: QwenworkCredential; refName: string; accountId?: string }> {
     const pool = options?.pool
     const list = pool ? pool.listAccountsByProvider(this.product.id) : []
     const byId = options?.accountId !== undefined ? list.find(a => a.id === options.accountId) : undefined
@@ -267,7 +270,7 @@ export class QwenworkAuth extends Service {
     if (pool && incomingIdentity) {
       for (const entry of list) {
         if (!entry.credentialRef) continue
-        if (byId && entry.id !== byId.id && options?.accountId !== undefined) continue
+        if (byId && entry.id === byId.id) continue
         const stored = await this.currentCredential(entry.credentialRef)
         if (identityOf(stored) === incomingIdentity) {
           identityMatch = entry
@@ -279,42 +282,60 @@ export class QwenworkAuth extends Service {
     const derivedRef = options?.accountId
       ? `${this.refPrefix()}_ACCOUNT_${options.accountId.replace(/[^A-Za-z0-9_]/g, '_').toUpperCase()}`
       : this.credentialRefName
-    const refName = options?.refName
+    let refName = identityMatch?.credentialRef
+      ?? options?.refName
       ?? byId?.credentialRef
-      ?? identityMatch?.credentialRef
       ?? derivedRef
 
-    // 重新登录/落库即开启新代次：使登出前在途的旧续期失效，同时清除登出阻断状态。
+    // 未指定 byId 且未命中身份时，若目标 ref 库内已被不同身份凭据占用，改用独立随机 ref，绝不覆盖对方。
+    if (!identityMatch && !byId) {
+      const occupantIdentity = identityOf(await this.currentCredential(refName))
+      if (occupantIdentity && occupantIdentity !== incomingIdentity) {
+        refName = this.newCredentialRef()
+      }
+    }
+
+    if (options?.expectedGeneration !== undefined) {
+      const entryRefChanged = options.refName !== undefined && options.refName !== refName
+      if ((entryRefChanged && this.isRefWriteBlocked(options.refName!, options.expectedGeneration))
+        || this.currentGeneration(refName) !== options.expectedGeneration
+        || this.isRefWriteBlocked(refName, options.expectedGeneration)) {
+        throw new Error('千问办公账号在登录期间已被删除或登出，放弃迟到凭据写入')
+      }
+    } else {
+      this.revokedRefs.delete(refName)
+    }
+
     this.bumpGeneration(refName)
     this.active = true
     const toSave = { ...credential, site: this.product.site }
-    await this.saveCredential(refName, toSave)
+    await this.saveCredential(refName, toSave, this.currentGeneration(refName))
 
     if (pool) {
       try {
-        const byRef = list.find(a => a.credentialRef === refName)
-        const target = byId ?? identityMatch ?? byRef
         const nicknamePatch = toSave.nickname ? { nickname: toSave.nickname } : {}
-        if (target) {
-          await pool.updateAccount(target.id, {
-            expiresAt: toSave.expires_at,
-            refreshable: Boolean(toSave.refresh_token),
-            ...nicknamePatch,
-            ...(target.credentialRef !== refName ? { credentialRef: refName } : {}),
-          })
-        } else {
-          const id = options?.accountId ?? `${this.product.id}-${randomBytes(4).toString('hex')}`
-          await pool.addAccount({
-            id,
-            provider: this.product.id,
-            nickname: toSave.nickname ?? this.product.displayName,
-            enabled: true,
-            credentialRef: refName,
-            createdAt: Date.now(),
-            expiresAt: toSave.expires_at,
-            refreshable: Boolean(toSave.refresh_token),
-          })
+        const expiryPatch = {
+          expiresAt: toSave.expires_at,
+          refreshable: Boolean(toSave.refresh_token),
+          ...nicknamePatch,
         }
+        const target = identityMatch ?? byId ?? list.find(a => a.credentialRef === refName)
+        if (target) {
+          await pool.updateAccount(target.id, expiryPatch)
+          return { credential: toSave, refName, accountId: target.id }
+        }
+        const id = options?.accountId ?? `${this.product.id}-${randomBytes(4).toString('hex')}`
+        await pool.addAccount({
+          id,
+          provider: this.product.id,
+          nickname: toSave.nickname ?? this.product.displayName,
+          enabled: true,
+          credentialRef: refName,
+          createdAt: Date.now(),
+          expiresAt: toSave.expires_at,
+          refreshable: Boolean(toSave.refresh_token),
+        })
+        return { credential: toSave, refName, accountId: id }
       } catch (error) {
         const message = `千问办公登录凭据已落库（${refName}），但更新账号池失败：${toQwenworkErrorMessage(error)}`
         this.warn(`[qwenwork] ${message}`)
@@ -325,34 +346,77 @@ export class QwenworkAuth extends Service {
   }
 
   /**
-   * 启动浏览器网页授权登录；同步返回 `{ loginUrl, result, close }`。
+   * 启动浏览器网页授权登录；同步返回 `{ loginUrl, result, close, persisted }`。
    *
    * ⚠️ 内部 `startQwenworkLoginFlow` 已自动调起系统浏览器，调用方切勿再调 `openQwenworkBrowser`。
    * 可用 `options.openBrowser` 显式覆盖本次开窗实现（如测试替身）。
-   * `result` 在凭据落库且账号池回填完成后才兑现；登录失败或落库失败照常 reject。
+   * `persisted` 与 `result` 在凭据落库且账号池回填完成后才兑现；登录失败、落库失败或登录期间被删号照常 reject。
    */
   startLogin(options?: QwenworkLoginTargetOptions): QwenworkLoginFlowHandle {
-    const handle = startQwenworkLoginFlow({
+    const list = options?.pool ? options.pool.listAccountsByProvider(this.product.id) : []
+    const byId = options?.accountId !== undefined ? list.find(a => a.id === options.accountId) : undefined
+    const targetRef = options?.refName ?? byId?.credentialRef ?? this.credentialRefName
+    const startGen = this.currentGeneration(targetRef)
+
+    const rawHandle = startQwenworkLoginFlow({
       product: this.product,
       ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
       ...(options?.openBrowser || this.openBrowserImpl ? { openBrowser: options?.openBrowser ?? this.openBrowserImpl! } : {}),
       ...(this.pollIntervalMs !== undefined ? { intervalMs: this.pollIntervalMs } : {}),
       ...(this.pollTimeoutMs !== undefined ? { timeoutMs: this.pollTimeoutMs } : {}),
     })
-    // result 串上落库 + 池回填：await result 成功即代表凭据已可用；失败照常 reject。
-    const result = handle.result.then(async cred => (await this.persistLoginResult(cred, options)).credential)
+
+    let handles = this.loginHandlesByRef.get(targetRef)
+    if (!handles) {
+      handles = new Set<QwenworkLoginFlowHandle>()
+      this.loginHandlesByRef.set(targetRef, handles)
+    }
+    const tracked = handles
+
+    const persisted = rawHandle.result.then(cred => this.saveLoginCredential(cred, { ...options, expectedGeneration: startGen }))
+    void persisted.catch(() => {})
+    const result = persisted.then(r => r.credential)
     void result.catch(() => {})
-    return { loginUrl: handle.loginUrl, result, close: handle.close }
+
+    const handle: QwenworkLoginFlowHandle = {
+      loginUrl: rawHandle.loginUrl,
+      close: () => {
+        tracked.delete(handle)
+        if (tracked.size === 0) this.loginHandlesByRef.delete(targetRef)
+        rawHandle.close()
+      },
+      persisted,
+      result,
+    }
+    tracked.add(handle)
+    void persisted.finally(() => {
+      tracked.delete(handle)
+      if (tracked.size === 0) this.loginHandlesByRef.delete(targetRef)
+    }).catch(() => {})
+    return handle
   }
 
-  /** 网页登录并等待完成（落库后返回凭据）。 */
-  async login(options?: QwenworkLoginTargetOptions): Promise<QwenworkCredential> {
-    const handle = this.startLogin(options)
-    try {
-      return await handle.result
-    } finally {
-      handle.close()
+  /** 取消指定 ref 下所有在途登录句柄（关闭浏览器轮询），使后续迟到落库一并失败。 */
+  cancelPendingLoginsForRef(refName: string): void {
+    const handles = this.loginHandlesByRef.get(refName)
+    if (!handles) return
+    this.loginHandlesByRef.delete(refName)
+    for (const h of handles) {
+      try {
+        h.close()
+      } catch {
+        // 单个句柄关闭失败不阻断其它句柄取消
+      }
     }
+    handles.clear()
+  }
+
+  /** 删除/登出指定 ref：递增代次、打墓碑、关闭在途登录流并清理凭据库，防止迟到写入复活。 */
+  async invalidateRef(refName: string): Promise<void> {
+    this.bumpGeneration(refName)
+    this.revokedRefs.add(refName)
+    this.cancelPendingLoginsForRef(refName)
+    await this.removeCredential(refName)
   }
 
   /**
@@ -363,7 +427,7 @@ export class QwenworkAuth extends Service {
   async loginWithPat(pat: string, options?: QwenworkLoginTargetOptions): Promise<QwenworkCredential> {
     const credential = await exchangeQwenworkPat(this.product, pat, this.fetchImpl)
     if (options?.refName || options?.pool || options?.accountId) {
-      const { credential: saved } = await this.persistLoginResult(credential, options)
+      const { credential: saved } = await this.saveLoginCredential(credential, options)
       return saved
     }
     return credential
@@ -384,7 +448,7 @@ export class QwenworkAuth extends Service {
       throw new Error(`千问办公桌面端登录导入失败${reason}，请先打开桌面端登录或改用网页/PAT 登录`)
     }
     if (options && (options.refName || options.pool || options.accountId)) {
-      const { credential } = await this.persistLoginResult(result.credential, options)
+      const { credential } = await this.saveLoginCredential(result.credential, options)
       return credential
     }
     return result.credential
@@ -399,23 +463,35 @@ export class QwenworkAuth extends Service {
    */
   async refreshAccount(refName: string, pool?: AccountPool, accountId?: string, force = true): Promise<void> {
     if (!this.active || this.stopped) return
-    const targetKey = accountId !== undefined ? `id:${accountId}` : `ref:${refName}`
-    const target = { pool, accountId }
+    const seedTargets: Array<[string, { pool?: AccountPool; accountId?: string }]> = []
+    if (accountId !== undefined) {
+      seedTargets.push([`id:${accountId}`, { pool, accountId }])
+    } else {
+      // 未指定 accountId（单凭据/按 ref 刷新）：把池内当前绑定到该 ref 的条目一并纳入回填目标。
+      const matched = pool ? pool.listAccountsByProvider(this.product.id).filter(a => a.credentialRef === refName) : []
+      if (pool && matched.length > 0) {
+        for (const entry of matched) seedTargets.push([`id:${entry.id}`, { pool, accountId: entry.id }])
+      } else {
+        seedTargets.push([`ref:${refName}`, { pool, accountId }])
+      }
+    }
 
     const existing = this.inflightRefreshes.get(refName)
     if (existing) {
-      existing.targets.set(targetKey, target)
+      for (const [key, t] of seedTargets) existing.targets.set(key, t)
       if (force) existing.force = true
       return existing.promise
     }
 
-    const flight: RefreshFlight = { promise: Promise.resolve(), targets: new Map([[targetKey, target]]), force }
+    const flight: RefreshFlight = { promise: Promise.resolve(), targets: new Map(seedTargets), force }
     flight.promise = this.doRefreshAccount(refName, flight, accountId)
       .then(async expiresAt => {
         if (this.stopped || !this.active) return
         if (expiresAt !== undefined) {
           for (const t of flight.targets.values()) {
             if (!t.pool || t.accountId === undefined) continue
+            const entry = t.pool.findAccount(t.accountId)
+            if (!entry || entry.credentialRef !== refName) continue
             try {
               await t.pool.updateAccount(t.accountId, { expiresAt })
             } catch (error) {
@@ -428,7 +504,8 @@ export class QwenworkAuth extends Service {
           if (!credential) return
           for (const t of flight.targets.values()) {
             if (!t.pool || t.accountId === undefined) continue
-            const entry = t.pool.listAccountsByProvider(this.product.id).find(a => a.id === t.accountId)
+            const entry = t.pool.findAccount(t.accountId)
+            if (!entry || entry.credentialRef !== refName) continue
             await syncAccountExpiry({
               pool: t.pool,
               provider: this.product.id,
@@ -466,8 +543,8 @@ export class QwenworkAuth extends Service {
     if (!initial.refresh_token) {
       for (const t of flight.targets.values()) {
         if (!t.pool || t.accountId === undefined) continue
-        const entry = t.pool.listAccountsByProvider(this.product.id).find(a => a.id === t.accountId)
-        if (entry && entry.refreshable !== false) {
+        const entry = t.pool.findAccount(t.accountId)
+        if (entry && entry.credentialRef === refName && entry.refreshable !== false) {
           try {
             await t.pool.updateAccount(t.accountId, { refreshable: false })
           } catch (poolErr) {
@@ -516,8 +593,8 @@ export class QwenworkAuth extends Service {
         for (const t of flight.targets.values()) {
           if (!t.pool || t.accountId === undefined) continue
           try {
-            const entry = t.pool.listAccountsByProvider(this.product.id).find(a => a.id === t.accountId)
-            if (entry?.refreshable === false) continue
+            const entry = t.pool.findAccount(t.accountId)
+            if (!entry || entry.credentialRef !== refName || entry.refreshable === false) continue
             await t.pool.updateAccount(t.accountId, { refreshable: false })
           } catch (poolErr) {
             // 池更新失败不掩盖原始续期错误，但记录以便排查
@@ -569,107 +646,14 @@ export class QwenworkAuth extends Service {
     return cred
   }
 
-  /** 开启定时续期循环（默认 30 分钟一次；可传 intervalMs 覆盖，便于测试）。 */
-  scheduleRefresh(intervalMs?: number): void {
-    if (this.stopped) return
-    if (this.timer) clearTimeout(this.timer)
-    const delay = intervalMs ?? this.refreshIntervalMs
-    const tick = (): void => {
-      if (this.stopped || !this.active) return
-      void this.runScheduledRefresh().finally(() => {
-        if (!this.stopped && this.active) this.timer = setTimeout(tick, delay)
-      })
-    }
-    this.timer = setTimeout(tick, delay)
-    // Node 下不阻止进程退出
-    if (typeof (this.timer as { unref?: () => void }).unref === 'function') {
-      (this.timer as { unref: () => void }).unref()
-    }
-  }
-
-  private async runScheduledRefresh(): Promise<void> {
-    const pool = ownAccountPool<AccountPool>(this.ctx)
-    if (pool) await this.refreshAll(pool)
-    else await this.refresh()
-  }
-
-  /** 停止定时器并阻止后续在途续期写回。 */
+  /** 停止服务并阻止后续在途续期写回。 */
   stop(): void {
     this.stopped = true
     this.active = false
-    if (this.timer) {
-      clearTimeout(this.timer)
-      this.timer = undefined
-    }
-  }
-
-  async status(): Promise<{ loggedIn: boolean; expiresAt?: number; nickname?: string }> {
-    const cred = await this.currentCredential(this.credentialRefName)
-    if (!cred || !isUsableQwenworkCredential(cred)) {
-      return { loggedIn: false, ...(cred?.expires_at !== undefined ? { expiresAt: cred.expires_at } : {}), ...(cred?.nickname ? { nickname: cred.nickname } : {}) }
-    }
-    return {
-      loggedIn: true,
-      expiresAt: cred.expires_at,
-      ...(cred.nickname ? { nickname: cred.nickname } : {}),
-    }
-  }
-
-  async checkExpired(): Promise<boolean> {
-    const cred = await this.currentCredential(this.credentialRefName)
-    return !isUsableQwenworkCredential(cred)
   }
 
   async logout(options?: { refName?: string }): Promise<void> {
-    const refName = options?.refName ?? this.credentialRefName
-    // 只递增该 ref 的代次使在途旧续期失效；不永久关闭实例 active（重新登录后可恢复续期）。
-    this.bumpGeneration(refName)
-    await this.removeCredential(refName)
-  }
-
-  private fallbackCatalog(): QwenworkCatalogModel[] {
-    return this.product.fallbackModels.map(m => ({
-      id: m.id,
-      displayName: m.name,
-      protocol: m.protocol,
-      contextWindow: m.contextWindow ?? 200_000,
-      inputModalities: m.supportsImage ? (['text', 'image'] as const) : (['text'] as const),
-      supportsReasoning: m.supportsReasoning ?? false,
-      ...(m.rateMultiplier !== undefined ? { rateMultiplier: m.rateMultiplier } : {}),
-    }))
-  }
-
-  async fetchModels(pool?: AccountPool): Promise<QwenworkCatalogModel[]> {
-    let credential: QwenworkCredential | undefined
-    if (pool) {
-      const first = pool.listAccountsByProvider(this.product.id).find(a => a.credentialRef)
-      if (first?.credentialRef) {
-        try {
-          credential = await this.getUsableCredential(first.credentialRef)
-        } catch {
-          credential = await this.currentCredential(first.credentialRef)
-        }
-      }
-    }
-    if (!credential) {
-      credential = await this.currentCredential(this.credentialRefName)
-      if (credential && !isUsableQwenworkCredential(credential) && credential.refresh_token) {
-        await this.refresh()
-        credential = await this.currentCredential(this.credentialRefName)
-      }
-    }
-    if (!credential || !isUsableQwenworkCredential(credential)) {
-      this.warn(`[qwenwork] 无可用凭据拉取模型目录，回退离线目录（${this.product.fallbackModels.length} 个模型）`)
-      return this.fallbackCatalog()
-    }
-    try {
-      const remote = await fetchQwenworkCatalog(this.product, credential, this.fetcherFor())
-      if (remote.length > 0) return remote
-      this.warn(`[qwenwork] 远端目录为空，回退离线目录`)
-    } catch (error) {
-      this.warn(`[qwenwork] 拉取远端模型目录失败，回退离线目录：${toQwenworkErrorMessage(error)}`)
-    }
-    return this.fallbackCatalog()
+    await this.invalidateRef(options?.refName ?? this.credentialRefName)
   }
 
 }

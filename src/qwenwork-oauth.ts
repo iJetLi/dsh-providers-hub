@@ -13,15 +13,14 @@ import { QWENWORK, QWENWORKINTL, type QwenworkProduct } from './qwenwork-product
 import { RefreshFailureError, refreshFailureFromResponse } from './refresh-failure.js'
 import { decodeJwtPayload, normalizeExpiresAtMs, type QwenworkCredential } from './qwenwork.js'
 
-export type QwenworkStoredCredential = QwenworkCredential & {
-  target?: 'c' | 'biz'
-  team_id?: string
-}
+export type QwenworkStoredCredential = QwenworkCredential
 
 export interface QwenworkLoginFlowHandle {
   loginUrl: string
   result: Promise<QwenworkCredential>
   close: () => void
+  /** 由 QwenworkAuth.startLogin 提供：内部已调用 saveLoginCredential 落库并回填池后的结果。 */
+  readonly persisted?: Promise<{ credential: QwenworkCredential; refName: string; accountId?: string }>
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 2000
