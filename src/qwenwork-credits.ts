@@ -137,7 +137,7 @@ function basePackage(
   amount: number,
   active: boolean,
 ): CreditPackage {
-  // active: false 的包保留真实 remaining（对齐 src/credits.ts:866-871 口径），
+  // active: false 的包保留真实 remaining（对齐 src/credits.ts 的 parseCreditBalanceBody 汇总口径），
   // total 只累加 active 包，expiredTotal 汇总非 active 包的 remaining。
   return {
     name,

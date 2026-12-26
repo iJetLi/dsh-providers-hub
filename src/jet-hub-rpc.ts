@@ -4155,6 +4155,8 @@ function registerJetHubEndpoints(
    * 一起清；只有 `account.list` 的收口需要它来判断「够老了吗」。
    */
   const magicrewBrowserLoginPendingAt = new Map<string, number>()
+  /** 千问网页授权登录的 close 句柄（按占位 accountId 索引，登录收尾或删号时清理并中止轮询）。 */
+  const qwenworkBrowserFlows = new Map<string, () => void>()
   /**
    * 百智云「补登录态」在途表（2026-11-02）。
    *
@@ -6170,16 +6172,27 @@ function registerJetHubEndpoints(
             recordLoginFailure(id, err)
             return { ok: false as const, error: { code: 'bad-request', message: err instanceof Error ? err.message : String(err) } }
           }
+          qwenworkBrowserFlows.set(id, started.close)
           void started.result.then(async (cred) => {
             const existing = await findExistingByIdentity(cred, id).catch(() => undefined)
             if (existing !== undefined) {
-              rememberLoginMergedRedirect(id, existing.id)
-              await pool.removeAccount(id).catch(() => undefined)
-              await writeToExisting(existing, cred)
+              try {
+                // ① 先写旧卡成功；② 记合并重定向；③ 最后删占位。
+                await writeToExisting(existing, cred)
+                rememberLoginMergedRedirect(id, existing.id)
+                // 占位与旧卡共用同一凭据 ref 时，removeAccount 会 unset 该 ref，跳过删除以免误删刚写好的旧卡凭据。
+                if (pool.findAccount(id)?.credentialRef !== existing.credentialRef) {
+                  await pool.removeAccount(id).catch(() => undefined)
+                }
+              } catch (mergeErr) {
+                // 合并中途抛错交给 failLogin 统一按凭据是否已落库收口（绝不裸删已落库凭据）。
+                await failLogin(id, mergeErr)
+              }
             }
           }).catch((err) => {
-            recordLoginFailure(id, err)
-            void pool.removeAccount(id).catch(() => undefined)
+            void failLogin(id, err)
+          }).finally(() => {
+            if (qwenworkBrowserFlows.get(id) === started.close) qwenworkBrowserFlows.delete(id)
           })
           return { ok: true as const, value: { accountId: id, loginUrl: started.loginUrl } }
         }
@@ -8927,6 +8940,15 @@ function registerJetHubEndpoints(
         if (pendingFlow !== undefined) {
           pendingAstudioFlowState.delete(req.accountId)
           void pendingFlow.close().catch(() => {})
+        }
+        const qwClose = qwenworkBrowserFlows.get(req.accountId)
+        if (qwClose !== undefined) {
+          qwenworkBrowserFlows.delete(req.accountId)
+          try {
+            qwClose()
+          } catch {
+            // close 仅中止本地轮询，抛错不阻断删号。
+          }
         }
         await pool.removeAccount(req.accountId)
         return { ok: true, value: undefined }
