@@ -761,9 +761,23 @@ function errorDetail(body: string): string {
  *   避免下游把 403 当成 key 失效去重登，也避免网关对 5xx 做可重试处理。
  */
 function traeAccessRejectedError(model: string, body: string): LlmError {
+  /**
+   * ⚠️ 尾句必须**区分两代原因**（GitHub #301）。
+   *
+   * 2026-12-23 那轮（#292）是「旧 `llm_utils_chat` 端点被上游关掉」，出路确实是升级；
+   * 但 2026-12-26 起又出现**新一代** `access_rejected [U002]`：上游网关对
+   * `create_agent_task` 增加了 SDK 请求头校验（缺 `X-Helios` / `X-Medusa` 就 403）。
+   * 对已经是最新版的用户，继续写「请升级到包含此修复的插件版本」会把人引向
+   * 反复升级/重登（本 issue 的报障者就是这样被误导的）。
+   *
+   * ⇒ 现在统一说「上游请求形状校验」+ 给出反馈所需的三样。**不再提升级**；
+   *   也不写频率/额度类词（自动续跑判据是纯正则，见上一段注释）。
+   */
   return new LlmError(
     `trae: 上游拒绝了该端点的对话请求（模型 ${model}，HTTP 403 ${errorDetail(body)}）。`
-      + '这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复；请升级到包含此修复的插件版本。',
+      + '这是上游网关的请求形状校验（不是凭证失效，刷新或重新登录不会恢复）。'
+      + '若本插件已是最新版本，请把「插件版本 / 模型 / 发生时间 / 这条原文」反馈到仓库 issue：'
+      + '上游会不定期收紧请求头或请求体形状，需要对应适配。',
     'INVALID_REQUEST',
     { status: 422 },
   )
