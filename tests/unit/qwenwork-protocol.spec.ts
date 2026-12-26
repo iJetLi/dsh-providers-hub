@@ -145,8 +145,7 @@ function assertWellFormedLifecycle(chunks: StreamChunk[]): void {
 
 describe('geminiStreamPath', () => {
   it('returns QwenWork MaaS /v1/contents path (per ref gemini.ts GEMINI_CONTENTS_PATH)', () => {
-    expect(geminiStreamPath('gemini-3-pro')).toBe('/v1/contents')
-    expect(geminiStreamPath('models/gemini-3-pro')).toBe('/v1/contents')
+    expect(geminiStreamPath()).toBe('/v1/contents')
   })
 })
 
@@ -486,6 +485,43 @@ describe('buildQwenworkGeminiBody', () => {
     const contents = ok.contents as Array<{ parts: Array<Record<string, unknown>> }>
     expect(contents[0].parts).toContainEqual({ inlineData: { mimeType: 'image/jpeg', data: 'AAAA' } })
     expect(() => buildQwenworkGeminiBody(makeOptions({ messages: [userMsg([attachmentOnlyImage()])] }), 'gemini-3-pro')).toThrow(LlmError)
+  })
+
+  it('builder 自身直接完整转换图片且不重复：覆盖 user dataUrl/data、tool-result 嵌套与 role:tool 内嵌图、相邻 user 各自归位', () => {
+    const u1 = 'data:image/png;base64,Q0FBQQ=='
+    const u2 = 'data:image/jpeg;base64,Q0JCUg=='
+    const u3 = 'data:image/png;base64,Q0NDQw=='
+    const messages = [
+      { role: 'user', content: [{ type: 'text', text: 'q1' }, { type: 'image', dataUrl: u1 }] },
+      { role: 'user', content: [{ type: 'text', text: 'q2' }, { type: 'tool-result', toolCallId: 't-1', content: [{ type: 'image', url: u2 }] }] },
+      { role: 'tool', toolCallId: 't-2', content: [{ type: 'text', text: 'out' }, { type: 'image', dataUrl: u3 }] },
+    ] as unknown as GenerateOptions['messages']
+
+    const rBody = buildQwenworkResponsesBody(makeOptions({ messages }), 'gpt-5.4')
+    const rInput = rBody.input as Array<Record<string, unknown>>
+    const rUrls: string[] = []
+    for (const item of rInput) {
+      const c = Array.isArray(item['content']) ? (item['content'] as Array<Record<string, unknown>>) : []
+      for (const p of c) if (p['type'] === 'input_image') rUrls.push(String(p['image_url']))
+    }
+    expect(rUrls.sort()).toEqual([u1, u2, u3].sort())
+    const rFirst = rInput.find((i) => JSON.stringify(i).includes('q1'))!
+    expect(JSON.stringify(rFirst)).toContain(u1)
+    expect(JSON.stringify(rFirst)).not.toContain(u2)
+
+    const gBody = buildQwenworkGeminiBody(makeOptions({ messages }), 'gemini-3-pro')
+    const gContents = gBody.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>
+    const gData: string[] = []
+    for (const c of gContents) {
+      for (const p of c.parts) {
+        const inline = p['inlineData'] as { data?: string } | undefined
+        if (inline?.data) gData.push(inline.data)
+      }
+    }
+    expect(gData.sort()).toEqual(['Q0FBQQ==', 'Q0JCUg==', 'Q0NDQw=='].sort())
+    const gFirst = gContents.find((c) => JSON.stringify(c).includes('q1'))!
+    expect(JSON.stringify(gFirst)).toContain('Q0FBQQ==')
+    expect(JSON.stringify(gFirst)).not.toContain('Q0JCUg==')
   })
 })
 

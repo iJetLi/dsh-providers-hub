@@ -36,6 +36,7 @@ import {
   serializeMessages,
 } from './openai-compat.js'
 import { toAnthropicMessages, toAnthropicTools, consumeAnthropicSse } from './zcode-anthropic.js'
+import { retryAfterMsFromResponse } from './retry-after.js'
 import {
   buildQwenworkResponsesBody,
   consumeQwenworkResponsesSse,
@@ -52,6 +53,8 @@ const DEFAULT_OPENAI_MAX_TOKENS = 16384
 const OPENAI_TIMEOUT_MS = 120_000
 const MAX_ACCOUNT_ROTATIONS = 8
 const RATE_LIMIT_COOLDOWN_MS = 5 * 60_000
+const CATALOG_FETCH_TIMEOUT_MS = 5_000
+const CATALOG_NEGATIVE_CACHE_TTL_MS = 30_000
 
 /** 默认推理档位（避免给空 efforts 导致宿主 UNSUPPORTED_REASONING_EFFORT）。 */
 const DEFAULT_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const
@@ -70,11 +73,58 @@ type FailureClass = 'auth' | 'rate' | 'quota' | 'other'
 
 class ClassifiedHttpError extends LlmError {
   readonly failureClass: FailureClass
-  constructor(message: string, failureClass: FailureClass, status: number, code: string) {
-    super(message, code, { status })
+  readonly status: number
+  readonly providerRetryAfterMs?: number
+  constructor(message: string, failureClass: FailureClass, status: number, code: string, extra?: { providerRetryAfterMs?: number; cause?: unknown }) {
+    const retryAfterMs = extra?.providerRetryAfterMs !== undefined && Number.isFinite(extra.providerRetryAfterMs) && extra.providerRetryAfterMs > 0
+      ? extra.providerRetryAfterMs
+      : undefined
+    // status 夹紧到 LlmError 合法区间（100–599 整数）避免构造器二次抛错；原始整数 status 同时挂到顶层属性。
+    const safeStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? status : 500
+    super(message, code, { status: safeStatus, ...(retryAfterMs !== undefined ? { providerRetryAfterMs: retryAfterMs } : {}), ...(extra?.cause !== undefined ? { cause: extra.cause } : {}) })
     this.name = 'LlmError'
     this.failureClass = failureClass
+    this.status = status
+    if (retryAfterMs !== undefined) this.providerRetryAfterMs = retryAfterMs
   }
+}
+
+function validHttpStatus(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined
+}
+
+/** 依次从顶层 status、failure.status、cause.status（含 cause.failure.status）提取合法 HTTP 状态码。 */
+function extractRawStatus(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const rec = error as { status?: unknown; failure?: { status?: unknown }; cause?: { status?: unknown; failure?: { status?: unknown } } }
+  return validHttpStatus(rec.status)
+    ?? validHttpStatus(rec.failure?.status)
+    ?? validHttpStatus(rec.cause?.status)
+    ?? validHttpStatus(rec.cause?.failure?.status)
+}
+
+/** 提取原错误携带的 providerRetryAfterMs（顶层或 failure / cause.failure 上，>0 有限数）。 */
+function extractRetryAfterMs(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const rec = error as {
+    providerRetryAfterMs?: unknown
+    failure?: { providerRetryAfterMs?: unknown }
+    cause?: { providerRetryAfterMs?: unknown; failure?: { providerRetryAfterMs?: unknown } }
+  }
+  for (const cand of [rec.providerRetryAfterMs, rec.failure?.providerRetryAfterMs, rec.cause?.providerRetryAfterMs, rec.cause?.failure?.providerRetryAfterMs]) {
+    if (typeof cand === 'number' && Number.isFinite(cand) && cand > 0) return cand
+  }
+  return undefined
+}
+
+function extractStatus(error: unknown, fallbackClass: FailureClass | 'context_exceeded' = 'other'): number {
+  const found = extractRawStatus(error)
+  if (found !== undefined) return found
+  if (fallbackClass === 'auth') return 401
+  if (fallbackClass === 'rate') return 429
+  if (fallbackClass === 'quota') return 402
+  if (fallbackClass === 'context_exceeded') return 400
+  return 500
 }
 
 /** 额度耗尽关键字 / code 判据（覆盖上游 JSON code 与中英文文案）。 */
@@ -133,23 +183,40 @@ export function codeForFailure(cls: FailureClass, status: number): string {
 /** 从已解析的 Error / LlmError 归类首帧流内失败（供未 yield 前换号判定）。 */
 export function classifyStreamError(error: unknown): FailureClass {
   const code = typeof (error as { code?: unknown })?.code === 'string' ? String((error as { code: string }).code).toUpperCase() : ''
-  const msg = error instanceof Error ? error.message : String(error ?? '')
-  // 宿主的 LlmError 把 status 放在 `failure.status`（0.2.x 起不再挂顶层）——两处都读，
-  // 否则「非 2xx 预检抛出的 LlmError(status=401,message=余额不足)」会被当成 quota。
-  const directStatus = (error as { status?: unknown } | null)?.status
-  const failureStatus = (error as { failure?: { status?: unknown } } | null)?.failure?.status
-  const status = typeof directStatus === 'number'
-    ? directStatus
-    : typeof failureStatus === 'number' ? failureStatus : undefined
-  // 顺序与 classifyHttpFailure 同构：401/403 恒 auth（不写冷却），429 恒 rate（5min）。
+  const failureCode = typeof (error as { failure?: { code?: unknown } } | null)?.failure?.code === 'string'
+    ? String((error as { failure: { code: string } }).failure.code).toUpperCase()
+    : ''
+  const effectiveCode = code !== '' ? code : failureCode
+  const msg = error instanceof Error
+    ? error.message
+    : typeof (error as { message?: unknown } | null)?.message === 'string'
+      ? String((error as { message: string }).message)
+      : typeof (error as { failure?: { message?: unknown } } | null)?.failure?.message === 'string'
+        ? String((error as { failure: { message: string } }).failure.message)
+        : typeof (error as { cause?: { message?: unknown } } | null)?.cause?.message === 'string'
+          ? String((error as { cause: { message: string } }).cause.message)
+          : String(error ?? '')
+  const status = extractRawStatus(error)
+  // 统一优先级：401/403 或明确 auth code 恒 auth > 429/RATE_LIMIT 恒 rate > 402/QUOTA 恒 quota > rate 文案 > other。
   if (status === 401 || status === 403) return 'auth'
-  if (code === 'AUTH' || code === 'UNAUTHORIZED' || code === 'FORBIDDEN') return 'auth'
-  if (code === 'RATE_LIMIT') return 'rate'
+  if (effectiveCode === 'AUTH' || effectiveCode === 'UNAUTHORIZED' || effectiveCode === 'FORBIDDEN') return 'auth'
   if (status === 429) return 'rate'
-  if (code === 'QUOTA' || code === 'QUOTA_EXCEEDED' || looksLikeQuotaText(msg)) return 'quota'
+  if (effectiveCode === 'RATE_LIMIT') return 'rate'
+  if (status === 402) return 'quota'
+  if (effectiveCode === 'QUOTA' || effectiveCode === 'QUOTA_EXCEEDED' || looksLikeQuotaText(msg)) return 'quota'
   const msgLower = String(msg).toLowerCase()
   if (msgLower.includes('rate limit') || msgLower.includes('too many requests')) return 'rate'
   return 'other'
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function synthesizeImageId(imageUrls: ReadonlyMap<string, string>): string {
+  let n = imageUrls.size + 1
+  while (imageUrls.has(`__inline_${n}`)) n += 1
+  return `__inline_${n}`
 }
 
 function extractInlineDataUrl(block: Record<string, unknown>): string | undefined {
@@ -318,6 +385,27 @@ export class QwenworkAdapter extends LlmAdapter {
         }
         return this.singleHostToken()
       },
+      ...(this.options.refresh !== undefined
+        ? {
+            onHostAuthFailure: async (failedHost: { token: string; accountKey: string; endpoint: string }): Promise<boolean> => {
+              try {
+                await this.options.refresh!({ access_token: failedHost.token, refresh_token: '' } as QwenworkCredential)
+                let nextToken: string | undefined
+                if (poolMode) {
+                  nextToken = tokenProvider !== undefined ? await tokenProvider() : this.currentTokens.get(key)
+                } else if (this.getAccessToken !== undefined) {
+                  nextToken = await this.getAccessToken()
+                  if (nextToken !== undefined && nextToken !== '') this.currentTokens.set(this.accountKey, nextToken)
+                } else {
+                  nextToken = this.currentTokens.get(key)
+                }
+                return typeof nextToken === 'string' && nextToken !== '' && nextToken !== failedHost.token
+              } catch {
+                return false
+              }
+            },
+          }
+        : {}),
     })
     this.accountBrokers.set(key, broker)
     return broker
@@ -335,7 +423,21 @@ export class QwenworkAdapter extends LlmAdapter {
 
   /** 当前目录分桶键：账号 id 优先，否则 accountKey。 */
   private catalogBucket(): string {
-    return this.options.accountIdOverride ?? this.options.currentAccountId?.() ?? this.accountKey
+    const candidate = this.options.accountIdOverride ?? this.options.currentAccountId?.() ?? this.accountKey
+    // 空 activeAccountId 不混用空桶，回落到实例 accountKey（匿名/默认分桶隔离）。
+    return candidate !== '' ? candidate : this.accountKey
+  }
+
+  private fallbackCatalogModels(): QwenworkCatalogModel[] {
+    return this.product.fallbackModels.map((model) => ({
+      id: model.id,
+      displayName: model.name,
+      protocol: model.protocol,
+      contextWindow: model.contextWindow ?? 200_000,
+      inputModalities: model.supportsImage === true ? (['text', 'image'] as const) : (['text'] as const),
+      supportsReasoning: model.supportsReasoning === true,
+      ...(model.rateMultiplier !== undefined ? { rateMultiplier: model.rateMultiplier } : {}),
+    }))
   }
 
   private async loadCatalog(signal?: AbortSignal): Promise<QwenworkCatalogModel[]> {
@@ -348,6 +450,7 @@ export class QwenworkAdapter extends LlmAdapter {
     if (inflight) return inflight
 
     const task = (async (): Promise<QwenworkCatalogModel[]> => {
+      let externallyAborted = false
       try {
         const token = await this.resolveCatalogT1(signal)
         if (token !== undefined && token !== '') {
@@ -360,7 +463,17 @@ export class QwenworkAdapter extends LlmAdapter {
             site: this.product.site,
           }
           const fetcher = this.fetchForAccount(this.options.accountIdOverride ?? this.options.currentAccountId?.() ?? this.accountKey)
-          const remote = await fetchQwenworkCatalog(this.product, credential, fetcher, signal)
+          // 目录拉取独立超时保护（默认 5s），防止网关挂起阻塞首 token；外部 signal 一并尊重。
+          // 用显式 setTimeout（而非 AbortSignal.timeout）以便测试假定时器可推进、且超时后必定清理。
+          const timeoutController = new AbortController()
+          const timeoutTimer = setTimeout(() => timeoutController.abort(new Error('catalog fetch timeout')), CATALOG_FETCH_TIMEOUT_MS)
+          const combinedSignal = signal !== undefined ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal
+          let remote: QwenworkCatalogModel[]
+          try {
+            remote = await fetchQwenworkCatalog(this.product, credential, fetcher, combinedSignal)
+          } finally {
+            clearTimeout(timeoutTimer)
+          }
           if (remote.length > 0) {
             this.catalogCacheByBucket.set(bucket, { models: remote, expiresAt: Date.now() + CATALOG_TTL_MS })
             try { this.options.onCatalogLoaded?.() } catch { /* 通知失败不影响目录 */ }
@@ -368,17 +481,15 @@ export class QwenworkAdapter extends LlmAdapter {
           }
         }
       } catch {
+        externallyAborted = signal?.aborted === true
         // 拉目录失败不阻断推理，落入离线兜底目录
       }
-      return this.product.fallbackModels.map((model) => ({
-        id: model.id,
-        displayName: model.name,
-        protocol: model.protocol,
-        contextWindow: model.contextWindow ?? 200_000,
-        inputModalities: model.supportsImage === true ? (['text', 'image'] as const) : (['text'] as const),
-        supportsReasoning: model.supportsReasoning === true,
-        ...(model.rateMultiplier !== undefined ? { rateMultiplier: model.rateMultiplier } : {}),
-      }))
+      const fallback = this.fallbackCatalogModels()
+      // 失败/空列表写 30s 短负缓存（外部主动取消不写），且不广播 onCatalogLoaded 避免前端误刷离线兜底。
+      if (!externallyAborted) {
+        this.catalogCacheByBucket.set(bucket, { models: fallback, expiresAt: Date.now() + CATALOG_NEGATIVE_CACHE_TTL_MS })
+      }
+      return fallback
     })()
 
     this.catalogInflightByBucket.set(bucket, task)
@@ -434,11 +545,6 @@ export class QwenworkAdapter extends LlmAdapter {
     return await this.skeletonCatalog.listModels(_provider)
   }
 
-  async getModelProtocol(modelId: string): Promise<QwenworkProtocol> {
-    const view = await this.resolveCatalogView(modelId)
-    return view?.protocol ?? 'openai/chat-completions'
-  }
-
   override async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
     if (signal === undefined || !signal.aborted) {
       await this.loadCatalog(signal).catch(() => undefined)
@@ -485,13 +591,23 @@ export class QwenworkAdapter extends LlmAdapter {
           throw new LlmError(`${this.product.id}: 图片附件读取不到内容`, 'UNSUPPORTED_CONTENT')
         }
         const dataUrl = `data:${stored.mediaType};base64,${Buffer.from(stored.data).toString('base64')}`
-        if (attachmentId !== undefined) imageUrls.set(attachmentId, dataUrl)
-        return { ...block, dataUrl, url: dataUrl }
+        const id = attachmentId ?? synthesizeImageId(imageUrls)
+        imageUrls.set(id, dataUrl)
+        const attachment = isPlainRecord(block['attachment'])
+          ? { ...block['attachment'], attachmentId: id }
+          : { attachmentId: id }
+        return { ...block, dataUrl, url: dataUrl, attachment }
       }
 
       if (existing !== undefined) {
-        if (attachmentId !== undefined) imageUrls.set(attachmentId, existing)
-        return { ...block, dataUrl: existing, url: existing }
+        // serializeMessages/userContentParts 只认 attachment.attachmentId 查 imageUrls；
+        // 直接内联 dataUrl/url/data 的图片块没有 attachmentId 时补一个合成 id，保证后续协议序列化不丢图。
+        const id = attachmentId ?? synthesizeImageId(imageUrls)
+        imageUrls.set(id, existing)
+        const attachment = isPlainRecord(block['attachment'])
+          ? { ...block['attachment'], attachmentId: id }
+          : { attachmentId: id }
+        return { ...block, dataUrl: existing, url: existing, attachment }
       }
       return raw
     }
@@ -520,108 +636,6 @@ export class QwenworkAdapter extends LlmAdapter {
       }
     }
     return into
-  }
-
-  /**
-   * Responses 后检查：按「第 k 个非 system 的 user 消息」一一对应补齐该消息自身的图片，
-   * 绝不跨消息串图。若 builder 已产出对应 input_image / image_url 则不重复。
-   */
-  private ensureResponsesImagesPerMessage(
-    body: Record<string, unknown>,
-    messages: GenerateOptions['messages'],
-  ): Record<string, unknown> {
-    const nonSystemUserUrls = messages
-      .filter((m) => m.role !== 'system' && m.role !== 'developer')
-      .filter((m) => m.role === 'user')
-      .map((m) => this.collectOwnImageUrls(m.content))
-
-    const input = Array.isArray(body['input']) ? (body['input'] as Array<Record<string, unknown>>) : []
-    // 只按 role === user 的条目顺序对齐（builder 对用户消息恒产出 role=user 条目；空内容被跳过的条目若前面有图会被补入，仍一一对应）。
-    const userEntries = input.filter((it) => it['role'] === 'user')
-    nonSystemUserUrls.forEach((urls, idx) => {
-      if (urls.length === 0) return
-      const target = userEntries[idx]
-      if (target === undefined) return
-      const content = Array.isArray(target['content']) ? (target['content'] as Array<Record<string, unknown>>) : []
-      const existingUrls = new Set<string>()
-      for (const part of content) {
-        if (part['type'] === 'input_image' || part['type'] === 'image_url') {
-          const raw = part['image_url']
-          const u = typeof raw === 'string' ? raw : (raw as { url?: unknown } | undefined)?.url
-          if (typeof u === 'string') existingUrls.add(u)
-        }
-      }
-      for (const u of urls) {
-        if (!existingUrls.has(u)) content.push({ type: 'input_image', image_url: u })
-      }
-      target['content'] = content
-    })
-    return body
-  }
-
-  /**
-   * Gemini 后检查：按「非 system 消息序列中 user 条目的位置」补齐该消息自身的 inlineData。
-   * 注意 Gemini builder 会合并相邻同 role 的 parts：这里用「匹配文本偏移」对齐到承载该消息的位置。
-   */
-  private ensureGeminiImagesPerMessage(
-    body: Record<string, unknown>,
-    messages: GenerateOptions['messages'],
-  ): Record<string, unknown> {
-    const nonSystem = messages.filter((m) => m.role !== 'system' && m.role !== 'developer')
-    const contents = Array.isArray(body['contents']) ? (body['contents'] as Array<{ role?: string; parts?: Array<Record<string, unknown>> }>) : []
-    const userEntries = contents.filter((c) => c.role === 'user')
-
-    const ensureInEntry = (entry: { parts?: Array<Record<string, unknown>> } | undefined, urls: readonly string[]): void => {
-      if (entry === undefined || urls.length === 0) return
-      const parts = Array.isArray(entry.parts) ? entry.parts : (entry.parts = [])
-      const existingB64 = new Set<string>()
-      for (const p of parts) {
-        const inline = (p['inlineData'] ?? p['inline_data']) as { data?: unknown } | undefined
-        if (typeof inline?.data === 'string') existingB64.add(inline.data)
-      }
-      for (const dataUrl of urls) {
-        const m = /^data:([^;]+);base64,(.*)$/s.exec(dataUrl)
-        if (m === null) continue
-        const mime = (m[1] ?? 'image/png') === 'image/*' ? 'image/jpeg' : (m[1] ?? 'image/png')
-        const b64Data = m[2] ?? ''
-        if (!existingB64.has(b64Data)) {
-          parts.push({ inlineData: { mimeType: mime, data: b64Data } })
-          existingB64.add(b64Data)
-        }
-      }
-    }
-
-    // 非合并场景（user 条目数与含 user 角色的非 tool 消息数一致）：严格按位置一一对应。
-    const expectedUserEntriesCount = nonSystem.filter((m) => m.role === 'user').length
-    if (userEntries.length === expectedUserEntriesCount) {
-      let uIdx = 0
-      for (const msg of nonSystem) {
-        if (msg.role !== 'user') continue
-        ensureInEntry(userEntries[uIdx], this.collectOwnImageUrls(msg.content))
-        uIdx += 1
-      }
-      return body
-    }
-
-    // 相邻同 role 合并场景：把连续非 system 消息映射到对应合并后的 contents entry，
-    // 对每条消息的图片若已存在于该 entry 则跳过；若 builder 尚未支持（0 张）则合并入对应连续 user 段所在 entry。
-    let entryIdx = 0
-    for (let mIdx = 0; mIdx < nonSystem.length; mIdx++) {
-      const msg = nonSystem[mIdx]!
-      const role = msg.role === 'assistant' ? 'model' : 'user'
-      while (entryIdx < contents.length && contents[entryIdx]?.role !== role) entryIdx += 1
-      if (entryIdx >= contents.length) break
-      if (msg.role === 'user') {
-        const urls = this.collectOwnImageUrls(msg.content)
-        if (urls.length > 0) ensureInEntry(contents[entryIdx], urls)
-      }
-      // 检查下一条消息是否仍合并进同一 entry（若下一条同 role 且该 entry 已有文本/图片或连续同 role 文本相同则谨慎推进）
-      const nextMsg = nonSystem[mIdx + 1]
-      if (nextMsg === undefined) break
-      const nextRole = nextMsg.role === 'assistant' ? 'model' : 'user'
-      if (nextRole !== role) entryIdx += 1
-    }
-    return body
   }
 
   /**
@@ -705,16 +719,10 @@ export class QwenworkAdapter extends LlmAdapter {
     switch (protocol) {
       case 'anthropic/messages':
         return { urlPath: '/v1/messages', body: this.buildAnthropicBody(options, modelId, resolvedMessages, imageUrls), anthropic: true }
-      case 'openai/responses': {
-        const built = buildQwenworkResponsesBody(sub, modelId, { stream: true })
-        const body = this.ensureResponsesImagesPerMessage(built, resolvedMessages)
-        return { urlPath: '/v1/responses', body, anthropic: false }
-      }
-      case 'gemini': {
-        const built = buildQwenworkGeminiBody(sub, modelId)
-        const body = this.ensureGeminiImagesPerMessage(built, resolvedMessages)
-        return { urlPath: geminiStreamPath(modelId), body, anthropic: false }
-      }
+      case 'openai/responses':
+        return { urlPath: '/v1/responses', body: buildQwenworkResponsesBody(sub, modelId, { stream: true }), anthropic: false }
+      case 'gemini':
+        return { urlPath: geminiStreamPath(), body: buildQwenworkGeminiBody(sub, modelId), anthropic: false }
       case 'openai/chat-completions':
       default: {
         const body: Record<string, unknown> = {
@@ -779,7 +787,17 @@ export class QwenworkAdapter extends LlmAdapter {
   }): Promise<{ iterator: AsyncIterator<StreamChunk>; first: IteratorResult<StreamChunk>; session: MaasSessionCredential }> {
     const { broker, sessionId, fetcher } = params
     const signal = params.options.signal
-    let session = await broker.resolve(sessionId, signal)
+    let session: MaasSessionCredential
+    try {
+      session = await broker.resolve(sessionId, signal)
+    } catch (error) {
+      // T1 刷新/换票在进入首帧前就失败：归类为 auth 供池模式轮换，或直接抛标准 AUTH 错误（单凭据）。
+      if (classifyStreamError(error) === 'auth') {
+        const msg = error instanceof Error ? error.message : String(error)
+        throw new ClassifiedHttpError(`${this.product.id}: ${msg}`, 'auth', extractStatus(error, 'auth'), 'AUTH', { cause: error })
+      }
+      throw error
+    }
     let t2Used = session.accessToken
 
     const doFetch = (): Promise<Response> => fetcher(`${session.baseUrl}${params.urlPath}`, {
@@ -840,13 +858,10 @@ export class QwenworkAdapter extends LlmAdapter {
       const code = failureClass === 'other' && isContextWindowExceededError(text)
         ? CONTEXT_WINDOW_EXCEEDED_CODE
         : codeForFailure(failureClass, response.status)
-      throw new ClassifiedHttpError(`${this.product.id} MaaS 请求失败 (${response.status}): ${detail}`, failureClass, response.status, code)
-    }
-
-    // 若 content-type 不是 SSE 且非空 JSON 报错，提前按文本归类（避免消费器先抛通用错）。
-    const contentType = response.headers.get('content-type') ?? ''
-    if (!contentType.toLowerCase().includes('text/event-stream') && response.status === 200) {
-      // 兼容不严格返回 SSE content-type 的网关：不强行拦截，交给 consume 消费并在首帧错误兜底。
+      const retryAfterMs = retryAfterMsFromResponse(response.headers)
+      throw new ClassifiedHttpError(`${this.product.id} MaaS 请求失败 (${response.status}): ${detail}`, failureClass, response.status, code, {
+        ...(retryAfterMs !== undefined ? { providerRetryAfterMs: retryAfterMs } : {}),
+      })
     }
 
     const iterable = await this.consumeProtocol(params.protocol, response, params.options, params.modelId)
@@ -858,17 +873,22 @@ export class QwenworkAdapter extends LlmAdapter {
     } catch (error) {
       // 非 2xx 预检异常或流内首帧错误
       const failureClass = classifyStreamError(error)
+      const retryAfterMs = extractRetryAfterMs(error)
       if (failureClass !== 'other') {
-        const status = typeof (error as { status?: unknown }).status === 'number' ? (error as { status: number }).status : failureClass === 'auth' ? 401 : failureClass === 'rate' ? 429 : 429
-        throw new ClassifiedHttpError(`${this.product.id}: ${error instanceof Error ? error.message : String(error)}`, failureClass, status, codeForFailure(failureClass, status))
+        const status = extractStatus(error, failureClass)
+        throw new ClassifiedHttpError(`${this.product.id}: ${error instanceof Error ? error.message : String(error)}`, failureClass, status, codeForFailure(failureClass, status), {
+          cause: error,
+          ...(retryAfterMs !== undefined ? { providerRetryAfterMs: retryAfterMs } : {}),
+        })
       }
       const msg = error instanceof Error ? error.message : String(error)
       // SSE 消费器（openai-compat / qwenwork-protocol 等）常把流内错误帧抛成 code='SERVER'，
       // 这里统一把上下文超限重映射为宿主认识的 CONTEXT_WINDOW_EXCEEDED，failureClass 仍 other。
       if (isContextWindowExceededError(msg)) {
-        const rawStatus = (error as { status?: unknown } | null)?.status ?? (error as { failure?: { status?: unknown } } | null)?.failure?.status
-        const status = typeof rawStatus === 'number' ? rawStatus : 400
-        throw new ClassifiedHttpError(`${this.product.id}: ${msg}`, 'other', status, CONTEXT_WINDOW_EXCEEDED_CODE)
+        throw new ClassifiedHttpError(`${this.product.id}: ${msg}`, 'other', extractStatus(error, 'context_exceeded'), CONTEXT_WINDOW_EXCEEDED_CODE, {
+          cause: error,
+          ...(retryAfterMs !== undefined ? { providerRetryAfterMs: retryAfterMs } : {}),
+        })
       }
       throw error
     }
@@ -1015,9 +1035,7 @@ export class QwenworkAdapter extends LlmAdapter {
   }
 }
 
-export interface RegisterQwenworkLlmOptions extends QwenworkAdapterOptions {
-  onCatalogLoaded?: () => void
-}
+export type RegisterQwenworkLlmOptions = QwenworkAdapterOptions
 
 /**
  * 在 `ctx.llm` 上注册千问办公 provider 路由与适配器（供 Task 9 index.ts 接线）。
