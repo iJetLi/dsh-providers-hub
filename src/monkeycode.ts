@@ -310,8 +310,8 @@ export function monkeycodeHeaders(
  * - `quota`：402 或文案含「积分已耗尽」⇒ 这个号今天已经没钱了；
  * - `rate`：429；
  * - `auth`：401 / 403（含网关签名错与 basic 账号访问 pro 前缀）；
- * - `server`：5xx（且正文里没有额度/限流字样）⇒ 上游侧故障，换号可能成功；
- * - `other`：其余（4xx 参数错、网络错）—— 换谁都一样错。
+ * - `server`：5xx（且正文里没有额度/限流/参数错字样）⇒ 上游侧故障，换号可能成功；
+ * - `other`：其余（4xx 参数错、被网关包成 5xx 的参数错、网络错）—— 换谁都一样错。
  */
 export type MonkeycodeFailureClass = 'quota' | 'rate' | 'auth' | 'server' | 'other'
 
@@ -350,6 +350,26 @@ export function classifyMonkeycodeFailure(
    * （仍会换号，但不写冷却），对外错误码也变成 `SERVER` 而不是 `QUOTA_EXCEEDED`。
    * 现在先认文案，认不出来才按 5xx 归 `server`。
    */
+  /**
+   * ⚠️ 网关会把上游的 400 `InvalidParameter` 包成 502（issue #116）⇒ 仍是参数错，换号无用。
+   *
+   * **为什么与「参数特征词」共现才算**（2026-12-27 对抗审计实测）：
+   * 判据原来跑在**全量 body** 上，于是
+   * `{"stackTrace":["…InvalidParameterException…"],"message":"Internal Server Error"}`
+   * 这种**真 5xx 抖动**也会被判成参数错 ⇒ 不换号、`INVALID_REQUEST`（不可重试）
+   * ⇒ 池里有好号也用不上，且错误码还告诉用户「请求参数有问题」。
+   * 要求与 `max_tokens` / `range of` / `should be` / `参数` 之一共现后，上面那类不会被误伤
+   *（上游原文形如 `InvalidParameter: Range of max_tokens should be [1, 65536]`，一定命中）。
+   *
+   * ⚠️ 另：**请求体是所有账号逐字节共用的一份**（`body` 只 `JSON.stringify` 一次），
+   * 所以「参数错与账号无关、换号无益」这条结论是由结构保证的，不是经验法则 ——
+   * 唯一例外是「上限与账号档位相关」，而本模型在目录里只有一条可选。
+   */
+  if (
+    status >= 500
+    && text.includes('invalidparameter')
+    && (text.includes('max_tokens') || text.includes('range of') || text.includes('should be') || text.includes('参数'))
+  ) return 'other'
   if (status >= 500) return 'server'
   return 'other'
 }
