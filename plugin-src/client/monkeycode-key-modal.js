@@ -247,7 +247,8 @@ export function MonkeycodeKeyModal({
           onClick: () => { if (onClose) onClose() },
         }, '取消'),
         React.createElement('button', {
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           type: 'button',
           disabled: busy ? 'disabled' : undefined,
           onClick: submit,

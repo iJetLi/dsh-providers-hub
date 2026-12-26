@@ -9692,7 +9692,8 @@ function MagicrewImportModal({ provider, error, busy, onSubmit, onBrowse, onClos
       React.createElement('div', { className: 'dim-jh-modalActions' },
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: !!busy,
           onClick: () => { if (onSubmit) onSubmit(); },
         }, busy ? '处理中…' : '导入'),
@@ -9754,7 +9755,8 @@ function BaizhiLoginModal({ error, busy, onBrowse, onManual, onClose }) {
       React.createElement('div', { className: 'dim-jh-modalActions' },
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: !!busy,
           onClick: () => {
             if (onBrowse) onBrowse();
@@ -9811,7 +9813,8 @@ function MonkeycodeLoginModal({ provider, error, busy, onBrowse, onManual, onClo
       React.createElement('div', { className: 'dim-jh-modalActions' },
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: !!busy,
           onClick: () => {
             if (onBrowse) onBrowse();
