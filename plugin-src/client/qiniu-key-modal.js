@@ -122,7 +122,8 @@ export function QiniuKeyModal({ error, busy, inputRef, onSubmit, onClose }) {
       React.createElement('div', { className: 'dim-jh-modalActions' },
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: busy,
           onClick: submit,
         }, busy ? '添加中…' : '添加'),
@@ -219,7 +220,8 @@ export function QiniuKeyEditModal({ error, busy, currentMasked, inputRef, onSubm
       React.createElement('div', { className: 'dim-jh-modalActions' },
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: !!busy,
           onClick: submit,
         }, busy ? '保存中…' : '保存'),

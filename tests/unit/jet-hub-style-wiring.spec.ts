@@ -21,7 +21,7 @@
  *    `rgba(0, 0, 0, 0.38)` 这种与既有弹窗逐字相同的投影按白名单放行。
  */
 import { describe, expect, it } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -39,7 +39,6 @@ const css = styleFile.replace(/\/\*[\s\S]*?\*\//g, '')
  */
 const STYLELESS_BY_DESIGN = new Set([
   'dim-jh-aggTitleRow',
-  'dim-jh-btnPrimary',
   'dim-jh-checkinJitter',
   'dim-jh-creditPools',
   'dim-jh-error',
@@ -78,6 +77,15 @@ describe('markup ↔ 样式表：每个 dim-jh-* 类都必须真的被样式化'
   it('★ 白名单里每一条都**仍然**没有样式（否则该从白名单删掉，别让它腐烂）', () => {
     const stale = [...STYLELESS_BY_DESIGN].filter(definedInStyles).sort()
     expect(stale, `以下类已经有样式了，请从 STYLELESS_BY_DESIGN 删掉：\n${stale.join('\n')}`).toEqual([])
+  })
+
+  it('★★ 全仓客户端源码不得再使用无定义的 dim-jh-btnPrimary（应统一使用 data-kind="primary"）', () => {
+    const clientDir = resolve(HERE, '../../plugin-src/client')
+    const offenders = readdirSync(clientDir)
+      .filter((name) => name.endsWith('.js'))
+      .filter((name) => readFileSync(resolve(clientDir, name), 'utf8').includes('dim-jh-btnPrimary'))
+      .sort()
+    expect(offenders).toEqual([])
   })
 })
 

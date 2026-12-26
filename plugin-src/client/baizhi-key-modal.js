@@ -151,7 +151,8 @@ export function BaizhiKeyModal({
       React.createElement('div', { className: 'dim-jh-modalActions' },
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: busy,
           onClick: submit,
         }, busy ? (editing ? '更新中…' : '添加中…') : (editing ? '更新' : '添加')),

@@ -81,7 +81,8 @@ export function QoderWebSessionModal({ ctx, accountId, provider, hasSession, onC
         }, '清除会话') : null,
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: busy || cookie.trim().length === 0,
           onClick: () => save(cookie),
         }, busy ? '校验中…' : '校验并保存'),

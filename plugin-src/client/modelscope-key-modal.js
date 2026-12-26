@@ -156,7 +156,8 @@ export function ModelscopeKeyModal({ error, busy, inputRef, onSubmit, onClose })
       React.createElement('div', { className: 'dim-jh-modalActions' },
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: busy,
           onClick: submit,
         }, busy ? '添加中…' : '添加'),
@@ -253,7 +254,8 @@ export function ModelscopeKeyEditModal({ error, busy, currentMasked, inputRef, o
       React.createElement('div', { className: 'dim-jh-modalActions' },
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: !!busy,
           onClick: submit,
         }, busy ? '保存中…' : '保存'),
