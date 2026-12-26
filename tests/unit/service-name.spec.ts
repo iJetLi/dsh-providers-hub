@@ -355,7 +355,10 @@ describe('★ 注册面守卫加固（递归 + 计数 + 参数形状）', () => 
     expect(total).toBe(28) // 26 个 super + 2 个 provide
   })
 
-  it('ownAccountPool 的 7 个生产调用点：minimax-auth 4 + zcode-auth 1 + qwenwork-auth 2，且三文件不得退回裸读（A4/A5）', () => {
+  it('ownAccountPool 的 5 个生产调用点：minimax-auth 4 + zcode-auth 1（qwenwork-auth 死方法已删、无调用点），且两文件不得退回裸读（A4/A5）', () => {
+    // ⚠️ 2026-12-26（Task 4 删除 QwenworkAuth 死方法 scheduleRefresh/runScheduledRefresh 后，
+    //    qwenwork-auth.ts 不再 import ownAccountPool；这里同步把计数从 7 改为 5，
+    //    并保留对 qwenwork-auth.ts 不得退回裸读 ctx.accountPool 的守卫。
     const callFiles: string[] = []
     let total = 0
     for (const [file, code] of TS_CODES) {
@@ -366,8 +369,8 @@ describe('★ 注册面守卫加固（递归 + 计数 + 参数形状）', () => 
         callFiles.push(file)
       }
     }
-    expect(total).toBe(7)
-    expect([...new Set(callFiles)].sort()).toEqual(['minimax-auth.ts', 'qwenwork-auth.ts', 'zcode-auth.ts'])
+    expect(total).toBe(5)
+    expect([...new Set(callFiles)].sort()).toEqual(['minimax-auth.ts', 'zcode-auth.ts'])
 
     const minimax = TS_CODES.find(([file]) => file === 'minimax-auth.ts')?.[1] ?? ''
     const zcode = TS_CODES.find(([file]) => file === 'zcode-auth.ts')?.[1] ?? ''
@@ -378,7 +381,7 @@ describe('★ 注册面守卫加固（递归 + 计数 + 参数形状）', () => 
     expect((zcode.match(/ownAccountPool\s*</g) ?? []).length).toBe(1)
     const qwenwork = TS_CODES.find(([file]) => file === 'qwenwork-auth.ts')?.[1] ?? ''
     expect(qwenwork).not.toMatch(bareRead)
-    expect((qwenwork.match(/ownAccountPool\s*</g) ?? []).length).toBe(2)
+    expect((qwenwork.match(/ownAccountPool\s*</g) ?? []).length).toBe(0)
   })
 })
 

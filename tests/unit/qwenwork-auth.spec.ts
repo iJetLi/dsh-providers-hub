@@ -665,8 +665,9 @@ describe('QwenworkAuth 千问网页登录 RPC 收口', () => {
   interface QwFlowStub {
     loginUrl: string
     result: Promise<QwenworkCredential>
+    persisted: Promise<{ credential: QwenworkCredential; refName: string; accountId?: string }>
     close: ReturnType<typeof vi.fn>
-    settle: (cred: QwenworkCredential) => void
+    settle: (cred: QwenworkCredential, persisted?: { refName: string; accountId?: string }) => void
     fail: (err: unknown) => void
   }
 
@@ -676,14 +677,49 @@ describe('QwenworkAuth 千问网页登录 RPC 收口', () => {
       saveCredential: vi.fn(async (ref: string, cred: QwenworkCredential) => {
         await credentialsRef.current.set(credentialRef(ref), JSON.stringify(cred))
       }),
-      startLogin: vi.fn(() => {
+      invalidateRef: vi.fn(async (ref: string) => {
+        await credentialsRef.current.unset(credentialRef(ref))
+      }),
+      startLogin: vi.fn((options?: { accountId?: string; refName?: string }) => {
         let settle!: (c: QwenworkCredential) => void
         let fail!: (e: unknown) => void
+        let settlePersisted!: (v: { credential: QwenworkCredential; refName: string; accountId?: string }) => void
+        let failPersisted!: (e: unknown) => void
         const result = new Promise<QwenworkCredential>((res, rej) => { settle = res; fail = rej })
+        const persisted = new Promise<{ credential: QwenworkCredential; refName: string; accountId?: string }>((res, rej) => {
+          settlePersisted = res
+          failPersisted = rej
+        })
         result.catch(() => {})
-        const f: QwFlowStub = { loginUrl: 'https://login.example.test/qw', result, close: vi.fn(), settle, fail }
+        persisted.catch(() => {})
+        const f: QwFlowStub = {
+          loginUrl: 'https://login.example.test/qw',
+          result,
+          persisted,
+          close: vi.fn(),
+          settle: (cred, p) => {
+            settle(cred)
+            const targetRef = p?.refName ?? options?.refName ?? ''
+            const finish = (): void => {
+              settlePersisted({
+                credential: cred,
+                refName: targetRef,
+                ...(p?.accountId !== undefined ? { accountId: p.accountId } : options?.accountId !== undefined ? { accountId: options.accountId } : {}),
+              })
+            }
+            if (targetRef !== '') {
+              void credentialsRef.current.set(credentialRef(targetRef), JSON.stringify(cred)).then(finish, finish)
+            } else {
+              finish()
+            }
+          },
+          fail: (err) => {
+            fail(err)
+            failPersisted(err)
+          },
+        }
         flows.push(f)
-        return { loginUrl: f.loginUrl, result, close: f.close }
+        return { loginUrl: f.loginUrl, result, persisted, close: f.close }
       }),
       loginWithPat: vi.fn(),
       importDesktopLogin: vi.fn(),
@@ -763,17 +799,17 @@ describe('QwenworkAuth 千问网页登录 RPC 收口', () => {
     await creds.set(phEntry.credentialRef, JSON.stringify(makeCred({ user_id: 'u-1', access_token: 'at-from-second' })))
     qw.flows[0].settle(makeCred({ user_id: 'u-1', access_token: 'at-from-second' }))
     await new Promise(r => setTimeout(r, 30))
-    // 合并抛错走 failLogin 保护：占位凭据已落库，不删占位、不记失败
+    // 新契约：合并判定与落库由 QwenworkAuth.saveLoginCredential 完成；persisted 未指向旧卡时 RPC 层不删占位
     expect(pool.findAccount(placeholderId)).toBeDefined()
     expect(pool.findAccount('old-card')).toBeDefined()
     const pollFail = await call('login.poll', { accountId: placeholderId })
     expect(pollFail.value).toMatchObject({ done: true, success: true })
 
-    // 场景 B：写旧卡成功 → 记重定向 → 删占位 → login.poll 命中重定向成功
+    // 场景 B：persisted 指向旧卡（ref 不同）→ 删占位 → 记重定向 → login.poll 命中重定向成功
     pool.updateAccount = origUpdate
     const second = await call('account.create', { provider: 'qwenwork', mode: 'browser' })
     const ph2 = (second.value as { accountId: string }).accountId
-    qw.flows[1].settle(makeCred({ user_id: 'u-1', access_token: 'at-merged-new' }))
+    qw.flows[1].settle(makeCred({ user_id: 'u-1', access_token: 'at-merged-new' }), { refName: oldRef, accountId: 'old-card' })
     await vi.waitFor(() => { expect(pool.findAccount(ph2)).toBeUndefined() })
     expect(JSON.parse(creds.store.get(oldRef)!).access_token).toBe('at-merged-new')
     const pollOk = await call('login.poll', { accountId: ph2 })

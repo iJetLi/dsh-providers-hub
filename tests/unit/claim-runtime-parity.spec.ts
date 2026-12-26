@@ -1255,3 +1255,43 @@ describe('★ loomy 的 claim 返回 coversToday 语义与旧循环一致', () =
     ).toBe(1)
   })
 })
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 六、千问双站 precheckStatus / fetchStatus（Task 5 只读预检接线）
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('★ 千问双站 precheckStatus 为 true 时具备 fetchStatus', () => {
+  it('qwenwork / qwenworkintl 在真实装配下 precheckStatus=true 且 fetchStatus 为函数', () => {
+    applyOnce()
+    for (const id of ['qwenwork', 'qwenworkintl']) {
+      const credits = runtimeOf(id)?.credits
+      expect(credits, `${id} 应在 provider-credits 表中注册`).toBeDefined()
+      expect(credits?.precheckStatus, `${id} 必须开启只读预检`).toBe(true)
+      expect(typeof credits?.fetchStatus, `${id} 必须提供 fetchStatus`).toBe('function')
+    }
+  })
+
+  it('fetchStatus 预检抛异常时千问双站均返回 null 而不抛出（骨架回退 claim 兜底）', async () => {
+    applyOnce()
+    const saved = globalThis.fetch
+    try {
+      vi.stubGlobal('fetch', async () => new Response('boom', { status: 500 }))
+      for (const id of ['qwenwork', 'qwenworkintl']) {
+        const credits = runtimeOf(id)?.credits
+        expect(credits?.fetchStatus, `${id} 应有 fetchStatus`).toBeTypeOf('function')
+        const credential = {
+          access_token: 't-' + id,
+          refresh_token: 'r-' + id,
+          expires_at: Date.now() + 3600_000,
+          client_id: 'c',
+          redirect_uri: 'd',
+          site: id === 'qwenwork' ? 'cn' : 'intl',
+        }
+        const result = await credits!.fetchStatus!(credential, { accountId: `${id}-1` } as never)
+        expect(result, `${id} 预检失败应返回 null 而非抛出`).toBeNull()
+      }
+    } finally {
+      vi.stubGlobal('fetch', saved)
+    }
+  })
+})

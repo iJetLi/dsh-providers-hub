@@ -1499,12 +1499,38 @@ export function createProviderCredits(
         )
         return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
       },
-      // 任务中心 EXECUTION 签到自带任务列表与状态判据，跳过 CodeBuddy 式签到预检。
+      // 已提供只读 `fetchStatus` 预检今日额度（内部走 `status()`，绝不发 POST）；
+      // 预检失败返回 null 时骨架自动回退内部 claim 判断。
+      fetchStatus: async (credential, call) => {
+        try {
+          const prog = await createQwenworkTaskCheckin(
+            QWENWORK,
+            getChannelFetcher(QWENWORK.id, call?.accountId ?? ''),
+          ).status(credential as QwenworkCredential, { accountId: call?.accountId })
+          return {
+            active: prog.active,
+            todayCheckedIn: prog.coversToday,
+            streakDays: 0,
+            dailyCredit: 0,
+            todayCredit: 0,
+            isStreakDay: false,
+            totalCredits: 0,
+            checkinDates: [],
+            activityName: '千问办公每日任务',
+            themeName: '',
+            endTime: '',
+          }
+        } catch {
+          // 预检是只读增强，失败必须返回 null 让骨架继续走 claim 兜底；
+          // 若让 fetchStatus 抛错，外层 catch 会把账号直接判为 failed 而不签到。
+          return null
+        }
+      },
       claim: (credential, entry) =>
         createQwenworkTaskCheckin(QWENWORK, getChannelFetcher(QWENWORK.id, entry.id)).claim(
           credential as QwenworkCredential,
         ),
-      precheckStatus: false,
+      precheckStatus: true,
     },
     qwenworkintl: {
       fetchBalanceDetailed: async (credential, call) => {
@@ -1516,11 +1542,36 @@ export function createProviderCredits(
         )
         return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
       },
+      // 同国内站：只读 `fetchStatus` 预检今日额度；失败返回 null 时骨架回退内部 claim 判断。
+      fetchStatus: async (credential, call) => {
+        try {
+          const prog = await createQwenworkTaskCheckin(
+            QWENWORKINTL,
+            getChannelFetcher(QWENWORKINTL.id, call?.accountId ?? ''),
+          ).status(credential as QwenworkCredential, { accountId: call?.accountId })
+          return {
+            active: prog.active,
+            todayCheckedIn: prog.coversToday,
+            streakDays: 0,
+            dailyCredit: 0,
+            todayCredit: 0,
+            isStreakDay: false,
+            totalCredits: 0,
+            checkinDates: [],
+            activityName: '千问办公每日任务',
+            themeName: '',
+            endTime: '',
+          }
+        } catch {
+          // 预检失败返回 null（绝不抛出），让骨架继续走 claim 兜底。
+          return null
+        }
+      },
       claim: (credential, entry) =>
         createQwenworkTaskCheckin(QWENWORKINTL, getChannelFetcher(QWENWORKINTL.id, entry.id)).claim(
           credential as QwenworkCredential,
         ),
-      precheckStatus: false,
+      precheckStatus: true,
     },
     agnescode: {
       fetchBalanceDetailed: async (credential, call) =>

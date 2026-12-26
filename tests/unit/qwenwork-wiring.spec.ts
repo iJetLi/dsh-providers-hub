@@ -16,6 +16,7 @@ const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src')
 const indexSrc = readFileSync(join(SRC_DIR, 'index.ts'), 'utf8')
 const rpcSrc = readFileSync(join(SRC_DIR, 'jet-hub-rpc.ts'), 'utf8')
 const aggSrc = readFileSync(join(SRC_DIR, 'aggregate-adapter.ts'), 'utf8')
+const pcSrc = readFileSync(join(SRC_DIR, 'provider-credits.ts'), 'utf8')
 
 describe('★ registry 声明', () => {
   for (const id of ['qwenwork', 'qwenworkintl']) {
@@ -49,12 +50,13 @@ describe('★ 聚合通道与表项', () => {
     const block = blockMatch?.[1] ?? ''
     expect(block).toMatch(/['"]qwenwork['"]\s*,\s*['"]qwenworkintl['"]/)
   })
-  it('createProviderCredits 表含两个 key 且实现每日签到 claim（跳过外部预检）', () => {
+  it('createProviderCredits 表含两个 key 且实现每日签到 claim 与只读 fetchStatus 预检', () => {
     const credits = createProviderCredits({} as never)
     for (const id of ['qwenwork', 'qwenworkintl']) {
       expect(credits[id]).toBeDefined()
       expect(typeof credits[id].claim).toBe('function')
-      expect(credits[id].precheckStatus).toBe(false)
+      expect(typeof credits[id].fetchStatus).toBe('function')
+      expect(credits[id].precheckStatus).toBe(true)
     }
   })
   it('createProviderOnboarding 表不含千问（新手任务已迁移每日签到域）', () => {
@@ -201,7 +203,11 @@ describe('F1 index.ts 千问 getAccessToken 与 refresh 回调（行为级）', 
 
         calls.length = 0
         await (opts.refresh as unknown as (c?: unknown) => Promise<void>)({ ...credB, access_token: 'no-match' })
-        expect(calls.length).toBe(1)
+        expect(calls.length, '找不到匹配 token 时绝不回退刷默认卡').toBe(0)
+
+        calls.length = 0
+        await (opts.refresh as unknown as (c?: unknown) => Promise<void>)()
+        expect(calls.length, '无参手动刷新应刷默认 ref').toBe(1)
         expect(calls[0]?.args[0]).toBe(product.defaultCredentialRef)
       }
     } finally {
@@ -212,5 +218,12 @@ describe('F1 index.ts 千问 getAccessToken 与 refresh 回调（行为级）', 
       for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
     }
   }, 60000)
+})
+
+describe('★ provider-credits.ts 千问双站开启只读预检', () => {
+  it('qwenwork / qwenworkintl 条目均声明 fetchStatus 与 precheckStatus: true', () => {
+    expect(pcSrc).toMatch(/\bqwenwork:\s*\{[\s\S]*?fetchStatus:\s*async[\s\S]*?precheckStatus:\s*true/)
+    expect(pcSrc).toMatch(/\bqwenworkintl:\s*\{[\s\S]*?fetchStatus:\s*async[\s\S]*?precheckStatus:\s*true/)
+  })
 })
 

@@ -7498,8 +7498,9 @@ async function fetchBalanceReading(
     },
     fetchFor: (accountId) => getChannelFetcher(QWENWORK.id, accountId),
     refresh: async (forCredential?: QwenworkCredential) => {
-      const token = forCredential?.access_token ?? ''
-      if (token !== '') {
+      if (forCredential !== undefined) {
+        const token = forCredential.access_token ?? ''
+        if (token === '') return
         const entries = pool.listAccountsByProvider(QWENWORK.id)
         for (const entry of entries) {
           const cred = await qwenworkAuth.currentCredential(entry.credentialRef)
@@ -7508,8 +7509,14 @@ async function fetchBalanceReading(
             return
           }
         }
+        // 遍历完找不到匹配 token（例如账号已被删除）：直接返回，绝不回退去刷默认卡。
+        return
       }
-      if (forCredential?.refresh_token) await qwenworkAuth.refreshAccount(QWENWORK.defaultCredentialRef, pool, undefined, true)
+      try {
+        await qwenworkAuth.refreshAccount(QWENWORK.defaultCredentialRef, pool, undefined, true)
+      } catch {
+        // 无参手动刷新：默认 ref 不存在或续期失败时静默忽略，不阻断其它链路。
+      }
     },
     currentAccountId: () => activeQwenworkAccountId,
     readImage: makeReadImage(ctx),
@@ -7534,8 +7541,9 @@ async function fetchBalanceReading(
     },
     fetchFor: (accountId) => getChannelFetcher(QWENWORKINTL.id, accountId),
     refresh: async (forCredential?: QwenworkCredential) => {
-      const token = forCredential?.access_token ?? ''
-      if (token !== '') {
+      if (forCredential !== undefined) {
+        const token = forCredential.access_token ?? ''
+        if (token === '') return
         const entries = pool.listAccountsByProvider(QWENWORKINTL.id)
         for (const entry of entries) {
           const cred = await qwenworkintlAuth.currentCredential(entry.credentialRef)
@@ -7544,8 +7552,14 @@ async function fetchBalanceReading(
             return
           }
         }
+        // 遍历完找不到匹配 token（例如账号已被删除）：直接返回，绝不回退去刷默认卡。
+        return
       }
-      if (forCredential?.refresh_token) await qwenworkintlAuth.refreshAccount(QWENWORKINTL.defaultCredentialRef, pool, undefined, true)
+      try {
+        await qwenworkintlAuth.refreshAccount(QWENWORKINTL.defaultCredentialRef, pool, undefined, true)
+      } catch {
+        // 无参手动刷新：默认 ref 不存在或续期失败时静默忽略，不阻断其它链路。
+      }
     },
     currentAccountId: () => activeQwenworkIntlAccountId,
     readImage: makeReadImage(ctx),

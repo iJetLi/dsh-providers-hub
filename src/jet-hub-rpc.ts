@@ -6110,43 +6110,41 @@ function registerJetHubEndpoints(
           const reqExtra = req as { token?: unknown; pat?: string }
           const patValue = [reqExtra.pat, reqExtra.token, req.password].find((v): v is string => typeof v === 'string' && v.trim() !== '')?.trim() ?? ''
           const qwMode: 'pat' | 'local' | 'web' = patValue !== '' || rawMode === 'pat' ? 'pat' : (rawMode === 'local' || rawMode === 'local-browser' || rawMode === 'desktop' || rawMode === 'magpie-import') ? 'local' : 'web'
-          const findExistingByIdentity = async (cred: QwenworkCredential, excludeId?: string) => {
+          const findAccountByIdentity = async (cred: QwenworkCredential, excludeId?: string): Promise<ProviderAccountEntry | undefined> => {
             const uid = (cred.user_id ?? cred.sub ?? '').trim()
             if (uid === '') return undefined
             for (const item of pool.listAccountsByProvider(qwProduct.id)) {
               if (excludeId !== undefined && item.id === excludeId) continue
-              try {
-                const resolved = await ctx.credentials.resolve(credentialRef(item.credentialRef))
-                if (!resolved) continue
-                const parsed = JSON.parse(resolved.value) as QwenworkCredential
-                if (typeof parsed?.access_token === 'string' && ((parsed.user_id ?? parsed.sub ?? '').trim() === uid)) return item
-              } catch (parseErr) {
-                // 跳过损坏凭据，但记录以便排查（不输出凭据原文）
-                if (typeof console !== 'undefined' && typeof console.warn === 'function') {
-                  console.warn(`[qwenwork] 跳过无法解析的账号凭据 ${item.id}:`, parseErr instanceof Error ? parseErr.message : String(parseErr))
-                }
-              }
+              const parsed = await qwAuth.currentCredential(item.credentialRef).catch(() => undefined)
+              if (parsed !== undefined && (parsed.user_id ?? parsed.sub ?? '').trim() === uid) return item
             }
             return undefined
           }
-          const writeToExisting = async (existing: ProviderAccountEntry, cred: QwenworkCredential) => {
-            await qwAuth.saveCredential(existing.credentialRef, cred)
-            await pool.updateAccount(existing.id, {
-              ...(cred.nickname ? { nickname: cred.nickname } : {}),
-              expiresAt: cred.expires_at,
-              refreshable: Boolean(cred.refresh_token),
-            })
-          }
           if (qwMode !== 'web') {
             try {
+              if (qwMode === 'pat' && patValue === '') throw new Error('请填写个人令牌 PAT')
               const cred = qwMode === 'pat'
-                ? (patValue === '' ? (() => { throw new Error('请填写个人令牌 PAT') })() : await qwAuth.loginWithPat(patValue))
-                : await qwAuth.importDesktopLogin()
-              const existing = await findExistingByIdentity(cred)
-              if (existing !== undefined) {
-                await writeToExisting(existing, cred)
-                return { ok: true as const, value: { accountId: existing.id, done: true, success: true, reused: true } }
+                ? await qwAuth.loginWithPat(patValue, { pool, refName, accountId: id })
+                : await qwAuth.importDesktopLogin({ pool, refName, accountId: id })
+              const realEntry = pool.findAccount(id)
+                ?? pool.listAccountsByProvider(qwProduct.id).find((item) => item.credentialRef === refName)
+                ?? await findAccountByIdentity(cred)
+              if (realEntry !== undefined) {
+                const missingNickname = !realEntry.nickname || realEntry.nickname === id
+                const needsPatch = missingNickname || realEntry.expiresAt === undefined
+                if (needsPatch) {
+                  await pool.updateAccount(realEntry.id, {
+                    ...(missingNickname && cred.nickname ? { nickname: cred.nickname } : {}),
+                    ...(realEntry.expiresAt === undefined ? { expiresAt: cred.expires_at } : {}),
+                    refreshable: Boolean(cred.refresh_token),
+                  }).catch(() => undefined)
+                }
+                return {
+                  ok: true as const,
+                  value: { accountId: realEntry.id, done: true, success: true, ...(realEntry.id !== id ? { reused: true } : {}) },
+                }
               }
+              // 防御兜底：底层未能写入账号池时按原逻辑建条目。
               await qwAuth.saveCredential(refName, cred)
               try {
                 await pool.addAccount({
@@ -6162,7 +6160,7 @@ function registerJetHubEndpoints(
               return { ok: false as const, error: { code: 'bad-request', message: err instanceof Error ? err.message : String(err) } }
             }
           }
-          // 网页授权（PKCE）：建占位（不写占位凭据！login.poll 只判凭据非空），后台等 startLogin.result 落库。
+          // 网页授权（PKCE）：建占位（不写占位凭据！login.poll 只判凭据非空），后台等 startLogin.persisted 落库。
           await pool.addAccount({ id, provider, nickname: id, enabled: true, credentialRef: refName, createdAt: Date.now(), refreshable: true })
           let started: ReturnType<QwenworkAuth['startLogin']>
           try {
@@ -6173,25 +6171,22 @@ function registerJetHubEndpoints(
             return { ok: false as const, error: { code: 'bad-request', message: err instanceof Error ? err.message : String(err) } }
           }
           qwenworkBrowserFlows.set(id, started.close)
-          void started.result.then(async (cred) => {
-            const existing = await findExistingByIdentity(cred, id).catch(() => undefined)
-            if (existing !== undefined) {
-              try {
-                // ① 先写旧卡成功；② 记合并重定向；③ 最后删占位。
-                await writeToExisting(existing, cred)
-                rememberLoginMergedRedirect(id, existing.id)
-                // 占位与旧卡共用同一凭据 ref 时，removeAccount 会 unset 该 ref，跳过删除以免误删刚写好的旧卡凭据。
-                if (pool.findAccount(id)?.credentialRef !== existing.credentialRef) {
-                  await pool.removeAccount(id).catch(() => undefined)
-                }
-              } catch (mergeErr) {
-                // 合并中途抛错交给 failLogin 统一按凭据是否已落库收口（绝不裸删已落库凭据）。
-                await failLogin(id, mergeErr)
+          const persisted = started.persisted
+            ?? started.result.then((cred) => ({ credential: cred, refName, accountId: id }))
+          void persisted.then(async ({ refName: actualRef, accountId: actualAccountId }) => {
+            const mergedAccountId = actualAccountId ?? id
+            const mergedElsewhere = actualRef !== refName || mergedAccountId !== id
+            if (!mergedElsewhere) return
+            // 合并到已有卡（目标 id 不是本次占位）：先确认目标卡存在，再清理孤儿占位卡，最后记重定向
+            // （与 login.poll 的 !entry 顺序配合；同 ref 共用时绝不删占位，防误 unset 刚写好的凭据）。
+            if (mergedAccountId !== id) {
+              if (pool.findAccount(mergedAccountId) === undefined) return
+              if (pool.findAccount(id)?.credentialRef !== actualRef) {
+                await pool.removeAccount(id).catch(() => undefined)
               }
+              rememberLoginMergedRedirect(id, mergedAccountId)
             }
-          }).catch((err) => {
-            void failLogin(id, err)
-          }).finally(() => {
+          }).catch((err) => { void failLogin(id, err) }).finally(() => {
             if (qwenworkBrowserFlows.get(id) === started.close) qwenworkBrowserFlows.delete(id)
           })
           return { ok: true as const, value: { accountId: id, loginUrl: started.loginUrl } }
@@ -8948,6 +8943,16 @@ function registerJetHubEndpoints(
             qwClose()
           } catch {
             // close 仅中止本地轮询，抛错不阻断删号。
+          }
+        }
+        // 千问办公删号墓碑：先打墓碑并清凭据，防止删号后迟到刷新/登录写回复活。
+        const qwTarget = pool.findAccount(req.accountId)
+        if (qwTarget !== undefined && (qwTarget.provider === QWENWORK.id || qwTarget.provider === QWENWORKINTL.id)) {
+          const sharedRef = pool.listAccountsByProvider(qwTarget.provider)
+            .some((a) => a.id !== qwTarget.id && a.credentialRef === qwTarget.credentialRef)
+          if (!sharedRef) {
+            const qwAuth = qwTarget.provider === QWENWORK.id ? auths.qwenwork : auths.qwenworkintl
+            if (qwAuth !== undefined) await qwAuth.invalidateRef(qwTarget.credentialRef).catch(() => undefined)
           }
         }
         await pool.removeAccount(req.accountId)

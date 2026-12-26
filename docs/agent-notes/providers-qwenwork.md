@@ -6,8 +6,8 @@
 ## 0. 铁律与结论速览
 
 - **双站凭据与账号池完全隔离**：`qwenwork` 对应 `qwenwork.cn`，`qwenworkintl` 对应 `qwenwork.ai`，`client_id`、`redirect_uri`、域名与凭据存储命名空间互不通用（`src/qwenwork-product.ts` 的 `QWENWORK` / `QWENWORKINTL`、`src/provider-registry.ts` 的 `PROVIDER_REGISTRY`）。
-- **MaaS 推理域名是动态的，绝不可写死**：T2 换取接口返回的 `base_url` 才是本轮可用的推理地址（国内实测返回 `https://api9.qwenwork.cn`，而常量兜底值是 `https://api.qwenwork.cn`）。
-- **每日签到走任务中心每日任务（credits 域）**：`balance: true, dailyCheckin: true`，不开 `onboardingTasks`。注册在每日签到域 `provider-credits.ts`（`claim` + `precheckStatus: false`），不在 `provider-onboarding.ts` 注册。点击面板「签到 / 一键签到」（或开启自动签到）时触发，自动完成最多 3 个未限制平台的 `EXECUTION` 任务（官方每日上限 3 个/天，每个约 30 积分计入 `monthly_credits`，满额约 +90 积分），详见第 7 节（`src/qwenwork-tasks.ts`）。
+- **MaaS 推理域名是动态的，绝不可写死**：T2 换取接口返回的 `base_url` 才是本轮可用的推理地址（国内实测返回 `https://api9.qwenwork.cn`）；代码里没有任何写死的 MaaS 默认/兜底地址，`mintDesktopSession` 要求响应必须带 `base_url`（缺失直接抛错）。
+- **每日签到走任务中心每日任务（credits 域）**：`balance: true, dailyCheckin: true`，不开 `onboardingTasks`。注册在每日签到域 `provider-credits.ts`（`claim` + 只读 `fetchStatus` + `precheckStatus: true`），不在 `provider-onboarding.ts` 注册。点击面板「签到 / 一键签到」（或开启自动签到）时触发，自动完成最多 3 个未限制平台的 `EXECUTION` 任务（官方每日上限 3 个/天，每个约 30 积分计入 `monthly_credits`，满额约 +90 积分），详见第 7 节（`src/qwenwork-tasks.ts`）。
 - **所有积分包 `totalKnown: false`**：上游只给当前余额 `balance`、不给初始总额，不能编造初始额度。
 - **国内站已完成真机 E2E**：`tests/e2e/qwenwork.e2e.spec.ts` 双闸门（`DSH_QWENWORK_E2E=1` + `DSH_QWENWORK_E2E_CONFIRM=yes`）全绿。
 
@@ -30,7 +30,7 @@
 
 ### 2.1 PKCE 网页授权（非标准 OAuth `device_code`）
 
-- **打开授权页**：`{gatewayBaseUrl}/device/selectAccounts`，查询参数带 `challenge`（S256）、`challenge_method=S256`、`nonce`、`machine_id`、`client_id`、`redirect_uri`（`buildQwenworkAuthUrl`）。PKCE verifier 为 48 字节随机数的 base64url，challenge 为 SHA-256 的 base64url。
+- **打开授权页**：`{gatewayBaseUrl}/device/selectAccounts`，查询参数带 `challenge`（S256）、`challenge_method=S256`、`nonce`、`machine_id`、`client_id`、`redirect_uri`（`buildQwenworkAuthUrl`）。`client_id` 与 `redirect_uri` 按站点取自 `QWENWORK` / `QWENWORKINTL` 常量（国内 `clientId=e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb`、`redirectUri=qwenwork-cn://`；国际 `clientId=cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a`、`redirectUri=qwenwork://`），两站互不通用。PKCE verifier 为 48 字节随机数的 base64url，challenge 为 SHA-256 的 base64url。
 - **后台轮询令牌**：`GET {gatewayBaseUrl}/api/v1/deviceToken/poll?nonce=...&verifier=...&challenge_method=S256`（`src/qwenwork-oauth.ts` 的 `pollQwenworkDeviceToken`），默认轮询间隔 2s、超时 5min。注意 verifier 在轮询阶段明文回传上游做校验，因此它不是标准 RFC 8628 device_code 流。
 - **刷新**：`POST {gatewayBaseUrl}/api/v1/deviceToken/refresh`（`src/qwenwork-oauth.ts` 的 `refreshQwenworkCredential`）。请求体除 `refresh_token` 外按 `target` 区分个人（`c`）与企业（`biz`）：
   - `target: 'c'` 时只发 `{ refresh_token, target: 'c' }`；
@@ -54,7 +54,7 @@
 ### 2.4 同一身份自动判重合并
 
 - 判重键优先取 `cred.user_id?.trim() || cred.sub?.trim()`（JWT claim `sub`/`user_id` 兜底）。
-- `src/qwenwork-auth.ts` 的 `persistLoginResult`：保存账号时按 `user_id`/`sub` 匹配既有账号（`identityMatch`），命中则**直接复用既有账号**（更新凭据引用、回填昵称与有效期），不重复 `addAccount`，避免同一身份从网页登录和桌面导入各建一张卡。
+- `src/qwenwork-auth.ts` 的 `saveLoginCredential`（PAT / 桌面导入 / 网页授权三条路径统一落库出口）：按 `user_id`/`sub` 匹配既有账号（`identityMatch`），命中则**直接复用既有账号**（更新该卡凭据引用、回填昵称与有效期），不重复 `addAccount`，避免同一身份从网页登录和桌面导入各建一张卡；同时带代次/墓碑守卫（删号或登出后旧代次的迟到落库被拒绝）与防跨身份改绑保护。
 
 ## 3. 两层令牌与 MaaS 请求头（`src/qwenwork-maas.ts`）
 
@@ -103,27 +103,32 @@
 
 ## 7. 任务中心 / 每日签到：接入每日签到域处理 EXECUTION 任务（`src/qwenwork-tasks.ts`）
 
-- **列表接口**：`GET {origin}/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true`（注意挂在 `origin` 营销域而非 `gatewayBaseUrl`，列表请求 URL（内联））。
-- **能力位与注册位置**：`balance: true, dailyCheckin: true`（不开 `onboardingTasks`）。在 `provider-credits.ts` 的每日签到域注册（`claim` + `precheckStatus: false`），不在 `provider-onboarding.ts` 注册。千问办公没有传统签到端点，用户点击面板「签到 / 一键签到」（或开启自动签到）即触发本签到。
+> ⚠️ 任务中心模拟桌面会话上报功能**仅保留在本分支本机自用**，不推送、不提 PR、不在公开文案里宣传。
+
+- **列表接口**：`GET {origin}/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true`（注意挂在 `origin` 营销域而非 `gatewayBaseUrl`）。
+- **能力位与注册位置**：`balance: true, dailyCheckin: true`（不开 `onboardingTasks`）。在 `provider-credits.ts` 的每日签到域注册（`claim` + 只读 `fetchStatus` + `precheckStatus: true`），不在 `provider-onboarding.ts` 注册。千问办公没有传统签到端点，用户点击面板「签到 / 一键签到」（或开启自动签到）即触发本签到。
+- **只读预检 `status()`**：`fetchStatus` 调 `createQwenworkTaskCheckin(product, fetcher).status(credential, call)`，只发列表/详情/会话 GET，绝不发 POST；按「任务绑定会话 `created_at` >= 本地今日零点」精确统计 `doneToday`，满额只认服务端显式满额信号或 `doneToday >= 3`。`status()` 失败会 throw，`provider-credits.ts` 的 `fetchStatus` 用 try/catch 包住并返回 `null`（避免外层把账号直接判 `failed` 而不签到），骨架随后自动回退内部 `claim` 判断。
 - **奖励与上限**：每轮自动完成最多 **3 个**未限制平台的 `EXECUTION` 任务（官方每日上限 3 个/天）；每个任务真机约 **30 积分**，计入月度钱包 `monthly_credits`，满额一次约 **+90 积分**。本签到当前专注 `EXECUTION` 任务；若官方下发 `REWARD_CLAIM` 直接领奖活动，本签到不会自动处理（旧的 `POST {origin}/api/marketing/v1/tasks/{taskId}/claim-reward` 领奖接口不再由本签到路径调用）。
 - **任务筛选（平台白名单）**：只处理 `task_type === 'EXECUTION'` 且 `extra.allowed_platforms` 未限制或包含 `'web'` 的任务；仅限客户端（如仅 `desktop`）限制的任务、`SHARE` / `EXTERNAL` 任务一律跳过不伪造。
 - **完成协议端点**（官方营销任务登记 + 官方桌面会话/回合完成上报通道，不运行真实模型推理、不消耗模型对话额度；以下 4 步请求全部基于 `product.origin`——主站 `https://qwenwork.cn` / `https://qwenwork.ai`，**不是** `gatewayBaseUrl`）：
   1. `POST {origin}/api/marketing/v1/campaigns/task-center/tasks/{taskId}/pending`（营销任务登记 pending，需请求头 `X-Marketing-CSRF: 1`）；
   2. `POST {origin}/api/desktop-sessions/report`（请求体携带 `marketing_task_id`；会话名标注 `Jet Hub · 任务名`，`prompt_preview` 只取任务官方下发的提示词前 200 字，绝不模拟对话框编造聊天内容）；
   3. `POST {origin}/api/desktop-sessions/turns/report`（上报 `status: 'completed'`）；
-  4. 按 `0/1/3/7/12` 秒间隔轮询 `GET {origin}/api/marketing/tasks/{taskId}`（注意路径无 `/v1`）确认 `COMPLETED` 才计为领到积分。
+  4. 按 `0/1/3/7/12` 秒绝对偏移轮询 `GET {origin}/api/marketing/tasks/{taskId}`（注意路径无 `/v1`）确认 `COMPLETED` 才计为领到积分。
 - **轮询确认判据**：任务详情响应可能是裸任务对象，也可能是 `data` 字段包裹的对象（先兼容解包 `data`）；检查 `latest_execution_status` / `status` 字段为 `COMPLETED` 才算完成。
 - **风控与安全止损纪律**：
-  - 遇到任务停在 `STARTED`（官方每日额度已满的信号）**立即中止本轮剩余任务**，不空转请求；
-  - 遇到 401/403 鉴权失效立即中止；连续 2 个任务轮询未确认完成也止损退出；
+  - 正常刚上报的执行中任务在 0~12s 内同样处于 `STARTED`，故 **STARTED 12s 窗口内继续轮询**，绝不提前当作满额或完成；
+  - 整轮偏移（12s）后仍停在 `STARTED` 且无服务端显式满额信号时，才按未确认处理并止损；连续 2 个任务轮询未确认完成即退出本轮；
+  - 遇到 401/403 鉴权失效立即中止；`MAX_POST_WRITES = 16` 为整轮写请求硬上界；
   - 相邻任务间隔 **2 秒**串行执行，控制请求频率；
   - 双站凭据与签到独立，不跨站代领。
+- **删号墓碑保护**：`account.delete` 删千问卡前，若同 provider 无其它条目共用该 `credentialRef`，先调 `QwenworkAuth.invalidateRef`（打墓碑 + bump 代次 + 关流 + 清凭据），阻止删号后迟到刷新/登录落库复活账号；`saveLoginCredential` 统一落库并带代次/墓碑守卫与同身份合并。
 
 ## 国际站真机实测（2026-12-25，网页 PKCE 授权）
 
 - 登录链路铁律：授权入口 `GET {gateway}/device/selectAccounts` 的 `nonce` **必须是 UUID 格式**（`crypto.randomUUID()`），若写成 32 位无连字符 hex 会被网关拒绝并返回 `INVALID_DEVICE_FLOW`（`details.field: 'query', reason: 'not_allowed'`）；正常返回 HTTP 302 跳转到 `https://qwenwork.ai/oauth2/auth?client_id=qwenwork-desktop-app...`（国内跳对应站点 OAuth2）。
 - **一次性链接防消费**：`loginUrl` 生成后不可由脚本预发 GET 探测（如 `Invoke-WebRequest` 预检 302），否则第一次跳转即消费掉该 state，用户浏览器再打开会报 `DEVICE_FLOW_REPLAYED`（`device flow request cannot be reused`）。插件代码只调 `openQwenworkBrowser` 交给系统浏览器，前端弹窗不重复 `window.open`，也不做后台预检。
-- 国际站在线 `chat-modes` 实测 **10 个模型**：7 个 `openai/chat-completions`（`qwen3.8-flash`、`glm-5.3`、`gpt-6.1-sol`、`qwen3.8-max`、`deepseek-flash`、`glm-5.3-flash`、`kimi-k3.1-pro`）+ 3 个 `anthropic/messages`（`qwen4-max`、`minimax-m4`、`minimax-m3.1-flash`）。注意 `gpt-6.1-sol` 官方目录 `format` 下发为 `openai/chat-completions`，按目录驱动而非按模型名猜协议。
+- 国际站在线 `chat-modes` 实测 **10 个模型**：7 个 `openai/chat-completions`（`qwen3.8-flash`、`glm-5.3`、`gpt-6.1-sol`、`qwen3.8-max`、`deepseek-flash`、`glm-5.3-flash`、`kimi-k3.1-pro`）+ 3 个 `anthropic/messages`（`qwen4-max`、`minimax-m4`、`minimax-m3.1-flash`）。注意 `gpt-6.1-sol` 官方目录 `format` 下发为 `openai/chat-completions`，按目录驱动而非按模型名猜协议。国际站离线兜底模型清单 `INTL_FALLBACK_MODELS` 已同步为真机 **10 模型**（同上清单），仅在网络不可达/拉取失败时兜底展示，在线时完全采信远端目录。
 - 国际站积分实测：总余额 700，两个活跃钱包各自带精确 `deductionEndTime`（日常档与长期档分档）。
 - 国际站 MaaS 真机流式冒烟（经 `QwenworkAdapter`）：`qwen3.8-flash`（OpenAI Chat）与 `qwen4-max`（Anthropic Messages）均返回 `finish` 帧且正文为 `ok`。
 - Responses / Gemini 协议：本次国内、国际测试账号的在线 `chat-modes` 均未下发 `openai/responses` 或 `gemini` 协议的模型，这两种协议的 SSE 与 DSML 归一化目前由合成 fixture 单测覆盖（`tests/unit/qwenwork-protocol.spec.ts`、`tests/unit/qwenwork-adapter.spec.ts`），未声称真机验证。
