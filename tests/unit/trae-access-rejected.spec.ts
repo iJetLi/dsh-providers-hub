@@ -194,7 +194,17 @@ describe('TraeAdapter.stream 端点级拒绝快速失败（issue #292）', () =>
       expect(message).toContain('4011')
       // M8：不能只断言「没有旧词」—— 必须正向锁住「重登无效」这句，并禁止出现字面 AUTH
       expect(message).toContain('刷新或重新登录不会恢复')
-      expect(message).toContain('请升级到包含此修复的插件版本')
+      /**
+       * GitHub #301：尾句**不得再提「升级」**。12-26 那轮是上游新增 SDK 请求头校验
+       * （缺 `X-Helios` / `X-Medusa`），报障者本来就是最新版，被这句引去反复升级/重登。
+       * 现在必须指向「请求形状变更 + 反馈三样」。
+       */
+      expect(message).not.toContain('请升级到包含此修复的插件版本')
+      expect(message).toContain('请求形状校验')
+      expect(message).toContain('插件版本')
+      // ⚠️ 不要断言 `toContain('模型')`：message 里恒有「模型 <name>」⇒ 恒真（正向审计指出）
+      expect(message).toContain('发生时间')
+      expect(message).toContain('反馈到仓库 issue')
       expect(message).not.toContain('AUTH')
       expect(message).not.toContain('官方客户端对话协议')
       // 文案本身要能在宿主 UI 显示出来（不被 failureMessage 替换），且不能触发自动续跑正则：
