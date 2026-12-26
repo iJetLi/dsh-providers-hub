@@ -5,7 +5,6 @@ const product: Parameters<typeof createQwenworkTaskCheckin>[0] = {
   id: 'qwenwork',
   origin: 'https://qwenwork.example.test',
   gatewayBaseUrl: 'https://gateway.example.test',
-  userAgent: 'QwenworkTestUA/1.0',
 }
 const credential = { access_token: 'test-access-token' }
 
