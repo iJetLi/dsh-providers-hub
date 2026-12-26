@@ -5268,6 +5268,131 @@ describe('★★★ 聚合路由按上下文窗口预过滤与动态 CONTEXT_WIN
     expect(called).toEqual(['doubao/person-glm-5-3-flash-261111'])
   })
 
+  /**
+   * ⚠️ 对抗审计 M2/M3：`contextWindow` 未知时的定稿语义是**放行**（AGENTS「未知 ≠ 否定」），
+   * 但此前**没有任何用例**——改成「未知当小窗口跳过」也不会红。
+   * 这里锁双向：未知被放行；而**声明了**小窗口的同规模请求被跳过（对照组）。
+   */
+  it('★★ 候选未声明 contextWindow ⇒ 长请求仍要试它（未知 ≠ 否定），声明了小窗口的才跳过', async () => {
+    const called: string[] = []
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listProviders: () => [{ id: 'doubao', name: 'doubao' }, { id: 'workbuddy', name: 'workbuddy' }],
+        listModels: async (provider: string) => provider === 'doubao'
+          ? [{ id: 'person-glm-5-3-flash-261111', name: 'GLM 5.3 Flash' }]
+          : [{ id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' }],
+        // doubao 不给 `context`（未知）；workbuddy 给 1M
+        resolveModelInfo: async (provider: string, id: string) => (provider === 'doubao'
+          ? { provider, id }
+          : { provider, id, context: { contextWindow: 1_000_000 } }),
+        stream: (opts: { provider: string; model: string }) => {
+          called.push(`${opts.provider}/${opts.model}`)
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: 'ok' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async (provider: string) => (provider === 'doubao' ? 100 : 200),
+    })
+    await warmCatalog(adapter)
+    const prepared = await adapter.prepareCall(AGGREGATE_PROVIDER, 'glm-5-3-flash')
+    for await (const _ of prepared.stream({
+      provider: AGGREGATE_PROVIDER,
+      model: 'glm-5-3-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(1_200_000) }] }] as never,
+    } as never)) {
+    }
+    expect(called, '未知窗口的候选必须留在候选表里').toContain('doubao/person-glm-5-3-flash-261111')
+  })
+
+  it('★★ 只剩一个候选时预过滤整体不生效（唯一候选永不被自己的窗口排除）', async () => {
+    const called: string[] = []
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listProviders: () => [{ id: 'doubao', name: 'doubao' }],
+        listModels: async () => [{ id: 'person-glm-5-3-flash-261111', name: 'GLM 5.3 Flash' }],
+        resolveModelInfo: async (provider: string, id: string) => ({
+          provider, id, context: { contextWindow: 128_000 },
+        }),
+        stream: (opts: { provider: string; model: string }) => {
+          called.push(`${opts.provider}/${opts.model}`)
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: 'ok' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, { accountPool: makePool(), expiryProbe: async () => 100 })
+    await warmCatalog(adapter)
+    const prepared = await adapter.prepareCall(AGGREGATE_PROVIDER, 'glm-5-3-flash')
+    for await (const _ of prepared.stream({
+      provider: AGGREGATE_PROVIDER,
+      model: 'glm-5-3-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(1_200_000) }] }] as never,
+    } as never)) {
+    }
+    expect(called, '唯一候选被自己的窗口过滤掉 = 直接 0 候选').toEqual(['doubao/person-glm-5-3-flash-261111'])
+  })
+
+  it('★ 边界：估算值**恰好等于**窗口时不得过滤（判据是严格大于）', () => {
+    // 估算器对消息结构还有 2 token 的角色开销 ⇒ 不写死数值，直接拿返回值当窗口
+    const exact = estimateAggregateInputTokens({
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'a'.repeat(400) }] }] as never,
+    })
+    expect(exact).toBeGreaterThan(0)
+    const at = new AggregateAdapter({ logger: { warn: () => {} } } as never, { accountPool: makePool() } as never)
+    const target = { provider: 'x', realId: 'y', contextWindow: exact } as never
+    const fits = (at as unknown as {
+      exceedsCandidateWindow: (t: never, e: number, n: number) => boolean
+    }).exceedsCandidateWindow(target, exact, 0)
+    expect(fits, '估算 == 窗口 属于「装得下」').toBe(false)
+    const over = (at as unknown as {
+      exceedsCandidateWindow: (t: never, e: number, n: number) => boolean
+    }).exceedsCandidateWindow(target, exact + 1, 0)
+    expect(over).toBe(true)
+  })
+
+  it('★ 全部候选都装不下时必须留一条 warn（否则用户只看到 N 条上游报错）', async () => {
+    const warns: string[] = []
+    const ctx = {
+      logger: { warn: (m: string) => warns.push(m), info: () => {}, error: () => {} },
+      llm: {
+        listProviders: () => [{ id: 'doubao', name: 'doubao' }, { id: 'today', name: 'today' }],
+        listModels: async (provider: string) => (provider === 'doubao'
+          ? [{ id: 'person-glm-5-3-flash-261111', name: 'GLM 5.3 Flash' }]
+          : [{ id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' }]),
+        resolveModelInfo: async (provider: string, id: string) => ({
+          provider, id, context: { contextWindow: 128_000 },
+        }),
+        stream: () => (async function* () {
+          yield { type: 'text-delta', index: 0, text: 'ok' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })(),
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async (provider: string) => (provider === 'doubao' ? 100 : 200),
+    })
+    await warmCatalog(adapter)
+    const prepared = await adapter.prepareCall(AGGREGATE_PROVIDER, 'glm-5-3-flash')
+    for await (const _ of prepared.stream({
+      provider: AGGREGATE_PROVIDER,
+      model: 'glm-5-3-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(1_200_000) }] }] as never,
+    } as never)) {
+    }
+    expect(warns.some(m => m.includes('都偏小')), `应提示「全部候选窗口都偏小」，实际：${warns.join(' | ')}`)
+      .toBe(true)
+  })
+
   it('所有候选窗口都小于估算值时绝不清空候选表，仍按原序派发', async () => {
     const called: string[] = []
     const ctx = {

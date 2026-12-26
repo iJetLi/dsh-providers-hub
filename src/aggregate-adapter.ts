@@ -233,6 +233,17 @@ export const AGGREGATE_CAPABILITY_FAILURE_TTL_MS = 30_000
  */
 export const AGGREGATE_CONTEXT_WINDOW_DEGRADED_TTL_MS = 30_000
 
+/**
+ * 「某候选上次因上下文超限失败」这条记录的**上界**寿命。
+ *
+ * ⚠️⚠️ **实际寿命通常远短于它**（2026-12-27 对抗审计实测）：`applyCatalog()` 里的
+ * `capabilityCache.clear()` 一起会清掉 `contextOverflowByCandidate`，而目录刷新最短
+ * 60s 一次 ⇒ 真实寿命 ≈ 目录 TTL（或任意一次目录广播）而不是 10 分钟。
+ *
+ * 为什么**保留**这个清空：目录刷新可能带来**新的窗口值**，旧的「装不下」记录是拿旧窗口
+ * 算的，留着会按过期依据误杀候选。所以这里刻意让「目录刷新」优先于 TTL ——
+ * 本常量只是「目录一直不刷新」时的兜底上界。要改它之前先读这段。
+ */
 export const AGGREGATE_CONTEXT_OVERFLOW_TTL_MS = 10 * 60_000
 
 function measureTokenChars(value: unknown, acc: { total: number; cjk: number }): void {
@@ -3712,7 +3723,19 @@ export class AggregateAdapter extends LlmAdapter {
     if (estimatedTokens <= 0 || targets.length <= 1) return targets
     const now = this.options.now?.() ?? Date.now()
     const fitting = targets.filter((target) => !this.exceedsCandidateWindow(target, estimatedTokens, now))
-    if (fitting.length === 0 || fitting.length === targets.length) return targets
+    if (fitting.length === 0) {
+      /**
+       * ⚠️ 全部候选都「装不下」时**仍按原表尝试**（fail-open：宁可让上游拒一次，
+       * 也不要 0 候选），但**必须留一条日志** —— 否则用户看到的是 N 条各自的上游报错，
+       * 完全不知道「其实是输入超过了所有候选的窗口」（2026-12-27 对抗审计）。
+       */
+      this.ctx.logger?.warn?.(
+        `[aggregate] 长上下文请求（约 ${Math.round(estimatedTokens / 1000)}k token）：`
+        + `全部 ${targets.length} 个候选的上下文窗口都偏小，仍按原顺序尝试（可能被上游拒绝）`,
+      )
+      return targets
+    }
+    if (fitting.length === targets.length) return targets
     this.ctx.logger?.warn?.(
       `[aggregate] 长上下文请求（约 ${Math.round(estimatedTokens / 1000)}k token）：跳过 `
       + `${targets.length - fitting.length} 个上下文窗口不足的候选，`

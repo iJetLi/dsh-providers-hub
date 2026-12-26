@@ -135,6 +135,25 @@ describe('★★★ 豆包上游错误 613020001 在超长输入下归因 CONTEX
     }
   }
 
+  /**
+   * ⚠️⚠️ **中文场景才是主力，且原来的估算器对它等于不存在**（2026-12-27 对抗审计 P0）。
+   *
+   * 旧实现 `ceil(body.length / 4)`：128k 窗口下的中文对话（约 13 万字，**真实已超窗口**）
+   * 估出来只有 32k token，永远低于门槛 96k ⇒ 613020001 永远归 `SERVER`
+   * ⇒ 宿主不压缩、只白重试 5 轮。按窗口反算：32k/128k/256k 窗口分别需要
+   * 96k/384k/384k 个**中文字**才能触发 —— 前两档根本不可能达到。
+   *
+   * 现在按 CJK 1 token/字 + 其余 4 字符/token，这条用例锁住中文路径。
+   */
+  it('★★ 中文超长（13 万字 ≈ 真实超窗）⇒ 同样归 CONTEXT_WINDOW_EXCEEDED（旧估算器在此恒 SERVER）', async () => {
+    const chinese = '这是一段很长的中文输入，用于验证按字估算而不是按字节估算。'.repeat(5_000)
+    expect(chinese.length).toBeGreaterThan(120_000)
+    expect(estimateDoubaoBodyTokens(chinese), '中文必须按 ≈1 token/字 估').toBeGreaterThan(96_000)
+    const err = await runWithText(chinese)
+    expect(err).toBeInstanceOf(LlmError)
+    expect((err as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
+  })
+
   it('超长输入命中 613020001 ⇒ 抛 CONTEXT_WINDOW_EXCEEDED 而非 SERVER', async () => {
     const hugeText = 'a'.repeat(420_000)
     expect(estimateDoubaoBodyTokens(hugeText)).toBeGreaterThanOrEqual(100_000)

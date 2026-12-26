@@ -129,12 +129,39 @@ export const DOUBAO_DISPLAY_NAME = '豆包（Doubao）'
  */
 export const DOUBAO_CONTEXT_WINDOW_FALLBACK = 128_000
 
+/**
+ * 上游「输入过长」业务码（HTTP 200 + 流内错误帧，不是 HTTP 413）。
+ *
+ * ⚠️ 与 `DOUBAO_RATE_LIMIT_CODE`（710022004）**必须分开**：两者都是 200 + 业务码，
+ * 但一个该压缩、一个该换号，混了就是两个方向都错。
+ */
 export const DOUBAO_INPUT_TOO_LONG_CODE = 613020001
 
+/**
+ * 「输入大概率已超窗口」的门槛（token）。
+ *
+ * ⚠️ **这个数字没有实测出处**，它是「比最小的已知窗口（32k）宽松、比 128k 保守」的折中，
+ * 配合下面的 `min(window × 0.75, 本常量)` 保证：小窗口模型的判据更早触发。
+ * 之所以敢用「宁可判超限」的松阈值：判据只在**上游已经回了 613020001**（确实太长）时才跑，
+ * 误判的代价只是「提前压缩一次」，漏判的代价是 `SERVER` + 宿主白重试 5 轮且不压缩。
+ */
 export const DOUBAO_LIKELY_CONTEXT_LIMIT_TOKENS = 96_000
 
+/**
+ * 估 `body` 的输入 token。
+ *
+ * ⚠️⚠️ **必须按 CJK 加权**（2026-12-27 对抗审计 P0）：原来写的是 `len / 4`，
+ * 对中文**低估约 2–4 倍** ⇒ 128k 窗口下的中文对话（约 13 万字）估出来只有 32k，
+ * 永远低于门槛 ⇒ 613020001 永远得不到 `CONTEXT_WINDOW_EXCEEDED`，
+ * 宿主也就不压缩、只白重试 5 轮。**判据在中文场景等于不存在**，而中文正是主力场景。
+ *
+ * 口径：CJK 字符按 **1 token/字**（DeepSeek 官方约 0.6，这里取高估 —— 见上「宁可判超限」），
+ * 其余按 4 字符/token。与 `aggregate-adapter` 的估算器同向，但**刻意不同值**：
+ * 那边用于「选候选」需要少误杀（偏低），这边用于「认输」需要少漏判（偏高）。
+ */
 export function estimateDoubaoBodyTokens(body: string): number {
-  return Math.ceil(body.length / 4)
+  const cjk = (body.match(/[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff]/g) ?? []).length
+  return Math.ceil(cjk + (body.length - cjk) / 4)
 }
 
 export const DOUBAO_FALLBACK_MODELS: readonly DoubaoRemoteModel[] = [
