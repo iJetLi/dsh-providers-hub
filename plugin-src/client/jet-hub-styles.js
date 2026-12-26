@@ -3566,6 +3566,28 @@ col.dim-jh-ledgerColAccount { width: 12.68%; }
 .dim-jh-networkImpactText { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4e5969); }
 .dim-jh-networkImpactList { max-height: 180px; overflow-y: auto; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-primary, #1f2329); }
 .dim-jh-networkWarning { margin: 0; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #b45309) 10%, transparent); font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-warn-primary, #b45309); }
+
+.dim-jh-todayModal { width: min(560px, 100%); min-height: 0; max-height: min(680px, calc(100vh - 48px)); border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-label-primary, #fff) 8%, transparent), 0 16px 48px rgba(0, 0, 0, 0.38); }
+.dim-jh-todayModal .dim-jh-modalHead { padding-bottom: 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-todayModal .dim-jh-modalBody { padding-right: 4px; text-align: left; }
+.dim-jh-todayModal .dim-jh-modalActions { padding-top: 12px; border-top: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-todaySection { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); border-radius: 12px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); }
+.dim-jh-todaySectionTitle { font-size: 14px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); padding-bottom: 6px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-todayTabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.dim-jh-todayTab[data-active="true"] { border-color: var(--dsw-alias-brand-primary, #1677ff); color: var(--dsw-alias-brand-primary, #1677ff); background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 10%, var(--dsw-alias-bg-layer-3, #fff)); font-weight: 600; }
+.dim-jh-todayExplain { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1, #eef0f3); border-radius: 8px; background: var(--dsw-alias-bg-layer-3, #fff); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-todayExplain p { margin: 0; }
+.dim-jh-todayNotice { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-jh-todayField { display: flex; flex-direction: column; gap: 6px; }
+.dim-jh-todayFieldLabel { font-size: 12px; line-height: 18px; font-weight: 600; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-todaySection .dim-jh-input { padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 8px; background: var(--dsw-alias-bg-layer-3, #fff); color: var(--dsw-alias-label-primary, #1f2329); }
+.dim-jh-todaySection .dim-jh-input:hover:not(:disabled) { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 50%, var(--dsw-alias-border-l2, #d0d3d9)); }
+.dim-jh-todaySection .dim-jh-input:focus { outline: none; border-color: var(--dsw-alias-brand-primary, #1677ff); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 18%, transparent); }
+.dim-jh-todayTextarea { min-height: 112px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; resize: vertical; }
+.dim-jh-todayOtpRow { display: flex; align-items: center; gap: 8px; }
+.dim-jh-todayOtpRow > .dim-jh-input { flex: 1 1 auto; min-width: 0; width: auto; }
+.dim-jh-todaySuccess { margin: 0; padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #15803d) 10%, transparent); font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-success-primary, #15803d); }
+.dim-jh-todayError { margin: 0; padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 8%, transparent); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-danger, #b3261e); }
 `
 
 

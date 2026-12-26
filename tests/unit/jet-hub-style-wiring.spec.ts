@@ -131,7 +131,7 @@ describe('语义色：颜色类声明不得写裸字面量（深色主题会自�
    * 之类的投影与徽标色），一次全查会得到几十条历史债 ⇒ 这条守卫会被当成噪声删掉。
    * 新写的规则必须干净；历史债要清理时另开 PR（届时把 SCOPE 放宽即可）。
    */
-  const SCOPE = /dim-jh-(gatewayModal|gatewaySection|settingsModal|settingsSection)|dim-jh-modal--ledger/
+  const SCOPE = /dim-jh-(gatewayModal|gatewaySection|settingsModal|settingsSection|today[A-Z]\w*)|dim-jh-modal--ledger/
 
   it('★★ 「视觉统一」这族选择器的颜色值只允许 var() / color-mix() / transparent / 白名单投影', () => {
     const offenders = declarations()
