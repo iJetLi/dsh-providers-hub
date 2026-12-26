@@ -247,8 +247,8 @@ export function QoderProxyModal({ ctx, accountId, onClose, provider = 'qoder', .
   const isCn = provider === 'qodercn'
   return React.createElement(AccountProxyModal, {
     ...props, provider, accountId, onClose,
-    title: isCn ? '设置 Qoder（中国版）出口代理' : '设置 Qoder 出口代理',
-    hint: isCn ? 'Qoder 中国版固定直连。' : 'Qoder 国际版在中国大陆可能无法直连；插件进程不读系统代理。',
+    title: isCn ? '设置 Qoder 出口代理' : '设置 Qoder (国际版) 出口代理',
+    hint: isCn ? 'Qoder 固定直连（国内站不走代理）。' : 'Qoder (国际版)在中国大陆可能无法直连；插件进程不读系统代理。',
     onSave: (proxy) => ctx.rpc({ method: 'qoder.setProxy', payload: { accountId, proxy } }),
     onTest: (proxy) => ctx.rpc({ method: 'qoder.testProxy', payload: { proxy, provider: isCn ? 'qodercn' : 'qoder' } }),
     formatResult: (r) => ({
@@ -260,8 +260,8 @@ export function QoderProxyModal({ ctx, accountId, onClose, provider = 'qoder', .
 export function MinimaxIntlProxyModal({ ctx, accountId, onClose, ...props }) {
   return React.createElement(AccountProxyModal, {
     ...props, provider: 'minimaxintl', accountId, onClose,
-    title: '设置 MiniMax 国际站出口代理',
-    hint: '国际站按出口 IP 分流：中国大陆来源会被转到中国站，而中国站不认国际站账号。',
+    title: '设置 MiniMax Code (国际版) 出口代理',
+    hint: 'MiniMax Code (国际版) 按出口 IP 分流：中国大陆来源会被转到中国站，而中国站不认国际版账号。',
     onSave: (proxy) => ctx.rpc({ method: 'minimaxintl.setProxy', payload: { accountId, proxy } }),
     onTest: (proxy) => ctx.rpc({ method: 'minimaxintl.testProxy', payload: { proxy } }),
     formatResult: (r) => ({

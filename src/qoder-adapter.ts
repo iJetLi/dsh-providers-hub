@@ -694,8 +694,8 @@ function queueTimeoutMessage(
       : progress.accounts.length === 1 ? `账号 ${progress.accounts[0]}` : '',
   ].filter((part) => part.length > 0)
   const advice = label === 'qodercn'
-    ? '建议：稍后再试（中国版与国际版同样会排队，队列恢复后即放行）。'
-    : '建议：稍后再试（队列恢复后即放行）；若想换渠道，可试「Qoder 中国版（qodercn）」，但它同样会排队。'
+    ? '建议：稍后再试（两站同样会排队，队列恢复后即放行）。'
+    : '建议：稍后再试（队列恢复后即放行）；若想换渠道，可试「Qoder（qodercn）」，但它同样会排队。'
   return `${label}: 上游该模型排队超过 ${formatQueueBudget(progress.budgetMs)}（${details.join('，')}）。${advice}`
 }
 

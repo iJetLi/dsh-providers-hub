@@ -6971,7 +6971,7 @@ function ProviderPanel({
         return;
       }
       await loadAccounts();
-      setProbeNotice({ tone: 'ok', text: `已从本机浏览器导入${provider === 'magicrewintl' ? 'MagiCrew 国际版' : '超级麦吉'}账号。`, details: [] });
+      setProbeNotice({ tone: 'ok', text: `已从本机浏览器导入${provider === 'magicrewintl' ? 'MagiCrew (国际版)' : '超级麦吉'}账号。`, details: [] });
     } catch (caught) {
       // ⚠️ 错误**留在弹窗内**（同 submitOpencodeEntry）：把整个账号列表切成
       //    错误态会让用户刚看的说明与失败原因一起消失，只能刷新重试。
@@ -8184,7 +8184,7 @@ function ProviderPanel({
       React.createElement('span', { className: 'dim-jh-providerSwitchThumb' }))),
       provider === 'minimaxintl'
         ? React.createElement('div', { className: 'dim-jh-probeNotice' },
-            'MiniMax 国际站按出口 IP 所在国家/地区分流：出口 IP 被判成中国区（内网或无法解析的地址同样会被判成中国区）时，请求会被重定向到中国站，导致「余额查询失败」「模型不可用」（凭据本身正常）。请通过「渠道代理」、账号卡片「代理」或「设置 → 网络与代理」将出口切换至海外 IP。')
+            'MiniMax Code (国际版) 按出口 IP 所在国家/地区分流：出口 IP 被判成中国区（内网或无法解析的地址同样会被判成中国区）时，请求会被重定向到中国站，导致「余额查询失败」「模型不可用」（凭据本身正常）。请通过「渠道代理」、账号卡片「代理」或「设置 → 网络与代理」将出口切换至海外 IP。')
         : null,
       // ⚠️ 2026-10-26 用户要求「信息应该在按钮行上方行，而不是下方行」：
       //    面板级状态提示（探测结果 / 锁定状态 / 领取结果 / 新手任务 / 登录链接 /
@@ -9781,7 +9781,7 @@ function BaizhiLoginModal({ error, busy, onBrowse, onManual, onClose }) {
   );
 }
 function MonkeycodeLoginModal({ provider, error, busy, onBrowse, onManual, onClose }) {
-  const siteName = provider === 'monkeycodeintl' ? 'MonkeyCode 国际站' : 'MonkeyCode';
+  const siteName = provider === 'monkeycodeintl' ? 'MonkeyCode (国际版)' : 'MonkeyCode';
   return React.createElement('div', {
       className: 'dim-jh-modalOverlay',
       onClick: (e) => {

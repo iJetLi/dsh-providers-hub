@@ -58,7 +58,7 @@ import * as React from 'react'
  */
 function siteOf(provider) {
   return provider === 'monkeycodeintl'
-    ? { name: 'MonkeyCode 国际站', base: 'https://monkeycode-ai.net' }
+    ? { name: 'MonkeyCode (国际版)', base: 'https://monkeycode-ai.net' }
     : { name: 'MonkeyCode', base: 'https://monkeycode-ai.com' }
 }
 

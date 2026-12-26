@@ -144,7 +144,9 @@ describe('Jet Hub 渠道代理', () => {
     expect(actionsIdx).toBeGreaterThan(noticeIdx)
     const notice = children[noticeIdx]!
     expect(notice.props['data-tone']).toBeUndefined()
-    expect(text(notice)).toContain('MiniMax 国际站按出口 IP 所在国家/地区分流')
+    // PR #317：展示名统一为 `MiniMax Code (国际版)`，提示文案与 `src/minimax.ts` 的
+    // `describeMinimaxGeoRoute` 同口径（后端已改，前端不能留旧名）。
+    expect(text(notice)).toContain('MiniMax Code (国际版) 按出口 IP 所在国家/地区分流')
     expect(text(notice)).toContain('渠道代理')
     expect(text(notice)).not.toContain('X-Forwarded-For')
     expect(rpcCall.mock.calls.some(([method]) => method === 'minimax.getXff')).toBe(false)

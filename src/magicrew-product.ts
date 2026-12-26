@@ -322,7 +322,7 @@ export const MAGICREW_INTL: MagicrewProduct = Object.freeze({
   id: 'magicrewintl',
   site: 'intl',
   // ⚠️ 与客户端 `PROVIDER_REGISTRY` 的 label 语义一致（rail 宽度算式依赖长度）。
-  displayName: 'MagiCrew',
+  displayName: 'MagiCrew (国际版)',
   host: 'https://magic-service.magicrew.ai',
   webOrigin: 'https://www.magicrew.ai',
   /**

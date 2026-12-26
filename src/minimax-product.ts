@@ -23,7 +23,7 @@
  * | 字段 | `minimax`（中国版） | `minimaxintl`（国际版） |
  * |---|---|---|
  * | `id` | `minimax` | `minimaxintl` |
- * | `displayName` | `MiniMax Code (中国版)` | `MiniMax Code (国际版)` |
+ * | `displayName` | `MiniMax Code` | `MiniMax Code (国际版)` |
  * | `accountHost` | `account.minimax.cn` | `account.minimax.io` |
  * | `apiHost` | `agent.minimax.cn` | `agent.minimax.io` |
  * | `region` | `cn` | `en` |
@@ -226,9 +226,9 @@ export interface MinimaxProduct {
 /** MiniMax Code **中国版** provider 配置。 */
 export const MINIMAX: MinimaxProduct = {
   id: 'minimax',
-  // ⚠️ 与国际版并列后必须带括注，否则用户分不清哪个是国内站
-  //（与 `Qoder (中国版)` / `WorkBuddy (国际版)` 的既有命名风格一致）。
-  displayName: 'MiniMax Code (中国版)',
+  // ⚠️ 命名规范统一后国内站不再带「(中国版)」后缀（与 `Qoder` / `WorkBuddy
+  // (国际版)` 的既有命名风格一致）。
+  displayName: 'MiniMax Code',
   accountHost: 'https://account.minimax.cn',
   apiHost: 'https://agent.minimax.cn',
   region: 'cn',

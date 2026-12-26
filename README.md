@@ -523,8 +523,8 @@ dsh
 | `marvis` | 腾讯 Marvis（应用宝 AI 助手） | QQ / 微信 OAuth（隔离窗口 + 回调拦截） | 余额（钱包额度；**无签到**） |
 | `trae` | TRAE（字节跳动） | 浏览器回调 | 余额 + 签到 |
 | `doubao` | 豆包（字节跳动） | 粘贴浏览器 Cookie | 余额（含套餐到期日）+ 每日签到（默认参与自动签到，可关） |
-| `qoder` | Qoder（阿里系） | 设备码轮询 | 余额 + 每日领取 + **个人资源包逐笔到期**（可选：粘贴网页会话 Cookie 后读官网明细） |
-| `qodercn` | Qoder 中国版 | 同上（共用实现） | 同上 |
+| `qoder` | Qoder (国际版) | 设备码轮询 | 余额 + 每日领取 + **个人资源包逐笔到期**（可选：粘贴网页会话 Cookie 后读官网明细） |
+| `qodercn` | Qoder | 同上（共用实现） | 同上 |
 | `accio` | Accio（阿里） | 浏览器回调 | 余额（三类桶；**无签到**） |
 | `modelscope` | ModelScope（魔搭） | 粘贴 API Key（长期静态 Key） | 魔粒余额 + 每日登录奖励（可关闭自动签到） |
 | `zcode` | ZCode（智谱 z.ai） | OAuth 设备码 | 余额 + 每日领取（含**营销活动**投放，如 1024 程序员节 5 亿 token） |
@@ -534,21 +534,21 @@ dsh
 | `astudio` | AStudio（讯飞） | 本机导入 / 认证页扫码 | 余额 + 每日签到（含积分包 / 永久锁定） |
 | `magicrew` | 超级麦吉 | 本机浏览器导入 / 网页版登录 / 手机号+密码 | 余额 + 每日签到 + 新手任务 |
 | `magicrewintl` | MagiCrew（国际版） | 同上（共用实现） | 余额 + 每日签到 + 新手任务 |
-| `minimax` | MiniMax Code (中国版) | OAuth 设备码 + PKCE | 余额 + 每日签到 |
+| `minimax` | MiniMax Code | OAuth 设备码 + PKCE | 余额 + 每日签到 |
 | `minimaxintl` | MiniMax Code (国际版) | 同上（共用实现） | 余额 + 每日签到 |
 | `monkeycode` | MonkeyCode | 浏览器登录（备用：粘贴 Key + Signing Secret） | 余额 + 每日签到 |
-| `monkeycodeintl` | MonkeyCode 国际站 | 同上（共用实现） | 余额 + 每日签到 |
+| `monkeycodeintl` | MonkeyCode (国际版) | 同上（共用实现） | 余额 + 每日签到 |
 | `agnescode` | AgnesCode | 导入本机桌面客户端登录态（Windows DPAPI） | 余额（订阅积分池；**无签到**） |
-| `agnescodeintl` | AgnesCode（国际版） | 同上（共用实现，`*.agnes-ai.com`） | 余额（订阅积分池；**无签到**） |
-| `today` | Today（国内版） | 粘贴浏览器 Cookie（`todayai.cn`） | 余额（套餐剩余百分比 + 重置时刻；**无签到**） |
-| `todayintl` | Today（国际版） | 粘贴浏览器 Cookie / 邮箱验证码（`today.ai`） | 余额（套餐剩余百分比 + 重置时刻；**无签到**） |
+| `agnescodeintl` | AgnesCode (国际版) | 同上（共用实现，`*.agnes-ai.com`） | 余额（订阅积分池；**无签到**） |
+| `today` | Today | 粘贴浏览器 Cookie（`todayai.cn`） | 余额（套餐剩余百分比 + 重置时刻；**无签到**） |
+| `todayintl` | Today (国际版) | 粘贴浏览器 Cookie / 邮箱验证码（`today.ai`） | 余额（套餐剩余百分比 + 重置时刻；**无签到**） |
 | `lobsterai` | LobsterAI（有道） | 浏览器回调 | 余额 + 每日签到 |
 | `raccoon` | Raccoon Work（商汤） | 微信扫码 / 短信 | 余额 + 每日签到 + 一次性登录奖励 |
 | `cline` | Cline | WorkOS 设备码轮询 | 余额 |
 | `codely` | Codely（Unity 团结引擎） | 设备码轮询 | 余额 + 每日签到 |
 | `baizhi` | 百智云 | 浏览器登录（备用：粘贴 Key） | 余额 + 每日签到 |
 | `qwenwork` | 千问办公 | PKCE 网页授权 / 本机桌面端导入 / 粘贴 PAT 个人令牌 | 余额（三档积分 + 逐钱包精确到期临期折算）+ 任务中心直接领奖（**无每日签到**） |
-| `qwenworkintl` | 千问办公 (国际) | 同上（独立国际站账号体系） | 余额（三档积分 + 逐钱包精确到期临期折算）+ 任务中心直接领奖（**无每日签到**） |
+| `qwenworkintl` | 千问办公 (国际版) | 同上（独立国际站账号体系） | 余额（三档积分 + 逐钱包精确到期临期折算）+ 任务中心直接领奖（**无每日签到**） |
 | `qiniu` | Qiniu（七牛云） | 粘贴 API Key | **无**（用量只在控制台可见） |
 | `qurwork` | QuWork（全场景 AI 工作台） | 网页登录（`quwork.cn/chat/login`） | 余额（积分桶；**本次无签到**） |
 | `gemini` | Gemini Code Assist | 浏览器回调 | 余额 |
