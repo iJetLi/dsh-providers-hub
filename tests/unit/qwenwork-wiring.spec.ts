@@ -199,7 +199,7 @@ describe('F1 index.ts 千问 getAccessToken 与 refresh 回调（行为级）', 
         expect(calls[0]?.args[3]).toBe(true)
 
         calls.length = 0
-        await (opts.refresh as unknown as (c?: unknown) => Promise<void>)({ ...credB, access_token: 'unknown-access-token' })
+        await (opts.refresh as unknown as (c?: unknown) => Promise<void>)({ ...credB, access_token: 'no-match' })
         expect(calls.length).toBe(1)
         expect(calls[0]?.args[0]).toBe(product.defaultCredentialRef)
       }
