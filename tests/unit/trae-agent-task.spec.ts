@@ -15,7 +15,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { TraeAdapter } from '../../src/trae-adapter.js'
 import { TRAE } from '../../src/trae-product.js'
-import { TRAE_MAX_CONTEXT_TOKENS, TRAE_MAX_OUTPUT_TOKENS, TRAE_MAX_PROMPT_TOKENS } from '../../src/trae.js'
+import { TRAE_MAX_CONTEXT_TOKENS, TRAE_MAX_OUTPUT_TOKENS, TRAE_MAX_PROMPT_TOKENS, traeSOLOHeaders } from '../../src/trae.js'
 import type { TraeCredential } from '../../src/trae.js'
 import { SESSION_TITLE_MIN_MAX_TOKENS } from '../../src/session-title.js'
 import { REASONING_LOOP_CODE, TOOL_ARGS_INVALID_CODE } from '../../src/sse.js'
@@ -240,6 +240,45 @@ describe('buildAgentTaskRequest：出站头、模型名归一、工具 schema、
     expect(body.conversation_id).toBe(deriveAgentTaskConversationId('sess-1'))
   })
 
+  it('★ GitHub #301：出站头必须同时带非空的 X-Helios 与 X-Medusa（上游 2026-12-26 新增的 SDK 头校验）', async () => {
+    const req = await buildAgentTaskRequest(makeCred(), TRAE, {
+      model: 'kimi-k3.2-flash',
+      messages: [{ role: 'user', content: 'hi' }],
+      sessionId: 'sess-301',
+    })
+    const lower: Dict = {}
+    for (const [k, v] of Object.entries(req.headers)) lower[k.toLowerCase()] = v
+    // 缺任一个都是 HTTP 403 4011 access_rejected [U002]（本机 4 账号 A/B 实测）
+    expect(lower['x-helios']).toBeTruthy()
+    expect(lower['x-medusa']).toBeTruthy()
+    // 空串等同于缺失（实测 '' 仍 403）⇒ 值必须非空白
+    expect(String(lower['x-helios']).trim()).not.toBe('')
+    expect(String(lower['x-medusa']).trim()).not.toBe('')
+    // 形状只是「像 trace」，上游当前只校验存在且非空；这里锁形状便于将来对齐真实格式
+    expect(String(lower['x-helios'])).toMatch(/^1:[0-9a-f]+:[0-9a-f]+$/)
+    expect(String(lower['x-medusa'])).toMatch(/^m[0-9a-f]+$/)
+    // 每次请求重新生成（与 X-Custom-Trace-Id 同批），不是写死的常量
+    const req2 = await buildAgentTaskRequest(makeCred(), TRAE, {
+      model: 'kimi-k3.2-flash',
+      messages: [{ role: 'user', content: 'hi' }],
+      sessionId: 'sess-301',
+    })
+    const l2: Dict = {}
+    for (const [k, v] of Object.entries(req2.headers)) l2[k.toLowerCase()] = v
+    expect(l2['x-helios']).not.toBe(lower['x-helios'])
+    expect(l2['x-medusa']).not.toBe(lower['x-medusa'])
+    /**
+     * 注入位置守卫（对抗审计 C7 实测无牙）：这两个头属于 **`create_agent_task` 网关**，
+     * 不能下沉到 `traeSOLOHeaders`（旧 `llm_utils_chat` / 签到 / SOLO 端点共用它）。
+     * 理由：legacy 端点即使带上两头仍 403（本机实测），带过去只是把无关头喂给别的端点。
+     * 若将来有人「为省事」把它们放进 `traeSOLOHeaders` 靠 spread 继承，这条会红。
+     */
+    const solo = traeSOLOHeaders(makeCred(), TRAE, true)
+    const soloLower = Object.keys(solo).map(k => k.toLowerCase())
+    expect(soloLower).not.toContain('x-helios')
+    expect(soloLower).not.toContain('x-medusa')
+  })
+
   it('会话 conversation_id 对同一 sessionId 稳定、不同 sessionId 不同；maxMode 写 mode_type=1', async () => {
     const mk = async (sessionId: string | undefined, maxMode?: boolean) => buildAgentTaskRequest(makeCred(), TRAE, {
       model: 'm1', messages: [{ role: 'user', content: 'hi' }], sessionId, maxMode,
@@ -332,10 +371,21 @@ describe('buildAgentTaskRequest：出站头、模型名归一、工具 schema、
     const u1 = 'data:image/png;base64,' + png1.toString('base64')
     const u2 = 'data:image/png;base64,' + png2.toString('base64')
     const calls: Array<{ url: string, init: RequestInit }> = []
+    /**
+     * GitHub #301：两个非流式 JSON 端点（`get_resource_upload_url` / `commit_resource_upload_result`）
+     * 都走 `plainApiHeaders`（= `buildAgentTaskHeaders` 删掉一次性加密字段）。上游的 SDK 请求形状校验
+     * 不分端点 ⇒ 两头必须仍在。
+     *
+     * ⚠️ 断言放在 mock 内部会在失败时被 `uploadImageBytes` 的 catch 包成
+     * `ImageUploadHttpError(502,'图片上传响应解析失败…')`，把方向指错。故这里只**收集** headers，
+     * 真正的断言放到 `await r1.text()` 之后（见下）。
+     */
+    const jsonApiHeaders: Array<{ url: string, headers: Headers }> = []
     const mockFetch = vi.fn(async (input: any, init?: RequestInit) => {
       const url = String(input)
       calls.push({ url, init: init ?? {} })
       if (url.endsWith('/api/ide/v1/get_resource_upload_url')) {
+        jsonApiHeaders.push({ url, headers: new Headers(init?.headers) })
         const n = calls.filter(c => c.url.endsWith('/get_resource_upload_url')).length
         return new Response(JSON.stringify({
           Result: {
@@ -354,6 +404,7 @@ describe('buildAgentTaskRequest：出站头、模型名归一、工具 schema、
         return new Response('', { status: 200 })
       }
       if (url.endsWith('/api/ide/v1/commit_resource_upload_result')) {
+        jsonApiHeaders.push({ url, headers: new Headers(init?.headers) })
         return new Response(JSON.stringify({ Result: {} }), { status: 200 })
       }
       if (isAgentTaskUrl(url)) {
@@ -369,6 +420,16 @@ describe('buildAgentTaskRequest：出站头、模型名归一、工具 schema、
     }
     const r1 = await openAgentTaskStreamResponse(cred, TRAE, opts)
     await r1.text()
+    // GitHub #301：两个非流式 JSON 端点都必须带两个新网关头（且不带一次性加密字段）
+    // 每张图一轮 upload-url → PUT → commit，两张图各一次；不锁顺序细节，只锁「两类端点都被覆盖」
+    const kinds = jsonApiHeaders.map(x => x.url.endsWith('/commit_resource_upload_result') ? 'commit' : 'upload-url')
+    expect(kinds.filter(k => k === 'upload-url')).toHaveLength(2)
+    expect(kinds.filter(k => k === 'commit')).toHaveLength(2)
+    for (const { url, headers } of jsonApiHeaders) {
+      expect(headers.get('X-Helios'), `${url} 缺 X-Helios`).toBeTruthy()
+      expect(headers.get('X-Medusa'), `${url} 缺 X-Medusa`).toBeTruthy()
+      expect(headers.get('X-Request-Pin'), `${url} 不该带一次性加密字段`).toBeNull()
+    }
     const agentCall = calls.find(c => isAgentTaskUrl(c.url))!
     const decoded = decodeLastAgentRequest(agentCall.init)
     const imgs = (decoded.body.user_input.messages as Dict[]).filter(m => m.type === 'image').map(m => m.image_id)
