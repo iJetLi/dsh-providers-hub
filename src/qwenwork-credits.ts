@@ -6,12 +6,12 @@
  * `active_wallets.wallets[]`（含精确 `balance` 与 `valid_to`）。
  *
  * - 逐钱包明细完整、非分页截断、到期时刻齐全且有效金额之和与三档之和在容差内时，
- *   且有效余额之和与三档之和在浮点噪声容差内对账一致时，才用明细生成带精确
- *   用明细生成带精确 `deductionEndTime` 的包分布（`total` 取明细之和 `activeSum`）；
- *   否则回退三档虚拟包、`total` 取三档之和（两种路径均满足守恒不变量）。
+ *   且有效余额之和与三档之和（或三档扣除已过期钱包后的差额）在容差内对账一致时，
+ *   才用明细生成带精确 `deductionEndTime` 的活跃包分布（`total` 取活跃明细之和 `activeSum`）；
+ *   否则回退三档虚拟包并扣除已知的已过期金额（`total` 取扣减后金额，满足守恒不变量）。
  * - 上游只给当前余额、不给初始总额 ⇒ 所有包一律 `totalKnown: false`。
- * - 辅助接口 `account-context` 仅用于取月度刷新日与企业身份，失败静默降级；
- *   企业配额探测在同一异步分支内尾随发起（短超时），与主接口并发，不串行多等。
+ * - 辅助接口 `account-context` 仅在需要回退三档包时懒加载，用于取月度刷新参考日，
+ *   失败静默降级；主路径（明细直接可用）只请求 `wallets`，不发任何辅助请求。
  *
  * @module src/qwenwork-credits.ts
  */
@@ -32,14 +32,13 @@ export interface QwenworkTokenCredentialLike {
   readonly access_token: string
 }
 
-const WALLETS_PATH = '/api/v1/adapter/user/wallets'
-const ACCOUNT_CONTEXT_PATH = '/api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing'
-const ENTERPRISE_QUOTA_PATH = '/api/v1/adapter/biz/settings/enterprise/quota'
+ const WALLETS_PATH = '/api/v1/adapter/user/wallets'
+ const ACCOUNT_CONTEXT_PATH = '/api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing'
 
-/** 请求超时（毫秒），与上游积分查询 30s 口径一致。 */
-const REQUEST_TIMEOUT_MS = 30_000
-/** 企业配额辅助探测超时（毫秒）：非主余额依赖，用较短超时快速失败。 */
-const ENTERPRISE_PROBE_TIMEOUT_MS = 8_000
+ /** 请求超时（毫秒），与上游积分查询 30s 口径一致。 */
+ const REQUEST_TIMEOUT_MS = 30_000
+ /** 辅助接口（account-context）超时（毫秒）。 */
+const CONTEXT_TIMEOUT_MS = 8_000
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -193,77 +192,106 @@ function buildTierFallbackPackages(
   return packages
 }
 
-function buildBalanceFromWallets(
-  data: Record<string, unknown>,
-  monthlyRefreshMs: number | undefined,
-  now: number,
-): CreditBalance | null {
+interface WalletScanResult {
+  readonly tiers: Array<{ label: string; value: unknown; kind: 'daily' | 'monthly' | 'longterm' }>
+  readonly tierTotal: number
+  readonly activePackages: CreditPackage[]
+  readonly packages: CreditPackage[]
+  readonly activeSum: number
+  readonly expiredSum: number
+  readonly detailTrusted: boolean
+  readonly truncated: boolean
+  readonly nonEmptyOk: boolean
+}
+
+/**
+ * 扫描逐钱包明细：分离未过期活跃包（active: true）与已过期正余额钱包（仅累计 expiredSum，
+ * 不放进返回 packages）。已过期正余额金额在分页截断时也能用于回退扣减，避免过期额度复活。
+ */
+function scanWallets(data: Record<string, unknown>, now: number): WalletScanResult | null {
   const dailyRaw = asRecord(data.daily_credits)?.total_balance
   const monthlyRaw = asRecord(data.monthly_credits)?.total_balance
   const longtermRaw = asRecord(data.longterm_credits)?.total_balance
   if (![dailyRaw, monthlyRaw, longtermRaw].some(isFiniteNumber)) return null
 
+  const tiers = [
+    { label: '每日积分', value: dailyRaw, kind: 'daily' as const },
+    { label: '月度积分', value: monthlyRaw, kind: 'monthly' as const },
+    { label: '长期积分', value: longtermRaw, kind: 'longterm' as const },
+  ]
   const tierTotal = finiteOrZero(dailyRaw) + finiteOrZero(monthlyRaw) + finiteOrZero(longtermRaw)
-  // 容差仅覆盖浮点累加噪声，避免小额余额（如 0.4）被容差 1 吞成假 0 或放行虚高明细。
-  const tolerance = Math.max(0.01, tierTotal * 1e-4)
-
   const activeWallets = asRecord(data.active_wallets)
   const rawWallets = Array.isArray(activeWallets?.wallets) ? activeWallets.wallets : undefined
-  // 分页元数据：active_wallets.total 是钱包条数总数（fixture 中为 3，对应 3 条钱包）。
-  // 若服务端报告总数大于本页实际返回条数，说明分页截断，明细不完整，直接回退。
   const reportedTotal = activeWallets?.total
   const truncated = rawWallets !== undefined
     && isFiniteNumber(reportedTotal)
     && reportedTotal > rawWallets.length
 
-  if (rawWallets && !truncated) {
-    const packages: CreditPackage[] = []
-    let detailTrusted = true
-    let expiredSum = 0
+  const activePackages: CreditPackage[] = []
+  const allPackages: CreditPackage[] = []
+  let expiredSum = 0
+  let detailTrusted = rawWallets !== undefined && !truncated
 
+  if (rawWallets) {
     for (const item of rawWallets) {
       const record = asRecord(item)
-      // P1-3：非对象条目或 balance 非有限数字 ⇒ 明细结构损坏，不信任整份明细。
       if (!record || !isFiniteNumber(record.balance)) {
         detailTrusted = false
-        break
+        continue
       }
       const balance = record.balance
       if (balance <= 0) continue
-      // P1-4：千问办公所有钱包都有明确 valid_to；正余额却拿不到有效日期 ⇒ 明细到期信息不完整。
       const endMs = parseTimeMs(record.valid_to)
       if (endMs === undefined) {
         detailTrusted = false
-        break
+        continue
       }
-      const isActive = endMs > now
-      const pkg = basePackage('积分钱包 ' + (packages.length + 1), balance, isActive)
-      pkg.deductionEndTime = endMs
-      packages.push(pkg)
-      if (!isActive) expiredSum += balance
-    }
-
-    const activePackages = packages.filter((p) => p.active && p.remaining > 0)
-    const activeSum = activePackages.reduce((s, p) => s + p.remaining, 0)
-    const nonEmptyOk = tierTotal <= 0 || activePackages.length > 0
-
-    // 明细与三档差值在容差内（上游小数四舍五入 / 浮点舍入）时，以明细钱包精确金额 activeSum
-    // 作为 total，保证 active 包 remaining 之和 === balance.total 严格守恒；超出容差才回退三档虚拟包。
-    if (detailTrusted && nonEmptyOk && Math.abs(activeSum - tierTotal) <= tolerance) {
-      return { total: activeSum, packages, expiredTotal: expiredSum }
+      if (endMs > now) {
+        const pkg = basePackage('积分钱包 ' + (allPackages.length + 1), balance, true)
+        pkg.deductionEndTime = endMs
+        activePackages.push(pkg)
+        allPackages.push(pkg)
+      } else {
+        expiredSum += balance
+        // 已过期钱包保留为 active:false 的失效包（保留真实 remaining，供展示与对账），
+        // 绝不进入 activePackages，也不会被三档虚拟包复活成 active:true。
+        const pkg = basePackage('积分钱包 ' + (allPackages.length + 1), balance, false)
+        pkg.deductionEndTime = endMs
+        allPackages.push(pkg)
+      }
     }
   }
 
-  const packages = buildTierFallbackPackages(
-    [
-      { label: '每日积分', value: dailyRaw, kind: 'daily' },
-      { label: '月度积分', value: monthlyRaw, kind: 'monthly' },
-      { label: '长期积分', value: longtermRaw, kind: 'longterm' },
-    ],
-    monthlyRefreshMs,
-    now,
-  )
-  return { total: tierTotal, packages, expiredTotal: 0 }
+  const activeSum = activePackages.reduce((s, p) => s + p.remaining, 0)
+  const nonEmptyOk = tierTotal <= 0 || activePackages.length > 0
+  return { tiers, tierTotal, activePackages, packages: allPackages, activeSum, expiredSum, detailTrusted, truncated, nonEmptyOk }
+}
+
+function buildFallbackBalance(
+  scan: WalletScanResult,
+  monthlyRefreshMs: number | undefined,
+  now: number,
+): CreditBalance {
+  const { tiers, tierTotal, expiredSum } = scan
+  const packages = buildTierFallbackPackages(tiers, monthlyRefreshMs, now)
+  const usableTotal = expiredSum > 0
+    ? Math.max(0, tierTotal - Math.min(expiredSum, tierTotal))
+    : tierTotal
+  if (expiredSum > 0 && packages.length > 0) {
+    const originalSum = packages.reduce((s, p) => s + p.remaining, 0)
+    let running = 0
+    packages.forEach((p, i) => {
+      const next = i === packages.length - 1
+        ? Math.max(0, usableTotal - running)
+        : originalSum > 0
+          ? Math.max(0, (p.remaining * usableTotal) / originalSum)
+          : 0
+      p.remaining = next
+      p.total = next
+      running += next
+    })
+  }
+  return { total: usableTotal, packages, expiredTotal: expiredSum }
 }
 
 /**
@@ -286,48 +314,54 @@ export async function fetchQwenworkBalanceDetailed(
   }
 
   const baseUrl = product.gatewayBaseUrl.replace(/\/+$/, '')
-  // 辅助分支与主接口并发发起；若识别为企业身份，在同一分支内尾随探测企业配额（短超时）。
-  const fetchContextAndProbeEnterprise = async (): Promise<number | undefined> => {
-    const ctxResult = await requestJson(baseUrl + ACCOUNT_CONTEXT_PATH, product, credential, doFetch)
-    if (!ctxResult.ok || ctxResult.body?.code !== 'ok') return undefined
-    const plan = asRecord(asRecord(ctxResult.body.data)?.plan)
-    if (plan?.is_personal_version === false) {
-      try {
-        await requestJson(
-          baseUrl + ENTERPRISE_QUOTA_PATH,
-          product,
-          credential,
-          doFetch,
-          ENTERPRISE_PROBE_TIMEOUT_MS,
-        )
-      } catch {
-        // 企业配额探测失败静默忽略，不影响主余额
-      }
-    }
-    return parseTimeMs(plan?.next_refresh_date)
-  }
-
-  const [walletsResult, contextResult] = await Promise.allSettled([
-    requestJson(baseUrl + WALLETS_PATH, product, credential, doFetch),
-    fetchContextAndProbeEnterprise(),
-  ])
-
-  if (walletsResult.status === 'rejected') {
-    const reason = walletsResult.reason instanceof Error ? walletsResult.reason.message : String(walletsResult.reason)
+  let walletsResponse: RawJsonResponse
+  try {
+    walletsResponse = await requestJson(baseUrl + WALLETS_PATH, product, credential, doFetch)
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err)
     return { balance: null, error: '查询 QwenWork 积分失败：' + reason }
   }
 
-  const parsedWallets = readWalletsEnvelope(walletsResult.value)
+  const parsedWallets = readWalletsEnvelope(walletsResponse)
   if (parsedWallets.error !== undefined || !parsedWallets.data) {
     return { balance: null, error: parsedWallets.error ?? '查询 QwenWork 积分失败' }
   }
 
-  // 辅助接口失败一律降级忽略，仅取 plan.next_refresh_date。
-  const monthlyRefreshMs = contextResult.status === 'fulfilled' ? contextResult.value : undefined
-
-  const balance = buildBalanceFromWallets(parsedWallets.data, monthlyRefreshMs, Date.now())
-  if (!balance) {
+  const now = Date.now()
+  const scan = scanWallets(parsedWallets.data, now)
+  if (!scan) {
     return { balance: null, error: '查询 QwenWork 积分失败：响应缺少三档积分余额字段' }
   }
-  return { balance }
+
+  const tolerance = Math.max(0.01, scan.tierTotal * 1e-4)
+  if (
+    scan.detailTrusted &&
+    !scan.truncated &&
+    scan.nonEmptyOk &&
+    (Math.abs(scan.activeSum - scan.tierTotal) <= tolerance ||
+      Math.abs(scan.activeSum + scan.expiredSum - scan.tierTotal) <= tolerance)
+  ) {
+    return {
+      balance: {
+        total: scan.activeSum,
+        packages: scan.packages,
+        expiredTotal: scan.expiredSum,
+      },
+    }
+  }
+
+  // 回退三档包需要月度刷新参考日期，才懒加载 account-context（失败静默降级，超时 8s）。
+  // 企业配额探测（enterprise/quota）结果从无消费方，已彻底移除以免多暴露请求面。
+  const fetchMonthlyRefreshMs = async (): Promise<number | undefined> => {
+    try {
+      const ctxResult = await requestJson(baseUrl + ACCOUNT_CONTEXT_PATH, product, credential, doFetch, CONTEXT_TIMEOUT_MS)
+      if (!ctxResult.ok || ctxResult.body?.code !== 'ok') return undefined
+      const plan = asRecord(asRecord(ctxResult.body.data)?.plan)
+      return parseTimeMs(plan?.next_refresh_date)
+    } catch {
+      return undefined
+    }
+  }
+  const monthlyRefreshMs = await fetchMonthlyRefreshMs()
+  return { balance: buildFallbackBalance(scan, monthlyRefreshMs, now) }
 }

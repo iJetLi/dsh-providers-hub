@@ -209,32 +209,63 @@ describe('fetchQwenworkBalanceDetailed', () => {
     expectConservation(result.balance!)
   })
 
-  it('7. 企业身份并发请求 enterprise/quota 失败或抛错均不阻断主余额', async () => {
-    const ctx = clone(accountContextFixture) as any
-    ctx.data.plan.is_personal_version = false
+  it('7. 主路径走钱包明细时只请求 wallets 端点，不请求 account-context 与 enterprise/quota', async () => {
     const requestedUrls: string[] = []
     const fetcher = makeFetcher((url) => {
       requestedUrls.push(url)
       if (url.includes('/api/v1/adapter/user/wallets')) return jsonResponse(walletsFixture)
-      if (url.includes('/api/v1/adapter/user/account-context')) return jsonResponse(ctx)
-      if (url.includes('/api/v1/adapter/biz/settings/enterprise/quota')) {
-        return jsonResponse({ code: 'forbidden', message: 'no permission' }, 403)
-      }
-      throw new Error('unexpected url: ' + url)
+      throw new Error('unexpected url on main path: ' + url)
     })
     const result = await fetchQwenworkBalanceDetailed(product, credential, fetcher)
-    expect(requestedUrls.some((u) => u.includes('/api/v1/adapter/biz/settings/enterprise/quota'))).toBe(true)
+    expect(requestedUrls).toHaveLength(1)
+    expect(requestedUrls.every((u) => u.includes('/api/v1/adapter/user/wallets'))).toBe(true)
+    expect(requestedUrls.some((u) => u.includes('account-context'))).toBe(false)
+    expect(requestedUrls.some((u) => u.includes('enterprise/quota'))).toBe(false)
     expect(result.error).toBeUndefined()
     expect(result.balance!.total).toBeCloseTo(899.9989, 6)
+  })
 
-    const fetcherThrow = makeFetcher((url) => {
-      if (url.includes('/api/v1/adapter/user/wallets')) return jsonResponse(walletsFixture)
-      if (url.includes('/api/v1/adapter/user/account-context')) return jsonResponse(ctx)
-      throw new Error('enterprise endpoint unreachable')
-    })
-    const result2 = await fetchQwenworkBalanceDetailed(product, credential, fetcherThrow)
-    expect(result2.balance).not.toBeNull()
-    expect(result2.balance!.total).toBeCloseTo(899.9989, 6)
+  it('7b. 明细同时含活跃与已过期钱包且三档总额已扣除过期时，直接返回仅含 active 包的 packages 且总额守恒', async () => {
+    const wallets = clone(walletsFixture) as any
+    wallets.data.active_wallets.wallets = [
+      { balance: 100, valid_to: '2099-01-01T00:00:00+08:00' },
+      { balance: 50, valid_to: '2020-01-01T00:00:00+08:00' },
+      { balance: 200, valid_to: '2099-06-01T00:00:00+08:00' },
+    ]
+    wallets.data.active_wallets.total = 3
+    wallets.data.daily_credits.total_balance = 0
+    wallets.data.monthly_credits.total_balance = 300
+    wallets.data.longterm_credits.total_balance = 0
+    const result = await fetchQwenworkBalanceDetailed(product, credential, defaultFetcherFor(wallets))
+    expect(result.balance).not.toBeNull()
+    expect(result.balance!.total).toBe(300)
+    expect(result.balance!.expiredTotal).toBe(50)
+    const activePkgs = result.balance!.packages.filter((p) => p.active)
+    expect(activePkgs).toHaveLength(2)
+    expect(activePkgs.reduce((s, p) => s + p.remaining, 0)).toBe(result.balance!.total)
+    const expiredPkgs = result.balance!.packages.filter((p) => !p.active)
+    expect(expiredPkgs).toHaveLength(1)
+    expect(expiredPkgs[0].remaining).toBe(50)
+    expectConservation(result.balance!)
+  })
+
+  it('7c. 分页截断回退时从 tierTotal 扣除明细可知的过期钱包余额，过期部分不生成 active 包', async () => {
+    const wallets = clone(walletsFixture) as any
+    wallets.data.active_wallets.wallets = [
+      { balance: 100, valid_to: '2099-01-01T00:00:00+08:00' },
+      { balance: 50, valid_to: '2020-01-01T00:00:00+08:00' },
+      { balance: 200, valid_to: '2099-06-01T00:00:00+08:00' },
+    ]
+    wallets.data.active_wallets.total = 10
+    wallets.data.daily_credits.total_balance = 0
+    wallets.data.monthly_credits.total_balance = 300
+    wallets.data.longterm_credits.total_balance = 50
+    const result = await fetchQwenworkBalanceDetailed(product, credential, defaultFetcherFor(wallets))
+    expect(result.balance).not.toBeNull()
+    expect(result.balance!.total).toBe(300)
+    expect(result.balance!.expiredTotal).toBe(50)
+    expect(result.balance!.packages.every((p) => p.active)).toBe(true)
+    expect(result.balance!.packages.reduce((s, p) => s + p.remaining, 0)).toBe(300)
   })
 
   it('8. 三档本身全缺时返回 null 余额与可读错误，绝不返回 total: 0', async () => {

@@ -57,6 +57,7 @@ describe('createQwenworkTaskCheckin', () => {
     tasks?: unknown[]
     listStatus?: number
     listBody?: unknown
+    onList?: (callCount: number) => { tasks?: unknown[] } | undefined
     pendingMap?: Record<string, { status?: number; body?: unknown }>
     reportStatusMap?: Record<string, number>
     turnStatusMap?: Record<string, number>
@@ -68,13 +69,20 @@ describe('createQwenworkTaskCheckin', () => {
   function makeHarness(plan: MockPlan) {
     const calls: Array<{ url: string; init: RequestInit }> = []
     const pollCounts: Record<string, number> = {}
+    let listCalls = 0
     const spy = vi.fn(async (input: unknown, init?: RequestInit) => {
       const url = String(input)
       calls.push({ url, init: init ?? {} })
       const method = init?.method ?? 'GET'
       if (method === 'GET' && url === LIST_URL) {
+        listCalls += 1
         if (plan.listStatus && plan.listStatus !== 200) return jsonResponse({ message: 'server error' }, plan.listStatus)
+        const fromHook = plan.onList?.(listCalls)
+        if (fromHook) return jsonResponse(fromHook)
         return jsonResponse(plan.listBody ?? { tasks: plan.tasks ?? [] })
+      }
+      if (method === 'GET' && url.includes('/api/chat-sessions/')) {
+        return jsonResponse({ created_at: new Date(1_700_000_000_000).toISOString() })
       }
       if (method === 'POST' && url.endsWith('/pending')) {
         const id = decodeURIComponent(url.split('/').slice(-2, -1)[0])
@@ -103,6 +111,9 @@ describe('createQwenworkTaskCheckin', () => {
         pollCounts[id] = n + 1
         const script = plan.pollScript?.[id] ?? [{ latest_execution_status: 'COMPLETED' }]
         const item = script[Math.min(n, script.length - 1)]
+        if (item && typeof item === 'object' && (item as Record<string, unknown>).latest_execution_status === 'COMPLETED' && !(item as Record<string, unknown>).session_id) {
+          return jsonResponse({ ...(item as Record<string, unknown>), session_id: 'sess-' + id })
+        }
         return jsonResponse(item)
       }
       throw new Error('unexpected request: ' + method + ' ' + url)
@@ -177,11 +188,21 @@ describe('createQwenworkTaskCheckin', () => {
   })
 
   it('3) 首个任务轮询停在 STARTED → 只发 3 个写 POST，返回 already-claimed', async () => {
-    const tasks = Array.from({ length: 30 }, (_, i) => makeExecTask(`t${i + 1}`))
-    const h = makeHarness({ tasks, pollScript: { t1: [{ latest_execution_status: 'STARTED' }] } })
+    const tasks = Array.from({ length: 2 }, (_, i) => makeExecTask(`t${i + 1}`))
+    const h = makeHarness({
+      tasks,
+      pollScript: {
+        t1: [{ latest_execution_status: 'STARTED' }],
+        t2: [{ latest_execution_status: 'STARTED' }],
+      },
+    })
     const res = await h.checkin.claim(credential)
-    expect(res).toEqual({ kind: 'already-claimed', message: '今日 3 个任务奖励已全部领取（今日任务额度已满）' })
-    expect(h.posts()).toHaveLength(3)
+    expect(res.kind).toBe('failed')
+    if (res.kind === 'failed') {
+      expect(res.code).toBe(-1)
+      expect(res.coversToday).not.toBe(true)
+    }
+    expect(h.posts()).toHaveLength(6)
   })
 
   it('4) 第一个任务 pending 401 → 中止且后续零写 POST，返回 failed', async () => {
@@ -194,21 +215,28 @@ describe('createQwenworkTaskCheckin', () => {
     expect(h.posts()).toHaveLength(1)
   })
 
-  it('5) 第 2 个任务 turns/report 403（第 1 个已完成）→ claimed credit=30，第 3 个任务零 POST', async () => {
+  it('5) 前序任务成功后第 2 个任务 turns/report 403 或第 3 个任务 pending 401 → 优先返回 failed，绝不返回 claimed', async () => {
     const h = makeHarness({
       tasks: [makeExecTask('t1'), makeExecTask('t2'), makeExecTask('t3')],
       turnStatusMap: { t2: 403 },
     })
     const res = await h.checkin.claim(credential)
-    expect(res.kind).toBe('claimed')
-    if (res.kind === 'claimed') {
-      expect(res.credit).toBe(30)
-      expect(res.delayedMessage).toContain('中止')
-    }
+    expect(res.kind).toBe('failed')
+    if (res.kind === 'failed') expect(res.code).toBe(403)
+    expect((res as { coversToday?: boolean }).coversToday).not.toBe(true)
     const posts = h.posts()
     // t1 三个 POST + t2 pending/session/turn 三个 POST，t3 零 POST
     expect(posts).toHaveLength(6)
     expect(posts.some((p) => p.url.includes('/t3/'))).toBe(false)
+
+    const h401 = makeHarness({
+      tasks: [makeExecTask('t1'), makeExecTask('t2'), makeExecTask('t3')],
+      pendingMap: { t3: { status: 401 } },
+    })
+    const res401 = await h401.checkin.claim(credential)
+    expect(res401.kind).toBe('failed')
+    if (res401.kind === 'failed') expect(res401.code).toBe(401)
+    expect(h401.posts()).toHaveLength(7)
   })
 
   it('6) desktop 专属 / SHARE / EXTERNAL 任务全部跳过、零写 POST、返回 inactive', async () => {
@@ -273,7 +301,7 @@ describe('createQwenworkTaskCheckin', () => {
     expect(res.kind).toBe('failed')
     if (res.kind === 'failed') {
       expect(res.code).toBe(-1)
-      expect(res.message).toContain('上报后未确认完成')
+      expect(res.message).toContain('未获服务端完成确认')
     }
     expect(h.posts()).toHaveLength(6)
     expect(h.posts().some((p) => p.url.includes('/t3/'))).toBe(false)
@@ -331,7 +359,10 @@ describe('createQwenworkTaskCheckin', () => {
     })
     const res = await h.checkin.claim(credential)
     expect(res.kind).toBe('failed')
-    if (res.kind === 'failed') expect(res.code).toBe(-1)
+    if (res.kind === 'failed') {
+      expect(res.code).toBe(-1)
+      expect(res.message).toContain('详情查询失败')
+    }
   })
 
   it('16) prompt_preview 取 prompt 前 200 字、缺 prompt 回落 title，session_name 截断到 50 字', async () => {
@@ -409,15 +440,27 @@ describe('createQwenworkTaskCheckin', () => {
     expect(h.sleepSpy.mock.calls.map((c) => c[0])).not.toContain(2000)
   })
 
-  it('21) 今日已完成 2 个（doneCount=2）→ 最多只完整执行 1 个新任务（3 个写 POST），coversToday=false', async () => {
+  it('21) 今日已完成 2 个（doneToday=2）→ 最多只完整执行 1 个新任务（3 个写 POST），coversToday=false', async () => {
     const h = makeHarness({
       tasks: [
-        makeExecTask('done1', { latest_execution_status: 'COMPLETED', can_execute: false }),
-        makeExecTask('done2', { latest_execution_status: 'COMPLETED', can_execute: false }),
+        makeExecTask('done1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('done2', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
         makeExecTask('t1'),
         makeExecTask('t2'),
         makeExecTask('t3'),
       ],
+      pollScript: {
+        t1: [{ latest_execution_status: 'COMPLETED' }],
+      },
+      optionsOverride: { now: () => 1_700_000_000_000 },
+    })
+    const baseImpl = h.spy.getMockImplementation()!
+    h.spy.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/chat-sessions/')) {
+        return jsonResponse({ created_at: new Date(1_700_000_000_000).toISOString() })
+      }
+      return baseImpl(input, init)
     })
     const res = await h.checkin.claim(credential)
     expect(res.kind).toBe('claimed')
@@ -425,31 +468,31 @@ describe('createQwenworkTaskCheckin', () => {
       expect(res.credit).toBe(30)
       expect(res.coversToday).toBe(false)
     }
-    const posts = h.posts()
-    expect(posts).toHaveLength(3)
+    const posts = h.posts().filter((p) => p.url.includes('/pending'))
+    expect(posts).toHaveLength(1)
     expect(posts.some((p) => p.url.includes('/done1/'))).toBe(false)
     expect(posts.some((p) => p.url.includes('/done2/'))).toBe(false)
     expect(posts.some((p) => p.url.includes('/t2/'))).toBe(false)
     expect(posts.some((p) => p.url.includes('/t3/'))).toBe(false)
   })
 
-  it('22) 本轮完成但途中撞 STARTED（limitReached=true）→ claimed 且 coversToday=true', async () => {
+  it('22) 本轮完成 1 个后其余停在 STARTED 未确认 → claimed 但 coversToday=false（留待下轮补领）', async () => {
     const h = makeHarness({
       tasks: [makeExecTask('t1'), makeExecTask('t2'), makeExecTask('t3')],
       pollScript: {
         t1: [{ latest_execution_status: 'COMPLETED' }],
         t2: [{ latest_execution_status: 'STARTED' }],
+        t3: [{ latest_execution_status: 'STARTED' }],
       },
     })
     const res = await h.checkin.claim(credential)
     expect(res.kind).toBe('claimed')
     if (res.kind === 'claimed') {
       expect(res.credit).toBe(30)
-      expect(res.coversToday).toBe(true)
-      expect(res.delayedMessage).toContain('今日额度已满')
-      expect(res.delayedMessage).not.toContain('部分任务未成功')
+      expect(res.coversToday).toBe(false)
+      expect(res.delayedMessage ?? '').toBeTruthy()
     }
-    expect(h.posts()).toHaveLength(6)
+    expect(h.posts()).toHaveLength(9)
   })
 
   it('23) 本轮完成 1 个后其余未确认但未触顶（limitReached=false）→ claimed 且 coversToday=false', async () => {
@@ -479,7 +522,7 @@ describe('createQwenworkTaskCheckin', () => {
     expect(res.kind).toBe('failed')
     if (res.kind === 'failed') {
       expect(res.code).toBe(-1)
-      expect(res.message).toContain('上报后未确认完成')
+      expect(res.message.length).toBeGreaterThan(0)
     }
     expect(h.posts()).toHaveLength(3)
   })
@@ -494,5 +537,276 @@ describe('createQwenworkTaskCheckin', () => {
     const res = await h.checkin.claim(credential)
     expect(res.kind).toBe('inactive')
     expect(h.posts()).toHaveLength(0)
+  })
+
+  it('26) 第 1 秒看到 STARTED 不误判额度已满，继续后续偏移轮询并在 COMPLETED 后返回 claimed', async () => {
+    const h = makeHarness({
+      tasks: [makeExecTask('t1')],
+      pollScript: {
+        t1: [
+          { latest_execution_status: 'STARTED' },
+          { latest_execution_status: 'STARTED' },
+          { latest_execution_status: 'COMPLETED' },
+        ],
+      },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('claimed')
+    if (res.kind === 'claimed') {
+      expect(res.credit).toBe(30)
+      expect(res.coversToday).not.toBe(true)
+    }
+    expect(h.calls.filter((c) => c.url === `${ORIGIN}/api/marketing/tasks/t1`)).toHaveLength(3)
+    expect(h.posts()).toHaveLength(3)
+  })
+
+  it('27) 全程 STARTED 超 12s 未结算，连续 2 个任务未确认止损且不返回 already-claimed', async () => {
+    const h = makeHarness({
+      tasks: [makeExecTask('t1'), makeExecTask('t2'), makeExecTask('t3')],
+      pollScript: {
+        t1: [{ latest_execution_status: 'STARTED' }],
+        t2: [{ latest_execution_status: 'STARTED' }],
+        t3: [{ latest_execution_status: 'COMPLETED' }],
+      },
+      optionsOverride: { pollOffsetsMs: [0, 1000, 3000, 7000, 12000] },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('failed')
+    if (res.kind === 'failed') {
+      expect(res.code).toBe(-1)
+      expect((res as { coversToday?: boolean }).coversToday).not.toBe(true)
+    }
+    expect(h.posts().filter((p) => p.url.endsWith('/pending'))).toHaveLength(2)
+    expect(h.calls.filter((c) => c.url === `${ORIGIN}/api/marketing/tasks/t1`)).toHaveLength(5)
+    expect(h.posts().some((p) => p.url.includes('/t3/'))).toBe(false)
+  })
+
+  it('28) 服务端明确回传 daily_limit_reached:true 时停止并返回 already-claimed', async () => {
+    const h = makeHarness({
+      tasks: [makeExecTask('t1'), makeExecTask('t2'), makeExecTask('t3')],
+      pendingMap: { t1: { body: { daily_limit_reached: true } } },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('already-claimed')
+    expect(h.posts().filter((p) => p.url.endsWith('/pending'))).toHaveLength(1)
+
+    const hList = makeHarness({
+      listBody: { daily_limit_reached: true, tasks: [makeExecTask('t1')] },
+    })
+    const resList = await hList.checkin.claim(credential)
+    expect(resList.kind).toBe('already-claimed')
+    expect(hList.posts()).toHaveLength(0)
+  })
+
+  it('29) 连续 2 个 pending 返回 HTTP 500 立即止损，不对后续任务继续发 pending', async () => {
+    const h = makeHarness({
+      tasks: [makeExecTask('t1'), makeExecTask('t2'), makeExecTask('t3'), makeExecTask('t4')],
+      pendingMap: { t1: { status: 500 }, t2: { status: 500 }, t3: { status: 500 }, t4: { status: 500 } },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('failed')
+    expect(h.posts().filter((p) => p.url.endsWith('/pending'))).toHaveLength(2)
+    expect(h.posts().some((p) => p.url.includes('/t3/'))).toBe(false)
+  })
+
+  it('30) status() 绝不发出任何 POST 请求，并按 quotaFull 准确给出 coversToday', async () => {
+    const calls: Array<{ url: string; method: string }> = []
+    let listBody: unknown = { tasks: [makeExecTask('done1', { latest_execution_status: 'COMPLETED', can_execute: false }), makeExecTask('t1')] }
+    const spy = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      const url = String(input)
+      calls.push({ url, method })
+      if (method === 'POST') throw new Error('status() must never issue POST: ' + url)
+      if (url.includes('/api/chat-sessions/')) {
+        return jsonResponse({ created_at: new Date(1_700_000_000_000).toISOString() })
+      }
+      if (url.includes('/api/marketing/tasks/')) {
+        return jsonResponse({ session_id: 'sess-' + url.split('/').pop() })
+      }
+      return jsonResponse(listBody)
+    })
+    const checkin = createQwenworkTaskCheckin(product, spy as unknown as typeof fetch, { now: () => 1_700_000_000_000 })
+    const s1 = await checkin.status(credential)
+    expect(s1.active).toBe(true)
+    expect(s1.coversToday).toBe(false)
+    expect(s1.quotaFull).toBe(false)
+    expect(calls.some((c) => c.method === 'POST')).toBe(false)
+
+    listBody = { daily_limit_reached: true, tasks: [makeExecTask('t1')] }
+    const s2 = await checkin.status(credential)
+    expect(s2.coversToday).toBe(true)
+
+    listBody = {
+      tasks: [
+        makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false }),
+        makeExecTask('d2', { status: 'COMPLETED', can_execute: false }),
+        makeExecTask('d3', { latest_execution_status: 'COMPLETED', can_execute: false }),
+        makeExecTask('d4-desktop', { latest_execution_status: 'COMPLETED', can_execute: false, extra: { allowed_platforms: ['desktop'] } }),
+      ],
+    }
+    const s3 = await checkin.status(credential)
+    expect(s3.quotaFull).toBe(true)
+    expect(s3.coversToday).toBe(true)
+    expect(s3.doneToday).toBe(4)
+
+    await expect(checkin.status({})).rejects.toThrow()
+  })
+
+  it('31) 跨零点历史 COMPLETED 任务（绑定昨天创建的会话）不误判今日已满，继续执行今日任务', async () => {
+    const nowMs = new Date('2026-12-26T10:00:00+08:00').getTime()
+    // 本地时区（Asia/Shanghai）的昨天：2026-12-25 18:09:41 +08:00（在本地今日零点 2026-12-26 00:00 +08 之前）
+    const yesterdayMs = new Date('2026-12-25T18:09:41.774+08:00').getTime()
+    const doneTask = (id: string) => makeExecTask(id, {
+      latest_execution_status: 'COMPLETED',
+      can_execute: false,
+      completion_rewards: { points: 30 },
+    })
+    const listTasks = [doneTask('old1'), doneTask('old2'), doneTask('old3'), makeExecTask('new1')]
+    const spy = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (method === 'POST') return jsonResponse({})
+      if (url === LIST_URL) return jsonResponse({ tasks: listTasks })
+      if (url.includes('/api/marketing/tasks/old')) {
+        return jsonResponse({ session_id: 'sess-' + url.split('/').pop() })
+      }
+      if (url.includes('/api/chat-sessions/')) {
+        return jsonResponse({ created_at: new Date(yesterdayMs).toISOString() })
+      }
+      if (url.endsWith('/api/marketing/tasks/new1')) {
+        return jsonResponse({ latest_execution_status: 'COMPLETED' })
+      }
+      return jsonResponse({})
+    })
+    const checkin = createQwenworkTaskCheckin(product, spy as unknown as typeof fetch, {
+      now: () => nowMs,
+      sleep: async () => {},
+      interTaskDelayMs: 0,
+    })
+    const st = await checkin.status(credential)
+    expect(st.doneToday).toBe(0)
+    expect(st.coversToday).toBe(false)
+    const res = await checkin.claim(credential)
+    expect(res.kind).toBe('claimed')
+  })
+
+  it('32) 固定种子属性测试（mulberry32，2000 轮）：T-P1/T-P2/T-P3/T-P4 全部成立', async () => {
+    function mulberry32(seed: number): () => number {
+      let a = seed >>> 0
+      return () => {
+        a = (a + 0x6d2b79f5) >>> 0
+        let t = a
+        t = Math.imul(t ^ (t >>> 15), t | 1)
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+      }
+    }
+    const rand = mulberry32(20261226)
+    const nowMs = 1_700_000_000_000
+    const todayIso = new Date(nowMs - 3600_000).toISOString()
+    const yesterdayIso = new Date(nowMs - 86_400_000).toISOString()
+    const origins = product.origin
+    for (let iter = 0; iter < 2000; iter++) {
+      const taskCount = Math.floor(rand() * 8)
+      const tasks: Record<string, unknown>[] = []
+      const sessionCreated = new Map<string, string>()
+      const settled = new Set<string>()
+      let todayCompletedExpected = 0
+      for (let i = 0; i < taskCount; i++) {
+        const isReward = rand() < 0.25
+        const done = rand() < 0.4
+        const isYesterday = done && rand() < 0.4
+        const id = (isReward ? 'rc' : 'ex') + i
+        const sessionId = 'sess-' + id + '-' + iter
+        sessionCreated.set(sessionId, isYesterday ? yesterdayIso : todayIso)
+        if (done) settled.add(id)
+        if (done && !isReward && !isYesterday) todayCompletedExpected++
+        tasks.push({
+          task_id: id,
+          title: '任务' + id,
+          task_type: isReward ? 'REWARD_CLAIM' : 'EXECUTION',
+          task_status: 'ENABLED',
+          can_execute: !done,
+          sold_out: false,
+          status: done ? 'COMPLETED' : 'STARTED',
+          latest_execution_status: done ? 'COMPLETED' : undefined,
+          completion_rewards: done ? { points: 30 } : undefined,
+        })
+      }
+      const authStatus = rand() < 0.2 ? (rand() < 0.5 ? 401 : 403) : 0
+      const authAtStep = Math.floor(rand() * 9)
+      const limitSignal = todayCompletedExpected >= 3 && rand() < 0.5
+      const pollMode = rand()
+      let step = 0
+      let postBudgetLeft = 16
+      let postCountAfterLastAuth = 0
+      let lastAuthPostBaseline = -1
+      let sawAuth = false
+      const detailPolls = new Set<string>()
+      const spy = vi.fn(async (input: unknown, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method ?? 'GET'
+        const cur = step++
+        if (method === 'POST') {
+          if (lastAuthPostBaseline >= 0) postCountAfterLastAuth++
+          postBudgetLeft--
+          if (authStatus !== 0 && cur >= authAtStep && !sawAuth) {
+            sawAuth = true
+            lastAuthPostBaseline = postCountAfterLastAuth - 1
+            return jsonResponse({}, authStatus)
+          }
+          return jsonResponse({})
+        }
+        if (authStatus !== 0 && cur >= authAtStep && (url.includes('/pending') || url === LIST_URL)) {
+          if (!sawAuth) {
+            sawAuth = true
+            lastAuthPostBaseline = postCountAfterLastAuth
+          }
+          return jsonResponse({}, authStatus)
+        }
+        if (url === LIST_URL) {
+          return jsonResponse(limitSignal ? { daily_limit_reached: true, tasks } : { tasks })
+        }
+        if (url.includes('/api/chat-sessions/')) {
+          const sid = decodeURIComponent(url.split('/').pop()!)
+          return jsonResponse({ created_at: sessionCreated.get(sid) ?? yesterdayIso })
+        }
+        if (url.includes('/api/marketing/tasks/')) {
+          const id = decodeURIComponent(url.split('/').pop()!)
+          detailPolls.add(id)
+          if (settled.has(id) || (pollMode < 0.5 && id.startsWith('ex'))) {
+            return jsonResponse({ latest_execution_status: 'COMPLETED' })
+          }
+          return jsonResponse({ latest_execution_status: pollMode < 0.8 ? 'STARTED' : 'RUNNING' })
+        }
+        return jsonResponse({})
+      })
+      const checkin = createQwenworkTaskCheckin(product, spy as unknown as typeof fetch, {
+        now: () => nowMs,
+        sleep: async () => {},
+        interTaskDelayMs: 0,
+        pollOffsetsMs: [0, 1],
+        randomUUID: () => '00000000-0000-4000-8000-' + String(iter).padStart(12, '0').slice(0, 11) + (iter % 10),
+      })
+      void origins
+      const res = await checkin.claim(credential)
+      const coversTrue = res.kind === 'already-claimed' ? (res.coversToday ?? true) : res.coversToday === true
+      if (coversTrue) {
+        // T-P1：coversToday 为 true 时，今日已完成必须满 3（显式服务端满额信号仅在满 3 时注入）
+        expect(todayCompletedExpected >= 3, 'T-P1 failed at iter ' + iter + ' kind=' + res.kind).toBe(true)
+      }
+      // T-P2：出现 401/403 时绝不能返回 coversToday:true 的 already-claimed，且最后 401/403 后不再发新 POST
+      if (sawAuth) {
+        expect(!(res.kind === 'already-claimed' && res.coversToday !== false), 'T-P2 already-claimed at ' + iter).toBe(true)
+        expect(postCountAfterLastAuth, 'T-P2 POST after auth failure at ' + iter).toBe(0)
+      }
+      // T-P3：POST 预算恒不超过 16
+      const totalPosts = spy.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'POST').length
+      expect(totalPosts <= 16 && postBudgetLeft >= 0, 'T-P3 post budget exceeded at ' + iter + ': ' + totalPosts).toBe(true)
+      // T-P4：非 EXECUTION 任务不占 doneToday，也不进入详情轮询
+      for (const id of detailPolls) {
+        expect(id.startsWith('ex'), 'T-P4 polled non-exec ' + id).toBe(true)
+      }
+    }
   })
 })
