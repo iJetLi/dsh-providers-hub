@@ -71,6 +71,10 @@ interface DriveOptions {
   noImage?: boolean
   /** 造 N 张图，其中前 `offloadedCount` 张标记为已折叠（`offloaded: true`）。 */
   images?: number
+  /** 自定义 messages（默认单轮 user 文本/图片）；用于 11133 分类用例。 */
+  messages?: readonly unknown[]
+  /** 自定义 max_tokens（默认走模型目录声明值）。 */
+  maxTokens?: number
   offloadedCount?: number
 }
 
@@ -118,7 +122,8 @@ async function drive(options: DriveOptions = {}): Promise<DriveResult> {
     for await (const _chunk of adapter.stream({
       provider: 'buddy',
       model: 'deepseek-v4.1-flash',
-      messages: [{
+      ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+      messages: options.messages ?? [{
         role: 'user',
         content: options.noImage === true
           ? [{ type: 'text', text: '纯文本' }]
@@ -705,12 +710,66 @@ describe('★★★ 11133 的三个子原因必须分开（issue #213）', () =>
     msg: 'the request parameters were rejected by the model provider',
   })
 
-  it('★★★ 历史配对坏了 ⇒ 给出**可行动**文案（新建会话），码仍是 INVALID_REQUEST', async () => {
-    const { error } = await drive({ noImage: true, failWith: { status: 400, body: HISTORY_CORRUPT } })
+  /**
+   * ⚠️⚠️ **这条用例原来喂的是「单轮纯文本历史」**（`noImage: true` ⇒ 一条 user 文本），
+   * 里面根本没有工具调用 ⇒ 「历史配对坏了」这个断言是**恒真**的：
+   * 它只证明了「11133 会走到这句文案」，并没有证明「历史真的坏了」。
+   * Gitee IL4INH 正是这个形态的反例（配对 740/740 完整，真因是 prompt+max_tokens 越窗，
+   * 却被告知「请新建会话」）。⇒ 现在**必须喂一条真坏历史**（孤儿 tool 结果）。
+   */
+  const ORPHAN_HISTORY = [
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+    { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'call-1', toolName: 'x', arguments: '{}' }] },
+    { role: 'user', content: [{ type: 'tool-result', toolCallId: 'call-1', content: 'ok' }] },
+    // 孤儿：没有对应 tool_call 的结果
+    { role: 'user', content: [{ type: 'tool-result', toolCallId: 'call-ghost', content: 'boom' }] },
+  ] as const
+
+  it('★★★ 历史配对真坏了（孤儿 tool 结果）⇒ 给出**可行动**文案（新建会话），码仍是 INVALID_REQUEST', async () => {
+    const { error } = await drive({
+      messages: ORPHAN_HISTORY,
+      failWith: { status: 400, body: HISTORY_CORRUPT },
+    })
     expect((error as LlmError).code).toBe('INVALID_REQUEST')
     // 必须告诉用户「新建会话」，而不是照抄上游的「Invalid request parameters」
     expect((error as Error).message).toContain('新建会话')
     expect((error as Error).message).not.toMatch(/^buddy: Invalid request parameters$/)
+  })
+
+  /**
+   * Gitee IL4INH 的真因：**prompt + max_tokens 越过上游窗口**，而历史是完好的。
+   * 归 `CONTEXT_WINDOW_EXCEEDED`（宿主会压一次再试），文案要给出「调小 max_tokens / 换更大窗口」。
+   */
+  it('★★★ 11133 + 上游明说 prompt is too long ⇒ CONTEXT_WINDOW_EXCEEDED（不是历史坏）', async () => {
+    const body = JSON.stringify({
+      code: 11133,
+      msg: 'Invalid request parameters: prompt is too long: 1049362 tokens > 1048576 maximum',
+    })
+    const { error } = await drive({ noImage: true, failWith: { status: 400, body } })
+    expect((error as LlmError).code, '必须给宿主压缩的机会').toBe('CONTEXT_WINDOW_EXCEEDED')
+    expect((error as Error).message).toContain('max_tokens')
+    expect((error as Error).message).not.toContain('工具调用记录不完整')
+  })
+
+  it('★★ 11133 + 本地预算（输入 + max_tokens）已越窗口 ⇒ CONTEXT_WINDOW_EXCEEDED，且文案带两个数字', async () => {
+    const huge = 'x'.repeat(4_000_000) // ≈1,000,000 token（4 字符/token）
+    const { error } = await drive({
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: huge }] },
+      ],
+      maxTokens: 128_000,
+      failWith: { status: 400, body: HISTORY_CORRUPT },
+    })
+    expect((error as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
+    expect((error as Error).message).toMatch(/max_tokens 128000/)
+  })
+
+  it('★★ 11133 + 配对完整 + 预算未越窗 ⇒ **不得**断言任何单一成因（既不提新建会话、也不提超窗）', async () => {
+    const { error } = await drive({ noImage: true, failWith: { status: 400, body: HISTORY_CORRUPT } })
+    expect((error as LlmError).code).toBe('INVALID_REQUEST')
+    expect((error as Error).message).toContain('未能定位成因')
+    expect((error as Error).message, '干净的短历史不该被说成坏了').not.toContain('工具调用记录不完整')
+    expect((error as Error).message).not.toContain('超过该模型的上下文窗口')
   })
 
   it('★★★ 同一 11133 但文案是 name 为空串 ⇒ **不得**误报成历史损坏（处置完全不同）', async () => {

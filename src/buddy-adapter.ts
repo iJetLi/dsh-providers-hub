@@ -49,6 +49,7 @@ import type { PromotionCandidateRow } from './promotion-tooltip.js'
 import type { BuddyCredential, BuddyRemoteModel } from './buddy.js'
 import { CODEBUDDY, resolveUserAgent, type BuddyFallbackModel, type BuddyProduct } from './product.js'
 import { normalizeHarnessMessages } from './message-shape.js'
+import { estimateInputTokens } from './token-estimate.js'
 import { projectRequestImage, type ImageRequestTarget } from './image-budget.js'
 import { collapseRepeatedToolName, createBlankReasoningSuppressor, createDsmlMarkerNormalizer, createReasoningLoopDetector, fixDsmlMarkers, hasUsableToolName, classifyToolArguments, toolArgsInvalidBlocks, toolArgsInvalidIsSoleOutput, isProseTruncatedByStopString, isReasoningLoopGuardEnabled, isTruncatedArguments, normalizeToolArguments, readWithIdleTimeout, reasoningLoopFailure, resolveEmptyResponseReason, resolveToolPairing, splitThinkTaggedContent, stripBareThinkCloseTagIfEnabled, stripCourseLeakFromHistoryContent, stripCourseLeakIfEnabled, toolArgsInvalidFailure } from './sse.js'
 import {
@@ -1897,18 +1898,129 @@ function retainedImageCount(messages: readonly unknown[]): number {
  * ⇒ 本判据**不改变错误码**（`INVALID_REQUEST` 是对的：重试与压缩都救不了），
  * 只把文案换成**可行动的**（新建会话 + 说明为什么每轮都会复发）。
  */
-function historyCorruptFailure(productId: string, status: number, body: string): LlmError | undefined {
+function historyCorruptFailure(
+  productId: string,
+  status: number,
+  body: string,
+  context: {
+    readonly messages: readonly unknown[]
+    readonly maxTokens?: number
+    readonly windowTokens?: number
+  },
+): LlmError | undefined {
   if (status !== 400) return undefined
   const text = unescapeGatewayJson(body)
   if (!/\b11133\b/.test(text)) return undefined
   // ⚠️ 只看这五个词：另外两支（name:'' / model_param_invalid）文案不同，处置也不同
   if (!/Invalid request parameters/i.test(text)) return undefined
+
+  /**
+   * ⚠️⚠️ **同一个 11133/`Invalid request parameters` 至少有四个成因**（Gitee IL4INH）。
+   *
+   * 修前这里**无条件**断言「历史里的工具配对坏了，请新建会话」。报障者实测反例：
+   * 740 个 `tool/call` 与 740 个 `tool/result` 一一对应、0 坏帧，真因是
+   * **prompt + max_tokens 越过上游窗口**（919,641 + 128,000 = 1,047,641 成功、
+   * 921,362 + 128,000 = 1,049,362 被拒，硬上限 1,048,576）。
+   * 文案把人引去「查历史 / 换账号 / 改配置」，而真正该做的是**压预算**。
+   *
+   * ⇒ 现在按代价从低到高判三层，**只有第三层才是历史真坏**：
+   *   ① 上游自己说了 `prompt is too long: N tokens > M maximum` ⇒ 超窗；
+   *   ② 本地预算（`estimateInputTokens(messages) + maxTokens`）已越窗口 ⇒ 超窗；
+   *   ③ 真扫一遍工具配对，**有孤儿**才是历史坏；都不是则**不下断言**。
+   */
+  const tooLong = GATEWAY_TOO_LONG_WITH_LIMIT.exec(text)
+  if (tooLong !== null) {
+    const limit = Number(String(tooLong[1]).replace(/,/g, ''))
+    // 图片预算（10 万）那条另有专门通道（`imageOffloadFailure`），这里不抢
+    if (limit !== IMAGE_REQUEST_BUDGET_TOKENS) {
+      return overWindowFailure(productId, status, { limit, promptTokens: undefined })
+    }
+  }
+
+  const promptTokens = estimateInputTokens({ messages: context.messages })
+  if (
+    context.windowTokens !== undefined
+    && context.maxTokens !== undefined
+    && promptTokens + context.maxTokens >= context.windowTokens
+  ) {
+    return overWindowFailure(productId, status, {
+      limit: context.windowTokens,
+      promptTokens,
+      maxTokens: context.maxTokens,
+    })
+  }
+
+  const orphans = countToolPairingOrphans(context.messages)
+  if (orphans > 0) {
+    return new LlmError(
+      `${productId}: 会话历史里的工具调用记录不完整（工具结果找不到对应的调用，本机核对到 ${orphans} 处不成对），`
+      + '本轮请求被上游拒绝。请**新建会话**后重试 —— 原会话的坏记录会在每轮重放时再次触发，改配置/换账号都无效。',
+      'INVALID_REQUEST',
+      { status },
+    )
+  }
+
   return new LlmError(
-    `${productId}: 会话历史里的工具调用记录不完整（工具结果找不到对应的调用），本轮请求被上游拒绝。`
-    + '请**新建会话**后重试 —— 原会话的坏记录会在每轮重放时再次触发，改配置/换账号都无效。',
+    `${productId}: 上游以 11133 / Invalid request parameters 拒绝了本次请求，但**本地校验未能定位成因**：`
+    + `工具配对完整（0 处孤儿）、预估输入 ${promptTokens} token`
+    + (context.maxTokens === undefined ? '' : ` + max_tokens ${context.maxTokens}`)
+    + (context.windowTokens === undefined ? '' : ` = ${promptTokens + (context.maxTokens ?? 0)} < 窗口 ${context.windowTokens}`)
+    + '。因此**不要**先去重建会话或换账号；请把「插件版本 / 模型 / 会话 id / 这条原文」反馈到仓库 issue。',
     'INVALID_REQUEST',
     { status },
   )
+}
+
+/**
+ * 超窗错误：归 `CONTEXT_WINDOW_EXCEEDED`（宿主会触发溢出压缩重试），并给可行动文案。
+ *
+ * ⚠️ 不能归 `INVALID_REQUEST`：那个码既不在重试集里、也不触发压缩 ⇒ 长会话每轮报废。
+ */
+function overWindowFailure(
+  productId: string,
+  status: number,
+  detail: { limit: number, promptTokens?: number, maxTokens?: number },
+): LlmError {
+  const budget = detail.promptTokens === undefined
+    ? ''
+    : `本机预估：输入 ${detail.promptTokens} token`
+      + (detail.maxTokens === undefined ? '' : ` + max_tokens ${detail.maxTokens} = ${detail.promptTokens + detail.maxTokens}`)
+      + '。'
+  return new LlmError(
+    `${productId}: 本轮请求的 **prompt + max_tokens 超过了该模型的上下文窗口**（窗口 ${detail.limit} token）。`
+    + budget
+    + '可行动：① 把 max_tokens 调小（窗口 − 输入 − 余量）；② 换上下文窗口更大的渠道/模型；'
+    + '③ 新建会话接续（本会话的历史已贴到窗口上限，每轮重放都会再撞一次）。',
+    'CONTEXT_WINDOW_EXCEEDED',
+    { status },
+  )
+}
+
+/**
+ * 数一遍「工具调用 ↔ 工具结果」里**不成对**的条数（孤儿结果 + 无结果的调用）。
+ *
+ * 形状差异交给 `normalizeHarnessMessages`（DSH 0.1.7 把工具结果改成一等 `role:'tool'`
+ * 消息，不归一化会让这里恒返回 0 —— 那样「历史坏」这一档就再也不会命中）。
+ */
+function countToolPairingOrphans(messages: readonly unknown[]): number {
+  const normalized = normalizeHarnessMessages(messages as never)
+  const callIds = new Set<string>()
+  const resultIds = new Set<string>()
+  for (const message of normalized) {
+    const content = (message as { content?: unknown }).content
+    if (!Array.isArray(content)) continue
+    for (const raw of content) {
+      if (typeof raw !== 'object' || raw === null) continue
+      const block = raw as { type?: unknown, toolCallId?: unknown }
+      if (typeof block.toolCallId !== 'string' || block.toolCallId.length === 0) continue
+      if (block.type === 'tool-call') callIds.add(block.toolCallId)
+      if (block.type === 'tool-result') resultIds.add(block.toolCallId)
+    }
+  }
+  let orphans = 0
+  for (const id of resultIds) if (!callIds.has(id)) orphans += 1
+  for (const id of callIds) if (!resultIds.has(id)) orphans += 1
+  return orphans
 }
 
 /**
@@ -2927,6 +3039,17 @@ export class BuddyAdapter extends LlmAdapter {
    * `inputModalitiesFor` 用 `imageCapabilityKnown` 区分「远端明确 false」与
    * 「全都没查到」，后者返回 `undefined` ⇒ 这里**省略该字段**交给宿主判断。
    */
+  /**
+   * 该模型**声明的**上下文窗口（远端 → 产品兜底 → 通用静态表），与 `toCatalogEntry`
+   * 同一套三级查找。⚠️ 只用于「已经失败后判断是不是超窗」，**不要**拿它当权威值 ——
+   * 上游真实硬上限可能比声明值略大/略小（IL4INH 实测：声明 1,000,000、硬上限 1,048,576）。
+   */
+  private declaredContextWindow(modelId: string): number | undefined {
+    return this.remoteContextWindows.get(modelId)
+      ?? this.productFallbackContextWindows.get(modelId)
+      ?? CONTEXT_WINDOWS.get(modelId)
+  }
+
   private toCatalogEntry(model: BuddyRemoteModel, all: readonly BuddyRemoteModel[]): CatalogEntry {
     // ★ 徽标在**装配时刻**求值（issue #101）：目录条目里的 promos 是**未决**候选表，
     // 挑哪一枚由「此刻」决定。⚠️ 时钟必须**只读一次**并存进局部量 ——
@@ -4102,7 +4225,14 @@ export class BuddyAdapter extends LlmAdapter {
           if (!isRateLimited(errorText, response.status)) {
             // 新账号失败但不是限流：按原错误分类抛出，不要再吞成"均受限"
             // ★ 历史工具配对损坏 ⇒ 可行动文案（issue #213，码仍为 INVALID_REQUEST）
-            const rotationCorrupt = historyCorruptFailure(this.product.id, response.status, errorText)
+            const rotationCorrupt = historyCorruptFailure(
+              this.product.id, response.status, errorText,
+              {
+                messages: options.messages,
+                maxTokens,
+                windowTokens: this.declaredContextWindow(options.model),
+              },
+            )
             if (rotationCorrupt !== undefined) throw rotationCorrupt
             // ★ 图片预算超限必须走 IMAGE_OFFLOAD_REQUIRED（否则三条恢复通道全绕过，issue #212）
             const rotationOffload = imageOffloadFailure(
@@ -4133,7 +4263,14 @@ export class BuddyAdapter extends LlmAdapter {
         throw new LlmError(`${this.product.id}: 模型 ${options.model} 所有账号均受限，请稍后再试`, 'QUOTA_EXCEEDED')
       }
       // ★ 单账号路径同样要判历史损坏（issue #213）
-      const singleCorrupt = historyCorruptFailure(this.product.id, response.status, errorText)
+      const singleCorrupt = historyCorruptFailure(
+        this.product.id, response.status, errorText,
+        {
+          messages: options.messages,
+          maxTokens,
+          windowTokens: this.declaredContextWindow(options.model),
+        },
+      )
       if (singleCorrupt !== undefined) throw singleCorrupt
       // ★ 单账号路径同样要判：换号路径漏了这条，单账号用户就再也拿不到图片折叠信号（issue #212）
       const singleOffload = imageOffloadFailure(this.product.id, response.status, errorText, options.messages)
