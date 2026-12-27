@@ -369,7 +369,7 @@ describe('createQwenworkTaskCheckin', () => {
     expect(st.diagnostics?.length ?? 0).toBeGreaterThan(0)
   })
 
-  it('20) 固定种子属性测试（mulberry32，500 轮）：claim 恒零 POST，coversToday:true 仅当今日完成满 3 或服务端满额信号', async () => {
+  it('20) 固定种子属性测试（mulberry32，2000 轮）：claim 恒零 POST，coversToday:true 仅当今日完成满 3 或服务端满额信号', async () => {
     function mulberry32(seed: number): () => number {
       let a = seed >>> 0
       return () => {
@@ -384,7 +384,7 @@ describe('createQwenworkTaskCheckin', () => {
     const nowMs = 1_700_000_000_000
     const todayIso = new Date(nowMs - 3600_000).toISOString()
     const yesterdayIso = new Date(nowMs - 86_400_000).toISOString()
-    for (let iter = 0; iter < 500; iter++) {
+    for (let iter = 0; iter < 2000; iter++) {
       const taskCount = Math.floor(rand() * 8)
       const tasks: Record<string, unknown>[] = []
       const sessionCreated = new Map<string, string>()

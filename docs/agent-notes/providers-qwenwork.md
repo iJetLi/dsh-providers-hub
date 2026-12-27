@@ -116,8 +116,8 @@
   - 存在可执行 `EXECUTION` 任务（`task_type==='EXECUTION'`、`task_status==='ENABLED'`、`can_execute===true`、`sold_out!==true`、`extra.allowed_platforms` 未限制或包含 `'web'`、且未完成）→ `inactive` + `actionRequired: true`，提示前往千问办公官方客户端完成今日任务；
   - 无可执行任务 → 普通 `inactive`（`actionRequired` 不置），不发任何 POST；
   - 仅限客户端（如仅 `desktop`）限制的任务、`SHARE` / `EXTERNAL` 任务、`REWARD_CLAIM` 领奖任务一律不自动处理。
+  - 双站凭据与签到独立，不跨站代领；401/403 鉴权失效立即中止。
 - **任务详情/会话只读查询**：统计 `doneToday` 时先查 `GET {origin}/api/marketing/tasks/{taskId}` 拿 `session_id`，再查 `GET {gatewayBaseUrl}/api/chat-sessions/{sessionId}` 的 `created_at`；详情/会话查询失败保守不计入并记 `diagnostics`。
-- **删号墓碑保护**：`account.delete` 删千问卡前，若同 provider 无其它条目共用该 `credentialRef`，先调 `QwenworkAuth.invalidateRef`（打墓碑 + bump 代次 + 关流 + 清凭据），阻止删号后迟到刷新/登录落库复活账号；`saveLoginCredential` 统一落库并带代次/墓碑守卫与同身份合并。
 - **删号墓碑保护**：`account.delete` 删千问卡前，若同 provider 无其它条目共用该 `credentialRef`，先调 `QwenworkAuth.invalidateRef`（打墓碑 + bump 代次 + 关流 + 清凭据），阻止删号后迟到刷新/登录落库复活账号；`saveLoginCredential` 统一落库并带代次/墓碑守卫与同身份合并。
 
 ## 国际站真机实测（2026-12-25，网页 PKCE 授权）

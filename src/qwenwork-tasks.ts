@@ -25,7 +25,7 @@ export interface QwenworkTodayProgress {
   readonly doneToday: number
   /** 服务端显式满额信号，或今日已完成数保守达到每日上限。 */
   readonly quotaFull: boolean
-  /** 仅当 quotaFull 为 true 时为 true（预检据此跳过写请求）。 */
+  /** 仅当 quotaFull 为 true 时为 true（今日已满额）。 */
   readonly coversToday: boolean
   readonly active: true
   /** 今日完成数精确统计时的降级诊断（详情/会话查询失败、非 2xx、解析失败等），不参与 coversToday 判定。 */
@@ -136,7 +136,6 @@ function resolveGatewayBaseUrl(product: { readonly gatewayBaseUrl: string }): st
 
 /**
  * 千问办公任务中心：只读进度统计（`status`）与「需人工」提示（`claim`）。
- * 绝不发送任何 POST，绝不伪造桌面会话/对话回合上报。
  */
 export function createQwenworkTaskCheckin(
   product: { readonly id: string; readonly origin: string; readonly gatewayBaseUrl: string; readonly userAgent: string },
@@ -328,7 +327,7 @@ export function createQwenworkTaskCheckin(
       return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE, coversToday: true }
     }
     if (executable.length === 0) {
-      return { kind: 'inactive', message: '当前暂无可自动完成的任务' }
+      return { kind: 'inactive', message: '当前暂无需要前往官方客户端完成的任务' }
     }
     return {
       kind: 'inactive',
