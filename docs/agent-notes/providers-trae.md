@@ -1791,8 +1791,41 @@ token；该脚本是本地草稿、未入库）：
   3. **不写限流冷却**：`recordsTraeRateLimit('access-rejected') === false`，`TRAE_COOLDOWN_MS['access-rejected'] = 0`（防未知类别 1 小时兜底）；`isTraeTerminalError('access-rejected') === false`（不拉黑账号、不影响续期）。
   4. **错误码与文案说真话**：抛 `LlmError(..., 'INVALID_REQUEST', { status: 422 })`（经 `./llm-error-compat.js`）。
      - **为什么不用 `AUTH`**：`code === 'AUTH'` 会触发宿主 `failureMessage` 把 message 整体替换为「API 密钥无效/请登录」（`docs/agent-notes/client-ui.md` 红线）。
-     - **为什么不用 `RATE_LIMIT` / 429 / 不写「限流」字样**：`DEFAULT_RETRYABLE_CODES` 含 `RATE_LIMIT`（宿主默认自动重试 5 次），`rate-limit-resume.ts` 与 `account-probe.ts` 的正则**不认否定句**（写「非限流」也会命中！），会触发自动续跑与探测风暴。故文案刻意不含 `限流/受限/解禁/重置/配额/额度/rate limit/throttl` 等词，只陈述「上游拒绝了该端点的对话请求（HTTP 403 access_rejected），这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复」。**尾句已于 2026-12-26（issue #301）改写**：不再写「请升级到包含此修复的插件版本」——那针对的是 12-23 旧端点关闭那一代原因，对已是最新版的用户纯属误导；现改为「上游网关的请求形状校验」+ 请反馈「插件版本 / 模型 / 发生时间 / 原文」，详见下面的 #301 一节。
+     - **为什么不用 `RATE_LIMIT` / 429 / 不写「限流」字样**：`DEFAULT_RETRYABLE_CODES` 含 `RATE_LIMIT`（宿主默认自动重试 5 次），`rate-limit-resume.ts` 与 `account-probe.ts` 的正则**不认否定句**（写「非限流」也会命中！），会触发自动续跑与探测风暴。故文案刻意不含 `限流/受限/解禁/重置/配额/额度/rate limit/throttl` 等词，只陈述「上游拒绝了该端点的对话请求（HTTP 403 access_rejected），这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复」。**尾句几经改写，最终定稿见下面的 #329 一节**：
+  - 2026-12-26（#301）删掉「请升级到包含此修复的插件版本」（那是 12-23 旧端点关闭那一代原因，对已是最新版用户纯属误导）；
+  - 同一版把尾句写成「上游网关的**请求形状校验**」——**这句在 #329 被实测推翻**（0 个工具的最小请求同样 403），
+  - 2026-12-27（`rc.27`/`rc.28`）定稿为「**该账号 × 端点**的准入判定」，并附**上游对账头**。
+
      - **网关出口实情**：`failureToOpenAiError` 保留 `status: 422`，但 `type` 是 `server_error`（**不是** `invalid_request_error`），`code` 为 `INVALID_REQUEST`；`normalizeUpstreamFailure` 因 `looksLikeMissingModel` 为 false 原样透传。用例直接断言 `gw.status` / `gw.body.error.type` / `gw.body.error.code` 与 `norm.type`。
+
+### 2026-12-27（#329）：`[U002]` = 「该账号 × 端点」准入拒绝 —— 三方独立证据
+
+| 变量 | 实测 | 结论 |
+|---|---|---|
+| 请求形状 / 工具数 / 体积 | 本机：111 个真实形状工具(234KB) / 111 个短工具(119KB) / 40 工具(90KB) / **0 工具(7KB)** / 1 工具（空 properties / enum / 嵌套 / required / additionalProperties:false 各一发）→ **全 403** | **不是**形状或体积 |
+| 账号 | 本机 4 个账号 × 4 个模型；报障者 @laotuzi-sh 3 个账号 **3/3** 403 | **不是**单账号问题 |
+| 端点 | 报障者：`create_agent_task` 与旧 `llm_utils_chat` **两个端点都 403** | 两条对话路径都被挡 |
+| 出口 / IP / CDN | #329 报障者：国内 IPv6 与「另一运营商/另一省份 IPv4」→ 403 **响应体一字不差**；1 小时 26 分后落到**另一条 CDN**（`Tengine` vs `volc-dcdn`）仍 403 | **不是**出口级 |
+| 凭证有效性 | 同出口同 IP 只把 JWT 换成无效值 → **401 / code 1001** | 403 发生在**鉴权之后** |
+| 版本号身份 | `X-Ide-Version` 试 0.1.38(默认/20250620/20260701/空串)、0.1.52、0.1.60、0.1.70、0.1.80、0.2.0 → **全 403** | **不是**版本白名单 |
+| 是否回源 | `x-dsa-origin-status: 403`（火山）/ `x-alicdn-da-ups-status: endOs,0,403`（阿里）/ `server-timing: …origin;dur=43` | 403 来自**源站**，且是策略性快速失败 |
+| 时间 | 12-26 同账号同模型 7 次全 200；12-27 07:47 起持续 403（≥4 小时未恢复，3 个不同账号一致） | 上游策略在**滚动变化** |
+
+**结论**：`access_rejected [U002]` 是源站对「**这一个账号 × 这一个端点**」的准入判定，插件侧
+**没有任何可调项**（形状/体积/版本/出口/凭证全部证伪）。有效动作只有两条：**换一个 trae 账号**、
+**等上游恢复**。
+
+**对账头（诊断用，`rc.27`/`rc.28`）**：非 2xx 响应原来在 `trae-agent-task.ts` 被重装成新
+`Response` 时**只复制 `Content-Type`**，导致 `x-tt-logid` 等全部丢失（这解释了为什么此前所有
+`403` 报错都「对不上账」）。现在按白名单透出并拼进错误文案：
+
+```
+x-tt-logid / x-tt-trace-id / x-dsa-trace-id / x-dsa-origin-status
+x-alicdn-da-ups-status / server-timing / server
+```
+
+⚠️ 两条 CDN 链路的头集合**不同**（火山给 `x-dsa-*`，阿里一个都没有），所以**缺失任何一个都
+是正常情况**，只拼存在的；`x-tt-trace-host` **刻意不收**（每次不同，不能当「同一实例」的判据）。
 
 ### 测试与反向验证
 
