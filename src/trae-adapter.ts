@@ -792,10 +792,26 @@ export function retryAccessRejectedWithNewConversation(
   return raw === '1' || raw === 'true' || raw === 'yes'
 }
 
+/** 从 403 响应头里捞出**能跟上游对账**的那几个（GitHub #329 报障者提供）。 */
+function accessRejectedTraceOf(response: Response): string | undefined {
+  const parts: string[] = []
+  for (const key of ['x-tt-logid', 'x-dsa-trace-id', 'x-dsa-origin-status']) {
+    const value = response.headers.get(key)
+    if (value !== null && value.length > 0) parts.push(`${key}=${value}`)
+  }
+  return parts.length === 0 ? undefined : parts.join(' ')
+}
+
 function traeAccessRejectedError(
   model: string,
   body: string,
   shape?: string,
+  /**
+   * 上游那几个**可用于对账**的响应头（`x-tt-logid` / `x-dsa-trace-id` /
+   * `x-dsa-origin-status`）。GitHub #329 报障者明确说：我们发的 `X-Request-Id`
+   * 上游**不回显**，能对账的只有这几个（见 `accessRejectedTraceOf`）。
+   */
+  trace?: string,
 ): LlmError {
   /**
    * ⚠️ 尾句**不能断言单一成因**（GitHub #301 → #329 两次被自己打脸）。
@@ -819,14 +835,26 @@ function traeAccessRejectedError(
       // ⚠️ 这段是实测事实，不是猜测（GitHub #329）：0 工具 / 最小 body / 多账号 / 多模型同样被拒
       //    ⇒ 先把「改工具数、改上下文、升级插件」这三条常见的错误自救方向挡掉。
       + '已实测「与请求规模无关」的形态：0 个工具、最小请求体、多个账号与多个模型同样被拒，'
-      + '所以不必先去改工具数或上下文；先隔一段时间或换出口（代理/网络）再试。'
+      + '所以不必先去改工具数或上下文。'
+      /**
+       * ⚠️⚠️ **不要再建议「换出口」**（GitHub #329 报障者实测推翻）：
+       * 同一账号同一模型，**只换网络出口**（国内 IPv6 → 另一运营商/另一省份 IPv4）
+       * 结果**一字不差**；而同一出口只把 JWT 换成无效值，上游回 **401 / code 1001**
+       * ⇒ 这条 403 发生在**鉴权通过之后**、进模型之前，是「该账号 × 该端点」的准入判定，
+       * 与出口、与凭证有效性都无关（`x-dsa-origin-status: 403` 还说明它是**回源**拿到的）。
+       * ⇒ 只给两条真正有效的动作 + 对账所需的东西。
+       */
+      + '这是「该账号 × `create_agent_task` 端点」的准入判定（同一账号只换出口/换 IP 结果一致；'
+      + '无效凭证则回 401/1001 ⇒ 403 在鉴权之后）。可试：① 换一个 trae 账号；'
+      + '② 等上游恢复（有账号 12-26 全部 200、次日 07:47 起持续 403，两小时后仍未恢复）。'
+      + (trace === undefined || trace.length === 0 ? '' : `上游对账头：${trace}。`)
       // ⚠️ 形状摘要（GitHub #303）：`access_rejected` 的 `[U001]` 只在**长会话的真实请求**上
       //    出现，本机最小请求 / 大 body / 125 工具 / 图片 / 带工具历史的对照**全部 200**
       //    ⇒ 没有形状摘要时，报障者能给的只有「原文」，第二次仍然无法定位。
       //    这里只拼**计数与体积**，绝不含任何内容或凭据（body 里 `extra.auth_token` 是 token）。
       + (shape === undefined || shape.length === 0 ? '' : `请求形状：${shape}。`)
-      + '若本插件已是最新版本，请把「插件版本 / 模型 / 发生时间 / 这条原文（含请求形状）」反馈到仓库 issue：'
-      + '上游会不定期收紧请求头或请求体形状，需要对应适配。',
+      + '若本插件已是最新版本，请把「插件版本 / 模型 / 发生时间 / 这条原文（含请求形状与对账头）」'
+      + '反馈到仓库 issue：上游的端点准入策略会不定期变化，需要对照实测记录。',
     'INVALID_REQUEST',
     { status: 422 },
   )
@@ -1906,6 +1934,7 @@ export class TraeAdapter extends LlmAdapter {
             },
             JSON.stringify(openaiBody).length,
           ),
+          accessRejectedTraceOf(response),
         )
       }
       // ⚠️ 换会话重试已成功时**必须跳过**下面的 refresh + 重发：否则会把刚才那条 200
@@ -2004,6 +2033,7 @@ export class TraeAdapter extends LlmAdapter {
             },
             JSON.stringify(openaiBody).length,
           ),
+            accessRejectedTraceOf(response),
           )
         }
         if (this.options.accountPool && shouldRotateTraeAccount(kind)) {

@@ -946,10 +946,22 @@ export async function openAgentTaskStreamResponse(
 
   if (!upstream.ok || !upstream.body) {
     const text = await upstream.text().catch(() => '')
-    return new Response(text, {
-      status: upstream.status || 502,
-      headers: { 'Content-Type': upstream.headers.get('content-type') ?? 'application/json' },
-    })
+    /**
+     * ⚠️⚠️ **非 2xx 必须把上游那几个能对账的响应头透出**（GitHub #329）。
+     *
+     * 这里原来只复制 `Content-Type`，于是适配器侧拿到的是**重装过的** Response，
+     * `x-tt-logid` / `x-dsa-trace-id` / `x-dsa-origin-status` 全部丢失 ——
+     * 而报障者明确说：我们发的 `X-Request-Id` 上游**不回显**，能跟上游对账的只有这三个。
+     * 少了它们，`403 4011 access_rejected` 这类拒绝只能拿到一句 message 去问上游。
+     */
+    const headers: Record<string, string> = {
+      'Content-Type': upstream.headers.get('content-type') ?? 'application/json',
+    }
+    for (const key of ['x-tt-logid', 'x-dsa-trace-id', 'x-dsa-origin-status', 'x-tt-trace-id']) {
+      const value = upstream.headers.get(key)
+      if (value !== null && value.length > 0) headers[key] = value
+    }
+    return new Response(text, { status: upstream.status || 502, headers })
   }
 
   const stopMarkers = Array.isArray(options.stop) ? options.stop.filter(x => typeof x === "string" && x.length > 0) : []

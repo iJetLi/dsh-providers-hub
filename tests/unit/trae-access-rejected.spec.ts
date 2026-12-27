@@ -609,3 +609,49 @@ describe('双审补齐：refresh / rotate 之后才出现的 access_rejected，�
     expect(Number(failure.status)).toBe(401)
   })
 })
+
+/**
+ * ⚠️⚠️ **不要建议「换出口」**（GitHub #329 报障者实测）：
+ * 同一账号同一模型、同一份请求体，**只换网络出口**（国内 IPv6 → 另一运营商/另一省份 IPv4）
+ * 结果**一字不差**；而同一出口只把 JWT 换成无效值，上游回 **401 / code 1001**
+ * ⇒ 这条 403 在鉴权之后，属「该账号 × 该端点」的准入判定。
+ * 同时他明确说：我们发的 `X-Request-Id` 上游**不回显**，能对账的只有
+ * `x-tt-logid` / `x-dsa-trace-id` / `x-dsa-origin-status` ⇒ 这三个必须进文案。
+ */
+describe('access_rejected 文案：给出真正有效的动作与对账头（GitHub #329）', () => {
+  it('★★ 必须附上游对账头（x-tt-logid / x-dsa-trace-id / x-dsa-origin-status）', async () => {
+    const response = new Response(U002_BODY, {
+      status: 403,
+      headers: {
+        'content-type': 'application/json',
+        'x-tt-logid': '202612270945462BB601E2B2D3599CD966',
+        'x-dsa-trace-id': '17983359464922d6091a9cad14345193db3dab2cb1',
+        'x-dsa-origin-status': '403',
+      },
+    })
+    const { adapter } = makeHarness({ responses: [response] })
+    const caught = await drain(adapter).then(() => undefined).catch((error: unknown) => error)
+    const message = String((caught as Error).message)
+    expect(message).toContain('x-tt-logid=202612270945462BB601E2B2D3599CD966')
+    expect(message).toContain('x-dsa-trace-id=17983359464922d6091a9cad14345193db3dab2cb1')
+    expect(message).toContain('x-dsa-origin-status=403')
+    // 不能把这个头当成「同一个网关实例」的判据（报障者明确说过每次不同）
+    expect(message).not.toContain('x-tt-trace-host')
+  })
+
+  it('★★ 不得再建议「换出口」（已被实测推翻），且必须给出两条真动作', async () => {
+    const { adapter } = makeHarness({
+      responses: [new Response(U002_BODY, { status: 403, headers: { 'content-type': 'application/json' } })],
+    })
+    const caught = await drain(adapter).then(() => undefined).catch((error: unknown) => error)
+    const message = String((caught as Error).message)
+    // ⚠️ 允许**陈述**「只换出口/换 IP 结果一致」这条事实，但**不许**把它当建议
+    expect(message, '不得再把「换出口」当建议（已被实测推翻）').not.toContain('先隔一段时间或换出口')
+    expect(message).not.toContain('先换出口')
+    expect(message).toContain('只换出口/换 IP 结果一致')
+    expect(message).toContain('换一个 trae 账号')
+    expect(message).toContain('等上游恢复')
+    // 「鉴权之后」这条判据要能读懂：无效凭证回 401
+    expect(message).toContain('401/1001')
+  })
+})
