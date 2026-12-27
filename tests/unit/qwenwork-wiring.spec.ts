@@ -67,11 +67,85 @@ describe('★ 聚合通道与表项', () => {
 })
 
 describe('★ index.ts / jet-hub-rpc.ts 接线', () => {
-  it('index.ts 注册 QwenworkAuth 与 registerQwenworkLlm 两站', () => {
-    expect(indexSrc).toMatch(/new QwenworkAuth\([^)]*product:\s*QWENWORK\b/)
-    expect(indexSrc).toMatch(/new QwenworkAuth\([^)]*product:\s*QWENWORKINTL\b/)
-    expect(indexSrc).toMatch(/registerQwenworkLlm\(/)
-  })
+  it('index.ts 千问双站经参数化工厂注册：probe 与 LLM 注册项各自独立（运行时行为）', async () => {
+    const mod = await import('../../src/index.js')
+    const modRecord = mod as unknown as Record<string, unknown>
+    expect(modRecord.makeQwenworkProbeAdapter, '应导出参数化 probe 工厂 makeQwenworkProbeAdapter').toBeTypeOf('function')
+    expect(modRecord.makeQwenworkLlmReg, '应导出参数化 LLM 注册工厂 makeQwenworkLlmReg').toBeTypeOf('function')
+
+    // probe：同一工厂分别按两站产品实例化，product / getAccessToken / refresh 互不共享。
+    const probeCn = mod.probeById.qwenwork.createProbeAdapter('QWENWORK_ACCOUNT_TEST', { access_token: 'probe-cn' }) as unknown as {
+      options: { product: { id: string }; credentialRef: unknown; getAccessToken: () => Promise<string>; refresh: () => Promise<void> }
+      providerInfo(provider: string): { id: string }
+    }
+    const probeIntl = mod.probeById.qwenworkintl.createProbeAdapter('QWENWORKINTL_ACCOUNT_TEST', { access_token: 'probe-intl' }) as unknown as typeof probeCn
+    expect(probeCn).not.toBe(probeIntl)
+    expect(probeCn.providerInfo('qwenwork').id).toBe(QWENWORK.id)
+    expect(probeIntl.providerInfo('qwenworkintl').id).toBe(QWENWORKINTL.id)
+    expect(probeCn.options).not.toBe(probeIntl.options)
+    expect(probeCn.options.product).toBe(QWENWORK)
+    expect(probeIntl.options.product).toBe(QWENWORKINTL)
+    expect(probeCn.options.product.id).not.toBe(probeIntl.options.product.id)
+    expect(probeCn.options.credentialRef).not.toBe(probeIntl.options.credentialRef)
+    expect(probeCn.options.getAccessToken).not.toBe(probeIntl.options.getAccessToken)
+    expect(probeCn.options.refresh).not.toBe(probeIntl.options.refresh)
+    expect(await probeCn.options.getAccessToken()).toBe('probe-cn')
+    expect(await probeIntl.options.getAccessToken()).toBe('probe-intl')
+
+    // LLM 注册工厂：两站各自 product / auth / activeAccountId 状态独立，不共享可变引用。
+    const registered: Array<{ providers: readonly string[]; adapter: unknown }> = []
+    const fakeCtx = {
+      llm: {
+        registerAdapter: (providers: readonly string[], adapter: unknown) => {
+          registered.push({ providers, adapter })
+          return { replace: () => {} }
+        },
+      },
+    } as never
+    const poolStub = { listAccountsByProvider: () => [] } as never
+    const makeAuthStub = () => ({ currentCredential: async () => undefined, refreshAccount: async () => {} })
+    const makeLlm = modRecord.makeQwenworkLlmReg as (...args: unknown[]) => {
+      options: {
+        product: { id: string }
+        getAccessToken: () => Promise<string>
+        refresh: (forCredential?: unknown) => Promise<void>
+        currentAccountId: () => string
+      }
+      providerInfo(provider: string): { id: string }
+    }
+    const readImage = async () => ({ data: new Uint8Array(0), mediaType: 'image/png' })
+    const makeDeps = (auth: unknown, state: { activeAccountId: string }) => ({
+      ctx: fakeCtx,
+      pool: poolStub,
+      state,
+      resolveSubagentParent: () => undefined,
+      throwIfAllAccountsRateLimited: () => {},
+      readImage,
+    })
+    const authCn = makeAuthStub() as never
+    const authIntl = makeAuthStub() as never
+    expect(authCn).not.toBe(authIntl)
+    const stateCn = { activeAccountId: '' }
+    const stateIntl = { activeAccountId: '' }
+    const llmCn = makeLlm(QWENWORK, authCn, makeDeps(authCn, stateCn))
+    const llmIntl = makeLlm(QWENWORKINTL, authIntl, makeDeps(authIntl, stateIntl))
+    expect(llmCn).not.toBe(llmIntl)
+    expect(llmCn.providerInfo('qwenwork').id).toBe(QWENWORK.id)
+    expect(llmIntl.providerInfo('qwenworkintl').id).toBe(QWENWORKINTL.id)
+    expect(llmCn.options).not.toBe(llmIntl.options)
+    expect(llmCn.options.product).toBe(QWENWORK)
+    expect(llmIntl.options.product).toBe(QWENWORKINTL)
+    expect(llmCn.options.product.id).not.toBe(llmIntl.options.product.id)
+    expect(llmCn.options.getAccessToken).not.toBe(llmIntl.options.getAccessToken)
+    expect(llmCn.options.refresh).not.toBe(llmIntl.options.refresh)
+    expect(llmCn.options.currentAccountId).not.toBe(llmIntl.options.currentAccountId)
+    stateCn.activeAccountId = 'cn-only-account'
+    expect(llmCn.options.currentAccountId()).toBe('cn-only-account')
+    expect(llmIntl.options.currentAccountId(), '国内站 activeAccountId 不得串到国际站').toBe('')
+    expect(registered.map((r) => r.providers[0])).toEqual(['qwenwork', 'qwenworkintl'])
+    expect(registered[0]?.providers[0]).not.toBe(registered[1]?.providers[0])
+    expect(registered[0]?.adapter).not.toBe(registered[1]?.adapter)
+  }, 60000)
   it('auths 命名对象含 qwenwork 与 qwenworkintl 键', () => {
     const keys = Object.keys(jetHubAuthsCallKeys(indexSrc))
     expect(keys).toContain('qwenwork')
