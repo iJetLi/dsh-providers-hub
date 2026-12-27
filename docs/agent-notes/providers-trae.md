@@ -1828,41 +1828,45 @@ x-alicdn-da-ups-status / server-timing / server
 是正常情况**，只拼存在的；`x-tt-trace-host` **刻意不收**（每次不同，不能当「同一实例」的判据）。
 
 
-### 2026-12-27 逆向官方客户端（Trae CN 1.107.1）：`[U002]` 的根因是**端点家族**
+### 2026-12-27 逆向与探针：`[U002]` 的真因是 **`agent_type: "solo_agent"` 被拒**（不是路径、不是账号）
 
-用户更新本机 `Trae CN` 后要求逆向查「为什么」。结论是**路径用错了家族**，不是账号被限、也不是形状/版本/出口问题。
+⚠️ 本节**修正了同一轮里我先写下的「路径家族黑名单」结论** —— 那一版是错的，保留过程如下，避免后来者重犯。
 
-**官方客户端的 API 清单**（`%LOCALAPPDATA%\Programs\Trae CN\resources\app\extensions\ai-completion\`，
-`dist/extension.js` 的端点映射表 + `resource/aiserver/cueMain.js` 的 `CommonApi` 类）：
+**官方客户端（Trae CN 1.107.1）的 API 清单**（`extensions/ai-completion/dist/extension.js` 的端点映射 +
+`resource/aiserver/cueMain.js` 的 `CommonApi` 类）：
 
 | 用途 | 官方路径 |
 |---|---|
-| 对话（chat） | `api/ide/v1/llm_raw_chat` |
-| 对话（fusion 融合模型） | `api/ide/v2/llm_raw_chat` |
-| agent 任务（cue / 内联智能体） | `api/cue_agent/v3/create_agent_task` |
-| cue 的意图更新 / 工具结果回填 | `api/cue_agent/v3/update_intent` / `api/cue_agent/v3/commit_toolcall_result` |
-| 其余 IDE 接口 | `api/ide/v1/*`（model_list / get_resource_upload_url / features / …） |
+| 对话（chat） | `api/ide/v1/llm_raw_chat`（fusion：`api/ide/v2/llm_raw_chat`） |
+| cue（内联智能体） | `api/cue_agent/v3/create_agent_task` / `update_intent` / `commit_toolcall_result` |
+| 其余 IDE | `api/ide/v1/*` |
 
-⚠️ **全 app 搜索（`*.js|*.cjs|*.mjs`）里没有 `api/agent/v3/...`（非 `cue_agent`）这个路径** ——
-而本插件沿 magpie-community 的第三方实现打的正是 `api/agent/v3/create_agent_task`。
+整份官方包里**没有** `api/agent/v3/...`（非 `cue_agent`）—— 但**这并不等于该路径被封**（见下）。
 
-**同账号、同身份头、同 body 的 A/B（2026-12-27 本机实测）**：
+**`agent/v3/create_agent_task` 上的探针矩阵（同一账号、同一身份头）**：
 
 | 请求 | 结果 |
 |---|---|
-| `POST api/agent/v3/create_agent_task`（sealed 或 plaintext JSON 都试） | **403** `{"code":4011,"message":"access_rejected [U002]"}` |
-| `POST api/cue_agent/v3/create_agent_task`（同一 body） | **200** `event:error` + `{"code":4001,"message":"We're sorry, the param is invalid…"}` ⇒ **已过准入**，只是 schema 不同 |
-| `POST api/ide/v1/llm_raw_chat`（`{}` 空体） | **200** SSE（同样在流内报 param invalid）⇒ 端点可达 |
-| `POST api/ide/v1/get_resource_upload_url` | 正常业务响应（说明 `api/ide/v1/*` 家族没被挡） |
-| `POST api/agent/v3/create_agent_task` 用 `{}` 空体 | **400** `binding: expr_path=conversation_id, cause=missing required param` ⇒ **参数校验发生在准入之前** |
+| body `{}` | **400** `binding: expr_path=conversation_id, cause=missing required parameter` |
+| 逐步补齐绑定参数（`conversation_id`→`session_id`→`user_id`→`device_id`→`agent_type`→`model_name`→`config_name`→`ide_version`→`user_input`） | 每步都只是**下一个缺参**，说明**该路径完全可解析、被正常路由** |
+| 9 个必填字段的最小 body（`agent_type: solo_agent`） | **403** `[U002]` |
+| 我们的 43 字段明文 body（含 `conversation_id`） | **403** `[U002]` |
+| 去掉 `extra.auth_token` / `raw_rules` / `mcp_*` | 仍 **403**（与这些字段无关） |
+| **只把 `agent_type` 换成** `solo` / `chat` / `ai_got` / `code_agent` | **200 SSE**（`unsupported agent (type: …, id: )` 或继续往下走） |
+| `agent_type: chat` + `is_custom_model: true` + `provider: deepseek` + **`x-app-id` 头** | **200** `task_created` → `model_config` → `tool_cache_data` → `agent_status` → 再报 `unknown agent type: chat`（render 阶段） |
+| 同组合但**不**带 `x-app-id` | 200 但只回一个 `error`（`x-app-id is nil`） |
 
-⇒ **`[U002]` 是「非官方 `agent/v3` 路径」的准入拒绝**（与账号、凭证、请求形状、体积、版本号、出口都无关）。
-账号本身可用：同账号在 `cue_agent/v3` 与 `ide/v1` 家族上都通过了准入。
+**结论（最终版）**：
 
-**下一步（未做）**：把对话改走 `api/ide/v1/llm_raw_chat` 或 `api/cue_agent/v3/create_agent_task`，
-需要逆向这两个端点的**请求/响应 schema**（官方是 AES-256-GCM 载荷 + `X-Request-Pin`/`X-Requested-At`，
-但 `cue_agent` 对 **plaintext JSON 也接受**，会先做参数校验 —— 这对移植是有利的）。
-这是**协议级移植**，不是修 bug 的小改；开工前必须先确认上游是否长期封 `agent/v3`。
+1. **403 `[U002]` 由 `agent_type: "solo_agent"` 触发** —— 该取值现在被网关拒绝；同一路径换任何别的 `agent_type` 都能过准入。
+   ⇒ **不是账号被限、不是路径黑名单、不是请求形状/体积/版本/出口。**
+2. `agent/v3` 与 `cue_agent/v3` 是**两个家族**：`cue_agent` 是官方 cue（内联）用的，`agent/v3` 是 chat 家族（`agent_type: chat` 能一路走到 render）。
+3. `agent/v3` + `agent_type: chat` 目前卡在 `failed to render user input message: unknown agent type: chat`
+   ⇒ 还差 render 阶段的形状（很可能要发 `agent_type` 之外的东西，或该家族另有约定）。
+4. 官方 solo 走 `cue_agent/v3`，但它对 body 只回**统一的** `param is invalid`（不点名），需要继续逆向官方 `v3Body` 形状才能对齐。
+
+**下一步**：优先把 `agent_type` 从 `solo_agent` 改掉并补齐 `x-app-id`，再看 `chat` 家族缺什么（这比换端点小得多）；
+`cue_agent` 路线留作备选（需逆向官方 body）。
 
 ### 测试与反向验证
 
