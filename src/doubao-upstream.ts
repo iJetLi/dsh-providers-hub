@@ -382,9 +382,15 @@ function doubaoMenuModeOf(record: Record<string, unknown>): DoubaoModeId | undef
   if (direct !== undefined) return direct
   if (record.default_conversation_mode === 'office') return '3'
   const agentMode = record.agent_mode
-  if ((agentMode === 1 || agentMode === '1')
-    && record.model_item_key === undefined
-    && record.item_list === undefined) {
+  /**
+   * ⚠️ 判据只用「**不是模型行**」，**不要**再加 `item_list === undefined`
+   * （PR #332 的实测写法，2026-12-27）：工作菜单节点自身也可能带 `item_list`，
+   * 多加一条会让这类菜单认不出来、退回对话模式。
+   * 模型行一定带非空 `model_item_key`，这一条已足够把模型行排除在外。
+   */
+  const hasModelKey = (typeof record.model_item_key === 'string' || typeof record.model_item_key === 'number')
+    && record.model_item_key !== ''
+  if ((agentMode === 1 || agentMode === '1') && !hasModelKey) {
     return '3'
   }
   return undefined
@@ -443,7 +449,6 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
      * 多个候选取**首个有值的**（同一 key 的候选通常是同一模型的不同入口，
      * 窗口量一致；真不一致时取首个而不是最小值 —— 取最小会把可用容量压到最保守，
      * 反而让本可以用的长上下文模型被拒绝）。 */
-    const contextWindow = rows.find((row) => row.contextWindow !== undefined)?.contextWindow
     const menu = rows.filter((row) => row.menuMode !== undefined)
     const candidates = menu.length > 0 ? menu : rows
     const modeOf = (row: Appearance): DoubaoModeId => row.menuMode ?? row.defaultMode ?? '1'
@@ -468,6 +473,13 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
       : candidates.filter((row) => modeOf(row) === '1').length > 0
         ? candidates.filter((row) => modeOf(row) === '1')
         : candidates
+    /**
+     * ⚠️ 窗口量**先看选中的行**，再退到全部行（采纳 PR #332 的修正）：
+     * 同一 key 在对话菜单与工作菜单下的 `total_window_size` 可能不同，
+     * 先取 `rows` 会让「没被选中的那套菜单」的窗口压过真实路由的窗口。
+     */
+    const contextWindow = chosen.find((row) => row.contextWindow !== undefined)?.contextWindow
+      ?? rows.find((row) => row.contextWindow !== undefined)?.contextWindow
     const ids = new Set(chosen.flatMap(row => row.itemId === undefined ? [] : [row.itemId]))
     const itemId = ids.size === 1 ? [...ids][0] : undefined
     const declarations = chosen.filter((row) => !row.referenceOnly)

@@ -176,6 +176,49 @@ describe('doubao model catalog parsing', () => {
       })
     })
 
+    /**
+     * ⚠️ 采纳 PR #332 的判据（2026-12-27）：工作菜单节点**自身也可能带 `item_list`**。
+     * 旧写法多加了 `item_list === undefined` 条件 ⇒ 这类菜单认不出来、退回对话模式。
+     * 判据只需「不是模型行」（模型行必带非空 `model_item_key`）。
+     */
+    it('★★ 工作菜单节点自身带 item_list 时仍要认出（PR #332 判据）', () => {
+      const models = doubaoRemoteModels({
+        mode_list: {
+          item_list: [
+            { mode_id: '1', model_list: { item_list: [{ ...withEfforts, item_id: 7 }] } },
+            {
+              agent_mode: 1,
+              show_reasoning_effort: true,
+              item_list: [{ ...withEfforts, item_id: 10003 }],
+            },
+          ],
+        },
+      })
+      expect(models).toHaveLength(1)
+      expect(models[0]).toMatchObject({ key: 'shared', modeId: '3', itemId: 10003 })
+    })
+
+    /**
+     * ⚠️ 同一 key 在不同菜单下的 `total_window_size` 可能不同（PR #332）。
+     * 窗口量必须取**选中的那套菜单**，不能被没被选中的对话菜单压过。
+     */
+    it('★★ 窗口量取自被选中的工作菜单行，而不是对话菜单行', () => {
+      const withWindow = (window: number, itemId: number) => ({
+        ...withEfforts,
+        item_id: itemId,
+        model_extra_params: { total_window_size: window },
+      })
+      const models = doubaoRemoteModels({
+        mode_list: {
+          item_list: [
+            { mode_id: '1', model_list: { item_list: [withWindow(131_072, 7)] } },
+            { mode_id: '3', model_list: { item_list: [withWindow(1_048_576, 10002)] } },
+          ],
+        },
+      })
+      expect(models[0]).toMatchObject({ key: 'shared', modeId: '3', itemId: 10002, contextWindow: 1_048_576 })
+    })
+
     it('★ 只有对话菜单时也产出 modeId=3（路由与请求体同源）', () => {
       const models = doubaoRemoteModels({
         mode_list: { item_list: [{ mode_id: '1', model_list: { item_list: [{ ...model, item_id: 0 }] } }] },
