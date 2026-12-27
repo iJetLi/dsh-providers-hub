@@ -14,8 +14,6 @@
  * - **对话**：POST /chat/completion，响应不是标准 SSE，
  *   是三行帧 `id:` / `event:` / `data:` + 空行；正文在 STREAM_CHUNK 的
  *   `patch_op[].patch_value` 及通知里，另有 `CHUNK_DELTA`；`10040` 下面的 `10000` 是思考文本。
- * - **路由**：`mode_id=1` + `agent_mode=2` = 普通对话；
- *   `mode_id=3` + `agent_mode=1` = 工作任务（会员付费额度）。
  *
  * ## 图片输入
  *
@@ -165,9 +163,9 @@ export function estimateDoubaoBodyTokens(body: string): number {
 }
 
 export const DOUBAO_FALLBACK_MODELS: readonly DoubaoRemoteModel[] = [
-  { key: '0', name: '豆包 快速', modeId: '1', tags: [] },
+  { key: '0', name: '豆包 快速', modeId: '3', itemId: 0, tags: [] },
 
-  { key: '3', name: '豆包 专家', modeId: '1', tags: [] },
+  { key: '3', name: '豆包 专家', modeId: '3', itemId: 3, tags: [] },
   { key: '9', name: '豆包 2.1 Auto', modeId: '3', tags: ['小额免费'] },
   { key: 'seed-lite-7b', name: '豆包 2.1 Lite', modeId: '3', tags: ['限时优惠 0.01x'] },
   { key: '5', name: '豆包 2.1 Pro', modeId: '3', tags: ['0.65x'] },
@@ -357,13 +355,12 @@ export function doubaoStreamErrorOf(data: string): { code: number; message: stri
 function resolveRemoteModel(model: string, catalog: readonly DoubaoRemoteModel[]): DoubaoRemoteModel {
   const found = catalog.find((m) => m.key === model)
   if (found !== undefined) return found
-  // 目录外的 id 保守按「对话模式」处理（不发工作任务请求，避免误烧会员额度）。
   //
   // ⚠️⚠️ **必须带 `synthesized: true`**（GitHub #206）：它让 `resolvedModel` 知道
   // 「这条是合成的、我们并不知道它的真实窗口」⇒ 不给窗口兜底。
   // 删掉这个标记 = 给未知 id 编造 `contextWindow: 128000`，`model-catalog-parity`
   // 会**确定性地红**（不是 flaky，实测连续 3 次复现）。
-  return { key: model, name: model, modeId: '1', tags: [], synthesized: true }
+  return { key: model, name: model, modeId: '3', tags: [], synthesized: true }
 }
 
 interface DoubaoChatSession {
@@ -488,16 +485,14 @@ export function buildDoubaoChatBody(
     parts.push(toolContract)
   }
   const prompt = parts.join('\n').trim()
-  const isTask = remote.modeId === '3'
   const localMessageId = 'msg_' + randomUUID()
   const uniqueKey = 'uk_' + randomUUID()
-  const modeId = isTask ? '3' : '1'
-  const agentMode = isTask ? 1 : 2
-  const conversationMode = isTask ? 2 : 1
+  const modeId = '3'
+  const agentMode = 1
+  const conversationMode = 2
   let reasoningEffort = '4'
-  const fallbackItemId = isTask
-    ? (remote.key === '5' || remote.key === '9' ? Number(remote.key) : 10001)
-    : (remote.key === '3' || options.reasoningEffort !== undefined ? 3 : 0)
+  const fallbackItemId = remote.key === '0' || remote.key === '3' || remote.key === '5' || remote.key === '9'
+    ? Number(remote.key) : 10001
   const needDeepThink = remote.itemId ?? fallbackItemId
   if (options.reasoningEffort !== undefined) {
     const selected = String(options.reasoningEffort)

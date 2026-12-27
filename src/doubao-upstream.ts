@@ -385,7 +385,13 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
     }
     if (typeof node !== 'object' || node === null) return
     const record = node as Record<string, unknown>
-    const mode = doubaoModeId(record.mode_id) ?? menuMode
+    const declaredMode = doubaoModeId(record.mode_id)
+    const hasModelKey = (typeof record.model_item_key === 'string' || typeof record.model_item_key === 'number')
+      && record.model_item_key !== ''
+    const inferredMode = declaredMode === undefined && !hasModelKey
+      && (record.agent_mode === 1 || record.agent_mode === '1' || record.default_conversation_mode === 'office')
+      ? '3' : undefined
+    const mode = declaredMode ?? inferredMode ?? menuMode
     const enabled = typeof record.show_reasoning_effort === 'boolean' ? record.show_reasoning_effort : reasoningEnabled
     const key = record.model_item_key
     if ((typeof key === 'string' || typeof key === 'number') && key !== '') {
@@ -418,19 +424,17 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
      * 多个候选取**首个有值的**（同一 key 的候选通常是同一模型的不同入口，
      * 窗口量一致；真不一致时取首个而不是最小值 —— 取最小会把可用容量压到最保守，
      * 反而让本可以用的长上下文模型被拒绝）。 */
-    const contextWindow = rows.find((row) => row.contextWindow !== undefined)?.contextWindow
     const menu = rows.filter((row) => row.menuMode !== undefined)
     const candidates = menu.length > 0 ? menu : rows
     const modeOf = (row: Appearance): DoubaoModeId => row.menuMode ?? row.defaultMode ?? '1'
-    const modes = new Set(candidates.filter((row) => row.menuMode !== undefined || row.defaultMode !== undefined).map(modeOf))
-    const defaults = new Set(candidates.flatMap((row) => row.defaultMode === undefined ? [] : [row.defaultMode]))
-    const preferred = defaults.size === 1 ? [...defaults][0] : undefined
-    // Prefer an unambiguous default present in the menu. On conflict, avoid task billing if chat exists.
-    const modeId = preferred !== undefined && modes.has(preferred) ? preferred : modes.has('1') || !modes.has('3') ? '1' : '3'
-    const chosen = candidates.filter((row) => modeOf(row) === modeId)
+    const workRows = candidates.filter((row) => modeOf(row) === '3')
+    const chosen = workRows.length > 0 ? workRows : candidates
+    const contextWindow = chosen.find((row) => row.contextWindow !== undefined)?.contextWindow
+      ?? rows.find((row) => row.contextWindow !== undefined)?.contextWindow
+    const modeId: DoubaoModeId = '3'
     const ids = new Set(chosen.flatMap(row => row.itemId === undefined ? [] : [row.itemId]))
     const itemId = ids.size === 1 ? [...ids][0] : undefined
-    const declarations = chosen.filter((row) => !row.referenceOnly)
+    const declarations = workRows.filter((row) => !row.referenceOnly)
     const reasoning = declarations[0]?.reasoning
     // Conflicting descriptions of the same route are not a reliable capability declaration.
     // ⚠️ JSON.stringify 比较对 key 顺序敏感：同一份内容 key 顺序不同也会按「冲突」处理

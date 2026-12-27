@@ -107,17 +107,71 @@ describe('doubao model catalog parsing', () => {
     expect(disabled[0].reasoning).toBeUndefined()
   })
 
-  it('does not transfer task efforts to a default chat route, regardless of menu order', () => {
+  it('prefers work mode over a chat menu for itemId and reasoning, regardless of menu order', () => {
     const model = { model_item_key: 'shared', name: 'Shared', default_mode: 1 }
-    const chat = { mode_id: '1', show_reasoning_effort: false, model_list: { item_list: [model] } }
+    const chat = { mode_id: '1', show_reasoning_effort: true, model_list: { item_list: [{
+      ...model, item_id: 3, reasoning_effort_config: { option_list: [{ level: 5, name: '高' }] },
+    }] } }
     const task = { mode_id: '3', show_reasoning_effort: true, model_list: { item_list: [{
-      ...model, reasoning_effort_config: { option_list: [{ level: 7, name: '最高' }] },
+      ...model, item_id: 10002, reasoning_effort_config: { option_list: [{ level: 7, name: '最高' }] },
     }] } }
     for (const modes of [[chat, task], [task, chat]]) {
       expect(doubaoRemoteModels({ mode_list: { item_list: modes } })).toEqual([
-        { key: 'shared', name: 'Shared', modeId: '1', tags: [] },
+        {
+          key: 'shared', name: 'Shared', modeId: '3', itemId: 10002, tags: [],
+          reasoning: { efforts: [{ id: '7', name: '最高' }] },
+        },
       ])
     }
+  })
+
+  it('keeps chat-only models routable in work mode with their own itemId but no reasoning', () => {
+    const item = { model_item_key: '3', item_id: 3, name: '豆包 专家', default_mode: 1 }
+    const chat = { mode_id: '1', show_reasoning_effort: false, model_list: { item_list: [item] } }
+    expect(doubaoRemoteModels({ mode_list: { item_list: [chat] } })).toEqual([
+      { key: '3', name: '豆包 专家', modeId: '3', itemId: 3, tags: [] },
+    ])
+  })
+
+  it('infers work mode from agent_mode or office conversation mode when mode_id is absent', () => {
+    for (const marker of [{ agent_mode: 1 }, { agent_mode: '1' }, { default_conversation_mode: 'office' }]) {
+      const models = doubaoRemoteModels({ mode_list: { item_list: [{
+        ...marker,
+        show_reasoning_effort: true,
+        model_list: { item_list: [{
+          model_item_key: 'person-flash', name: 'Flash',
+          reasoning_effort_config: { option_list: [{ level: 3, name: '低' }] },
+        }] },
+      }] } })
+      expect(models).toEqual([{
+        key: 'person-flash', name: 'Flash', modeId: '3', tags: [],
+        reasoning: { efforts: [{ id: '3', name: '低' }] },
+      }])
+    }
+  })
+
+  it('keeps work-mode reasoning efforts when brief_list also contains top-level model_list copies', () => {
+    const item = {
+      model_item_key: 'person-deepseek-v4-1-flash-261017',
+      item_id: 10001,
+      name: 'DeepSeek V4.1 Flash',
+      default_mode: '3',
+      reasoning_effort_config: { option_list: [{ level: 3, name: '低' }, { level: 7, name: '最高' }] },
+    }
+    const models = doubaoRemoteModels({
+      menu_conf_v2: {
+        mode_list: { item_list: [{ mode_id: '3', show_reasoning_effort: true, model_list: { item_list: [item] } }] },
+        model_list: { item_list: [item] },
+      },
+    })
+    expect(models).toEqual([{
+      key: 'person-deepseek-v4-1-flash-261017',
+      name: 'DeepSeek V4.1 Flash',
+      modeId: '3',
+      itemId: 10001,
+      tags: [],
+      reasoning: { efforts: [{ id: '3', name: '低' }, { id: '7', name: '最高' }] },
+    }])
   })
 
   describe('模型目录同时包含完整项和引用项', () => {
@@ -255,18 +309,38 @@ describe('doubao stream frame parsing', () => {
 })
 
 describe('doubao chat body', () => {
-  it('routes chat models to agent_mode 2 / mode_id 1', () => {
+  it('routes key 0 to work mode with all routing fields', () => {
     const body = JSON.parse(buildDoubaoChatBody({ provider: 'doubao', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], model: '0' }, DOUBAO_FALLBACK_MODELS[0]!))
-    expect(body.option.agent_mode).toBe(2)
-    expect(body.option.conversation_init_ext.mode_id).toBe('1')
+    expect(body.option.agent_mode).toBe(1)
+    expect(body.option.conversation_mode).toBe(2)
+    expect(body.option.conversation_init_ext.mode_id).toBe('3')
     expect(body.option.conversation_init_ext.model_item_key).toBe('0')
+    expect(body.option.aggregate_params).toMatchObject({ mode_id: '3', agent_mode: '1', conversation_mode: '2' })
+    expect(body.ext.agent_mode).toBe('1')
+    expect(body.option.need_deep_think).toBe(0)
+    expect(body.ext.use_deep_think).toBe('0')
+    expect(body.option.general_task_param).toBeUndefined()
+    expect(body.ext.general_task_param).toBeUndefined()
   })
 
   it('routes task models to agent_mode 1 / mode_id 3', () => {
-    const model = DOUBAO_FALLBACK_MODELS.find((m) => m.modeId === '3')!
+    const model = DOUBAO_FALLBACK_MODELS.find((m) => m.key === '5')!
     const body = JSON.parse(buildDoubaoChatBody({ provider: 'doubao', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], model: model.key }, model))
     expect(body.option.agent_mode).toBe(1)
+    expect(body.option.conversation_mode).toBe(2)
     expect(body.option.conversation_init_ext.mode_id).toBe('3')
+    expect(body.option.aggregate_params).toMatchObject({ mode_id: '3', agent_mode: '1', conversation_mode: '2' })
+    expect(body.ext.agent_mode).toBe('1')
+    expect(body.option.need_deep_think).toBe(5)
+    expect(body.ext.use_deep_think).toBe('5')
+  })
+
+  it('all fallback models use work mode and preserve itemId routing', () => {
+    for (const model of DOUBAO_FALLBACK_MODELS) {
+      expect(model.modeId).toBe('3')
+    }
+    expect(DOUBAO_FALLBACK_MODELS.find((m) => m.key === '0')?.itemId).toBe(0)
+    expect(DOUBAO_FALLBACK_MODELS.find((m) => m.key === '3')?.itemId).toBe(3)
   })
 
   it('uses the independent task-mode deep-think switch with an explicit effort', () => {
@@ -286,10 +360,17 @@ describe('doubao chat body', () => {
   ] as const)('未选思考档位时，离线目录仍按 %s 路由', (key, itemId) => {
     const model = DOUBAO_FALLBACK_MODELS.find((m) => m.key === key)!
     const body = JSON.parse(buildDoubaoChatBody({ ...options, model: key }, model))
+    expect(body.option.agent_mode).toBe(1)
+    expect(body.option.conversation_mode).toBe(2)
+    expect(body.option.conversation_init_ext.mode_id).toBe('3')
+    expect(body.option.aggregate_params).toMatchObject({ mode_id: '3', agent_mode: '1', conversation_mode: '2' })
+    expect(body.ext.agent_mode).toBe('1')
     expect(body.option.need_deep_think).toBe(itemId)
     expect(body.ext.use_deep_think).toBe(String(itemId))
     expect(body.option.conversation_init_ext.reasoning_effort).toBe('4')
     expect(body.option.model_config.model_item_key).toBe(key)
+    expect(body.option.general_task_param).toBeUndefined()
+    expect(body.ext.general_task_param).toBeUndefined()
   })
 
   it('只从所选模式读取 item_id，其它模式不参与', () => {
@@ -350,7 +431,7 @@ describe('doubao chat body', () => {
     expect(body.ext.use_deep_think).toBe('0')
   })
 
-  it('chat 模式显式思考档位走 fallbackItemId=3', () => {
+  it('显式思考档位对非数字 key 走工作模式 fallbackItemId=10001', () => {
     const key = 'chat-with-efforts'
     const model = {
       key,
@@ -365,13 +446,38 @@ describe('doubao chat body', () => {
       reasoningEffort: '7' as GenerateOptions['reasoningEffort'],
     }
     const body = JSON.parse(buildDoubaoChatBody(selected, model))
-    expect(body.option.agent_mode).toBe(2)
-    expect(body.option.conversation_init_ext.mode_id).toBe('1')
-    expect(body.option.need_deep_think).toBe(3)
-    expect(body.ext.use_deep_think).toBe('3')
+    expect(body.option.agent_mode).toBe(1)
+    expect(body.option.conversation_mode).toBe(2)
+    expect(body.option.conversation_init_ext.mode_id).toBe('3')
+    expect(body.option.aggregate_params).toMatchObject({ mode_id: '3', agent_mode: '1', conversation_mode: '2' })
+    expect(body.ext.agent_mode).toBe('1')
+    expect(body.option.need_deep_think).toBe(10001)
+    expect(body.ext.use_deep_think).toBe('10001')
     expect(body.option.conversation_init_ext.reasoning_effort).toBe('7')
     expect(body.option.model_config.reasoning_effort).toBe('7')
     expect(body.option.aggregate_params.reasoning_effort).toBe('7')
+  })
+
+  it('routes out-of-catalog synthesized model to work mode without fabricating contextWindow', async () => {
+    const adapter = new DoubaoAdapter({
+      credentialRef: credentialRef('DOUBAO_TEST'),
+      slots: async () => [{ accountId: 'test', credential: { cookie: 'sessionid=test' } }],
+      fetchImpl: async (url) => String(url).includes(DOUBAO_BRIEF_LIST_PATH)
+        ? Response.json({ code: 0, data: {} })
+        : new Response('', { status: 500 }),
+    })
+    const resolved = await adapter.resolveModel('doubao', 'totally-unknown-model')
+    expect(resolved.context).toBeUndefined()
+    const body = JSON.parse(buildDoubaoChatBody({ ...options, model: 'totally-unknown-model' }, {
+      key: 'totally-unknown-model', name: 'totally-unknown-model', modeId: '3', tags: [], synthesized: true,
+    }))
+    expect(body.option.agent_mode).toBe(1)
+    expect(body.option.conversation_mode).toBe(2)
+    expect(body.option.conversation_init_ext.mode_id).toBe('3')
+    expect(body.option.aggregate_params).toMatchObject({ mode_id: '3', agent_mode: '1', conversation_mode: '2' })
+    expect(body.ext.agent_mode).toBe('1')
+    expect(body.option.need_deep_think).toBe(10001)
+    expect(body.ext.use_deep_think).toBe('10001')
   })
 
   it('itemId 驱动路由，显式思考档位独立校验并写入三处', () => {

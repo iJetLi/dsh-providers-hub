@@ -192,7 +192,7 @@ describe('★★★ 工具契约只在首轮 / 工具清单变化时重发（202
   })
 
   it('旧会话缓存没有工具签名 ⇒ 保守补发一次契约；首轮无工具 ⇒ 不产生空契约', () => {
-    const chatModel = DOUBAO_FALLBACK_MODELS.find((model) => model.modeId === '1')!
+    const chatModel = DOUBAO_FALLBACK_MODELS.find((model) => model.key === '0')!
     const legacy = JSON.parse(buildDoubaoChatBody({
       provider: 'doubao',
       model: chatModel.key,
@@ -261,6 +261,11 @@ describe('★★★ 豆包带工具不再 fail-fast（2026-12-17）', () => {
 
     expect(body.option.conversation_init_ext.mode_id).toBe('3')
     expect(body.option.agent_mode).toBe(1)
+    expect(body.option.conversation_mode).toBe(2)
+    expect(body.option.aggregate_params).toMatchObject({ mode_id: '3', agent_mode: '1', conversation_mode: '2' })
+    expect(body.ext.agent_mode).toBe('1')
+    expect(body.option.need_deep_think).toBe(10001)
+    expect(body.ext.use_deep_think).toBe('10001')
     expect(body.option.general_task_param).toBeUndefined()
     expect(body.ext.general_task_param).toBeUndefined()
     expect(body.option.unique_key).toMatch(/^uk_/)
@@ -279,7 +284,7 @@ describe('★★★ 豆包带工具不再 fail-fast（2026-12-17）', () => {
     expect(seenPaths.some((p) => p.startsWith('/alice/office/tool_local/'))).toBe(false)
   })
 
-  it('聊天模式带工具：提示词模拟可调用任何声明工具，但不发 general_task_param、不轮询 tool_local', async () => {
+  it('key 0 带工具：提示词模拟可调用任何声明工具，不轮询 tool_local，并走统一工作模式', async () => {
     const chatBodies: Array<Record<string, any>> = []
     const seenPaths: string[] = []
     const fetchImpl = vi.fn(async (input: unknown, init?: { body?: unknown }) => {
@@ -302,6 +307,13 @@ describe('★★★ 豆包带工具不再 fail-fast（2026-12-17）', () => {
     const body = chatBodies[0]!
     expect(body.option.general_task_param).toBeUndefined()
     expect(body.ext.general_task_param).toBeUndefined()
+    expect(body.option.agent_mode).toBe(1)
+    expect(body.option.conversation_mode).toBe(2)
+    expect(body.option.conversation_init_ext.mode_id).toBe('3')
+    expect(body.option.aggregate_params).toMatchObject({ mode_id: '3', agent_mode: '1', conversation_mode: '2' })
+    expect(body.ext.agent_mode).toBe('1')
+    expect(body.option.need_deep_think).toBe(0)
+    expect(body.ext.use_deep_think).toBe('0')
     expect(body.messages[0].content_block[0].content.text_block.text).toContain('doubao-tool')
     expect(blocks).toEqual([expect.objectContaining({ type: 'tool-call', name: 'read' })])
     expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
