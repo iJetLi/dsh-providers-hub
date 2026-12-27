@@ -10,6 +10,7 @@
  */
 
 import { getChannelFetcher } from './channel-http-client.js'
+import { qwenworkGatewayHeaders } from './qwenwork.js'
 import type { ClaimOutcome } from './credits.js'
 
 /** 千问办公每日任务（EXECUTION）签到选项。 */
@@ -154,15 +155,11 @@ function isBrowserExecutableExec(t: Record<string, unknown>): boolean {
   )
 }
 
-function resolveGatewayBaseUrl(product: { readonly origin: string; readonly gatewayBaseUrl?: string }): string {
-  if (typeof product.gatewayBaseUrl === 'string' && product.gatewayBaseUrl !== '') {
-    return product.gatewayBaseUrl.replace(/\/+$/, '')
+function resolveGatewayBaseUrl(product: { readonly gatewayBaseUrl: string }): string {
+  if (typeof product.gatewayBaseUrl !== 'string' || product.gatewayBaseUrl === '') {
+    throw new Error('千问办公缺少 gatewayBaseUrl，无法确定任务中心网关地址')
   }
-  const origin = product.origin.replace(/\/+$/, '')
-  const host = origin.replace(/^https?:\/\//i, '').split('/')[0].toLowerCase()
-  if (host === 'qwenwork.cn' || host.endsWith('.qwenwork.cn')) return 'https://gateway.qwenwork.cn'
-  if (host === 'qwenwork.ai' || host.endsWith('.qwenwork.ai')) return 'https://gateway.qwenwork.ai'
-  return origin
+  return product.gatewayBaseUrl.replace(/\/+$/, '')
 }
 
 /**
@@ -170,7 +167,7 @@ function resolveGatewayBaseUrl(product: { readonly origin: string; readonly gate
  * 单轮最多确认 3 个任务；连续 2 个未确认立即止损，避免无效刷写。
  */
 export function createQwenworkTaskCheckin(
-  product: { readonly id: string; readonly origin: string; readonly gatewayBaseUrl?: string },
+  product: { readonly id: string; readonly origin: string; readonly gatewayBaseUrl: string; readonly userAgent: string },
   fetcher?: typeof fetch,
   options?: QwenworkTaskCheckinOptions,
 ): QwenworkTaskCheckin {
@@ -286,10 +283,7 @@ export function createQwenworkTaskCheckin(
     const accessToken = readAccessToken(credential)
     if (accessToken === '') throw new Error('千问办公凭据缺少 access_token')
     const doFetch = fetcher ?? getChannelFetcher(product.id, call?.accountId ?? '')
-    const authHeaders: Record<string, string> = {
-      Authorization: 'Bearer ' + accessToken,
-      Accept: 'application/json',
-    }
+    const authHeaders = qwenworkGatewayHeaders(product, accessToken)
 
     let listRes: Response
     try {
@@ -335,13 +329,9 @@ export function createQwenworkTaskCheckin(
       return { kind: 'failed', code: 401, message: '千问办公凭据缺少 access_token' }
     }
     const doFetch = fetcher ?? getChannelFetcher(product.id, call?.accountId ?? '')
-    const authHeaders: Record<string, string> = {
-      Authorization: 'Bearer ' + accessToken,
-      Accept: 'application/json',
-    }
-    const postHeaders: Record<string, string> = {
-      ...authHeaders,
-      'Content-Type': 'application/json',
+    const authHeaders = qwenworkGatewayHeaders(product, accessToken)
+    const postHeaders = {
+      ...qwenworkGatewayHeaders(product, accessToken, { jsonBody: true }),
       'X-Marketing-CSRF': '1',
     }
 
@@ -385,7 +375,7 @@ export function createQwenworkTaskCheckin(
     let unconfirmedTotal = 0
     // STARTED 且 completion_rewards 未结算的「疑似满额候选」计数：仅记录诊断，绝不直接据此判满额。
     let unconfirmedStarted = 0
-    // 单轮尝试上限（Spec T1.2 L66）：min(executable.length, DAILY_QUOTA - doneToday)，避免满额后乱刷。
+    // 单轮尝试上限（Spec T1.2）：min(executable.length, DAILY_QUOTA - doneToday)，避免满额后乱刷。
     const maxAttemptsThisRound = Math.max(0, Math.min(executable.length, DAILY_QUOTA - doneToday))
     let attemptsThisRound = 0
     let limitReached = false
@@ -625,7 +615,7 @@ export function createQwenworkTaskCheckin(
       }
     }
 
-    // 循环结束后的最终精确复核（Spec T1.2 L68-69）：本轮刚确认结算的 freshCompletedCount 个
+    // 循环结束后的最终精确复核（Spec T1.2）：本轮刚确认结算的 freshCompletedCount 个
     // 任务在初次列表快照里可能仍是 STARTED，直接重查列表会漏算；因此按
     // `finalTodayCompleted = doneToday + freshCompletedCount` 合成保守下线（只增不减），
     // 并重算一次 countTodayCompleted 与合成值取 max，确保本轮完成 3 个时 finalTodayCompleted >= 3。

@@ -416,7 +416,7 @@ describe('fetchQwenworkBalanceDetailed', () => {
     expectConservation(result.balance!)
   })
 
-  it('19. Spec L101：无时区 YYYY-MM-DD HH:mm:ss 的 valid_to 按 +08:00 解析（带时区 ISO 仍走 Date.parse）', async () => {
+  it('19. 无时区 YYYY-MM-DD HH:mm:ss 的 valid_to 按 +08:00 解析（带时区 ISO 仍走 Date.parse）', async () => {
     const wallets = clone(walletsFixture) as any
     wallets.data.daily_credits.total_balance = 0
     wallets.data.monthly_credits.total_balance = 100
@@ -433,7 +433,7 @@ describe('fetchQwenworkBalanceDetailed', () => {
     expectConservation(result.balance!)
   })
 
-  it('20. Spec L100：回退三档包继承各档位非过期钱包的最大 deductionEndTime，过期钱包不参与继承', async () => {
+  it('20. 回退三档包继承各档位非过期钱包的最大 deductionEndTime，过期钱包不参与继承', async () => {
     const wallets = clone(walletsFixture) as any
     const futureA = '2099-01-01T00:00:00+08:00'
     const futureB = '2099-06-01T00:00:00+08:00'
@@ -467,7 +467,7 @@ describe('fetchQwenworkBalanceDetailed', () => {
   })
 })
 
-describe('积分属性测试（Spec L114，固定种子 PRNG 10,000 轮）', () => {
+describe('积分属性测试（固定种子 PRNG 10,000 轮）', () => {
   function mulberry32(seed: number): () => number {
     let a = seed >>> 0
     return () => {

@@ -13,7 +13,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 /**
- * 只读核查结论（src/aggregate-expiry.ts 的 sharedPackageExpiry，L1360-L1404）：
+ * 只读核查结论（src/aggregate-expiry.ts 的 sharedPackageExpiry）：
  * 遍历 balance.packages 时只统计 `pkg.active === true` 且 `pkg.remaining > 0` 的包；
  * `deductionEndTime` 有效且 > Date.now() 时参与取最早到期时刻，已过期的包会被跳过。
  * 因此 qwenworkExpiry 复用 sharedPackageExpiry，无需修改 aggregate-expiry.ts：

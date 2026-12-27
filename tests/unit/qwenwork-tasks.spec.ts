@@ -5,6 +5,7 @@ const product: Parameters<typeof createQwenworkTaskCheckin>[0] = {
   id: 'qwenwork',
   origin: 'https://qwenwork.example.test',
   gatewayBaseUrl: 'https://gateway.example.test',
+  userAgent: 'QwenWork/2.9.1 (Windows; x64)',
 }
 const credential = { access_token: 'test-access-token' }
 
@@ -985,5 +986,34 @@ describe('createQwenworkTaskCheckin', () => {
       expect(res.delayedMessage ?? '').toContain('今日额度已满')
       expect(res.delayedMessage ?? '').not.toContain('尚未领满')
     }
+  })
+})
+
+
+describe('Standards 审查修复：请求头统一与动态 base_url', () => {
+  it('任务中心请求统一带网关头（User-Agent / x-client-source / x-mule-language）', async () => {
+    const seen: Array<Record<string, string>> = []
+    const spy = vi.fn(async (_input: unknown, init?: RequestInit) => {
+      const headers: Record<string, string> = {}
+      new Headers(init?.headers).forEach((v, k) => { headers[k.toLowerCase()] = v })
+      seen.push(headers)
+      const url = String(_input)
+      if (url.includes('/task-center/tasks')) return jsonResponse({ tasks: [] })
+      return jsonResponse({})
+    })
+    const prod = { ...product, userAgent: 'QwenWork/2.9.1 (Windows; x64)' }
+    const checkin = createQwenworkTaskCheckin(prod, spy as unknown as typeof fetch, { sleep: async () => {} })
+    await checkin.status(credential).catch(() => {})
+    expect(seen.length).toBeGreaterThan(0)
+    for (const h of seen) {
+      expect(h['user-agent']).toBe('QwenWork/2.9.1 (Windows; x64)')
+      expect(h['x-client-source']).toBe('desktop')
+      expect(h['x-mule-language']).toBe('zh-CN')
+    }
+  })
+
+  it('gatewayBaseUrl 缺失时直接抛错，绝不回退写死的默认地址', () => {
+    const prod = { id: 'qwenwork', origin: 'https://qwenwork.cn' } as unknown as Parameters<typeof createQwenworkTaskCheckin>[0]
+    expect(() => createQwenworkTaskCheckin(prod)).toThrow(/gatewayBaseUrl/)
   })
 })

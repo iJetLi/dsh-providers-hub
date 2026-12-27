@@ -63,7 +63,7 @@
 - **T1 → T2**：`POST {gatewayBaseUrl}/api/desktop-sessions` 换 T2 MaaS 临时密钥，响应返回 `access_token` 与 `base_url`（MaaS 地址）。
 - **动态 `base_url`**：国内实测 T2 下发 `base_url` 为 `https://api9.qwenwork.cn`（带分片编号 `api9`）。代码里**没有任何写死的 MaaS 默认地址 / 兜底地址**：`mintDesktopSession` 要求响应必须带 `base_url`（缺失直接抛错），`normalizeMaasBaseUrl` 只做「去掉末尾 `/` 与 `/v1` + 必须是 http/https」的规范化，结果作为 `MaasSessionCredential.baseUrl` 缓存在 broker 的会话缓存里。
 - **T2 轮换**：在 `ttl` 过半（`ttl/2`）时调用 `POST {baseUrl}/v1/access-tokens/exchange`（`baseUrl` 来自 T2 缓存的 `MaasSessionCredential.baseUrl`）轮换 T2（路径字面量 `/v1/access-tokens/exchange` 在 `src/qwenwork-maas.ts` 的 `QwenworkMaasSessionBroker.exchangeAccessToken` 内），避免推理中途令牌过期。
-- **网关请求头统一**（`src/qwenwork.ts` 的 `qwenworkGatewayHeaders`）：`Authorization: Bearer <T1>`、`User-Agent`、`x-client-source: desktop`、`x-mule-language: zh-CN`；默认（GET，含 `fetchQwenworkCatalog` 与积分 `wallets`/`account-context` 请求）**不带 `Content-Type`**，传 `jsonBody: true`（POST 请求）时才带 `Content-Type: application/json`；`qwenwork-credits.ts` 复用该唯一 builder，不再自带副本。
+- **网关请求头统一**（`src/qwenwork.ts` 的 `qwenworkGatewayHeaders`）：`Authorization: Bearer <T1>`、`User-Agent`、`x-client-source: desktop`、`x-mule-language: zh-CN`；默认（GET，含 `fetchQwenworkCatalog` 与积分 `wallets`/`account-context` 请求）**不带 `Content-Type`**，传 `jsonBody: true`（POST 请求）时才带 `Content-Type: application/json`；`qwenwork-credits.ts` 与 `qwenwork-tasks.ts` 均复用该唯一 builder，不再自带副本。
 - **MaaS 必需请求头**（`src/qwenwork-maas.ts` 的 `maasRequestHeaders`）：
 
 | 请求头 | 取值规则 |

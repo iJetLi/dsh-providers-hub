@@ -182,7 +182,7 @@ function buildTierFallbackPackages(
     // 原本缺失或非有限数字的档位跳过，不生成「月度积分 0」之类的假包。
     if (!isFiniteNumber(tier.value)) continue
     const pkg = basePackage(tier.label, tier.value, true)
-    // 规格 L100：回退三档包时，若明细能读到该档位非过期钱包的最大 deductionEndTime，
+    // 回退三档包时，若明细能读到该档位非过期钱包的最大 deductionEndTime，
     // 继承该到期时间（不标 expiryUnknown），避免有明确到期信息的额度被折算成 NEVER；
     // 读不到（真机钱包无档位字段）或该档位已无活跃钱包时才保持原回退语义。
     const inheritedEnd = tierMaxEnds?.[tier.kind]
