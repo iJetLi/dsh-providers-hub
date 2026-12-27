@@ -1218,7 +1218,16 @@ describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审�
     root = undefined
   })
 
-  it('旧手动顺序不会覆盖侧栏 A–Z 排序，状态刷新也不会改掉用户的选择', async () => {
+  /**
+   * ⚠️ 2026-12-28 **语义反转**（Gitee IL6FBH「模型商顺序无法调整」）：
+   *
+   * 旧契约（PR #276）是「侧栏恒按显示名 A–Z，手动顺序只影响供应商开关弹窗」——
+   * 报障者嫌它把同一品牌的两家拆得很远（腾讯的 CodeBuddy / WorkBuddy）。
+   * 新契约：**`providerOrder` 非空时侧栏按它排**；为空时仍 A–Z（未拖过的用户逐字不变）。
+   *
+   * 本用例同时守住原意「状态刷新不得改掉用户的选择」。
+   */
+  it('侧栏按 providerOrder 排（非空时），状态刷新也不会改掉用户的选择', async () => {
     page = (await import('../../plugin-src/client/jet-hub.js') as unknown as { JetHubPage: (p: unknown) => unknown }).JetHubPage
     const rpcCall = async (method: string) => {
       if (method === 'provider.getOrder') {
@@ -1230,10 +1239,11 @@ describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审�
     await render({ rpcCall })
     const rows = findAll(node => typeof node.props?.['data-provider'] === 'string')
     const ids = rows.map(node => node.props['data-provider'])
-    expect(ids[0]).toBe('aggregate')
-    expect(ids.indexOf('codearts')).toBeGreaterThan(0)
-    expect(ids.indexOf('codearts')).toBeLessThan(ids.indexOf('zcode'))
-    expect(ids.slice(-2)).toEqual(['accio', 'buddy'])
+    expect(ids[0], '置顶的 aggregate 恒在最前').toBe('aggregate')
+    // 已打开段按 providerOrder：zcode → codearts
+    expect(ids.indexOf('zcode'), '自定义顺序里 zcode 在 codearts 之前').toBeLessThan(ids.indexOf('codearts'))
+    // 已关闭段（accio / buddy）同样按 providerOrder：buddy → accio
+    expect(ids.slice(-2), '已关闭段也按自定义顺序').toEqual(['buddy', 'accio'])
     const selected = () => find(node => node.props?.role === 'tab' && node.props['aria-selected'] === true)
     expect(subtreeContains(rows[1], selected()!)).toBe(true)
     selectCodeArts()

@@ -12994,7 +12994,23 @@ export function JetHubPage({ rpcCall }) {
    * 与「读取到空对象」区分：后者说明服务端确实什么都没返回，也按未读取处理。
    */
   const [providerStatuses, setProviderStatuses] = React.useState(null);
-  const railSections = React.useMemo(() => buildRailSections(PROVIDERS, providerStatuses), [providerStatuses]);
+  /**
+   * 供应商自定义显示顺序（「供应商开关」弹窗的拖拽排序，宿主持久化）。
+   *
+   * `null` = 尚未读到 / 读取失败 / 用户从未自定义 —— 三种情况展示侧都按
+   * 声明顺序渲染，界面上无法也不必区分。降级思路与 providerStatuses 一致：
+   * 顺序是**纯展示偏好**，任何一次读取失败都不该打扰用户（区别于开关状态，
+   * 那个失败会显式提示）。
+   */
+  const [providerOrder, setProviderOrder] = React.useState(null);
+  /**
+   * ⚠️ 2026-12-28（Gitee IL6FBH）：左栏也消费这份自定义顺序。
+   * 声明必须排在 `railSections` 的 `useMemo` **之前**（hook 顺序不能倒挂）。
+   */
+  const railSections = React.useMemo(
+    () => buildRailSections(PROVIDERS, providerStatuses, providerOrder),
+    [providerStatuses, providerOrder],
+  );
   const [selected, setSelected] = React.useState(railSections.channels[0]?.id ?? railSections.pinned[0]?.id);
   // 每次切换 provider 时递增版号，强制重新挂载 ProviderPanel 触发 loadAccounts
   const [version, setVersion] = React.useState(0);
@@ -13227,15 +13243,6 @@ export function JetHubPage({ rpcCall }) {
    * 一快一慢，两者缺一不可 —— 快的防重入，慢的驱动视觉）。
    */
   const providerToggleInFlightRef = React.useRef(new Set());
-  /**
-   * 供应商自定义显示顺序（「供应商开关」弹窗的拖拽排序，宿主持久化）。
-   *
-   * `null` = 尚未读到 / 读取失败 / 用户从未自定义 —— 三种情况展示侧都按
-   * 声明顺序渲染，界面上无法也不必区分。降级思路与 providerStatuses 一致：
-   * 顺序是**纯展示偏好**，任何一次读取失败都不该打扰用户（区别于开关状态，
-   * 那个失败会显式提示）。
-   */
-  const [providerOrder, setProviderOrder] = React.useState(null);
   /**
    * 排序提交进行中（与账号面板的 `reordering` 同款）。
    *

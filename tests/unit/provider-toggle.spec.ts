@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  buildRailSections,
   groupProviders,
   nextProviderOrderAfterDrop,
   nextProviderOrderAfterGroupDrop,
@@ -156,6 +157,48 @@ describe('groupProviders（左侧分组）', () => {
     const { open, closed } = groupProviders(null, {})
     expect(open).toEqual([])
     expect(closed).toEqual([])
+  })
+})
+
+describe('buildRailSections 的自定义顺序（Gitee IL6FBH）', () => {
+  const mk = (...ids) => ids.map((id) => ({ id, label: id }));
+
+  it('★ order 非空 ⇒ 左栏按它排（同一品牌两家可以相邻）', () => {
+    const providers = mk('buddy', 'workbuddy', 'qoder', 'qodercn')
+    // 用户把两个腾讯系拖到一起：workbuddy 紧跟 buddy
+    const order = ['buddy', 'workbuddy', 'qoder', 'qodercn']
+    const view = buildRailSections(providers, null, order)
+    expect(view.channels.map((p) => p.id)).toEqual(['buddy', 'workbuddy', 'qoder', 'qodercn'])
+  })
+
+  it('★ order 为空 / null / 非数组 ⇒ 仍按显示名（PR #276 口径不变）', () => {
+    const providers = mk('workbuddy', 'buddy')
+    const byName = buildRailSections(providers, null).channels.map((p) => p.id)
+    expect(byName).toEqual(buildRailSections(providers, null, null).channels.map((p) => p.id))
+    expect(byName).toEqual(buildRailSections(providers, null, []).channels.map((p) => p.id))
+    expect(byName).toEqual(buildRailSections(providers, null, 'nope').channels.map((p) => p.id))
+  })
+
+  it('★★ order 里缺失的 id 排在最后，且保持原相对次序（新渠道不得冲到最前）', () => {
+    const providers = mk('a', 'b', 'c', 'newone')
+    const view = buildRailSections(providers, null, ['c', 'a'])
+    const ids = view.channels.map((p) => p.id)
+    expect(ids[0]).toBe('c')
+    expect(ids[1]).toBe('a')
+    expect(ids.slice(2).sort(), '未登记的必须沉底').toEqual(['b', 'newone'].sort())
+  })
+
+  it('★★ 分组（open/closed）继承自定义顺序', () => {
+    const providers = mk('x', 'y', 'z')
+    const statuses = { x: { closed: false }, y: { closed: false }, z: { closed: false } }
+    const view = buildRailSections(providers, statuses, ['z', 'y', 'x'])
+    expect(view.open.map((p) => p.id)).toEqual(['z', 'y', 'x'])
+  })
+
+  it('★ order 中重复 id 只认第一次出现（脏值不放大）', () => {
+    const providers = mk('a', 'b')
+    const view = buildRailSections(providers, null, ['b', 'b', 'a'])
+    expect(view.channels.map((p) => p.id)).toEqual(['b', 'a'])
   })
 })
 
@@ -418,7 +461,9 @@ describe('providerToggleSummary（页头与弹窗的计数）', () => {
 describe('供应商开关的接线（源码级回归）', () => {
   it('引用了纯逻辑模块，而不是在本文件里另写一份判定', () => {
     expect(source).toContain("from './provider-toggle.js'")
-    expect(source).toContain('buildRailSections(PROVIDERS, providerStatuses)')
+    // ⚠️ 2026-12-28（Gitee IL6FBH）：左栏还要吃 `providerOrder`（自定义拖拽顺序），
+    //    所以这里守的是「排序仍来自纯函数」，不再钉死两个实参的字面形态。
+    expect(source).toMatch(/buildRailSections\(PROVIDERS, providerStatuses, providerOrder\)/)
     expect(source).toContain('providerSwitchRows(')
     expect(source).toContain('providerToggleSummary(')
   })

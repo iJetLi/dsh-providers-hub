@@ -63,14 +63,35 @@ export function splitPinnedProviders(providers) {
  *
  * @param {readonly {id?: string, label?: string}[]} providers 全量供应商（`PROVIDERS`）
  * @param {Record<string, {closed?: boolean}> | null} statuses 供应商状态；`null` = 还没读到
+ * @param {readonly string[] | null} [order] 用户自定义的显示顺序（`providerOrder`，弹窗拖拽持久化）
  * @returns {{ pinned: {id?: string}[], channels: {id?: string}[], open: {id?: string}[], closed: {id?: string}[] }}
  *   `pinned` 是置顶渠道（不进任何一组）、`channels` 是拆掉置顶后的普通渠道、
  *   `open`/`closed` 只在 `statuses !== null` 时有内容（`null` 时都是 `[]`）。
+ *
+ * ## 排序（Gitee IL6FBH，2026-12-28）
+ *
+ * 报障：「供应商按首字母排列之后，同一品牌的两家（如腾讯的 CodeBuddy / WorkBuddy）
+ * 被拆得很远，切换要翻很久」。⇒ `order` **非空时按它排**，为空时仍按显示名
+ * （`compareRailNames`，PR #276 的既定口径）。
+ *
+ * ⚠️ 用**空数组回落**而不是新增开关是刻意的：只有**真的拖过**「供应商开关」弹窗的用户
+ * 才会写 `providerOrder`，没拖过的人看到的顺序**逐字不变**（不会因为本改动被动重排）。
+ *
+ * ⚠️ `order` 里没出现的 id（例如新版本新增的渠道）**排在最后并保持原相对次序**，
+ * 不要用「未知 → 0」把它们顶到最前面（那会让新渠道突然跑到用户自定义顺序之前）。
  */
-export function buildRailSections(providers, statuses) {
+export function buildRailSections(providers, statuses, order = null) {
   const { pinned, channels } = splitPinnedProviders(providers);
   // splitPinnedProviders 创建了新数组，排序不会改注册表、弹窗拖拽顺序或聚合候选。
-  channels.sort(compareRailNames);
+  const seq = Array.isArray(order) ? order : [];
+  if (seq.length > 0) {
+    const rank = new Map();
+    seq.forEach((id, index) => { if (!rank.has(id)) rank.set(id, index); });
+    const last = Number.MAX_SAFE_INTEGER;
+    channels.sort((a, b) => (rank.get(a.id) ?? last) - (rank.get(b.id) ?? last));
+  } else {
+    channels.sort(compareRailNames);
+  }
   if (statuses === null) return { pinned, channels, open: [], closed: [] };
   const { open, closed } = groupProviders(channels, statuses);
   return { pinned, channels, open, closed };

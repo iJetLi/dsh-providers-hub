@@ -389,7 +389,7 @@ describe('左侧导航接线（源码级）', () => {
     .replace(/^\s*\/\/.*$/gm, '')
 
   it('renderRail 的分区来自 buildRailSections（拆分 + 分组都在纯函数里）', () => {
-    expect(hub).toContain('const railSections = React.useMemo(() => buildRailSections(PROVIDERS, providerStatuses)')
+    expect(hub).toContain('buildRailSections(PROVIDERS, providerStatuses, providerOrder)')
     expect(rail).toContain('const sections = railSections;')
     // ⚠️ 拆分/分组**不得**写回这个闭包：闭包没有导出、只能靠源码正则验证，
     // 而实测有两种写法（`const { pinned } = splitPinnedProviders(PROVIDERS); const channels = PROVIDERS;`
@@ -399,13 +399,14 @@ describe('左侧导航接线（源码级）', () => {
     expect(rail).not.toContain('groupProviders(')
   })
 
-  it('★ railSections 的 useMemo 依赖锁定 [providerStatuses]（空依赖会让状态到达后侧栏不再更新）', () => {
+  it('★ railSections 的 useMemo 依赖锁定 [providerStatuses, providerOrder]（空依赖会让状态到达后侧栏不再更新）', () => {
     // 真 React 下 deps=[] 会缓存首次渲染（providerStatuses=null 的平铺结果），
     // 状态到达后侧栏只剩「聚合」一行；checkin 的 React 替身忽略 deps 测不到，
     // 因此在源码上把依赖钉死。
-    expect(hub).toContain(
-      'const railSections = React.useMemo(() => buildRailSections(PROVIDERS, providerStatuses), [providerStatuses]);',
-    )
+    // ⚠️ 2026-12-28（Gitee IL6FBH）：多一个依赖 `providerOrder`（自定义拖拽顺序）——
+    //    漏了它会让用户拖完顺序后左栏不更新（同款「缓存首次渲染」病）。
+    expect(hub).toMatch(/buildRailSections\(PROVIDERS, providerStatuses, providerOrder\)/)
+    expect(hub).toMatch(/\[providerStatuses, providerOrder\]/)
   })
 
   it('置顶块排在两个分组之前；状态未读到时也排在最前', () => {
