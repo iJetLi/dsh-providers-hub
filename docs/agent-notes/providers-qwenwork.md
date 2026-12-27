@@ -7,7 +7,7 @@
 
 - **双站凭据与账号池完全隔离**：`qwenwork` 对应 `qwenwork.cn`，`qwenworkintl` 对应 `qwenwork.ai`，`client_id`、`redirect_uri`、域名与凭据存储命名空间互不通用（`src/qwenwork-product.ts` 的 `QWENWORK` / `QWENWORKINTL`、`src/provider-registry.ts` 的 `PROVIDER_REGISTRY`）。
 - **MaaS 推理域名是动态的，绝不可写死**：T2 换取接口返回的 `base_url` 才是本轮可用的推理地址（国内实测返回 `https://api9.qwenwork.cn`）；代码里没有任何写死的 MaaS 默认/兜底地址，`mintDesktopSession` 要求响应必须带 `base_url`（缺失直接抛错）。
-- **每日签到走任务中心每日任务（credits 域）**：`balance: true, dailyCheckin: true`，不开 `onboardingTasks`。注册在每日签到域 `provider-credits.ts`（`claim` + 只读 `fetchStatus` + `precheckStatus: true`），不在 `provider-onboarding.ts` 注册。点击面板「签到 / 一键签到」（或开启自动签到）时触发，单轮最多尝试 `min(可执行任务数, 3 - doneToday)` 个未限制平台的 `EXECUTION` 任务（官方每日上限 3 个/天，每个约 30 积分计入 `monthly_credits`，满额约 +90 积分），详见第 7 节（`src/qwenwork-tasks.ts`）。
+- **每日签到走任务中心每日任务（credits 域，只读）**：`balance: true, dailyCheckin: true`，不开 `onboardingTasks`。注册在每日签到域 `provider-credits.ts`（`claim` + 只读 `fetchStatus` + `precheckStatus: true`），不在 `provider-onboarding.ts` 注册。点击面板「签到 / 一键签到」（或开启自动签到）时触发只读预检；若今日仍有可执行 `EXECUTION` 任务则返回 `actionRequired: true` 提示前往千问办公官方客户端完成，插件不自动领取、不伪造上报，详见第 7 节（`src/qwenwork-tasks.ts`）。
 - **所有积分包 `totalKnown: false`**：上游只给当前余额 `balance`、不给初始总额，不能编造初始额度。
 - **国内站已完成真机 E2E**：`tests/e2e/qwenwork.e2e.spec.ts` 双闸门（`DSH_QWENWORK_E2E=1` + `DSH_QWENWORK_E2E_CONFIRM=yes`）全绿。
 
@@ -103,26 +103,21 @@
 - **国际站网络连通性**：本机直连 `https://gateway.qwenwork.ai` 可达（未携带 token 请求返回 HTTP 401，证明 TLS 与网关链路通畅，非 DNS/墙阻断）。
 - **国内站 E2E**：`tests/e2e/qwenwork.e2e.spec.ts` 在双闸门开启下真机全绿。
 
-## 7. 任务中心 / 每日签到：接入每日签到域处理 EXECUTION 任务（`src/qwenwork-tasks.ts`）
+## 7. 任务中心 / 每日签到：只读进度 + 需人工（不自动领）（`src/qwenwork-tasks.ts`）
 
 - **列表接口**：`GET {origin}/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true`（注意挂在 `origin` 营销域而非 `gatewayBaseUrl`）。
-- **能力位与注册位置**：`balance: true, dailyCheckin: true`（不开 `onboardingTasks`）。在 `provider-credits.ts` 的每日签到域注册（`claim` + 只读 `fetchStatus` + `precheckStatus: true`），不在 `provider-onboarding.ts` 注册。千问办公没有传统签到端点，用户点击面板「签到 / 一键签到」（或开启自动签到）即触发本签到。
-- **只读预检 `status()`**：`fetchStatus` 调 `createQwenworkTaskCheckin(product, fetcher).status(credential, call)`，只发列表/详情/会话 GET，绝不发 POST；按「任务绑定会话 `created_at` >= 本地今日零点」精确统计 `doneToday`（候选仅 `task_type==='EXECUTION'`、已完成且奖励已结算的任务；详情/会话查询失败按「不计入」保守降级并记入 `diagnostics`，绝不误报今日已满）；`quotaFull` 只认服务端显式满额信号或 `doneToday >= 3`，`coversToday` 仅当 `quotaFull` 时为 true（预检据此跳过写请求）。`status()` 失败会 throw，`provider-credits.ts` 的 `fetchStatus` 用 try/catch 包住并返回 `null`（避免外层把账号直接判 `failed` 而不签到），骨架随后自动回退内部 `claim` 判断。
-- **奖励与上限**：官方每日上限 **3 个** `EXECUTION` 任务/天；单轮最多尝试 `min(可执行任务数, 3 - doneToday)` 个候选，即今日已确认完成数（`doneToday`）计入本轮上限，绝不超出当日额度乱派新任务。每个任务真机约 **30 积分**，计入月度钱包 `monthly_credits`，满额一次约 **+90 积分**。本签到当前专注 `EXECUTION` 任务；若官方下发 `REWARD_CLAIM` 直接领奖活动，本签到不会自动处理（旧的 `POST {origin}/api/marketing/v1/tasks/{taskId}/claim-reward` 领奖接口不再由本签到路径调用）。
-- **任务筛选（平台白名单）**：只处理 `task_type === 'EXECUTION'` 且 `extra.allowed_platforms` 未限制或包含 `'web'` 的任务；仅限客户端（如仅 `desktop`）限制的任务、`SHARE` / `EXTERNAL` 任务一律跳过不伪造。
-- **完成协议端点**（官方营销任务登记 + 官方桌面会话/回合完成上报通道，不运行真实模型推理、不消耗模型对话额度；以下 4 步请求全部基于 `product.origin`——主站 `https://qwenwork.cn` / `https://qwenwork.ai`，**不是** `gatewayBaseUrl`）：
-  1. `POST {origin}/api/marketing/v1/campaigns/task-center/tasks/{taskId}/pending`（营销任务登记 pending，需请求头 `X-Marketing-CSRF: 1`）；
-  2. `POST {origin}/api/desktop-sessions/report`（请求体携带 `marketing_task_id`；会话名 `session_name` 直接取任务标题并截断 50 字（无 `Jet Hub ·` 前缀），`prompt_preview` 只取任务官方下发的提示词前 200 字，绝不模拟对话框编造聊天内容）；
-  3. `POST {origin}/api/desktop-sessions/turns/report`（上报 `status: 'completed'`）；
-  4. 按 `0/1/3/7/12` 秒绝对偏移轮询 `GET {origin}/api/marketing/tasks/{taskId}`（注意路径无 `/v1`）确认 `COMPLETED` 才计为领到积分。
-- **轮询确认判据**：任务详情响应可能是裸任务对象，也可能是 `data` 字段包裹的对象（先兼容解包 `data`）；检查 `latest_execution_status` / `status` 字段为 `COMPLETED` 才算完成。详情单次查询失败会回退查一次原列表接口取该任务状态，列表回退也失败才记入 `pollErrors` 并继续下一偏移。
-- **循环结束后最终精确复核**：任务循环结束后重新执行一次 `countTodayCompleted`（拿最新结算）得到 `finalTodayCompleted`，`>= 3` 时置 `limitReached = true`；返回值按 `authFailure` > 满额 > `claimed` > 失败/未确认 > `inactive` 优先级判定——`finalTodayCompleted >= 3` 时 `claimed` / `already-claimed` 带 `coversToday: true`；`claimed` 但今日未满额时 `coversToday: false`（水位线不推进，下时段自动补领）；`inactive` / 失败不计入 `coversToday`。
-- **风控与安全止损纪律**：
-  - 正常刚上报的执行中任务在 0~12s 内同样处于 `STARTED`，故 **STARTED 12s 窗口内继续轮询**，绝不提前当作满额或完成；
-  - 整轮偏移（12s）后仍停在 `STARTED` 且 `completion_rewards` 未结算时，记为一次 `unconfirmedStarted` 并按未确认处理、不单凭 `STARTED` 下满额结论；连续 2 个任务轮询未确认完成即退出本轮；单轮尝试已达 `min(可执行任务数, 3 - doneToday)` 也停止派新任务；
-  - 遇到 401/403 鉴权失效立即中止；`MAX_POST_WRITES = 16` 为整轮写请求硬上界；
-  - 相邻任务间隔 **2 秒**串行执行，控制请求频率；
-  - 双站凭据与签到独立，不跨站代领。
+- **能力位与注册位置**：`balance: true, dailyCheckin: true`（不开 `onboardingTasks`）。在 `provider-credits.ts` 的每日签到域注册（`claim` + 只读 `fetchStatus` + `precheckStatus: true`），不在 `provider-onboarding.ts` 注册。千问办公没有传统签到端点，用户点击面板「签到 / 一键签到」（或开启自动签到）即触发只读预检并返回需人工提示（`actionRequired: true`），不再自动领奖。
+- **只读预检 `status()`**：`fetchStatus` 调 `createQwenworkTaskCheckin(product, fetcher).status(credential, call)`，只发列表/详情/会话 GET，绝不发 POST；按「任务绑定会话 `created_at` >= 本地今日零点」精确统计 `doneToday`（候选仅 `task_type==='EXECUTION'`、已完成且奖励已结算的任务；详情/会话查询失败按「不计入」保守降级并记入 `diagnostics`，绝不误报今日已满）；`quotaFull` 只认服务端显式满额信号或 `doneToday >= 3`，`coversToday` 仅当 `quotaFull` 时为 true。`status()` 失败会 throw，`provider-credits.ts` 的 `fetchStatus` 用 try/catch 包住并返回 `null`（避免外层把账号直接判 `failed`），骨架随后自动回退内部 `claim` 判断。
+- **奖励与上限**：官方每日上限 **3 个** `EXECUTION` 任务/天；每个任务真机约 **30 积分**，计入月度钱包 `monthly_credits`，满额约 **+90 积分**。这些积分需用户在千问办公官方客户端内真实完成对话后由上游结算，插件**不自动完成、不上报桌面会话/回合、不伪造对话记录**（任何写请求 POST 都不发）。
+- **`claim()` 行为（只读预检 + 需人工提示）**：
+  - 缺 `access_token` → `failed`（code=401），fetch 零调用；
+  - 列表 401/403 → `failed`（code=401/403）；列表非 2xx → `failed`（code=HTTP 状态）；网络异常 → `failed`（code=-1）；
+  - 服务端显式满额信号或 `doneToday >= 3` → `already-claimed`（`coversToday: true`）；
+  - 存在可执行 `EXECUTION` 任务（`task_type==='EXECUTION'`、`task_status==='ENABLED'`、`can_execute===true`、`sold_out!==true`、`extra.allowed_platforms` 未限制或包含 `'web'`、且未完成）→ `inactive` + `actionRequired: true`，提示前往千问办公官方客户端完成今日任务；
+  - 无可执行任务 → 普通 `inactive`（`actionRequired` 不置），不发任何 POST；
+  - 仅限客户端（如仅 `desktop`）限制的任务、`SHARE` / `EXTERNAL` 任务、`REWARD_CLAIM` 领奖任务一律不自动处理。
+- **任务详情/会话只读查询**：统计 `doneToday` 时先查 `GET {origin}/api/marketing/tasks/{taskId}` 拿 `session_id`，再查 `GET {gatewayBaseUrl}/api/chat-sessions/{sessionId}` 的 `created_at`；详情/会话查询失败保守不计入并记 `diagnostics`。
+- **删号墓碑保护**：`account.delete` 删千问卡前，若同 provider 无其它条目共用该 `credentialRef`，先调 `QwenworkAuth.invalidateRef`（打墓碑 + bump 代次 + 关流 + 清凭据），阻止删号后迟到刷新/登录落库复活账号；`saveLoginCredential` 统一落库并带代次/墓碑守卫与同身份合并。
 - **删号墓碑保护**：`account.delete` 删千问卡前，若同 provider 无其它条目共用该 `credentialRef`，先调 `QwenworkAuth.invalidateRef`（打墓碑 + bump 代次 + 关流 + 清凭据），阻止删号后迟到刷新/登录落库复活账号；`saveLoginCredential` 统一落库并带代次/墓碑守卫与同身份合并。
 
 ## 国际站真机实测（2026-12-25，网页 PKCE 授权）
