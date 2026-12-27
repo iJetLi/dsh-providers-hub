@@ -4,6 +4,7 @@
  */
 import { describe, expect, it, vi } from 'vitest'
 import {
+  QwenworkMaasHttpError,
   QwenworkMaasSessionBroker,
   maasRequestHeaders,
   normalizeDesktopSessionUuid,
@@ -385,13 +386,18 @@ describe('Fix Round 1 回归测试：代次竞态 / expires_at / endpoint / base
     return { promise, resolve, reject }
   }
 
-  it('P0-1 场景1：在途 mint 期间 invalidate 后再 resolve 不复用旧 Promise，且迟到旧结果不污染缓存', async () => {
+  it('P0-1 场景1：在途 mint 期间 invalidate 后仍复用在途 Promise（不重复铸票），且迟到旧结果不污染缓存', async () => {
     const d1 = deferred<Response>()
-    const d2 = deferred<Response>()
     let n = 0
     const { fetchImpl, calls } = makeFetchMock(() => {
       n += 1
-      return n === 1 ? d1.promise : d2.promise
+      if (n === 1) return d1.promise
+      return jsonResponse({
+        access_token: 't2-fresh-mint',
+        base_url: 'https://maas-race.example.com',
+        expires_at_ms: Date.now() + 100_000,
+        ttl_ms: 100_000,
+      })
     })
     const broker = makeBroker({ fetchImpl })
 
@@ -400,7 +406,8 @@ describe('Fix Round 1 回归测试：代次竞态 / expires_at / endpoint / base
 
     broker.invalidate('race-s1')
     const p2 = broker.resolve('race-s1')
-    await vi.waitFor(() => expect(calls).toHaveLength(2))
+    for (let i = 0; i < 10; i += 1) await Promise.resolve()
+    expect(calls).toHaveLength(1)
 
     d1.resolve(jsonResponse({
       access_token: 't2-stale-mint',
@@ -410,22 +417,16 @@ describe('Fix Round 1 回归测试：代次竞态 / expires_at / endpoint / base
     }))
     const r1 = await p1
     expect(r1.accessToken).toBe('t2-stale-mint')
-
-    d2.resolve(jsonResponse({
-      access_token: 't2-fresh-mint',
-      base_url: 'https://maas-race.example.com',
-      expires_at_ms: Date.now() + 100_000,
-      ttl_ms: 100_000,
-    }))
     const r2 = await p2
-    expect(r2.accessToken).toBe('t2-fresh-mint')
+    expect(r2.accessToken).toBe('t2-stale-mint')
 
+    // 旧结果未写回缓存，再次 resolve 触发第 2 次铸票并落缓存
     const after = await broker.resolve('race-s1')
     expect(after.accessToken).toBe('t2-fresh-mint')
     expect(calls).toHaveLength(2)
   })
 
-  it('P0-1 场景2：旧 exchange 挂起 → invalidate + 新 resolve 铸新 T2 → 旧 exchange 迟到成功不覆盖缓存', async () => {
+  it('P0-1 场景2：旧 exchange 挂起 → invalidate + 新 resolve 共享在途 exchange → 旧结果不覆盖缓存，后续重新铸 T2', async () => {
     let now = 1_700_000_000_000
     const exDeferred = deferred<Response>()
     const { fetchImpl, calls } = makeFetchMock((call) => {
@@ -451,9 +452,6 @@ describe('Fix Round 1 回归测试：代次竞态 / expires_at / endpoint / base
 
     broker.invalidate('race-s2')
     const pFresh = broker.resolve('race-s2')
-    const fresh = await pFresh
-    expect(fresh.accessToken).toBe('t2-reminted')
-    expect(calls).toHaveLength(3)
 
     exDeferred.resolve(jsonResponse({
       access_token: 'test-access-token',
@@ -462,7 +460,11 @@ describe('Fix Round 1 回归测试：代次竞态 / expires_at / endpoint / base
     }))
     const oldCaller = await pExchange
     expect(oldCaller.accessToken).toBe('test-access-token')
+    const sharedCaller = await pFresh
+    expect(sharedCaller.accessToken).toBe('test-access-token')
+    expect(calls).toHaveLength(2)
 
+    // 旧 exchange 结果未写回 cache，但 inflight 已清理 → 后续 resolve 铸新 T2
     const after = await broker.resolve('race-s2')
     expect(after.accessToken).toBe('t2-reminted')
     expect(calls).toHaveLength(3)
@@ -582,5 +584,345 @@ describe('缓存键回收', () => {
     broker.invalidate('prune-s')
     await broker.resolve('prune-s')
     expect(calls).toHaveLength(3)
+  })
+})
+
+describe('Task 2 修复契约：默认超时 / 401 T1 自愈 / code / invalidate 并发安全 / TTL 兼容', () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (reason?: unknown) => void
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+
+  it('postJson 在无外部 signal 时注入默认 15s 超时，超时后 inflight 释放且后续可重新铸票', async () => {
+    vi.useFakeTimers()
+    try {
+      let shouldHang = true
+      const signalsSeen: Array<AbortSignal | undefined> = []
+      const fn = vi.fn(async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        signalsSeen.push(init?.signal ?? undefined)
+        if (shouldHang) {
+          return new Promise<Response>((_res, reject) => {
+            const sig = init?.signal
+            if (!sig) return
+            sig.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+          })
+        }
+        return jsonResponse({
+          access_token: 't2-ok',
+          base_url: 'https://maas-timeout.example.com',
+          expires_at_ms: Date.now() + 600_000,
+          ttl_ms: 600_000,
+        })
+      })
+      const broker = makeBroker({ fetchImpl: fn as unknown as typeof fetch })
+
+      const p1 = broker.resolve('timeout-s')
+      const assertion1 = expect(p1).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof QwenworkMaasHttpError &&
+          (err.status === 408 || /timeout|timed out/i.test(err.message)),
+      )
+      await vi.advanceTimersByTimeAsync(15_000)
+      await assertion1
+      expect(fn).toHaveBeenCalledTimes(1)
+      expect(signalsSeen[0]).toBeInstanceOf(AbortSignal)
+
+      shouldHang = false
+      const cred = await broker.resolve('timeout-s')
+      expect(cred.accessToken).toBe('t2-ok')
+      expect(fn).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('外部传入 signal 主动 abort 时也会中断请求并释放 inflight', async () => {
+    const fn = vi.fn(async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      return new Promise<Response>((_res, reject) => {
+        if (init?.signal?.aborted) {
+          reject(new DOMException('aborted', 'AbortError'))
+          return
+        }
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+      })
+    })
+    const broker = makeBroker({ fetchImpl: fn as unknown as typeof fetch })
+    const ctrl = new AbortController()
+    const p = broker.resolve('ext-abort-s', ctrl.signal)
+    const assertion = expect(p).rejects.toBeDefined()
+    await vi.waitFor(() => expect(fn).toHaveBeenCalledTimes(1))
+    ctrl.abort()
+    await assertion
+    expect(fn).toHaveBeenCalledTimes(1)
+  })
+
+  it('desktop-sessions 返回 401 时调用 onHostAuthFailure，返回 true 后用新 T1 重试一次成功', async () => {
+    let hostToken = 't1-old'
+    const seenHosts: Array<{ token: string; accountKey: string; endpoint: string }> = []
+    const { fetchImpl, calls } = makeFetchMock((call) => {
+      if (call.headers.authorization === 'Bearer t1-old') {
+        return jsonResponse({ code: 'UNAUTHORIZED', error: 'bad t1' }, 401)
+      }
+      return jsonResponse({
+        access_token: 't2-fresh',
+        base_url: 'https://maas-auth.example.com',
+        ttl_ms: 600_000,
+      })
+    })
+    const onHostAuthFailure = vi.fn(async (host: { token: string; accountKey: string; endpoint: string }) => {
+      seenHosts.push(host)
+      hostToken = 't1-new'
+      return true
+    })
+    const broker = makeBroker({
+      fetchImpl,
+      getHostToken: async () => ({ token: hostToken, accountKey: 'acct-1', endpoint: 'ep-cn' }),
+      onHostAuthFailure,
+    })
+
+    const cred = await broker.getSession('auth-s')
+    expect(cred.accessToken).toBe('t2-fresh')
+    expect(onHostAuthFailure).toHaveBeenCalledTimes(1)
+    expect(seenHosts[0]).toEqual({ token: 't1-old', accountKey: 'acct-1', endpoint: 'ep-cn' })
+    const dsCalls = calls.filter((c) => c.url.endsWith('/api/desktop-sessions'))
+    expect(dsCalls).toHaveLength(2)
+    expect(dsCalls[0].headers.authorization).toBe('Bearer t1-old')
+    expect(dsCalls[1].headers.authorization).toBe('Bearer t1-new')
+  })
+
+  it('onHostAuthFailure 重试后仍 401 时不再重试并抛 status=401 的 QwenworkMaasHttpError（code 透传）', async () => {
+    const { fetchImpl, calls } = makeFetchMock(() =>
+      jsonResponse({ code: 'T1_REVOKED', error: 'still unauthorized' }, 401),
+    )
+    const onHostAuthFailure = vi.fn(async () => true)
+    const broker = makeBroker({ fetchImpl, onHostAuthFailure })
+
+    await expect(broker.getSession('auth-fail-s')).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof QwenworkMaasHttpError &&
+        err.status === 401 &&
+        err.code === 'T1_REVOKED'
+    )
+    expect(onHostAuthFailure).toHaveBeenCalledTimes(1)
+    expect(calls.filter((c) => c.url.endsWith('/api/desktop-sessions'))).toHaveLength(2)
+  })
+
+  it('未配置 onHostAuthFailure 或返回 false 时不重试，直接抛保留 status=403 的错误且 body 脱敏截断', async () => {
+    const { fetchImpl, calls } = makeFetchMock(() =>
+      jsonResponse({ error_code: 'FORBIDDEN_T1', detail: 'x'.repeat(800), auth: 'Bearer sk-secretsecret' }, 403)
+    )
+    const brokerNoCb = makeBroker({ fetchImpl })
+    await expect(brokerNoCb.resolve('auth-f-s')).rejects.toSatisfy(
+      (err: unknown) => err instanceof QwenworkMaasHttpError && err.status === 403 && err.code === 'FORBIDDEN_T1'
+    )
+
+    const onHostAuthFailure = vi.fn(async () => false)
+    const brokerFalse = makeBroker({ fetchImpl, onHostAuthFailure })
+    let caught: unknown
+    try {
+      await brokerFalse.resolve('auth-f-s')
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toBeInstanceOf(QwenworkMaasHttpError)
+    expect((caught as QwenworkMaasHttpError).code).toBe('FORBIDDEN_T1')
+    expect((caught as QwenworkMaasHttpError).body.length).toBeLessThanOrEqual(500)
+    expect((caught as QwenworkMaasHttpError).body).not.toContain('sk-secretsecret')
+    expect(onHostAuthFailure).toHaveBeenCalledTimes(1)
+    expect(calls.filter((c) => c.url.endsWith('/api/desktop-sessions'))).toHaveLength(2)
+  })
+
+  it('有缓存触发 rotate 失败回退 mint 的 create 路径遇 401 同样触发 onHostAuthFailure 自愈', async () => {
+    let now = 1_700_000_000_000
+    let hostToken = 't1-first'
+    const { fetchImpl, calls } = makeFetchMock((call) => {
+      if (call.url.endsWith('/api/desktop-sessions')) {
+        if (call.headers.authorization === 'Bearer t1-expired') {
+          return jsonResponse({ error: 't1 expired on mint' }, 401)
+        }
+        return jsonResponse({
+          access_token: 't2-from-' + call.headers.authorization?.slice('Bearer '.length),
+          base_url: 'https://maas-rotate401.example.com',
+          ttl_ms: 60_000,
+        })
+      }
+      return jsonResponse({ error: 'exchange fail' }, 500)
+    })
+    const onHostAuthFailure = vi.fn(async () => {
+      hostToken = 't1-refreshed'
+      return true
+    })
+    const broker = makeBroker({
+      fetchImpl,
+      getHostToken: async () => ({ token: hostToken, accountKey: 'acct-1', endpoint: 'ep-cn' }),
+      onHostAuthFailure,
+    })
+
+    const first = await broker.resolve('rot401-s')
+    expect(first.accessToken).toBe('t2-from-t1-first')
+
+    now += 40_000
+    hostToken = 't1-expired'
+    const second = await broker.resolve('rot401-s')
+    expect(second.accessToken).toBe('t2-from-t1-refreshed')
+    expect(onHostAuthFailure).toHaveBeenCalledTimes(1)
+    const mintCalls = calls.filter((c) => c.url.endsWith('/api/desktop-sessions'))
+    expect(mintCalls).toHaveLength(3)
+  })
+
+  it('并发共享在途换票时 invalidate 不打断 inflight、不重复发请求且旧结果不写回缓存', async () => {
+    const d1 = deferred<Response>()
+    const { fetchImpl, calls } = makeFetchMock(() => {
+      if (calls.filter((c) => c.url.endsWith('/api/desktop-sessions')).length === 1) return d1.promise
+      return jsonResponse({
+        access_token: 't2-second-mint',
+        base_url: 'https://maas-inv.example.com',
+        ttl_ms: 600_000,
+      })
+    })
+    const broker = makeBroker({ fetchImpl })
+
+    const p1 = broker.getSession('inv-shared-s')
+    await vi.waitFor(() => expect(calls).toHaveLength(1))
+    broker.invalidate('inv-shared-s')
+    const p2 = broker.getSession('inv-shared-s')
+    await Promise.resolve()
+    expect(calls.filter((c) => c.url.endsWith('/api/desktop-sessions'))).toHaveLength(1)
+
+    d1.resolve(jsonResponse({
+      access_token: 't2-in-1',
+      base_url: 'https://maas-inv.example.com',
+      ttl_ms: 600_000,
+    }))
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1.accessToken).toBe('t2-in-1')
+    expect(r2.accessToken).toBe('t2-in-1')
+
+    const r3 = await broker.getSession('inv-shared-s')
+    expect(r3.accessToken).toBe('t2-second-mint')
+    expect(calls.filter((c) => c.url.endsWith('/api/desktop-sessions'))).toHaveLength(2)
+    const r4 = await broker.getSession('inv-shared-s')
+    expect(r4.accessToken).toBe('t2-second-mint')
+    expect(calls.filter((c) => c.url.endsWith('/api/desktop-sessions'))).toHaveLength(2)
+  })
+
+  it('TTL 兼容 ttlMs、expires_in、ttl 与秒级/驼峰 expires_at_ms', async () => {
+    let now = 1_700_000_000_000
+    let mode: 'ttlMs' | 'expires_in' | 'ttl' | 'sec_expires_at_ms' | 'camel_expiresAtMs' = 'ttlMs'
+    const { fetchImpl } = makeFetchMock(() => {
+      const base = 'https://maas-ttl.example.com'
+      if (mode === 'ttlMs') return jsonResponse({ access_token: 't2-1', base_url: base, ttlMs: 3_600_000 })
+      if (mode === 'expires_in') return jsonResponse({ access_token: 't2-2', base_url: base, expires_in: 1800 })
+      if (mode === 'ttl') return jsonResponse({ access_token: 't2-3', base_url: base, ttl: 1200 })
+      if (mode === 'sec_expires_at_ms') {
+        return jsonResponse({ access_token: 't2-4', base_url: base, expires_at_ms: Math.floor(now / 1000) + 600 })
+      }
+      return jsonResponse({ access_token: 't2-5', base_url: base, expiresAtMs: now + 500_000 })
+    })
+    const broker = makeBroker({ fetchImpl, now: () => now })
+
+    const c1 = await broker.resolve('ttl-a')
+    expect(c1.ttlMs).toBe(3_600_000)
+
+    mode = 'expires_in'
+    const c2 = await broker.resolve('ttl-b')
+    expect(c2.ttlMs).toBe(1_800_000)
+    expect(c2.expiresAtMs).toBe(now + 1_800_000)
+
+    mode = 'ttl'
+    const c3 = await broker.resolve('ttl-c')
+    expect(c3.ttlMs).toBe(1_200_000)
+
+    mode = 'sec_expires_at_ms'
+    const c4 = await broker.resolve('ttl-d')
+    expect(c4.expiresAtMs).toBe((Math.floor(now / 1000) + 600) * 1000)
+
+    mode = 'camel_expiresAtMs'
+    const c5 = await broker.resolve('ttl-e')
+    expect(c5.expiresAtMs).toBe(now + 500_000)
+    expect(c5.ttlMs).toBe(500_000)
+  })
+
+  it('exchange 响应 expires_in 与缺失过期字段按规则换算或按原 TTL 顺延', async () => {
+    let now = 1_700_000_000_000
+    let exchangeMode: 'sec' | 'none' = 'sec'
+    const { fetchImpl } = makeFetchMock((call) => {
+      if (call.url.endsWith('/api/desktop-sessions')) {
+        return jsonResponse({ access_token: 't2-init', base_url: 'https://maas-ex2.example.com', ttlMs: 100_000 })
+      }
+      if (exchangeMode === 'sec') return jsonResponse({ access_token: 't2-ex-sec', expires_in: 600 })
+      return jsonResponse({ access_token: 't2-ex-none' })
+    })
+    const broker = makeBroker({ fetchImpl, now: () => now })
+    await broker.resolve('ex-ttl-s')
+    now += 60_000
+    const r1 = await broker.resolve('ex-ttl-s')
+    expect(r1.accessToken).toBe('t2-ex-sec')
+    expect(r1.ttlMs).toBe(600_000)
+    expect(r1.expiresAtMs).toBe(now + 600_000)
+
+    now += 310_000
+    exchangeMode = 'none'
+    const r2 = await broker.resolve('ex-ttl-s')
+    expect(r2.accessToken).toBe('t2-ex-none')
+    expect(r2.ttlMs).toBe(600_000)
+    expect(r2.expiresAtMs).toBe(now + 600_000)
+  })
+
+  it('x-mm-device-type 与参考实现一致按平台映射（候选 does not hold 守卫）', () => {
+    const h = maasRequestHeaders({ token: 't2-h', sessionId: 's-h', userAgent: '' })
+    const expected = process.platform === 'win32'
+      ? 'windows'
+      : process.platform === 'darwin'
+        ? 'macos'
+        : process.platform === 'linux'
+          ? 'linux'
+          : 'unknown'
+    expect(h['x-mm-device-type']).toBe(expected)
+  })
+
+  it('Fix Round 1：TTL 秒/毫秒判定（ttl/expires_in 及 <100000 按秒）与 ttl_ms 异常小值夹紧 30000ms', async () => {
+    const now = 1_700_000_000_000
+    type TtlCase = 'clamp' | 'ttl_3600' | 'ttl_90000' | 'ttl_120000' | 'expires_7200' | 'ttlms_1800'
+    let mode: TtlCase = 'clamp'
+    const { fetchImpl } = makeFetchMock(() => {
+      const base = 'https://maas-ttl2.example.com'
+      if (mode === 'clamp') return jsonResponse({ access_token: 't2-c1', base_url: base, ttl_ms: 500 })
+      if (mode === 'ttl_3600') return jsonResponse({ access_token: 't2-c2', base_url: base, ttl: 3600 })
+      if (mode === 'ttl_90000') return jsonResponse({ access_token: 't2-c3', base_url: base, ttl: 90_000 })
+      if (mode === 'ttl_120000') return jsonResponse({ access_token: 't2-c4', base_url: base, ttl: 120_000 })
+      if (mode === 'expires_7200') return jsonResponse({ access_token: 't2-c5', base_url: base, expires_in: 7200 })
+      return jsonResponse({ access_token: 't2-c6', base_url: base, ttl_ms: 1800 })
+    })
+    const broker = makeBroker({ fetchImpl, now: () => now })
+
+    const c1 = await broker.resolve('fix-ttl-clamp')
+    expect(c1.ttlMs).toBe(30_000)
+    expect(c1.expiresAtMs).toBe(now + 30_000)
+
+    mode = 'ttl_3600'
+    const c2 = await broker.resolve('fix-ttl-3600')
+    expect(c2.ttlMs).toBe(3_600_000)
+
+    mode = 'ttl_90000'
+    const c3 = await broker.resolve('fix-ttl-90000')
+    expect(c3.ttlMs).toBe(90_000_000)
+
+    mode = 'ttl_120000'
+    const c4 = await broker.resolve('fix-ttl-120000')
+    expect(c4.ttlMs).toBe(120_000)
+
+    mode = 'expires_7200'
+    const c5 = await broker.resolve('fix-ttl-expires-7200')
+    expect(c5.ttlMs).toBe(7_200_000)
+
+    mode = 'ttlms_1800'
+    const c6 = await broker.resolve('fix-ttlms-1800')
+    expect(c6.ttlMs).toBe(1800)
   })
 })

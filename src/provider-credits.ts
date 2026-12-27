@@ -100,6 +100,7 @@ import { fetchAgnescodeBalanceDetailed } from './agnescode-credits.js'
 import { AGNESCODE, AGNESCODE_INTL } from './agnescode-product.js'
 import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
 import { fetchQwenworkBalanceDetailed } from './qwenwork-credits.js'
+import { createQwenworkTaskCheckin } from './qwenwork-tasks.js'
 import type { QwenworkCredential } from './qwenwork.js'
 import { fetchTodayBalanceDetailed } from './today-credits.js'
 import { TODAY, TODAY_INTL } from './today-product.js'
@@ -1471,14 +1472,8 @@ export function createProviderCredits(
         ),
     },
     /**
-     * AgnesCode 国内站（2026-11-19，本 fork 独有）。
-     *
-     * ⚠️ 两站**必须是两条 entry**（与 monkeycode / minimax 同纪律）：
-     *    `createProviderCredits` 是**按 provider id 显式登记**的表，
-     *    只写一条会让另一站的积分行恒「无余额实现」（面板显示查询失败）。
-     *    实现完全共用，只在 `product` 上分叉。
-     *
-     * ⚠️ 没有 `claim`：本家**没有**签到接口（未取证到，不凭空接一个）。
+     * 千问办公（国内站 qwenwork + 国际站 qwenworkintl，两条独立 entry）。
+     * 余额走三档钱包折算，每日签到走任务中心 EXECUTION 任务（只读预检 + claim）。
      */
     qwenwork: {
       fetchBalanceDetailed: async (credential, call) => {
@@ -1490,6 +1485,38 @@ export function createProviderCredits(
         )
         return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
       },
+      // 已提供只读 `fetchStatus` 预检今日额度（内部走 `status()`，绝不发 POST）；
+      // 预检失败返回 null 时骨架自动回退内部 claim 判断。
+      fetchStatus: async (credential, call) => {
+        try {
+          const prog = await createQwenworkTaskCheckin(
+            QWENWORK,
+            getChannelFetcher(QWENWORK.id, call?.accountId ?? ''),
+          ).status(credential as QwenworkCredential, { accountId: call?.accountId })
+          return {
+            active: prog.active,
+            todayCheckedIn: prog.coversToday,
+            streakDays: 0,
+            dailyCredit: 0,
+            todayCredit: 0,
+            isStreakDay: false,
+            totalCredits: 0,
+            checkinDates: [],
+            activityName: '千问办公每日任务',
+            themeName: '',
+            endTime: '',
+          }
+        } catch {
+          // 预检是只读增强，失败必须返回 null 让骨架继续走 claim 兜底；
+          // 若让 fetchStatus 抛错，外层 catch 会把账号直接判为 failed 而不签到。
+          return null
+        }
+      },
+      claim: (credential, entry) =>
+        createQwenworkTaskCheckin(QWENWORK, getChannelFetcher(QWENWORK.id, entry.id)).claim(
+          credential as QwenworkCredential,
+        ),
+      precheckStatus: true,
     },
     qwenworkintl: {
       fetchBalanceDetailed: async (credential, call) => {
@@ -1501,6 +1528,36 @@ export function createProviderCredits(
         )
         return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
       },
+      // 同国内站：只读 `fetchStatus` 预检今日额度；失败返回 null 时骨架回退内部 claim 判断。
+      fetchStatus: async (credential, call) => {
+        try {
+          const prog = await createQwenworkTaskCheckin(
+            QWENWORKINTL,
+            getChannelFetcher(QWENWORKINTL.id, call?.accountId ?? ''),
+          ).status(credential as QwenworkCredential, { accountId: call?.accountId })
+          return {
+            active: prog.active,
+            todayCheckedIn: prog.coversToday,
+            streakDays: 0,
+            dailyCredit: 0,
+            todayCredit: 0,
+            isStreakDay: false,
+            totalCredits: 0,
+            checkinDates: [],
+            activityName: '千问办公每日任务',
+            themeName: '',
+            endTime: '',
+          }
+        } catch {
+          // 预检失败返回 null（绝不抛出），让骨架继续走 claim 兜底。
+          return null
+        }
+      },
+      claim: (credential, entry) =>
+        createQwenworkTaskCheckin(QWENWORKINTL, getChannelFetcher(QWENWORKINTL.id, entry.id)).claim(
+          credential as QwenworkCredential,
+        ),
+      precheckStatus: true,
     },
     agnescode: {
       fetchBalanceDetailed: async (credential, call) =>

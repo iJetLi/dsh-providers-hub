@@ -24,15 +24,15 @@ import {
   type TokenUsage,
 } from '@deepseek-ai/dsh-llm'
 import { LlmError } from './llm-error-compat.js'
+import { retryAfterMsFromResponse } from './retry-after.js'
 import { createDsmlMarkerNormalizer } from './sse.js'
 import { iterateSseFrames } from './zcode-anthropic.js'
 
 /** Gemini 流式端点 path（与模型名无关，模型放在请求体 `model` 字段）。 */
-export function geminiStreamPath(model: string): string {
+export function geminiStreamPath(): string {
   // 参考实现 gemini.ts 导出 GEMINI_CONTENTS_PATH = '/v1/contents'，注释明确：
   // Upstream endpoint: POST {maasBaseUrl}/v1/contents with { model, stream: true, ... }；
   // 规格 §端点亦规定 POST {maasBaseUrl}/v1/contents，不是 Google 官方的 /v1/models/{model}:streamGenerateContent。
-  void model
   return '/v1/contents'
 }
 
@@ -104,7 +104,6 @@ interface ResolvedImage {
 
 function extractInlineImage(rawBlock: unknown): ResolvedImage | undefined {
   if (!isRecord(rawBlock) || rawBlock.type !== 'image') return undefined
-  const label = 'image block'
   const rawUrl = asNonEmptyString(rawBlock.dataUrl) ?? asNonEmptyString(rawBlock.url)
   if (rawUrl !== undefined) {
     if (rawUrl.startsWith('data:')) {
@@ -130,7 +129,6 @@ function extractInlineImage(rawBlock: unknown): ResolvedImage | undefined {
     const mimeType = asNonEmptyString(rawBlock.mediaType) ?? asNonEmptyString(rawBlock.mimeType) ?? 'image/png'
     return { dataUrl: `data:${mimeType};base64,${rawData}`, mimeType, base64Data: rawData }
   }
-  void label
   return undefined
 }
 
@@ -145,6 +143,7 @@ function requireInlineImage(rawBlock: unknown): ResolvedImage {
   return resolved
 }
 
+/** 把消息 content（含 tool-result 嵌套块）展开为 Responses 多模态 parts：图片不跨块丢失。 */
 function buildResponsesInputParts(content: readonly unknown[]): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = []
   for (const raw of content) {
@@ -157,11 +156,17 @@ function buildResponsesInputParts(content: readonly unknown[]): Array<Record<str
         continue
       }
       out.push({ type: 'input_image', image_url: requireInlineImage(raw).dataUrl })
+    } else if (raw.type === 'tool-result' && Array.isArray(raw.content)) {
+      const inner = buildResponsesInputParts(raw.content)
+      const images = inner.filter((p) => p.type === 'input_image')
+      const texts = inner.filter((p) => p.type === 'input_text')
+      out.push(...images, ...texts)
     }
   }
   return out
 }
 
+/** 把消息 content（含 tool-result 嵌套块）展开为 Gemini parts。 */
 function buildGeminiContentParts(content: readonly unknown[]): GeminiPart[] {
   const out: GeminiPart[] = []
   for (const raw of content) {
@@ -178,6 +183,27 @@ function buildGeminiContentParts(content: readonly unknown[]): GeminiPart[] {
         throw new LlmError('qwenwork: Gemini inlineData requires inline base64 image data (http URL not supported)', 'UNSUPPORTED_CONTENT')
       }
       out.push({ inlineData: { mimeType: img.mimeType, data: img.base64Data } })
+    } else if (raw.type === 'tool-result' && Array.isArray(raw.content)) {
+      const inner = buildGeminiContentParts(raw.content)
+      const images = inner.filter((p) => p.inlineData !== undefined)
+      const others = inner.filter((p) => p.inlineData === undefined)
+      out.push(...images, ...others)
+    }
+  }
+  return out
+}
+
+/** 收集 role:'tool' 消息里的图片 parts（文本留在 function_call_output / functionResponse，图片单独并入相邻 user 输入）。 */
+function collectInlineImagesFromUnknownContent(content: readonly unknown[]): Array<{ dataUrl: string; img: ResolvedImage }> {
+  const out: Array<{ dataUrl: string; img: ResolvedImage }> = []
+  for (const raw of content) {
+    if (!isRecord(raw)) continue
+    if (raw.type === 'image') {
+      if (raw.offloaded === true) continue
+      const img = requireInlineImage(raw)
+      out.push({ dataUrl: img.dataUrl, img })
+    } else if ((raw.type === 'tool-result' || Array.isArray(raw.content)) && Array.isArray(raw.content)) {
+      out.push(...collectInlineImagesFromUnknownContent(raw.content))
     }
   }
   return out
@@ -321,6 +347,16 @@ export function buildQwenworkResponsesBody(
         call_id: String(msg.toolCallId),
         output: textOfBlocks(msg.content),
       })
+      if (Array.isArray(msg.content)) {
+        const imgs = collectInlineImagesFromUnknownContent(msg.content)
+        if (imgs.length > 0) {
+          input.push({
+            type: 'message',
+            role: 'user',
+            content: imgs.map(({ dataUrl }) => ({ type: 'input_image', image_url: dataUrl })),
+          })
+        }
+      }
       continue
     }
     if (msg.role === 'assistant') {
@@ -375,7 +411,7 @@ export function buildQwenworkResponsesBody(
   if (typeof options.temperature === 'number' && Number.isFinite(options.temperature)) {
     body.temperature = options.temperature
   }
-  // 对齐 openai-responses.ts:366-381（statelessReasoningSummary 路径）：reasoningEffort 有值时写 reasoning。
+  // 对齐参考实现 Responses 转换的 statelessReasoningSummary 路径：reasoningEffort 有值时写 reasoning。
   if (options.reasoningEffort !== undefined) {
     body.reasoning = { effort: options.reasoningEffort, summary: 'auto' }
   }
@@ -562,10 +598,11 @@ async function precheckResponse(
   if (response.status !== 200) {
     const raw = await response.text().catch(() => '')
     const snippet = raw.trim().slice(0, 400)
+    const retryAfterMs = retryAfterMsFromResponse(response.headers)
     throw new LlmError(
       `${label}: HTTP ${response.status}${snippet !== '' ? `: ${snippet}` : ''}`,
       'SERVER',
-      { status: response.status },
+      { status: response.status, ...(retryAfterMs !== undefined ? { providerRetryAfterMs: retryAfterMs } : {}) },
     )
   }
   if (!response.body) {
@@ -607,21 +644,34 @@ function parseResponsesUsage(raw: unknown): TokenUsage | undefined {
   }
 }
 
-function extractErrorMessage(parsed: Record<string, unknown>, fallback: string): { message: string; httpStatus?: number } {
+function parseRetryAfterField(err: Record<string, unknown> | undefined): number | undefined {
+  if (err === undefined) return undefined
+  for (const key of ['retry_after_ms', 'retryAfterMs']) {
+    const raw = err[key]
+    const n = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw
+    if (typeof n === 'number' && Number.isFinite(n) && n > 0) return Math.ceil(n)
+  }
+  const ra = err['retry_after'] ?? err['retryAfter']
+  const n = typeof ra === 'string' && ra.trim() !== '' ? Number(ra) : ra
+  if (typeof n === 'number' && Number.isFinite(n) && n > 0) return Math.ceil(n * 1000)
+  return undefined
+}
+
+function extractErrorMessage(parsed: Record<string, unknown>, fallback: string): { message: string; httpStatus?: number; providerRetryAfterMs?: number } {
   const response = isRecord(parsed.response) ? parsed.response : undefined
   const errCandidate = response?.error ?? parsed.error
   const err = isRecord(errCandidate) ? errCandidate : undefined
   const code = err !== undefined ? toNonNegInt(err.code) : undefined
   const httpStatus = code !== undefined && code >= 100 && code <= 599 ? code : undefined
+  const retryAfterMs = parseRetryAfterField(err)
   if (err !== undefined) {
     const msg = asNonEmptyString(err.message) ?? JSON.stringify(errCandidate)
-    return { message: msg, ...(httpStatus !== undefined ? { httpStatus } : {}) }
+    return { message: msg, ...(httpStatus !== undefined ? { httpStatus } : {}), ...(retryAfterMs !== undefined ? { providerRetryAfterMs: retryAfterMs } : {}) }
   }
-  if (typeof errCandidate === 'string' && errCandidate !== '') return { message: errCandidate }
+  if (typeof errCandidate === 'string' && errCandidate !== '') return { message: errCandidate, ...(retryAfterMs !== undefined ? { providerRetryAfterMs: retryAfterMs } : {}) }
   const msg = asNonEmptyString(parsed.message) ?? fallback
-  return { message: msg, ...(httpStatus !== undefined ? { httpStatus } : {}) }
+  return { message: msg, ...(httpStatus !== undefined ? { httpStatus } : {}), ...(retryAfterMs !== undefined ? { providerRetryAfterMs: retryAfterMs } : {}) }
 }
-
 export async function* consumeQwenworkResponsesSse(
   response: Response,
   opts: { signal?: AbortSignal; label: string; idleTimeoutMs?: number },
@@ -704,8 +754,11 @@ export async function* consumeQwenworkResponsesSse(
 
     const type = asNonEmptyString(parsed.type) ?? asNonEmptyString(frame.event) ?? ''
     if (type === 'error' || type === 'response.failed' || type === 'response.error') {
-      const { message, httpStatus } = extractErrorMessage(parsed, `${type} received`)
-      throw new LlmError(`${label}: ${message}`, 'SERVER', httpStatus !== undefined ? { status: httpStatus } : undefined)
+      const { message, httpStatus, providerRetryAfterMs } = extractErrorMessage(parsed, `${type} received`)
+      throw new LlmError(`${label}: ${message}`, 'SERVER', {
+        ...(httpStatus !== undefined ? { status: httpStatus } : {}),
+        ...(providerRetryAfterMs !== undefined ? { providerRetryAfterMs } : {}),
+      })
     }
 
     if (type === 'response.output_text.delta') {
@@ -741,7 +794,7 @@ export async function* consumeQwenworkResponsesSse(
           const name = asNonEmptyString(item.name) ?? ''
           const slot = tracker.createToolBlock(callId, name)
           indexSlot(slot, itemId ?? itemIdStr, callId, outputIndex)
-          // 参考 openai-responses.ts:255-263：output_item.added 不预置 item.arguments，
+          // 参考 Responses 协议的 output_item.added 语义：output_item.added 不预置 item.arguments，
           // 避免与后续 function_call_arguments.delta 重复拼接；完整参数以 delta 累积、done/completed 兜底。
           if (name !== '') {
             sawToolCalls = true
@@ -881,7 +934,7 @@ function extractGeminiReplayParts(replayState: unknown): GeminiPart[] | undefine
 }
 
 /**
- * 参考 gemini.ts:241-279 buildThinkingConfig 移植。
+ * 移植自参考实现的 buildThinkingConfig。
  * `isReasoning`：参考由目录推理标记传入；本模块入参无该字段，当 `options.reasoningEffort` 显式给出或
  * 模型名属于 gemini 系（gemini-2.5* / gemini-3* 等）时视为推理模型——此时缺省 effort 在参考映射表里
  * default 分支为 `includeThoughts: true`（2.5 为 thinkingBudget 16000，3+ 为 thinkingLevel 'high'）。
@@ -931,10 +984,19 @@ export function buildQwenworkGeminiBody(options: GenerateOptions, model: string)
   const contents: Array<{ role: 'user' | 'model'; parts: GeminiPart[] }> = []
   const toolNameById = new Map<string, string>()
 
+  // 只有「含 functionResponse 且其余仅为内联图」的 parts 才算工具结果；
+  // 纯图 user（仅 inlineData）绝不能被误判成工具结果而与相邻 user 合并导致跨消息串图。
+  const isToolResponseOnly = (parts: GeminiPart[]): boolean =>
+    parts.length > 0
+    && parts.some((part) => part.functionResponse !== undefined)
+    && parts.every((part) => part.functionResponse !== undefined || part.inlineData !== undefined)
   const pushRole = (role: 'user' | 'model', parts: GeminiPart[]): void => {
     if (parts.length === 0) return
     const prev = contents[contents.length - 1]
-    if (prev !== undefined && prev.role === role) {
+    // user 消息只有「纯工具结果」才合并（并行工具调用需紧密相邻）；含正文/图片的相邻 user 各自成条，绝不跨消息串图。
+    const mergeable = prev !== undefined && prev.role === role &&
+      (role === 'model' || (isToolResponseOnly(prev.parts) && isToolResponseOnly(parts)))
+    if (mergeable) {
       prev.parts.push(...parts)
     } else {
       contents.push({ role, parts: [...parts] })
@@ -953,13 +1015,22 @@ export function buildQwenworkGeminiBody(options: GenerateOptions, model: string)
       const content = texts.length > 0
         ? texts.join('\n')
         : isError ? 'Tool execution failed.' : 'Tool executed successfully.'
-      pushRole('user', [{
+      const toolParts: GeminiPart[] = [{
         functionResponse: {
           ...(callId !== '' ? { id: callId } : {}),
           name,
           response: { name, content, ...(isError ? { isError: true } : {}) },
         },
-      }])
+      }]
+      if (Array.isArray(msg.content)) {
+        for (const { img } of collectInlineImagesFromUnknownContent(msg.content)) {
+          if (img.remoteUrl !== undefined || img.base64Data === '') {
+            throw new LlmError('qwenwork: Gemini inlineData requires inline base64 image data (http URL not supported)', 'UNSUPPORTED_CONTENT')
+          }
+          toolParts.push({ inlineData: { mimeType: img.mimeType, data: img.base64Data } })
+        }
+      }
+      pushRole('user', toolParts)
       continue
     }
     if (msg.role === 'assistant') {
@@ -1111,8 +1182,11 @@ export async function* consumeQwenworkGeminiSse(
     sawValidEvent = true
 
     if (parsed.error !== undefined) {
-      const { message, httpStatus } = extractErrorMessage({ error: parsed.error }, 'Gemini upstream stream error')
-      throw new LlmError(`${label}: ${message}`, 'SERVER', httpStatus !== undefined ? { status: httpStatus } : undefined)
+      const { message, httpStatus, providerRetryAfterMs } = extractErrorMessage({ error: parsed.error }, 'Gemini upstream stream error')
+      throw new LlmError(`${label}: ${message}`, 'SERVER', {
+        ...(httpStatus !== undefined ? { status: httpStatus } : {}),
+        ...(providerRetryAfterMs !== undefined ? { providerRetryAfterMs } : {}),
+      })
     }
 
     const usage = parseGeminiUsage(parsed.usageMetadata)

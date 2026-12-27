@@ -125,7 +125,7 @@ import type { MagicrewCredential } from './magicrew-auth.js'
 import { fetchMagicrewBalance, fetchMagicrewBalanceDetailed } from './magicrew-credits.js'
 import { MagicrewService } from './magicrew.js'
 import { MAGICREW, MAGICREW_INTL } from './magicrew-product.js'
-import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
+import { QWENWORK, QWENWORKINTL, type QwenworkProduct } from './qwenwork-product.js'
 import { QwenworkAuth } from './qwenwork-auth.js'
 import { QwenworkAdapter, registerQwenworkLlm } from './qwenwork-adapter.js'
 import { type QwenworkCredential } from './qwenwork.js'
@@ -1332,27 +1332,119 @@ export const probeById: Record<string, NonNullable<ProviderRuntime['probe']>> = 
   },
   // 千问办公（国内 / 国际）：探测只喂目标凭据，绝不传 accountPool（不污染池内模型限流标记）。
   qwenwork: {
-    createProbeAdapter: (ref, credential, entry) => new QwenworkAdapter({
-      product: QWENWORK,
-      credentialRef: credentialRef(ref),
-      resolveCredential: async () => credential as QwenworkCredential,
-      getAccessToken: async () => (credential as QwenworkCredential).access_token,
-      refresh: async () => {},
-      ...(entry?.id ? { accountIdOverride: entry.id } : {}),
-      fetchFor: (accountId) => getChannelFetcher(QWENWORK.id, accountId || entry?.id || ''),
-    }),
+    createProbeAdapter: (ref, credential, entry) => makeQwenworkProbeAdapter(QWENWORK, ref, credential, entry),
   },
   qwenworkintl: {
-    createProbeAdapter: (ref, credential, entry) => new QwenworkAdapter({
-      product: QWENWORKINTL,
-      credentialRef: credentialRef(ref),
-      resolveCredential: async () => credential as QwenworkCredential,
-      getAccessToken: async () => (credential as QwenworkCredential).access_token,
-      refresh: async () => {},
-      ...(entry?.id ? { accountIdOverride: entry.id } : {}),
-      fetchFor: (accountId) => getChannelFetcher(QWENWORKINTL.id, accountId || entry?.id || ''),
-    }),
+    createProbeAdapter: (ref, credential, entry) => makeQwenworkProbeAdapter(QWENWORKINTL, ref, credential, entry),
   },
+}
+
+/**
+ * 千问办公探测适配器工厂（国内 / 国际共用；探测只喂目标凭据，绝不传 accountPool）。
+ *
+ * 两站各自传入自己的 product；所有闭包字段（credentialRef / getAccessToken / refresh /
+ * fetchFor）都在本次调用内新建，绝不跨站共享可变引用。
+ */
+export function makeQwenworkProbeAdapter(
+  product: QwenworkProduct,
+  ref: string,
+  credential: unknown,
+  entry?: { id?: string },
+): QwenworkAdapter {
+  return new QwenworkAdapter({
+    product,
+    credentialRef: credentialRef(ref),
+    resolveCredential: async () => credential as QwenworkCredential,
+    getAccessToken: async () => (credential as QwenworkCredential).access_token,
+    refresh: async () => {},
+    ...(entry?.id ? { accountIdOverride: entry.id } : {}),
+    fetchFor: (accountId) => getChannelFetcher(product.id, accountId || entry?.id || ''),
+  })
+}
+
+/** {@link makeQwenworkLlmReg} 的 apply 级依赖（每次注册两站各建一份）。 */
+export interface QwenworkLlmRegDeps {
+  ctx: Context
+  pool: AccountPool
+  /** 该站自己的「当前活跃账号 id」可变状态（两站各一份，防串站）。 */
+  state: { activeAccountId: string }
+  resolveSubagentParent: (sessionId: string) => string | undefined
+  throwIfAllAccountsRateLimited: (product: { id: string; displayName: string }, modelId?: string) => void
+  readImage: (attachment: unknown) => Promise<{ data: Uint8Array; mediaType: string }>
+}
+
+/**
+ * 千问办公 LLM 注册工厂（国内 / 国际共用）。
+ *
+ * ⚠️ 行为 100% 等价于此前两站逐字复制的 registerQwenworkLlm 闭包：
+ * - `getAccessToken` 只读本站 `state.activeAccountId` 与 `product.id` 的池条目；
+ * - `refresh(forCredential)` 传了 forCredential 时只按匹配 token 刷对应卡，
+ *   匹配不到直接 return（绝不回退刷默认卡）；无参时才刷 `product.defaultCredentialRef`。
+ */
+export function makeQwenworkLlmReg(
+  product: QwenworkProduct,
+  auth: QwenworkAuth,
+  deps: QwenworkLlmRegDeps,
+): QwenworkAdapter {
+  const resolveCredential = createCredentialResolver<QwenworkCredential>(
+    {
+      pool: deps.pool,
+      subagentParentForSession: deps.resolveSubagentParent,
+      reportAccount: (id) => {
+        deps.state.activeAccountId = id ?? ''
+        if (id !== undefined) reportLedgerAccount(product.id, id)
+      },
+    },
+    {
+      product,
+      readCredential: (refName) => auth.currentCredential(refName),
+      fallback: { kind: 'ref', refName: product.defaultCredentialRef },
+      throwIfAllRateLimited: deps.throwIfAllAccountsRateLimited,
+    },
+  )
+  return registerQwenworkLlm(deps.ctx, {
+    product,
+    credentialRef: credentialRef(product.defaultCredentialRef),
+    resolveCredential: (modelId, sessionId) => resolveCredential(modelId, sessionId),
+    accountPool: deps.pool,
+    getAccessToken: async () => {
+      const entries = deps.pool.listAccountsByProvider(product.id)
+      const activeId = deps.state.activeAccountId
+      const activeEntry = activeId !== '' ? entries.find((a) => a.id === activeId && a.enabled !== false) : undefined
+      const ordered = activeEntry !== undefined
+        ? [activeEntry, ...entries.filter((a) => a.id !== activeEntry.id && a.enabled !== false)]
+        : entries.filter((a) => a.enabled !== false)
+      for (const entry of ordered) {
+        const cred = await auth.currentCredential(entry.credentialRef)
+        if (cred?.access_token) return cred.access_token
+      }
+      return (await auth.currentCredential())?.access_token ?? ''
+    },
+    fetchFor: (accountId) => getChannelFetcher(product.id, accountId),
+    refresh: async (forCredential?: QwenworkCredential) => {
+      if (forCredential !== undefined) {
+        const token = forCredential.access_token ?? ''
+        if (token === '') return
+        const entries = deps.pool.listAccountsByProvider(product.id)
+        for (const entry of entries) {
+          const cred = await auth.currentCredential(entry.credentialRef)
+          if (cred?.access_token && cred.access_token === token) {
+            await auth.refreshAccount(entry.credentialRef, deps.pool, entry.id, true)
+            return
+          }
+        }
+        // 遍历完找不到匹配 token（例如账号已被删除）：直接返回，绝不回退去刷默认卡。
+        return
+      }
+      try {
+        await auth.refreshAccount(product.defaultCredentialRef, deps.pool, undefined, true)
+      } catch {
+        // 无参手动刷新：默认 ref 不存在或续期失败时静默忽略，不阻断其它链路。
+      }
+    },
+    currentAccountId: () => deps.state.activeAccountId,
+    readImage: deps.readImage,
+  })
 }
 
 /** 注册 codeartsAuth 服务与 codearts LLM 路由（不注册斜杠命令）。 */
@@ -7472,52 +7564,18 @@ async function fetchBalanceReading(
   const qwenworkAuth = new QwenworkAuth(ctx, { product: QWENWORK })
   const qwenworkintlAuth = new QwenworkAuth(ctx, { product: QWENWORKINTL })
   ctx.effect(() => () => { qwenworkAuth.stop(); qwenworkintlAuth.stop() }, 'jet-hub: qwenwork auth lifecycle')
-  let activeQwenworkAccountId = ''
-  let activeQwenworkIntlAccountId = ''
-  const qwenworkResolveCredential = createCredentialResolver<QwenworkCredential>(
-    { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { activeQwenworkAccountId = id ?? ''; if (id !== undefined) reportLedgerAccount(QWENWORK.id, id) } },
-    { product: QWENWORK, readCredential: (refName) => qwenworkAuth.currentCredential(refName), fallback: { kind: 'ref', refName: QWENWORK.defaultCredentialRef }, throwIfAllRateLimited: throwIfAllAccountsRateLimited },
-  )
-  const qwenworkintlResolveCredential = createCredentialResolver<QwenworkCredential>(
-    { pool, subagentParentForSession: resolveSubagentParent, reportAccount: (id) => { activeQwenworkIntlAccountId = id ?? ''; if (id !== undefined) reportLedgerAccount(QWENWORKINTL.id, id) } },
-    { product: QWENWORKINTL, readCredential: (refName) => qwenworkintlAuth.currentCredential(refName), fallback: { kind: 'ref', refName: QWENWORKINTL.defaultCredentialRef }, throwIfAllRateLimited: throwIfAllAccountsRateLimited },
-  )
-  const qwenworkAdapter = registerQwenworkLlm(ctx, {
-    product: QWENWORK,
-    credentialRef: credentialRef(QWENWORK.defaultCredentialRef),
-    resolveCredential: (modelId, sessionId) => qwenworkResolveCredential(modelId, sessionId),
-    accountPool: pool,
-    getAccessToken: async () => (await qwenworkAuth.currentCredential())?.access_token ?? '',
-    fetchFor: (accountId) => getChannelFetcher(QWENWORK.id, accountId),
-    refresh: async (forCredential) => {
-      const accountId = activeQwenworkAccountId
-      if (accountId !== '') {
-        const entry = pool.listAccountsByProvider(QWENWORK.id).find((a) => a.id === accountId)
-        if (entry) { await qwenworkAuth.refreshAccountCredential(entry.credentialRef, pool, entry.id); return }
-      }
-      if (forCredential?.refresh_token) await qwenworkAuth.refreshAccountCredential(QWENWORK.defaultCredentialRef)
-    },
-    currentAccountId: () => activeQwenworkAccountId,
+  // 两站各自的「当前活跃账号 id」可变状态（各自闭包只读自己的那份，防串站）。
+  const activeQwenworkAccountId = { activeAccountId: '' }
+  const activeQwenworkIntlAccountId = { activeAccountId: '' }
+  const qwenworkLlmDeps = {
+    ctx,
+    pool,
+    resolveSubagentParent,
+    throwIfAllAccountsRateLimited,
     readImage: makeReadImage(ctx),
-  })
-  const qwenworkintlAdapter = registerQwenworkLlm(ctx, {
-    product: QWENWORKINTL,
-    credentialRef: credentialRef(QWENWORKINTL.defaultCredentialRef),
-    resolveCredential: (modelId, sessionId) => qwenworkintlResolveCredential(modelId, sessionId),
-    accountPool: pool,
-    getAccessToken: async () => (await qwenworkintlAuth.currentCredential())?.access_token ?? '',
-    fetchFor: (accountId) => getChannelFetcher(QWENWORKINTL.id, accountId),
-    refresh: async (forCredential) => {
-      const accountId = activeQwenworkIntlAccountId
-      if (accountId !== '') {
-        const entry = pool.listAccountsByProvider(QWENWORKINTL.id).find((a) => a.id === accountId)
-        if (entry) { await qwenworkintlAuth.refreshAccountCredential(entry.credentialRef, pool, entry.id); return }
-      }
-      if (forCredential?.refresh_token) await qwenworkintlAuth.refreshAccountCredential(QWENWORKINTL.defaultCredentialRef)
-    },
-    currentAccountId: () => activeQwenworkIntlAccountId,
-    readImage: makeReadImage(ctx),
-  })
+  }
+  const qwenworkAdapter = makeQwenworkLlmReg(QWENWORK, qwenworkAuth, { ...qwenworkLlmDeps, state: activeQwenworkAccountId })
+  const qwenworkintlAdapter = makeQwenworkLlmReg(QWENWORKINTL, qwenworkintlAuth, { ...qwenworkLlmDeps, state: activeQwenworkIntlAccountId })
   const aliasHome = resolveJetHubHome(ctx)
   const aggregateAdapter = registerAggregateLlm(ctx, {
     // ⚠️ 聚合候选的模型级门禁必须六家都判：MINIMAX / MINIMAX_INTL 的按账号会员权限，

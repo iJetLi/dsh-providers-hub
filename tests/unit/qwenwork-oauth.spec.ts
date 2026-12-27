@@ -49,6 +49,7 @@ import {
   buildQwenworkAuthUrl,
   createPkcePair,
   decryptAuthV2Buffer,
+  desktopCredentialOwnershipMismatch,
   exchangeQwenworkPat,
   importQwenworkDesktopCredential,
   openQwenworkBrowser,
@@ -740,5 +741,175 @@ describe('Fix Round 1 安全与稳定性回归', () => {
       product: QWENWORK, nonce: 'n', verifier: 'v', fetchImpl, intervalMs: 5, timeoutMs: 60000,
     })).rejects.toThrow(/400/)
     expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('T4.5 桌面凭据归属判据 & nonce/challenge 矩阵', () => {
+  function mulberry32(seed: number): () => number {
+    let a = seed >>> 0
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0
+      let t = a
+      t = Math.imul(t ^ (t >>> 15), t | 1)
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    }
+  }
+  const pick = <T,>(rand: () => number, arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)]!
+  type Site = 'cn' | 'intl'
+  const originOf = (s: Site): string => (s === 'cn' ? 'https://qwenwork.cn' : 'https://qwenwork.ai')
+  const clientIdOf = (s: Site): string => (s === 'cn' ? QWENWORK.clientId : QWENWORKINTL.clientId)
+  const asObj = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : {})
+  const setEndpoint = (d: Record<string, unknown>, key: string, value: unknown): void => {
+    d['endpoints'] = { ...asObj(d['endpoints']), [key]: value }
+  }
+  const noiseValues: unknown[] = ['', '   ', 'unknown', 'cn-other', 'intl-other', 'http://not-a-url', 'https://example.com', 'e883ade2', 123, null, undefined, {}, []]
+  const signalAppliers: Array<(d: Record<string, unknown>, c: Record<string, unknown>, site: Site) => void> = [
+    (d, _c, s) => setEndpoint(d, 'apiOrigin', originOf(s)),
+    (d, _c, s) => setEndpoint(d, 'authOrigin', originOf(s)),
+    (d, _c, s) => setEndpoint(d, 'openApiBase', originOf(s)),
+    (d, _c, s) => setEndpoint(d, 'site', s),
+    (d, _c, s) => { d['openApiBase'] = originOf(s) },
+    (d, _c, s) => { d['site'] = s },
+    (d, _c, s) => { d['client_id'] = clientIdOf(s) },
+    (d, _c, s) => { d['clientId'] = clientIdOf(s) },
+    (_d, c, s) => { c['iss'] = originOf(s) },
+    (_d, c, s) => { c['site'] = s },
+    (_d, c, s) => { c['siteId'] = s },
+    (_d, c, s) => { c['client_id'] = clientIdOf(s) },
+    (_d, c, s) => { c['azp'] = clientIdOf(s) },
+    (_d, c, s) => { c['aud'] = clientIdOf(s) },
+    (_d, c, s) => { c['aud'] = [clientIdOf(s), clientIdOf(s)] },
+  ]
+  const noiseAppliers: Array<(d: Record<string, unknown>, c: Record<string, unknown>, rand: () => number) => void> = [
+    (_d, c, rand) => { c['noise'] = pick(rand, noiseValues) },
+    (d, _c, rand) => { d['noise'] = pick(rand, noiseValues) },
+    (d, _c, rand) => setEndpoint(d, 'noise', pick(rand, noiseValues)),
+  ]
+
+  it('属性 ①②③ 400 组：含任一明确异站信号必拒；全同站/无信号/噪声不误拒；aud 任意排列布尔一致', () => {
+    const rand = mulberry32(20261227)
+    for (let iter = 0; iter < 400; iter++) {
+      const product = rand() < 0.5 ? QWENWORK : QWENWORKINTL
+      const own: Site = product.site
+      const other: Site = own === 'cn' ? 'intl' : 'cn'
+
+      // ② 全同站（随机若干）+ 噪声字段 ⇒ 不误拒
+      {
+        const d: Record<string, unknown> = {}
+        const c: Record<string, unknown> = {}
+        for (let i = 0, n = Math.floor(rand() * 6); i < n; i++) pick(rand, signalAppliers)(d, c, own)
+        for (let i = 0, n = Math.floor(rand() * 3); i < n; i++) pick(rand, noiseAppliers)(d, c, rand)
+        expect(desktopCredentialOwnershipMismatch(product, d, c)).toBeUndefined()
+      }
+      // ② 无信号 ⇒ 放行
+      expect(desktopCredentialOwnershipMismatch(product, {}, {})).toBeUndefined()
+
+      // ① 含任一明确异站信号 ⇒ 必拒（先随机同站/噪声，再追加至少 1 个异站信号）
+      {
+        const d: Record<string, unknown> = {}
+        const c: Record<string, unknown> = {}
+        for (let i = 0, n = Math.floor(rand() * 5); i < n; i++) pick(rand, signalAppliers)(d, c, own)
+        for (let i = 0, n = Math.floor(rand() * 2); i < n; i++) pick(rand, noiseAppliers)(d, c, rand)
+        for (let i = 0, n = 1 + Math.floor(rand() * 3); i < n; i++) pick(rand, signalAppliers)(d, c, other)
+        expect(desktopCredentialOwnershipMismatch(product, d, c)).toBeDefined()
+      }
+
+      // ③ aud 数组任意排列布尔结果一致
+      {
+        const ownId = clientIdOf(own)
+        const otherId = clientIdOf(other)
+        const mixedA = rand() < 0.5 ? [ownId, otherId] : [otherId, ownId]
+        const mixedB = [...mixedA].reverse()
+        const m1 = desktopCredentialOwnershipMismatch(product, {}, { aud: mixedA })
+        const m2 = desktopCredentialOwnershipMismatch(product, {}, { aud: mixedB })
+        expect(Boolean(m1)).toBe(Boolean(m2))
+        expect(Boolean(m1)).toBe(true)
+        expect(desktopCredentialOwnershipMismatch(product, {}, { aud: [ownId] })).toBeUndefined()
+        expect(desktopCredentialOwnershipMismatch(product, {}, { aud: [ownId, ownId] })).toBeUndefined()
+        expect(desktopCredentialOwnershipMismatch(product, {}, { aud: [otherId] })).toBeDefined()
+        expect(desktopCredentialOwnershipMismatch(product, {}, { aud: [otherId, otherId] })).toBeDefined()
+      }
+    }
+  })
+
+  it('属性 ①来源标签：endpoints.site 的异站信号来源标签为 endpoints.site（不是 endpoints.openApiBase）', () => {
+    const msg = desktopCredentialOwnershipMismatch(QWENWORK, { endpoints: { site: 'intl' } }, {})
+    expect(msg).toBeDefined()
+    expect(msg).toContain('endpoints.site')
+    expect(msg).not.toContain('endpoints.openApiBase')
+    const msgOrigin = desktopCredentialOwnershipMismatch(QWENWORK, { endpoints: { openApiBase: 'https://qwenwork.ai' } }, {})
+    expect(msgOrigin).toBeDefined()
+    expect(msgOrigin).toContain('endpoints.openApiBase')
+  })
+
+  it('属性 ④ QWENWORK.desktopUserDataDirs ∩ QWENWORKINTL.desktopUserDataDirs === ∅', () => {
+    const cn = new Set(QWENWORK.desktopUserDataDirs)
+    const intl = new Set(QWENWORKINTL.desktopUserDataDirs)
+    const overlap = [...cn].filter((dir) => intl.has(dir))
+    expect(overlap).toEqual([])
+    expect(cn.size).toBeGreaterThan(0)
+    expect(intl.size).toBeGreaterThan(0)
+  })
+
+  it('nonce 与 code_challenge 参数化矩阵（顶层/data 内层 × 8 值），fetchImpl 恒调用 1 次', async () => {
+    const goodToken = makeFakeJwt()
+    const nonce = 'matrix-nonce'
+    const verifier = 'matrix-verifier'
+    const challenge = createHash('sha256').update(verifier).digest('base64url')
+    const placements = ['top', 'data'] as const
+    const labels = ['<equal>', '<missing>', "''", "'   '", 'null', '<different>', '<differentCase>', ' <equal>'] as const
+    const expectedByLabel: Record<(typeof labels)[number], 'pass' | 'reject'> = {
+      '<equal>': 'pass',
+      '<missing>': 'pass',
+      "''": 'pass',
+      "'   '": 'pass',
+      null: 'pass',
+      '<different>': 'reject',
+      '<differentCase>': 'reject',
+      ' <equal>': 'reject',
+    }
+    const valueFor = (field: 'nonce' | 'code_challenge', label: (typeof labels)[number]): string | null | undefined => {
+      const base = field === 'nonce' ? nonce : challenge
+      switch (label) {
+        case '<equal>': return base
+        case '<missing>': return undefined
+        case "''": return ''
+        case "'   '": return '   '
+        case 'null': return null
+        case '<different>': return field === 'nonce' ? 'different-nonce' : 'different-challenge'
+        case '<differentCase>': {
+          const upper = base.toUpperCase()
+          return upper === base ? base + '-x' : upper
+        }
+        case ' <equal>': return ' ' + base
+      }
+    }
+    for (const field of ['nonce', 'code_challenge'] as const) {
+      for (const placement of placements) {
+        for (const label of labels) {
+          const value = valueFor(field, label)
+          const payload: Record<string, unknown> = { token: goodToken, refresh_token: 'rt-1', expires_in: 3600 }
+          if (value !== undefined) payload[field] = value
+          const body = placement === 'top' ? payload : { data: payload }
+          const fetchImpl = vi.fn(async () => jsonResponse(body)) as unknown as typeof fetch
+          const run = pollQwenworkDeviceToken({
+            product: QWENWORK,
+            nonce,
+            verifier,
+            challenge,
+            fetchImpl,
+            intervalMs: 1,
+            timeoutMs: 500,
+          })
+          if (expectedByLabel[label] === 'pass') {
+            await expect(run, field + ' ' + placement + ' ' + label).resolves.toBeDefined()
+          } else {
+            await expect(run, field + ' ' + placement + ' ' + label).rejects.toThrow()
+          }
+          expect((fetchImpl as unknown as ReturnType<typeof vi.fn>).mock.calls.length, field + ' ' + placement + ' ' + label).toBe(1)
+        }
+      }
+    }
   })
 })

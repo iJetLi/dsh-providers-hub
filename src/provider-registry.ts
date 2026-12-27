@@ -1372,8 +1372,9 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     label: '千问办公',
     displayName: '千问办公',
     logoClass: 'qwenwork',
-    // 无传统每日签到；任务中心只领 REWARD_CLAIM 走 onboardingTasks 域。
-    credits: { balance: true, dailyCheckin: false, onboardingTasks: true },
+    // settingsNamespace 刻意不写：新渠道不进 ≤0.1.6 老契约 20 家清单（provider-registry.spec.ts 硬断言）
+    // 千问办公无传统签到端点，将任务中心 EXECUTION 每日任务（每日上限 3 个）挂每日签到域。
+    credits: { balance: true, dailyCheckin: true },
     creditPackages: true,
     rateLimit: true,
     channel: true,
@@ -1384,7 +1385,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     label: '千问办公 (国际版)',
     displayName: '千问办公 (国际版)',
     logoClass: 'qwenwork',
-    credits: { balance: true, dailyCheckin: false, onboardingTasks: true },
+    // settingsNamespace 刻意不写：新渠道不进 ≤0.1.6 老契约 20 家清单（provider-registry.spec.ts 硬断言）
+    credits: { balance: true, dailyCheckin: true },
     creditPackages: true,
     rateLimit: true,
     channel: true,

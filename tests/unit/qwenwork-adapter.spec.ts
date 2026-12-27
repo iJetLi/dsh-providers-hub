@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { BlockAssembler, LlmError } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { QwenworkAdapter, classifyHttpFailure, classifyStreamError, codeForFailure, registerQwenworkLlm } from '../../src/qwenwork-adapter.js'
+import { QwenworkAdapter, classifyHttpFailure, classifyStreamError, codeForFailure, registerQwenworkLlm, repackageStreamError } from '../../src/qwenwork-adapter.js'
 import { QWENWORK } from '../../src/qwenwork-product.js'
 import type { QwenworkCredential } from '../../src/qwenwork.js'
 import { nextUtc8DayStartMs } from '../../src/model-queue.js'
@@ -281,7 +281,7 @@ describe('QwenworkAdapter', () => {
     expect(server.calls.filter((c) => c.url.includes('/v1/'))).toHaveLength(1)
   })
 
-  it('模型目录：在线拉取并缓存，getModelProtocol 优先返回在线目录协议，请求头用 T1', async () => {
+  it('模型目录：在线拉取并缓存，按在线目录协议路由（/v1/messages），请求头用 T1', async () => {
     const mint = mintResponder()
     const server = createMockServer(async (url) => {
       if (url.endsWith('/api/desktop-sessions')) return mint('')
@@ -293,6 +293,7 @@ describe('QwenworkAdapter', () => {
           ],
         })
       }
+      if (url.endsWith('/v1/messages')) return sseResponse(ANTHROPIC_SSE)
       return sseResponse(OAI_SSE)
     })
     const getAccessToken = vi.fn(async () => T1)
@@ -302,9 +303,12 @@ describe('QwenworkAdapter', () => {
     expect(models.map((m) => m.id)).toEqual(['remote-only-claude', 'flash'])
     expect(models[0]?.name).toBe('Remote Claude')
     expect(models[0]?.inputModalities).toEqual(['text', 'image'])
-    expect(await adapter.getModelProtocol('remote-only-claude')).toBe('anthropic/messages')
-    expect(await adapter.getModelProtocol('qwen4-max')).toBe('anthropic/messages')
-    expect(await adapter.getModelProtocol('totally-unknown')).toBe('openai/chat-completions')
+    await drain(adapter.stream(makeGenOptions('remote-only-claude')))
+    await drain(adapter.stream(makeGenOptions('qwen4-max')))
+    await drain(adapter.stream(makeGenOptions('totally-unknown')))
+    expect(server.calls.some((c) => c.url.endsWith('/v1/messages'))).toBe(true)
+    const paths = server.calls.filter((c) => c.url.includes('/v1/') && !c.url.includes('access-tokens')).map((c) => new URL(c.url).pathname)
+    expect(paths).toEqual(['/v1/messages', '/v1/messages', '/v1/chat/completions'])
 
     const catalogCalls = server.calls.filter((c) => c.url.endsWith('/api/desktop/chat-modes'))
     expect(catalogCalls).toHaveLength(1)
@@ -314,6 +318,9 @@ describe('QwenworkAdapter', () => {
   it('模型目录：在线拉取失败时回退 product.fallbackModels', async () => {
     const server = createMockServer(async (url) => {
       if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'boom' }, 500)
+      if (url.endsWith('/api/desktop-sessions')) return mintResponder()('')
+      if (url.endsWith('/v1/messages')) return sseResponse(ANTHROPIC_SSE)
+      if (url.endsWith('/v1/chat/completions')) return sseResponse(OAI_SSE)
       throw new Error(`unexpected fetch ${url}`)
     })
     const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
@@ -321,8 +328,10 @@ describe('QwenworkAdapter', () => {
     const models = await adapter.listModels(QWENWORK.id)
     expect(models.map((m) => m.id)).toEqual(QWENWORK.fallbackModels.map((m) => m.id))
     expect(models.length).toBeGreaterThan(0)
-    expect(await adapter.getModelProtocol('qwen4-max')).toBe('anthropic/messages')
-    expect(await adapter.getModelProtocol('unknown-x')).toBe('openai/chat-completions')
+    await drain(adapter.stream(makeGenOptions('qwen4-max')))
+    await drain(adapter.stream(makeGenOptions('unknown-x')))
+    const paths = server.calls.filter((c) => c.url.includes('/v1/') && !c.url.includes('access-tokens')).map((c) => new URL(c.url).pathname)
+    expect(paths).toEqual(['/v1/messages', '/v1/chat/completions'])
   })
 
   it('模型目录：在线返回空列表时也回退 fallbackModels', async () => {
@@ -1230,4 +1239,883 @@ describe('★★ ③②⑤ 失败分类判据表：401/403 先判 auth、429 恒
     expect(switched).toBe(true)
   })
 
+})
+
+describe('F1 目录 T1 回退与上下文超长错误码', () => {
+  function poolCred(accId: string): QwenworkCredential {
+    return {
+      access_token: 't1-' + accId,
+      refresh_token: 'rt-' + accId,
+      expires_at: Date.now() + 3600_000,
+      client_id: QWENWORK.clientId,
+      redirect_uri: QWENWORK.redirectUri,
+      site: 'cn',
+    }
+  }
+
+  it('getAccessToken 返回非空 T1：resolveCatalogT1 用它，在线目录带该 Bearer 拉取', async () => {
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        return jsonResponse({ catalog: [{ key: 'remote-pool-model', display_name: '远端池模型', format: 'openai/chat-completions' }] })
+      }
+      throw new Error('unexpected fetch ' + url)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => 'pool-t1-from-ref',
+      fetchImpl: server.fetchImpl,
+    })
+    // 预置旧缓存：非空 getAccessToken 应优先于 currentTokens 缓存
+    ;(adapter as unknown as { currentTokens: Map<string, string> }).currentTokens.set('default', 'stale-cached-token')
+    const t1 = await (adapter as unknown as { resolveCatalogT1: (signal?: AbortSignal) => Promise<string | undefined> }).resolveCatalogT1()
+    expect(t1).toBe('pool-t1-from-ref')
+
+    const models = await adapter.listModels(QWENWORK.id)
+    expect(models.map((m) => m.id)).toContain('remote-pool-model')
+    const catCalls = server.calls.filter((c) => c.url.endsWith('/api/desktop/chat-modes'))
+    expect(catCalls.length).toBeGreaterThan(0)
+    expect(catCalls[0]?.headers['authorization']).toBe('Bearer pool-t1-from-ref')
+  })
+
+  it('getAccessToken 返回空串：resolveCatalogT1 继续回退 currentTokens 缓存（含 currentAccountId 对应缓存）', async () => {
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => '',
+      currentAccountId: () => 'acct-pool-1',
+    })
+    const inner = adapter as unknown as {
+      currentTokens: Map<string, string>
+      resolveCatalogT1: (signal?: AbortSignal) => Promise<string | undefined>
+    }
+    // 1) 仅当前 activeAccountId 对应的缓存有值
+    inner.currentTokens.set('acct-pool-1', 'cached-pool-t1')
+    expect(await inner.resolveCatalogT1()).toBe('cached-pool-t1')
+
+    // 2) 默认 accountKey 缓存优先命中
+    inner.currentTokens.set('default', 'cached-default-t1')
+    expect(await inner.resolveCatalogT1()).toBe('cached-default-t1')
+
+    // 3) 缓存全空时回退 undefined，不返回空串
+    inner.currentTokens.clear()
+    expect(await inner.resolveCatalogT1()).toBeUndefined()
+  })
+
+  it('HTTP 400 上下文超长：非池模式抛 CONTEXT_WINDOW_EXCEEDED 且不触发 refresh', async () => {
+    const refresh = vi.fn(async () => {})
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        return jsonResponse({ access_token: 't2-fixed', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      return jsonResponse({
+        error: { code: 'context_length_exceeded', message: 'This model\'s maximum context length is 131072 tokens.' },
+      }, 400)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, refresh, fetchImpl: server.fetchImpl })
+    let caught: unknown
+    try {
+      await drain(adapter.stream(makeGenOptions('flash')))
+    } catch (e) {
+      caught = e
+    }
+    expect(caught).toBeDefined()
+    expect((caught as { code?: string }).code).toBe('CONTEXT_WINDOW_EXCEEDED')
+    expect((caught as { failureClass?: string }).failureClass).toBe('context_exceeded')
+  })
+
+  it('HTTP 400 上下文超长：池模式下 code=CONTEXT_WINDOW_EXCEEDED、failureClass=context_exceeded，不换号也不写冷却', async () => {
+    const pool = {
+      findAccountIdByCredential: vi.fn(async () => 'acc-1'),
+      getAvailableAccount: vi.fn(async () => null),
+      updateModelRateLimit: vi.fn(async () => {}),
+    }
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        return jsonResponse({ access_token: 't2-fixed', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      return jsonResponse({
+        error: { code: 'context_length_exceeded', message: 'prompt is too long for this model' },
+      }, 400)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => poolCred('acc-1'),
+      accountPool: pool as never,
+      currentAccountId: () => 'acc-1',
+      fetchImpl: server.fetchImpl,
+    })
+    let caught: unknown
+    try {
+      await drain(adapter.stream(makeGenOptions('flash')))
+    } catch (e) {
+      caught = e
+    }
+    expect(caught, String((caught as Error)?.stack ?? caught)).toBeDefined()
+    expect((caught as { code?: string }).code, String((caught as Error)?.message)).toBe('CONTEXT_WINDOW_EXCEEDED')
+    expect((caught as { failureClass?: string }).failureClass).toBe('context_exceeded')
+    expect(pool.getAvailableAccount).not.toHaveBeenCalled()
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+  })
+
+  it('上下文超长文案同时带 quota 信号：按 Spec T3.4 优先级 context_exceeded > quota', async () => {
+    const body = JSON.stringify({ error: { code: 'insufficient_quota', message: 'insufficient quota: maximum context length exceeded billing' } })
+    expect(classifyHttpFailure(400, body)).toBe('context_exceeded')
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        return jsonResponse({ access_token: 't2-fixed', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      return new Response(body, { status: 400, headers: { 'Content-Type': 'application/json' } })
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: server.fetchImpl })
+    await expect(drain(adapter.stream(makeGenOptions('flash')))).rejects.toMatchObject({ code: 'CONTEXT_WINDOW_EXCEEDED', failureClass: 'context_exceeded' })
+  })
+
+  it('流内首帧上下文超长错误：归 CONTEXT_WINDOW_EXCEEDED，failureClass=context_exceeded 不换号不冷却', async () => {
+    const pool = {
+      findAccountIdByCredential: vi.fn(async () => 'acc-1'),
+      getAvailableAccount: vi.fn(async () => null),
+      updateModelRateLimit: vi.fn(async () => {}),
+    }
+    const sseBody = 'data: {"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"prompt is too long for this model"}}\n\n'
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        return jsonResponse({ access_token: 't2-fixed', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      return sseResponse(sseBody)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => poolCred('acc-1'),
+      accountPool: pool as never,
+      currentAccountId: () => 'acc-1',
+      fetchImpl: server.fetchImpl,
+    })
+    let caught: unknown
+    try {
+      await drain(adapter.stream(makeGenOptions('flash')))
+    } catch (e) {
+      caught = e
+    }
+    expect(caught, String((caught as Error)?.stack ?? caught)).toBeDefined()
+    expect((caught as { code?: string }).code, String((caught as Error)?.message)).toBe('CONTEXT_WINDOW_EXCEEDED')
+    expect((caught as { failureClass?: string }).failureClass).toBe('context_exceeded')
+    expect(pool.getAvailableAccount).not.toHaveBeenCalled()
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+  })
+
+  it('classifyStreamError 对上下文超长错误返回 context_exceeded（不误判为 rate/quota/auth）', () => {
+    expect(classifyStreamError(new LlmError('maximum context length is 4096 tokens', 'SERVER'))).toBe('context_exceeded')
+    expect(classifyStreamError(Object.assign(new Error('context_length_exceeded'), { code: 'INVALID_REQUEST' }))).toBe('context_exceeded')
+  })
+
+  it('流内上下文超长且带 quota 信号：按 Spec T3.4 优先级 context_exceeded > quota', async () => {
+    const pool = {
+      findAccountIdByCredential: vi.fn(async () => 'acc-1'),
+      getAvailableAccount: vi.fn(async () => null),
+      updateModelRateLimit: vi.fn(async () => {}),
+    }
+    const sseBody = 'data: {"code":"insufficient_quota","message":"insufficient quota (maximum context length)"}\n\n'
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        return jsonResponse({ access_token: 't2-fixed', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      return sseResponse(sseBody)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential: async () => poolCred('acc-1'),
+      accountPool: pool as never,
+      currentAccountId: () => 'acc-1',
+      fetchImpl: server.fetchImpl,
+    })
+    await expect(drain(adapter.stream(makeGenOptions('flash')))).rejects.toMatchObject({ code: 'CONTEXT_WINDOW_EXCEEDED', failureClass: 'context_exceeded' })
+  })
+
+})
+
+describe('Task 3：402 配额分类、状态透传、多模态精确对齐、目录负缓存与 T2 401 自愈', () => {
+  it('classifyStreamError 对 status=402（顶层与 failure.status 两种位置）均归类为 quota', () => {
+    expect(classifyStreamError(Object.assign(new Error('payment required'), { status: 402 }))).toBe('quota')
+    expect(classifyStreamError(new LlmError('payment required', 'SERVER', { status: 402 }))).toBe('quota')
+    expect(classifyStreamError({ failure: { status: 402, message: 'payment required' } })).toBe('quota')
+    expect(classifyStreamError(Object.assign(new Error('pay'), { code: 'QUOTA_EXCEEDED', status: 401 }))).toBe('auth')
+    expect(classifyStreamError(Object.assign(new Error('pay'), { code: 'QUOTA_EXCEEDED', status: 429 }))).toBe('rate')
+  })
+
+  it('首帧 SSE error 帧 code=402 时重包后 status 保持 402、code=QUOTA_EXCEEDED', async () => {
+    const sseErr = 'data: {"error":{"code":402,"message":"insufficient quota: billing balance empty"}}\n\n'
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-q', base_url: MAAS_BASE, expires_in: 3600 })
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ error: 'offline' }, 500)
+      return sseResponse(sseErr)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: srv.fetchImpl })
+    let caught: unknown
+    try { await drain(adapter.stream(makeGenOptions('flash'))) } catch (e) { caught = e }
+    expect(caught).toBeDefined()
+    const ce = caught as { code?: string; status?: number; failure?: { status?: number }; failureClass?: string }
+    expect(ce.code).toBe('QUOTA_EXCEEDED')
+    expect(ce.failureClass).toBe('quota')
+    expect(ce.status ?? ce.failure?.status).toBe(402)
+  })
+
+  it('流内 LlmError 带 providerRetryAfterMs 时重包不丢失冷却时间', async () => {
+    // Responses 流内 response.failed 携带 code=402 与 retry_after（protocol 层解析进 LlmError）
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-q2', base_url: MAAS_BASE, expires_in: 3600 })
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ catalog: [{ key: 'gpt-5.4', display_name: 'GPT-5.4', format: 'openai/responses' }] })
+      return sseResponse('data: {"type":"response.failed","response":{"error":{"code":402,"message":"quota 402 failure","retry_after":2}}}\n\n')
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: srv.fetchImpl })
+    let caught: unknown
+    try { await drain(adapter.stream(makeGenOptions('gpt-5.4'))) } catch (e) { caught = e }
+    expect(caught).toBeDefined()
+    const ce = caught as { code?: string; status?: number; failure?: { status?: number }; failureClass?: string; providerRetryAfterMs?: number }
+    expect(ce.code).toBe('QUOTA_EXCEEDED')
+    expect(ce.failureClass).toBe('quota')
+    expect(ce.status ?? ce.failure?.status).toBe(402)
+    expect(ce.providerRetryAfterMs ?? (caught as { failure?: { providerRetryAfterMs?: number } }).failure?.providerRetryAfterMs).toBe(2000)
+  })
+
+  it('属性测试（5000 组合）：classifyHttpFailure 与 classifyStreamError 优先级恒为 auth > rate > context_exceeded > quota > other，且重包 status/providerRetryAfterMs 守恒', () => {
+    let seed = 0x12345678
+    const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 0x100000000 }
+    const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)]!
+    // 独立 oracle：不使用被测分类器，仅按 Spec T3.4 的固定顺序与生成器的已知文本集合判定。
+    const contextTexts = ['', 'context_length_exceeded', 'maximum context length exceeded', 'context window exceeded', 'input exceeds the model context'] as const
+    const quotaTexts = ['', 'insufficient_quota', 'insufficient quota', '余额不足', '额度已用尽', 'quota exceeded'] as const
+    const statuses = [undefined, 400, 401, 402, 403, 429, 500, 503] as const
+    const httpStatuses = [400, 401, 402, 403, 429, 500, 503] as const
+    const codes = ['SERVER', 'AUTH', 'QUOTA', 'QUOTA_EXCEEDED', 'RATE_LIMIT', 'UNAUTHORIZED', 'INVALID_REQUEST'] as const
+    const isContextText = (t: string): boolean => t !== ''
+    const isQuotaText = (t: string): boolean => t !== ''
+    const oracleHttp = (st: number, cd: string, ctx: string, quota: string): string => {
+      if (st === 401 || st === 403) return 'auth'
+      if (st === 429) return 'rate'
+      if (isContextText(ctx)) return 'context_exceeded'
+      // HTTP 报文整体过 looksLikeQuotaText：body 里只有 QUOTA_EXCEEDED 字面量命中 quota_exceeded，
+      // 单独的 QUOTA 不算额度文案信号（与 classifyStreamError 的 code 分支不同）。
+      if (st === 402 || cd === 'QUOTA_EXCEEDED' || isQuotaText(quota)) return 'quota'
+      return 'other'
+    }
+    const oracleStream = (st: number | undefined, cd: string, ctx: string, quota: string): string => {
+      if (st === 401 || st === 403 || cd === 'AUTH' || cd === 'UNAUTHORIZED' || cd === 'FORBIDDEN') return 'auth'
+      if (st === 429 || cd === 'RATE_LIMIT') return 'rate'
+      if (isContextText(ctx)) return 'context_exceeded'
+      if (st === 402 || cd === 'QUOTA' || cd === 'QUOTA_EXCEEDED' || isQuotaText(quota)) return 'quota'
+      return 'other'
+    }
+    const oracleStatus = (st: number | undefined, cls: string): number => {
+      if (st !== undefined) return st
+      if (cls === 'auth') return 401
+      if (cls === 'rate') return 429
+      if (cls === 'quota') return 402
+      if (cls === 'context_exceeded') return 400
+      return 500
+    }
+    for (let i = 0; i < 5000; i++) {
+      const st = pick(statuses)
+      const httpSt = pick(httpStatuses)
+      const cd = pick(codes)
+      const ctx = pick(contextTexts)
+      const quota = pick(quotaTexts)
+      const where = Math.floor(rand() * 3)
+      const bodyText = JSON.stringify({ error: { code: cd, message: ctx + ' ' + quota } })
+
+      // 1) classifyHttpFailure
+      const httpGot = classifyHttpFailure(httpSt, bodyText)
+      expect(httpGot, 'http case ' + JSON.stringify({ httpSt, cd, ctx, quota })).toBe(oracleHttp(httpSt, cd, ctx, quota))
+
+      // 2) classifyStreamError（status 挂载在顶层 / failure / cause 三种位置）
+      const err: Record<string, unknown> = { code: cd, message: ctx + ' ' + quota }
+      if (where === 0) err['status'] = st
+      else if (where === 1) err['failure'] = { status: st, message: ctx + ' ' + quota }
+      else err['cause'] = { status: st }
+      const retryAfter = rand() < 0.5 ? 1234 : undefined
+      if (retryAfter !== undefined) err['providerRetryAfterMs'] = retryAfter
+      const streamGot = classifyStreamError(err)
+      const expectedClass = oracleStream(st, cd, ctx, quota)
+      expect(streamGot, 'stream case ' + JSON.stringify({ st, cd, ctx, quota, where })).toBe(expectedClass)
+
+      // 3) 重包守恒：非 other 重包后 status 与 providerRetryAfterMs 保留；other 原样返回。
+      const repacked = repackageStreamError(err, 'qwenwork') as {
+        failureClass?: string
+        status?: number
+        providerRetryAfterMs?: number
+        failure?: { status?: number; providerRetryAfterMs?: number }
+      }
+      if (expectedClass === 'other') {
+        expect(repacked, 'other should pass through ' + JSON.stringify({ st, cd, ctx, quota, where })).toBe(err)
+      } else {
+        expect(repacked.failureClass).toBe(expectedClass)
+        const gotStatus = repacked.status ?? repacked.failure?.status
+        expect(gotStatus, 'status case ' + JSON.stringify({ st, cd, ctx, quota, where })).toBe(oracleStatus(st, expectedClass))
+        const gotRetry = repacked.providerRetryAfterMs ?? repacked.failure?.providerRetryAfterMs
+        expect(gotRetry).toBe(retryAfter)
+      }
+    }
+  })
+
+  it('三协议多消息不同图片与 tool 内嵌图片：最终 body 图片多重集合与输入完全一致且无跨消息错位', async () => {
+    const b64 = (s: string) => Buffer.from(s).toString('base64')
+    const urlA = 'data:image/png;base64,' + b64('img-alpha')
+    const urlB = 'data:image/png;base64,' + b64('img-beta')
+    const urlC = 'data:image/png;base64,' + b64('img-gamma-tool')
+    const urlD = 'data:image/png;base64,' + b64('img-delta-rawdata')
+    const msgs = [
+      { role: 'user', content: [{ type: 'text', text: '第一问' }, { type: 'image', dataUrl: urlA }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call-t3', name: 'shot', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'call-t3', content: [{ type: 'text', text: '截图结果' }, { type: 'image', dataUrl: urlC }] },
+      { role: 'user', content: [{ type: 'text', text: '第二问' }, { type: 'image', url: urlB }, { type: 'image', data: b64('img-delta-rawdata'), mediaType: 'image/png' }] },
+    ] as unknown as GenerateOptions['messages']
+    const expectedUrls = [urlA, urlB, urlC, urlD].sort()
+    const expectedB64 = [b64('img-alpha'), b64('img-beta'), b64('img-gamma-tool'), b64('img-delta-rawdata')].sort()
+
+    const cases = [
+      { model: 'qwen4-max', proto: 'anthropic/messages', sse: ANTHROPIC_SSE, suffix: '/v1/messages' },
+      { model: 'gpt-5.4', proto: 'openai/responses', sse: RESPONSES_SSE, suffix: '/v1/responses' },
+      { model: 'gemini-3-pro', proto: 'gemini', sse: GEMINI_SSE, suffix: '/v1/contents' },
+    ] as const
+    for (const tc of cases) {
+      const srv = createMockServer(async (url) => {
+        if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-mm', base_url: MAAS_BASE, expires_in: 3600 })
+        if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ catalog: [{ key: tc.model, display_name: tc.model, format: tc.proto, is_vl: true }] })
+        return sseResponse(tc.sse)
+      })
+      const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: srv.fetchImpl })
+      await drain(adapter.stream(makeGenOptions(tc.model, { messages: msgs })))
+      const infer = srv.calls.find((c) => c.url.endsWith(tc.suffix))!
+      expect(infer).toBeDefined()
+      const body = infer.body!
+      if (tc.proto === 'anthropic/messages') {
+        const amsgs = body['messages'] as Array<{ role: string; content: unknown }>
+        expect(amsgs.every((m) => m.role === 'user' || m.role === 'assistant')).toBe(true)
+        const gotB64: string[] = []
+        for (const m of amsgs) {
+          if (!Array.isArray(m.content)) continue
+          for (const p of m.content as Array<Record<string, unknown>>) {
+            if (p['type'] === 'image') {
+              const src = p['source'] as { data?: string } | undefined
+              if (src?.data) gotB64.push(src.data)
+            }
+          }
+        }
+        expect(gotB64.sort()).toEqual(expectedB64)
+      } else if (tc.proto === 'openai/responses') {
+        const input = body['input'] as Array<Record<string, unknown>>
+        const gotUrls: string[] = []
+        for (const it of input) {
+          const content = Array.isArray(it['content']) ? (it['content'] as Array<Record<string, unknown>>) : []
+          for (const p of content) if (p['type'] === 'input_image') gotUrls.push(String(p['image_url']))
+        }
+        expect(gotUrls.sort()).toEqual(expectedUrls)
+        const firstUser = input.find((it) => JSON.stringify(it).includes('第一问'))!
+        expect(JSON.stringify(firstUser)).toContain(urlA)
+        expect(JSON.stringify(firstUser)).not.toContain(urlB)
+        const secondUser = input.find((it) => JSON.stringify(it).includes('第二问'))!
+        expect(JSON.stringify(secondUser)).toContain(urlB)
+        expect(JSON.stringify(secondUser)).not.toContain(urlA)
+      } else {
+        const contents = body['contents'] as Array<{ role: string; parts: Array<Record<string, unknown>> }>
+        const gotB64s: string[] = []
+        for (const c of contents) {
+          for (const p of c.parts) {
+            const inline = (p['inlineData'] ?? p['inline_data']) as { data?: string } | undefined
+            if (inline?.data) gotB64s.push(inline.data)
+          }
+        }
+        expect(gotB64s.sort()).toEqual(expectedB64)
+        const cFirst = contents.find((c) => JSON.stringify(c).includes('第一问'))!
+        const cSecond = contents.find((c) => JSON.stringify(c).includes('第二问'))!
+        expect(JSON.stringify(cFirst)).toContain(b64('img-alpha'))
+        expect(JSON.stringify(cFirst)).not.toContain(b64('img-beta'))
+        expect(JSON.stringify(cSecond)).toContain(b64('img-beta'))
+      }
+    }
+  })
+
+  it('图片归属属性测试（随机 60 轮 × 三协议含 Anthropic）：图片多重集合守恒且每张图只出现在对应消息下', async () => {
+    const b64Of = (s: string) => Buffer.from(s).toString('base64')
+    const b64FromDataUrl = (url: string): string => url.slice(url.indexOf('base64,') + 7)
+    const ownerOfB64 = (b64: string): string => {
+      const decoded = Buffer.from(b64, 'base64').toString('utf8')
+      const m = /^IMG\|([^|]+)\|/.exec(decoded)
+      if (m === null) throw new Error('bad image payload: ' + decoded)
+      return m[1]!
+    }
+    const markersIn = (text: string): string[] => [...text.matchAll(/M\|([^|]+)\|/g)].map((m) => m[1]!)
+    let seed = 0x51ed270b
+    const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 0x100000000 }
+    const pickInt = (n: number) => Math.floor(rand() * n)
+
+    type Unit =
+      | { kind: 'user'; id: string; images: string[] }
+      | { kind: 'pure'; id: string; images: string[] }
+      | { kind: 'tool'; id: string; callId: string; images: string[] }
+
+    const protoConfigs = [
+      { model: 'qwen4-max', proto: 'anthropic/messages', sse: ANTHROPIC_SSE, suffix: '/v1/messages' },
+      { model: 'gpt-5.4', proto: 'openai/responses', sse: RESPONSES_SSE, suffix: '/v1/responses' },
+      { model: 'gemini-3-pro', proto: 'gemini', sse: GEMINI_SSE, suffix: '/v1/contents' },
+    ] as const
+    const envs = protoConfigs.map((cfg) => {
+      const srv = createMockServer(async (url) => {
+        if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-prop', base_url: MAAS_BASE, expires_in: 3600 })
+        if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ catalog: [{ key: cfg.model, display_name: cfg.model, format: cfg.proto, is_vl: true }] })
+        return sseResponse(cfg.sse)
+      })
+      const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: srv.fetchImpl })
+      return { cfg, srv, adapter }
+    })
+
+    for (let round = 0; round < 60; round++) {
+      const units: Unit[] = []
+      const count = 3 + pickInt(4)
+      for (let i = 0; i < count; i++) {
+        const prev = units[units.length - 1]
+        // 工具单元后强制跟一个带文本的 user 单元（Anthropic 会把工具图提升到该 user 消息），且工具不能是最后一个。
+        let kind: Unit['kind']
+        if (prev?.kind === 'tool') kind = 'user'
+        else {
+          const r = rand()
+          kind = r < 0.5 ? 'user' : r < 0.75 ? 'pure' : 'tool'
+        }
+        if (kind === 'tool' && i === count - 1) kind = 'user'
+        const id = round + '-' + i + '-' + kind
+        const makeImgs = (n: number) => Array.from({ length: n }, (_, k) => 'data:image/png;base64,' + b64Of('IMG|' + id + '|' + k))
+        if (kind === 'pure') units.push({ kind, id, images: makeImgs(1 + pickInt(2)) })
+        else if (kind === 'tool') units.push({ kind, id, callId: 'call_' + id, images: makeImgs(1 + pickInt(2)) })
+        else units.push({ kind, id, images: makeImgs(pickInt(3)) })
+      }
+      const unitById = new Map<string, Unit>(units.map((u) => [u.id, u]))
+      const carriersInto = new Map<string, string[]>()
+      for (let i = 0; i < units.length; i++) {
+        const u = units[i]!
+        if (u.kind !== 'tool') continue
+        const next = units[i + 1]!
+        expect(next.kind, 'generator invariant').toBe('user')
+        const list = carriersInto.get(next.id) ?? []
+        list.push(u.id)
+        carriersInto.set(next.id, list)
+      }
+      const expectedB64: string[] = []
+      for (const u of units) for (const url of u.images) expectedB64.push(b64FromDataUrl(url))
+      expectedB64.sort()
+
+      const messages: Array<Record<string, unknown>> = []
+      for (const u of units) {
+        if (u.kind === 'user') {
+          messages.push({ role: 'user', content: [{ type: 'text', text: 'M|' + u.id + '|' }, ...u.images.map((dataUrl) => ({ type: 'image', dataUrl }))] })
+        } else if (u.kind === 'pure') {
+          messages.push({ role: 'user', content: u.images.map((dataUrl) => ({ type: 'image', dataUrl })) })
+        } else {
+          messages.push({ role: 'assistant', content: [{ type: 'tool-call', id: u.callId, name: 'shot', arguments: '{}' }] })
+          messages.push({
+            role: 'tool',
+            toolCallId: u.callId,
+            content: [
+              { type: 'text', text: 'T|' + u.id + '|' },
+              { type: 'tool-result', toolCallId: u.callId, content: u.images.map((dataUrl) => ({ type: 'image', dataUrl })) },
+            ],
+          })
+        }
+      }
+      const opts = makeGenOptions('unused', { messages: messages as unknown as GenerateOptions['messages'] })
+
+      for (const env of envs) {
+        await drain(env.adapter.stream({ ...opts, model: env.cfg.model } as GenerateOptions))
+        const infer = env.srv.calls.filter((c) => c.url.endsWith(env.cfg.suffix))
+        const body = infer[infer.length - 1]!.body!
+        const caseLabel = 'round ' + round + ' proto ' + env.cfg.proto + ' units ' + JSON.stringify(units.map((u) => ({ kind: u.kind, id: u.id, n: u.images.length })))
+
+        if (env.cfg.proto === 'anthropic/messages') {
+          const amsgs = body['messages'] as Array<{ role: string; content: unknown }>
+          const gotB64: string[] = []
+          for (const m of amsgs) {
+            expect(['user', 'assistant'], caseLabel).toContain(m.role)
+            const blocks: Array<Record<string, unknown>> = Array.isArray(m.content)
+              ? (m.content as Array<Record<string, unknown>>)
+              : typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : []
+            const b64s: string[] = []
+            const markers: string[] = []
+            for (const b of blocks) {
+              if (b['type'] === 'image') {
+                const src = b['source'] as { data?: string } | undefined
+                if (src?.data) b64s.push(src.data)
+              } else if (b['type'] === 'text' && typeof b['text'] === 'string') {
+                markers.push(...markersIn(b['text']))
+              }
+            }
+            gotB64.push(...b64s)
+            if (m.role === 'assistant') {
+              expect(b64s, caseLabel + ' assistant image').toEqual([])
+              continue
+            }
+            if (markers.length > 0) {
+              expect(markers.length, caseLabel + ' marker count').toBe(1)
+              const uid = markers[0]!
+              const u = unitById.get(uid)!
+              expect(u.kind).toBe('user')
+              const carrierTools = carriersInto.get(uid) ?? []
+              const expectedForMsg = [
+                ...u.images,
+                ...carrierTools.flatMap((tid) => unitById.get(tid)!.images),
+              ].map((url) => b64FromDataUrl(url)).sort()
+              expect(b64s.slice().sort(), caseLabel + ' user msg ' + uid).toEqual(expectedForMsg)
+              expect(new Set(b64s.map(ownerOfB64)), caseLabel + ' user msg owners ' + uid).toEqual(new Set(expectedForMsg.map(ownerOfB64)))
+            } else if (b64s.length > 0) {
+              const owners = new Set(b64s.map(ownerOfB64))
+              expect(owners.size, caseLabel + ' pure owners').toBe(1)
+              const u = unitById.get([...owners][0]!)!
+              expect(u.kind, caseLabel + ' pure kind').toBe('pure')
+              expect(b64s.slice().sort(), caseLabel + ' pure msg ' + u.id).toEqual(u.images.map((url) => b64FromDataUrl(url)).sort())
+            }
+          }
+          gotB64.sort()
+          expect(gotB64, caseLabel + ' anthropic multiset').toEqual(expectedB64)
+        } else if (env.cfg.proto === 'openai/responses') {
+          const input = body['input'] as Array<Record<string, unknown>>
+          const gotB64: string[] = []
+          for (const it of input) {
+            const content = Array.isArray(it['content']) ? (it['content'] as Array<Record<string, unknown>>) : []
+            const b64s: string[] = []
+            const markers: string[] = []
+            for (const part of content) {
+              if (part['type'] === 'input_image') b64s.push(b64FromDataUrl(String(part['image_url'])))
+              else if (part['type'] === 'input_text' && typeof part['text'] === 'string') markers.push(...markersIn(part['text']))
+            }
+            gotB64.push(...b64s)
+            if (markers.length > 0) {
+              expect(markers.length, caseLabel + ' resp marker count').toBe(1)
+              const u = unitById.get(markers[0]!)!
+              expect(u.kind).toBe('user')
+              const expectedForItem = u.images.map((url) => b64FromDataUrl(url)).sort()
+              expect(b64s.slice().sort(), caseLabel + ' resp user ' + u.id).toEqual(expectedForItem)
+              expect(new Set(b64s.map(ownerOfB64)), caseLabel + ' resp user owners ' + u.id).toEqual(new Set(expectedForItem.map(ownerOfB64)))
+            } else if (b64s.length > 0) {
+              const owners = new Set(b64s.map(ownerOfB64))
+              expect(owners.size, caseLabel + ' resp single-owner item').toBe(1)
+              const u = unitById.get([...owners][0]!)!
+              expect(b64s.slice().sort(), caseLabel + ' resp owner ' + u.id).toEqual(u.images.map((url) => b64FromDataUrl(url)).sort())
+            }
+          }
+          gotB64.sort()
+          expect(gotB64, caseLabel + ' responses multiset').toEqual(expectedB64)
+          // tool 图片必须紧跟对应 function_call_output
+          for (const u of units) {
+            if (u.kind !== 'tool') continue
+            const fcoIdx = input.findIndex((it) => it['type'] === 'function_call_output' && it['call_id'] === u.callId)
+            expect(fcoIdx, caseLabel + ' fco ' + u.id).toBeGreaterThanOrEqual(0)
+            const nextContent = Array.isArray(input[fcoIdx + 1]?.['content']) ? (input[fcoIdx + 1]!['content'] as Array<Record<string, unknown>>) : []
+            const nextB64 = nextContent.filter((part) => part['type'] === 'input_image').map((part) => b64FromDataUrl(String(part['image_url'])))
+            expect(nextB64.slice().sort(), caseLabel + ' tool img after fco ' + u.id).toEqual(u.images.map((url) => b64FromDataUrl(url)).sort())
+          }
+        } else {
+          const contents = body['contents'] as Array<{ role: string; parts: Array<Record<string, unknown>> }>
+          const gotB64: string[] = []
+          const toolIdByCallId = new Map<string, string>()
+          for (const u of units) if (u.kind === 'tool') toolIdByCallId.set(u.callId, u.id)
+          for (const c of contents) {
+            const b64s: string[] = []
+            const markers: string[] = []
+            const toolIds: string[] = []
+            for (const part of c.parts) {
+              const inline = (part['inlineData'] ?? part['inline_data']) as { data?: string } | undefined
+              if (inline?.data) b64s.push(inline.data)
+              if (typeof part['text'] === 'string') markers.push(...markersIn(part['text']))
+              const fr = part['functionResponse'] as { id?: string } | undefined
+              if (typeof fr?.id === 'string' && fr.id !== '') {
+                const tid = toolIdByCallId.get(fr.id)
+                if (tid !== undefined) toolIds.push(tid)
+              }
+            }
+            gotB64.push(...b64s)
+            if (markers.length > 0) {
+              expect(markers.length, caseLabel + ' gemini marker count').toBe(1)
+              const u = unitById.get(markers[0]!)!
+              expect(u.kind).toBe('user')
+              const expectedForEntry = u.images.map((url) => b64FromDataUrl(url)).sort()
+              expect(b64s.slice().sort(), caseLabel + ' gemini user ' + u.id).toEqual(expectedForEntry)
+            } else if (toolIds.length > 0) {
+              const expectedForEntry = toolIds.flatMap((tid) => unitById.get(tid)!.images).map((url) => b64FromDataUrl(url)).sort()
+              expect(b64s.slice().sort(), caseLabel + ' gemini tool ' + toolIds.join(',')).toEqual(expectedForEntry)
+            } else if (b64s.length > 0) {
+              const owners = new Set(b64s.map(ownerOfB64))
+              expect(owners.size, caseLabel + ' gemini pure owners').toBe(1)
+              const u = unitById.get([...owners][0]!)!
+              expect(u.kind, caseLabel + ' gemini pure kind').toBe('pure')
+              expect(b64s.slice().sort(), caseLabel + ' gemini pure ' + u.id).toEqual(u.images.map((url) => b64FromDataUrl(url)).sort())
+            }
+          }
+          gotB64.sort()
+          expect(gotB64, caseLabel + ' gemini multiset').toEqual(expectedB64)
+        }
+      }
+    }
+  })
+
+  it('目录拉取失败启用 30s 负缓存：连续两次 stream 只打 1 次目录接口且不触发 onCatalogLoaded', async () => {
+    let chatModesCalls = 0
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-nc', base_url: MAAS_BASE, expires_in: 3600 })
+      if (url.endsWith('/api/desktop/chat-modes')) { chatModesCalls += 1; return jsonResponse({ error: 'down' }, 500) }
+      return sseResponse(OAI_SSE)
+    })
+    const onCatalogLoaded = vi.fn()
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: srv.fetchImpl, onCatalogLoaded })
+    const r1 = await drain(adapter.stream(makeGenOptions('flash')))
+    const r2 = await drain(adapter.stream(makeGenOptions('flash')))
+    expect(textOf(r1)).toBe('你好')
+    expect(textOf(r2)).toBe('你好')
+    expect(chatModesCalls).toBe(1)
+    expect(onCatalogLoaded).not.toHaveBeenCalled()
+  })
+
+  it('目录负缓存 30s 过期后自动重试；外部 abort 不写负缓存', async () => {
+    // ① 30s 过期后重新拉取（假定时器控制 Date.now）
+    vi.useFakeTimers()
+    try {
+      let chatModesCalls = 0
+      const srv = createMockServer(async (url) => {
+        if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-nc2', base_url: MAAS_BASE, expires_in: 3600 })
+        if (url.endsWith('/api/desktop/chat-modes')) {
+          chatModesCalls += 1
+          return jsonResponse({ error: 'down' }, 500)
+        }
+        return sseResponse(OAI_SSE)
+      })
+      const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: srv.fetchImpl })
+      await drain(adapter.stream(makeGenOptions('flash')))
+      expect(chatModesCalls).toBe(1)
+      await drain(adapter.stream(makeGenOptions('flash')))
+      expect(chatModesCalls).toBe(1)
+      await vi.advanceTimersByTimeAsync(31_000)
+      await drain(adapter.stream(makeGenOptions('flash')))
+      expect(chatModesCalls).toBe(2)
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // ② 外部 abort 不写负缓存：首次被外部取消后，下一次调用应重新拉取
+    let abortCalls = 0
+    const srv2 = createMockServer(async (url, init) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-nc3', base_url: MAAS_BASE, expires_in: 3600 })
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        abortCalls += 1
+        if (abortCalls === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            const sig = init.signal
+            if (sig?.aborted) { reject(new Error('aborted by caller')); return }
+            sig?.addEventListener('abort', () => reject(new Error('aborted by caller')), { once: true })
+          })
+        }
+        return jsonResponse({ catalog: [] })
+      }
+      return sseResponse(OAI_SSE)
+    })
+    const adapter2 = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: srv2.fetchImpl })
+    const ac = new AbortController()
+    const first = drain(adapter2.stream(makeGenOptions('flash', { signal: ac.signal })))
+    // 等 chat-modes 请求真正发出并挂起后再从外部 abort（否则 abort 发生在请求前，mock 不会收到）。
+    for (let i = 0; i < 200 && abortCalls === 0; i++) await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(abortCalls).toBe(1)
+    ac.abort()
+    await first.catch(() => undefined)
+    await drain(adapter2.stream(makeGenOptions('flash')))
+    expect(abortCalls).toBe(2)
+  })
+
+  it('目录拉取返回空列表回退兜底同样写 30s 负缓存', async () => {
+    let chatModesCalls = 0
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-ne', base_url: MAAS_BASE, expires_in: 3600 })
+      if (url.endsWith('/api/desktop/chat-modes')) { chatModesCalls += 1; return jsonResponse({ catalog: [] }) }
+      return sseResponse(OAI_SSE)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: srv.fetchImpl })
+    await drain(adapter.stream(makeGenOptions('flash')))
+    await drain(adapter.stream(makeGenOptions('flash')))
+    expect(chatModesCalls).toBe(1)
+  })
+
+  it('目录拉取挂起超过内部超时可快速回退兜底（假定时器推进不真等）', async () => {
+    vi.useFakeTimers()
+    try {
+      let chatModesCalls = 0
+      const srv = createMockServer(async (url, init) => {
+        if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-to', base_url: MAAS_BASE, expires_in: 3600 })
+        if (url.endsWith('/api/desktop/chat-modes')) {
+          chatModesCalls += 1
+          return new Promise<Response>((_resolve, reject) => {
+            const sig = init.signal
+            sig?.addEventListener('abort', () => reject(new Error('aborted by timeout')), { once: true })
+          })
+        }
+        return sseResponse(OAI_SSE)
+      })
+      const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => T1, fetchImpl: srv.fetchImpl })
+      const p = drain(adapter.stream(makeGenOptions('flash')))
+      // 先推进到 7.9s 确认尚未超时（Spec 默认 8s，不是 5s）
+      await vi.advanceTimersByTimeAsync(7_900)
+      let settledEarly = false
+      void p.then(() => { settledEarly = true })
+      await Promise.resolve()
+      expect(settledEarly).toBe(false)
+      await vi.advanceTimersByTimeAsync(200)
+      const chunks = await p
+      expect(textOf(chunks)).toBe('你好')
+      expect(chatModesCalls).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('T2 换票 desktop-sessions 首次 401（T1 过期）时调 refresh 换新 T1 后重试成功', async () => {
+    let t1Current = 't1-stale'
+    let mintCalls = 0
+    const srv = createMockServer(async (url, init) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        mintCalls += 1
+        const auth = new Headers(init.headers).get('authorization')
+        if (auth !== 'Bearer t1-fresh') return jsonResponse({ error: 'expired t1' }, 401)
+        return jsonResponse({ access_token: 't2-fresh', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      return sseResponse(OAI_SSE)
+    })
+    const refresh = vi.fn(async () => { t1Current = 't1-fresh' })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => t1Current, refresh, fetchImpl: srv.fetchImpl })
+    const chunks = await drain(adapter.stream(makeGenOptions('flash')))
+    expect(textOf(chunks)).toBe('你好')
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(mintCalls).toBeGreaterThanOrEqual(2)
+  })
+
+  it('内部 broker 的 onHostAuthFailure 触发 options.refresh 并读取新 T1 完成换票', async () => {
+    let t1Current = 't1-host-a'
+    const refresh = vi.fn(async () => { t1Current = 't1-host-b' })
+    // 用自定义 getAccessToken 让首次目录与首铸拿到 t1-host-a；首铸 401 时 broker 回调 onHostAuthFailure 触发 refresh
+    let firstMintDone = false
+    const srv2 = createMockServer(async (url, init) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        const auth = new Headers(init.headers).get('authorization')
+        if (!firstMintDone && auth === 'Bearer t1-host-a') { firstMintDone = true; return jsonResponse({ error: 'expired once' }, 401) }
+        if (auth !== 'Bearer t1-host-b') return jsonResponse({ error: 'bad t1' }, 401)
+        return jsonResponse({ access_token: 't2-ok-h', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      return sseResponse(OAI_SSE)
+    })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => t1Current, refresh, fetchImpl: srv2.fetchImpl })
+    const chunks = await drain(adapter.stream(makeGenOptions('flash')))
+    expect(textOf(chunks)).toBe('你好')
+    expect(refresh).toHaveBeenCalled()
+    expect(t1Current).toBe('t1-host-b')
+  })
+
+  it('池模式 onHostAuthFailure：refresh 后按同一账号重读新 T1 并成功换票，绝不换号', async () => {
+    let t1Pool = 't1-pool-old'
+    const pool = {
+      findAccountIdByCredential: vi.fn(async (_p: string, token: string) => (token === t1Pool ? 'acc-1' : '')),
+      getAvailableAccount: vi.fn(async () => null as null | { entry: { id: string }; credential: QwenworkCredential }),
+      updateModelRateLimit: vi.fn(async (_id: string, _model: string, _resetAtMs: number) => {}),
+      resolveCredentialForAccount: vi.fn(async (_id: string) => ({
+        access_token: t1Pool,
+        refresh_token: 'rt-acc-1',
+        expires_at: Date.now() + 3600_000,
+        client_id: QWENWORK.clientId,
+        redirect_uri: QWENWORK.redirectUri,
+        site: 'cn',
+      })),
+    }
+    let mintCalls = 0
+    const srv = createMockServer(async (url, init) => {
+      if (url.endsWith('/api/desktop-sessions')) {
+        mintCalls += 1
+        const auth = new Headers(init.headers).get('authorization')
+        if (t1Pool !== 't1-pool-new' || auth !== 'Bearer ' + t1Pool) return jsonResponse({ error: 'expired t1' }, 401)
+        return jsonResponse({ access_token: 't2-pool-ok', base_url: MAAS_BASE, expires_in: 3600 })
+      }
+      return sseResponse(OAI_SSE)
+    })
+    const refresh = vi.fn(async (_forCredential?: QwenworkCredential) => { t1Pool = 't1-pool-new' })
+    const resolveCredential = vi.fn(async (): Promise<QwenworkCredential> => ({
+      access_token: 't1-pool-old',
+      refresh_token: 'rt-acc-1',
+      expires_at: Date.now() + 3600_000,
+      client_id: QWENWORK.clientId,
+      redirect_uri: QWENWORK.redirectUri,
+      site: 'cn',
+    }))
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      resolveCredential,
+      accountPool: pool as never,
+      currentAccountId: () => 'acc-1',
+      refresh,
+      fetchImpl: srv.fetchImpl,
+    })
+    const chunks = await drain(adapter.stream(makeGenOptions('flash')))
+    expect(textOf(chunks)).toBe('你好')
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(pool.resolveCredentialForAccount).toHaveBeenCalledWith('acc-1')
+    expect(pool.getAvailableAccount).not.toHaveBeenCalled()
+    expect(pool.updateModelRateLimit).not.toHaveBeenCalled()
+    expect(mintCalls).toBeGreaterThanOrEqual(2)
+  })
+
+  it('T1 refresh 也失败时返回标准 auth 分类错误而非裸抛无 failureClass 错', async () => {
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ error: 'bad t1' }, 401)
+      return sseResponse(OAI_SSE)
+    })
+    const refresh = vi.fn(async () => { throw new Error('rt revoked') })
+    const adapter = new QwenworkAdapter({ product: QWENWORK, getAccessToken: async () => 't1-bad', refresh, fetchImpl: srv.fetchImpl })
+    let caught: unknown
+    try { await drain(adapter.stream(makeGenOptions('flash'))) } catch (e) { caught = e }
+    expect(caught).toBeDefined()
+    expect((caught as { code?: string }).code).toBe('AUTH')
+    expect((caught as { failureClass?: string }).failureClass).toBe('auth')
+  })
+})
+
+
+describe('BUG-1 fetchForAccount 的 default 账号键不再被归零（显式指定 accountId 时）', () => {
+  it('账号 id 恰为 default 且显式传 accountId 时 fetchFor 收到 default 而不是空串', async () => {
+    const captured: string[] = []
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2', base_url: 'http://127.0.0.1:1', ttl_ms: 3600_000 })
+      return jsonResponse({ catalog: [] })
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => 't1',
+      fetchFor: (accountId) => { captured.push(accountId); return srv.fetchImpl },
+      accountIdOverride: 'default',
+    })
+    // 触发一次需要 fetchForAccount 的请求（用 getHostToken 路径较少，这里直接走 listModels 触发 catalog fetch）
+    await adapter.listModels(QWENWORK.id).catch(() => {})
+    expect(captured.length).toBeGreaterThan(0)
+    expect(captured.every((id) => id === 'default'), '显式赋 default 的账号 id 不应被归零为空串').toBe(true)
+  })
+
+  it('推理路径（MaaS broker）在 accountIdOverride 为 default 时同样不归零', async () => {
+    const captured: string[] = []
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2', base_url: MAAS_BASE, ttl_ms: 3600_000 })
+      return sseResponse(OAI_SSE)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => T1,
+      fetchFor: (accountId) => { captured.push(accountId); return srv.fetchImpl },
+      accountIdOverride: 'default',
+    })
+    const chunks = await drain(adapter.stream(makeGenOptions('flash', { maxTokens: 128 })))
+    expect(textOf(chunks)).toBe('你好')
+    expect(captured.length).toBeGreaterThan(0)
+    expect(captured.every((id) => id === 'default'), '推理路径也不应把显式 default 账号 id 归零').toBe(true)
+  })
 })

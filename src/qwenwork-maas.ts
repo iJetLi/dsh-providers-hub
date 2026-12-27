@@ -44,8 +44,10 @@ export interface QwenworkMaasBrokerOptions {
   getHostToken: () => Promise<{ token: string; accountKey: string; endpoint: string }>
   fetchForEndpoint?: (endpoint: string) => typeof fetch
   now?: () => number
-  /** 显式注入 fetch（低于 fetchForEndpoint（优先级：fetchForEndpoint > fetchImpl > 全局 fetch）），便于测试或自定义代理。 */
+  /** 显式注入 fetch（低于 fetchForEndpoint；优先级：fetchForEndpoint > fetchImpl > getChannelFetcher(product.id)），便于测试或自定义代理。 */
   fetchImpl?: typeof fetch
+  /** 换票 T1 被服务端拒绝（401/403）时回调；返回 true 表示已刷新 T1，broker 会重新 getHostToken 重试一次。 */
+  onHostAuthFailure?: (host: { token: string; accountKey: string; endpoint: string }) => Promise<boolean>
 }
 
 const DESKTOP_CLIENT_REQUEST_SOURCE = 'qwenwork_desktop'
@@ -61,12 +63,14 @@ function safeUrlForLog(raw: string): string {
 export class QwenworkMaasHttpError extends Error {
   readonly status: number
   readonly body: string
+  readonly code?: string
 
-  constructor(message: string, status: number, body: string) {
+  constructor(message: string, status: number, body: string, code?: string) {
     super(message)
     this.name = 'QwenworkMaasHttpError'
     this.status = status
     this.body = body
+    if (code !== undefined) this.code = code
   }
 }
 
@@ -178,13 +182,49 @@ function resolveGatewayOrigin(hostEndpoint: string, fallbackGateway: string): st
   return fallbackGateway.replace(/\/+$/, '')
 }
 
-/** 兼容 expires_at_ms（毫秒）与 expires_at（秒级 <1e12 乘 1000）。 */
+const MIN_TTL_MS = 30_000
+/** 非 *_ms 键名的 TTL 数值低于该阈值时按秒解释（>= 阈值视为已是毫秒）。 */
+const TTL_SECONDS_THRESHOLD = 100_000
+
+/**
+ * 兼容 ttl_ms、ttlMs（毫秒）与 ttl、expires_in（非 *_ms 键名）。
+ * 单位归一：来源键名非 *_ms 且数值 < 100000 时按秒转毫秒（如 ttl: 90000 → 90000000ms），
+ * >= 100000 视为毫秒保持（如 ttl: 120000 → 120000ms）。
+ * 明确的 ttl_ms/ttlMs 若数值异常小（< 1000）夹紧到 MIN_TTL_MS，防止 1.8s 过度轮换。
+ */
+function extractTtlMs(payload: unknown): number | undefined {
+  for (const key of ['ttl_ms', 'ttlMs']) {
+    const ms = positiveNumber(unwrapField(payload, key))
+    if (ms !== undefined) return ms < 1000 ? MIN_TTL_MS : ms
+  }
+  for (const key of ['expires_in', 'ttl']) {
+    const value = positiveNumber(unwrapField(payload, key))
+    if (value !== undefined) return value < TTL_SECONDS_THRESHOLD ? value * 1000 : value
+  }
+  return undefined
+}
+
+/** 兼容 expires_at_ms、expiresAtMs、expires_at（<1e11 视为秒级 Unix 时间戳乘 1000）。 */
 function readExpiresAtMs(payload: unknown): number | undefined {
-  const ms = positiveNumber(unwrapField(payload, 'expires_at_ms'))
-  if (ms !== undefined) return ms
+  const ms = positiveNumber(unwrapField(payload, 'expires_at_ms')) ?? positiveNumber(unwrapField(payload, 'expiresAtMs'))
+  if (ms !== undefined) return ms < 1e11 ? ms * 1000 : ms
   const raw = positiveNumber(unwrapField(payload, 'expires_at'))
   if (raw === undefined) return undefined
-  return raw < 1e12 ? raw * 1000 : raw
+  return raw < 1e11 ? raw * 1000 : raw
+}
+
+function sanitizeErrorBody(raw: string): string {
+  return raw.replace(/Bearer\s+[^\s"']+/gi, 'Bearer <redacted>').slice(0, 500)
+}
+
+function extractErrorCode(text: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text)
+    const raw = unwrapField(parsed, 'code') ?? unwrapField(parsed, 'error_code')
+    return typeof raw === 'string' && raw.trim() !== '' ? raw : undefined
+  } catch {
+    return undefined
+  }
 }
 
 interface CachedSession {
@@ -251,33 +291,51 @@ export class QwenworkMaasSessionBroker {
     }
     const sessionUuid = normalized ?? (this.defaultSessionId as string)
 
-    const host = await this.options.getHostToken()
-    const key = this.cacheKey(host, sessionUuid)
-    this.pruneStaleKeys(host, sessionUuid, key)
-    const generation = this.generations.get(key) ?? 0
+    let retriedAfterHostRefresh = false
+    for (;;) {
+      const host = await this.options.getHostToken()
+      const key = this.cacheKey(host, sessionUuid)
+      this.pruneStaleKeys(host, sessionUuid, key)
+      const generation = this.generations.get(key) ?? 0
 
-    const cached = this.cache.get(key)
-    if (cached && !this.needsRotation(cached)) {
-      return { ...cached.credential }
+      const cached = this.cache.get(key)
+      if (cached && !this.needsRotation(cached)) {
+        return { ...cached.credential }
+      }
+
+      const pending = this.inflight.get(key)
+      if (pending) return pending
+
+      // 外层统一负责写回与清理：仅当当前 inflight 仍是本 task 且代次未变才落缓存。
+      const task: Promise<MaasSessionCredential> = this.loadOrRotate(host, sessionUuid, cached, signal)
+        .then((entry) => {
+          if (this.inflight.get(key) === task && (this.generations.get(key) ?? 0) === generation) {
+            this.cache.set(key, entry)
+          }
+          return { ...entry.credential }
+        })
+        .finally(() => {
+          if (this.inflight.get(key) === task) this.inflight.delete(key)
+        })
+
+      this.inflight.set(key, task)
+      try {
+        return await task
+      } catch (err) {
+        const isAuthFailure = err instanceof QwenworkMaasHttpError && (err.status === 401 || err.status === 403)
+        const callback = this.options.onHostAuthFailure
+        if (!isAuthFailure || retriedAfterHostRefresh || !callback || signal?.aborted) throw err
+        retriedAfterHostRefresh = true
+        const refreshed = await callback({ token: host.token, accountKey: host.accountKey, endpoint: host.endpoint })
+        if (!refreshed) throw err
+        // 循环回到顶部重新 getHostToken 获取新 T1，并在新 cacheKey 下重试一次
+      }
     }
+  }
 
-    const pending = this.inflight.get(key)
-    if (pending) return pending
-
-    // 外层统一负责写回与清理：仅当当前 inflight 仍是本 task 且代次未变才落缓存。
-    const task: Promise<MaasSessionCredential> = this.loadOrRotate(host, sessionUuid, cached, signal)
-      .then((entry) => {
-        if (this.inflight.get(key) === task && (this.generations.get(key) ?? 0) === generation) {
-          this.cache.set(key, entry)
-        }
-        return { ...entry.credential }
-      })
-      .finally(() => {
-        if (this.inflight.get(key) === task) this.inflight.delete(key)
-      })
-
-    this.inflight.set(key, task)
-    return task
+  /** 与 resolve 等价的别名，保持并行契约中 getSession(sessionId?) 调用方式兼容。 */
+  getSession(sessionId?: string, signal?: AbortSignal): Promise<MaasSessionCredential> {
+    return this.resolve(sessionId, signal)
   }
 
   private needsRotation(cached: CachedSession): boolean {
@@ -311,6 +369,7 @@ export class QwenworkMaasSessionBroker {
     bearer: string,
     body: Record<string, unknown>,
     signal?: AbortSignal,
+    timeoutMs = 15_000,
   ): Promise<unknown> {
     const fetchFn = this.pickFetch(endpoint)
     const headers: Record<string, string> = {
@@ -321,20 +380,44 @@ export class QwenworkMaasSessionBroker {
     }
     if (this.options.product.userAgent) headers['User-Agent'] = this.options.product.userAgent
 
-    const res = await fetchFn(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      ...(signal ? { signal } : {}),
-    })
-    const text = await res.text()
+    const timeoutController = new AbortController()
+    const timer = setTimeout(() => timeoutController.abort(new Error('timeout')), timeoutMs)
+    const combinedSignal = signal ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal
+    let res: Response
+    let text: string
+    try {
+      res = await fetchFn(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: combinedSignal,
+      })
+      text = await res.text()
+    } catch (err) {
+      if (timeoutController.signal.aborted && !signal?.aborted) {
+        throw new QwenworkMaasHttpError(
+          `QwenWork MaaS request timed out after ${timeoutMs}ms at ${safeUrlForLog(url)}`,
+          408,
+          '',
+          'TIMEOUT',
+        )
+      }
+      throw err
+    } finally {
+      clearTimeout(timer)
+    }
     if (res.status !== 200 && res.status !== 201) {
-      throw new QwenworkMaasHttpError(`QwenWork MaaS request failed (HTTP ${res.status}) at ${safeUrlForLog(url)}`, res.status, text)
+      throw new QwenworkMaasHttpError(
+        `QwenWork MaaS request failed (HTTP ${res.status}) at ${safeUrlForLog(url)}`,
+        res.status,
+        sanitizeErrorBody(text),
+        extractErrorCode(text),
+      )
     }
     try {
       return JSON.parse(text) as unknown
     } catch {
-      throw new Error(`QwenWork MaaS response is not valid JSON (HTTP ${res.status}) at ${url}`)
+      throw new Error(`QwenWork MaaS response is not valid JSON (HTTP ${res.status}) at ${safeUrlForLog(url)}`)
     }
   }
 
@@ -366,7 +449,7 @@ export class QwenworkMaasSessionBroker {
     const nowMs = this.now()
     const respExpiresAt = readExpiresAtMs(payload)
     const ttlMs =
-      positiveNumber(unwrapField(payload, 'ttl_ms')) ??
+      extractTtlMs(payload) ??
       (respExpiresAt !== undefined && respExpiresAt > nowMs ? respExpiresAt - nowMs : DEFAULT_TTL_MS)
     const expiresAtMs = respExpiresAt ?? nowMs + ttlMs
     const respSessionId = normalizeDesktopSessionUuid(nonEmptyString(unwrapField(payload, 'session_id')))
@@ -401,7 +484,7 @@ export class QwenworkMaasSessionBroker {
     if (!accessToken) throw new Error('access-tokens/exchange response missing access_token')
 
     const nowMs = this.now()
-    const ttlMs = positiveNumber(unwrapField(payload, 'ttl_ms')) ?? current.ttlMs
+    const ttlMs = extractTtlMs(payload) ?? current.ttlMs
     const expiresAtMs = readExpiresAtMs(payload) ?? nowMs + ttlMs
 
     return {
@@ -429,7 +512,6 @@ export class QwenworkMaasSessionBroker {
     for (const key of new Set([...this.cache.keys(), ...this.inflight.keys()])) {
       if (!matches(key, this.cache.get(key))) continue
       this.generations.set(key, (this.generations.get(key) ?? 0) + 1)
-      this.inflight.delete(key)
       this.cache.delete(key)
     }
   }

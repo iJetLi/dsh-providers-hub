@@ -188,6 +188,32 @@ describe('ZcodeAdapter 把 sessionId 继续往下传', () => {
  * 判据与 `credential-resolver.spec.ts` 的 `indexSource` 自检同款（装配事实只能
  * 源码自检；行为由上面的替身用例守）。
  */
+/**
+ * 找出「扩散到非 zcode 渠道」的 `accountSelection`。
+ *
+ * 判据：每个 `createCredentialResolver<…>(` 配置块里，`product` 既可能是
+ * 具名常量（`product: QODER,`），也可能是工厂里的参数简写（`product,`）。
+ * 两者都必须参与检查；找不到 `product` 的块报结构漂移，不能静默跳过。
+ * 返回值为被点名的 product（简写记为 `product(变量/简写)`）。
+ */
+function findAccountSelectionLeaks(source: string): string[] {
+  const leaks: string[] = []
+  const blocks = [...source.matchAll(/createCredentialResolver<[^>]+>\(/g)].map(m => m.index!)
+  for (const start of blocks) {
+    const block = source.slice(start, start + 4000)
+    const productMatch = block.match(/product(?:\s*:\s*([A-Za-z_][A-Za-z0-9_]*))?\s*,/)
+    if (productMatch === null) {
+      leaks.push('<product 结构漂移：createCredentialResolver 配置块里找不到 product>')
+      continue
+    }
+    const productName = productMatch[1] ?? 'product(变量/简写)'
+    if (productName === 'ZCODE') continue
+    const end = block.indexOf('balance:', 0) > 0 ? block.indexOf('balance:') : Math.min(block.length, 3000)
+    if (/accountSelection/.test(block.slice(0, end))) leaks.push(productName)
+  }
+  return leaks
+}
+
 describe('index.ts 的 accountSelection 装配点唯一性', () => {
   const indexSource = readFileSync(fileURLToPath(new URL('../../src/index.ts', import.meta.url)), 'utf8')
   const code = indexSource
@@ -211,19 +237,25 @@ describe('index.ts 的 accountSelection 装配点唯一性', () => {
 
   it('★ 负向：主流手动序渠道的 resolver 块不含该键（扩散即红）', () => {
     // 对抗审计 M11e/M26 的真实攻击面：复制进 qoder 的 createCredentialResolver 配置。
-    // 判据：每个「product: X,」 resolver 配置块（X ≠ ZCODE）内不得出现 accountSelection。
+    // 判据：每个 resolver 配置块（product X ≠ ZCODE；含工厂 `product,` 参数简写）内不得出现 accountSelection。
     const blocks = [...code.matchAll(/createCredentialResolver<[^>]+>\(/g)].map(m => m.index!)
     expect(blocks.length, 'index.ts 里找不到 createCredentialResolver 调用点（结构漂移，请人工复核判据）').toBeGreaterThan(0)
-    for (const start of blocks) {
-      const block = code.slice(start, start + 4000)
-      const productMatch = block.match(/product:\s*([A-Z_]+),/)
-      if (productMatch === undefined || productMatch[1] === 'ZCODE') continue
-      const end = block.indexOf('balance:', 0) > 0 ? block.indexOf('balance:') : Math.min(block.length, 3000)
-      const head = block.slice(0, end)
-      expect(
-        /accountSelection/.test(head),
-        `product=${productMatch[1]} 的 resolver 配置含 accountSelection ⇒ 该渠道被静默改成会话随机分摊`,
-      ).toBe(false)
-    }
+    const leaks = findAccountSelectionLeaks(code)
+    expect(
+      leaks,
+      `这些 product 的 resolver 配置含 accountSelection ⇒ 该渠道被静默改成会话随机分摊：${leaks.join(', ')}`,
+    ).toEqual([])
+  })
+
+  it('★ 牙齿自检：内存里往非 zcode 块塞 accountSelection 必被点名（含 product, 简写）', () => {
+    expect(findAccountSelectionLeaks(
+      "createCredentialResolver<ZcodeCredential>(\n{ product: ZCODE, accountSelection: 'session-balance' })",
+    )).toEqual([])
+    expect(findAccountSelectionLeaks(
+      "createCredentialResolver<QoderCredential>(\n{ product: QODER, accountSelection: 'session-balance' })",
+    )).toContain('QODER')
+    expect(findAccountSelectionLeaks(
+      "createCredentialResolver<QwenworkCredential>(\n{ product, accountSelection: 'session-balance' })",
+    )).toContain('product(变量/简写)')
   })
 })

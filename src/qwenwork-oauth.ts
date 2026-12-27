@@ -14,15 +14,14 @@ import { QWENWORK, QWENWORKINTL, type QwenworkProduct } from './qwenwork-product
 import { RefreshFailureError, refreshFailureFromResponse } from './refresh-failure.js'
 import { decodeJwtPayload, normalizeExpiresAtMs, type QwenworkCredential } from './qwenwork.js'
 
-export type QwenworkStoredCredential = QwenworkCredential & {
-  target?: 'c' | 'biz'
-  team_id?: string
-}
+export type QwenworkStoredCredential = QwenworkCredential
 
 export interface QwenworkLoginFlowHandle {
   loginUrl: string
   result: Promise<QwenworkCredential>
   close: () => void
+  /** 由 QwenworkAuth.startLogin 提供：内部已调用 saveLoginCredential 落库并回填池后的结果。 */
+  readonly persisted?: Promise<{ credential: QwenworkCredential; refName: string; accountId?: string }>
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 2000
@@ -621,7 +620,7 @@ function siteOfSiteField(value: unknown): 'cn' | 'intl' | undefined {
   return undefined
 }
 
-function desktopCredentialOwnershipMismatch(
+export function desktopCredentialOwnershipMismatch(
   product: QwenworkProduct,
   decrypted: Record<string, unknown>,
   claims: Record<string, unknown>,
@@ -636,7 +635,7 @@ function desktopCredentialOwnershipMismatch(
     add('endpoints.apiOrigin', siteOfOriginish(endpoints['apiOrigin']))
     add('endpoints.authOrigin', siteOfOriginish(endpoints['authOrigin']))
     add('endpoints.openApiBase', siteOfOriginish(endpoints['openApiBase']))
-    add('endpoints.openApiBase', siteOfSiteField(endpoints['site']))
+    add('endpoints.site', siteOfSiteField(endpoints['site']))
   }
   add('openApiBase', siteOfOriginish(decrypted['openApiBase']))
   add('decrypted.site', siteOfSiteField(decrypted['site']))

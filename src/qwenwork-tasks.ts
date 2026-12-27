@@ -1,300 +1,340 @@
 /**
- * 千问办公（Qwenwork）任务中心「只领奖励」模块（接入 provider-onboarding 域）。
+ * 千问办公（Qwenwork）任务中心「每日任务进度」模块（接入 provider-credits 每日签到域）。
  *
- * ## 协议与防刷红线
- * - 千问办公**没有每日签到**，只有任务中心。
- * - 真机任务几乎全是 `task_type === 'EXECUTION'`（需在官方客户端真实对话完成并上报进度）。
- * - 本模块**绝不**调用 `/pending`、**绝不**上报对话进度、**绝不**对 `EXECUTION` 调 `claim-reward`。
- * - 只处理 `task_type === 'REWARD_CLAIM'` 的任务：`status` 只统计这类任务，避免 EXECUTION 把进度条永远卡住。
+ * ## 协议与边界
+ * - 千问办公无传统签到端点，每日签到能力挂任务中心 `task_type === 'EXECUTION'` 的每日任务（每日上限 3 个）。
+ * - 本模块**只读**：`status()` 与 `claim()` 都不发送任何 POST，绝不伪造桌面会话/对话回合上报。
+ * - 每日任务积分需用户在千问办公官方客户端内真实完成对话后由上游结算；`claim()` 在仍有可执行任务时返回
+ *   `actionRequired: true` 提示用户前往官方客户端完成，插件不自动领取。
+ * - 今日已完成数按「任务绑定会话的 created_at >= 本地今日零点」精确统计，跨零点历史 COMPLETED 不占用今日额度。
+ * - 满额只认服务端显式业务信号或今日完成数达到每日上限；`STARTED` 绝不作为满额依据。
  */
 
-import type { ProviderOnboarding } from './provider-runtime.js'
 import { getChannelFetcher } from './channel-http-client.js'
+import { qwenworkGatewayHeaders } from './qwenwork.js'
+import type { ClaimOutcome } from './credits.js'
 
-/** 千问办公产品信息的最小结构化接口（上游 QWENWORK 常量天然兼容）。 */
-export interface QwenworkTasksProductLike {
-  readonly id: string
-  readonly origin: string
-  readonly gatewayBaseUrl: string
-  readonly userAgent: string
+/** 千问办公任务中心进度选项。 */
+export interface QwenworkTaskCheckinOptions {
+  readonly now?: () => number
 }
 
-/** 千问办公凭据的最小结构化接口。 */
-export interface QwenworkTokenCredentialLike {
-  readonly access_token: string
+/** 只读预检结果：status() 绝不发任何 POST。 */
+export interface QwenworkTodayProgress {
+  /** 当前列表中已确认「今日完成」的 EXECUTION 任务数（按绑定会话 created_at 本地零点判定）。 */
+  readonly doneToday: number
+  /** 服务端显式满额信号，或今日已完成数保守达到每日上限。 */
+  readonly quotaFull: boolean
+  /** 仅当 quotaFull 为 true 时为 true（今日已满额）。 */
+  readonly coversToday: boolean
+  readonly active: true
+  /** 今日完成数精确统计时的降级诊断（详情/会话查询失败、非 2xx、解析失败等），不参与 coversToday 判定。 */
+  readonly diagnostics?: readonly string[]
 }
 
-interface RawTask {
-  readonly [key: string]: unknown
+export interface QwenworkTaskCheckin {
+  claim(credential: unknown, call?: { readonly accountId?: string }): Promise<ClaimOutcome>
+  status(credential: unknown, call?: { readonly accountId?: string }): Promise<QwenworkTodayProgress>
 }
 
-/** 归一化后的任务视图（内部使用）。 */
-interface NormalizedTask {
-  /** 上游原始 task_id（claim-reward URL 用）。 */
-  readonly taskId: string
-  /** 展示/进度字典 key（可读标题，重名附序号）。 */
-  readonly key: string
-  readonly title: string
-  readonly points: number
-  readonly completed: boolean
-  readonly claimable: boolean
+const DAILY_QUOTA = 3
+const QUOTA_FULL_MESSAGE = '今日 3 个任务奖励已全部领取（今日任务额度已满）'
+const LIST_URL_PATH = '/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true'
+const PRECHECK_TIMEOUT_MS = 15_000
+
+const QUOTA_FLAG_KEYS = ['daily_limit_reached', 'daily_quota_exceeded', 'quota_exceeded'] as const
+const QUOTA_CODE_VALUES: ReadonlySet<string> = new Set([
+  'DAILY_LIMIT_REACHED',
+  'DAILY_QUOTA_EXCEEDED',
+  'QUOTA_EXCEEDED',
+  'TASK_DAILY_LIMIT',
+])
+
+function isCheckinRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
-const LIST_PATH =
-  '/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true'
-const REQUEST_TIMEOUT_MS = 20_000
-
-function isRecord(value: unknown): value is RawTask {
-  return typeof value === 'object' && value !== null
+function isExecCompleted(obj: unknown): boolean {
+  return isCheckinRecord(obj) && (obj.latest_execution_status === 'COMPLETED' || obj.status === 'COMPLETED')
 }
 
-function truncateTitle(text: string, maxChars = 24): string {
-  return Array.from(text).slice(0, maxChars).join('')
+/**
+ * 解包任务/会话详情：顶层字段优先于 data 包裹层（解析顺序
+ * `body.latest_execution_status ?? body.data?.latest_execution_status ?? body.status ?? body.data?.status`）。
+ * 返回合并后的记录；响应不是对象（解析失败）时返回 undefined。
+ */
+function mergeDetailRecord(body: unknown): Record<string, unknown> | undefined {
+  if (!isCheckinRecord(body)) return undefined
+  const inner = isCheckinRecord(body.data) ? body.data : undefined
+  if (!inner) return body
+  const merged: Record<string, unknown> = { ...inner, ...body }
+  const resolvedStatus = body.latest_execution_status ?? inner.latest_execution_status ?? body.status ?? inner.status
+  if (resolvedStatus !== undefined) {
+    merged.latest_execution_status = resolvedStatus
+    merged.status = resolvedStatus
+  }
+  return merged
 }
 
-function extractPoints(raw: RawTask): number {
-  if (Array.isArray(raw.benefits)) {
-    let sum = 0
-    let found = false
-    for (const item of raw.benefits) {
-      if (!isRecord(item)) continue
-      if (item.benefit_type !== 'POINTS') continue
-      found = true
-      if (typeof item.quantity === 'number' && Number.isFinite(item.quantity)) {
-        sum += item.quantity
+/** 任务奖励是否已结算（列表 completion_rewards 或 benefits 含正数 POINTS）。 */
+function isRewardSettled(task: Record<string, unknown>): boolean {
+  const cr = isCheckinRecord(task.completion_rewards) ? task.completion_rewards : undefined
+  if (cr) {
+    for (const key of ['points', 'lottery_chances', 'coupons'] as const) {
+      const n = Number(cr[key])
+      if (Number.isFinite(n) && n > 0) return true
+    }
+  }
+  if (Array.isArray(task.benefits)) {
+    for (const b of task.benefits) {
+      if (isCheckinRecord(b) && b.benefit_type === 'POINTS') {
+        const q = Number(b.quantity)
+        if (Number.isFinite(q) && q > 0) return true
       }
     }
-    if (found) return sum
   }
-  if (typeof raw.points === 'number' && Number.isFinite(raw.points)) return raw.points
-  return 0
+  return false
 }
 
-function normalizeTask(raw: unknown): NormalizedTask | undefined {
-  if (!isRecord(raw) || raw.task_type !== 'REWARD_CLAIM') return undefined
-  const rawId = typeof raw.task_id === 'string' && raw.task_id !== ''
-    ? raw.task_id
-    : (typeof raw.taskId === 'string' ? raw.taskId : '')
-  if (rawId === '') return undefined
+/** 仅服务端显式满额业务信号（布尔字段或额度码）才算满额；绝不把 STARTED 喂进来。 */
+function isQuotaFullSignal(body: unknown): boolean {
+  if (!isCheckinRecord(body)) return false
+  const targets: Record<string, unknown>[] = [body]
+  if (isCheckinRecord(body.data)) targets.push(body.data)
+  for (const t of targets) {
+    for (const key of QUOTA_FLAG_KEYS) {
+      if (t[key] === true) return true
+    }
+    for (const key of ['code', 'error_code'] as const) {
+      const v = t[key]
+      if (typeof v === 'string' && QUOTA_CODE_VALUES.has(v)) return true
+    }
+  }
+  return false
+}
 
-  const nameCandidate = [raw.task_name, raw.name, raw.title].find(
-    (v): v is string => typeof v === 'string' && v.trim() !== '',
+function isBrowserExecutableExec(t: Record<string, unknown>): boolean {
+  const extra = isCheckinRecord(t.extra) ? t.extra : undefined
+  const platforms = extra && Array.isArray(extra.allowed_platforms) ? extra.allowed_platforms : []
+  const browserAllowed = platforms.length === 0 || platforms.includes('web')
+  return (
+    t.task_type === 'EXECUTION' &&
+    t.task_status === 'ENABLED' &&
+    t.can_execute === true &&
+    t.sold_out !== true &&
+    browserAllowed &&
+    !isExecCompleted(t)
   )
-  const title = truncateTitle(nameCandidate !== undefined ? nameCandidate.trim() : rawId) || rawId
-  // REWARD_CLAIM 的已领取态看 status（官方 H5 口径）或 task_status；
-  // latest_execution_status 描述的是最近一次执行而非领奖状态，不能当作已领。
-  const completed = raw.status === 'COMPLETED' || raw.task_status === 'COMPLETED'
-  const enabled = raw.task_status === undefined || raw.task_status === 'ENABLED'
-  const claimable = !completed && enabled && raw.can_execute === true && raw.sold_out !== true
-  return { taskId: rawId, key: rawId, title, points: extractPoints(raw), completed, claimable }
 }
 
-
-/** 把任务列表的 key 改为可读标题（截断 24 字，重名附序号），claim 仍用 taskId。 */
-function assignReadableKeys(tasks: NormalizedTask[]): NormalizedTask[] {
-  const seen = new Map<string, number>()
-  return tasks.map((t) => {
-    const base = truncateTitle(t.title || t.taskId) || t.taskId
-    const n = (seen.get(base) ?? 0) + 1
-    seen.set(base, n)
-    const key = n === 1 ? base : `${base} #${n}`
-    return { ...t, key }
-  })
-}
-
-function extractTaskList(body: unknown): unknown[] {
-  if (!isRecord(body)) return []
-  const data = isRecord(body.data) ? body.data : undefined
-  const list = data?.tasks ?? body.tasks
-  return Array.isArray(list) ? list : []
-}
-
-function extractCredential(credential: unknown): QwenworkTokenCredentialLike {
-  if (isRecord(credential) && typeof credential.access_token === 'string' && credential.access_token !== '') {
-    return { access_token: credential.access_token }
+function resolveGatewayBaseUrl(product: { readonly gatewayBaseUrl: string }): string {
+  if (typeof product.gatewayBaseUrl !== 'string' || product.gatewayBaseUrl === '') {
+    throw new Error('千问办公缺少 gatewayBaseUrl，无法确定任务中心网关地址')
   }
-  throw new Error('千问办公凭据缺少 access_token')
-}
-
-class QwenworkHttpError extends Error {
-  constructor(readonly status: number, message: string) {
-    super(message)
-    this.name = 'QwenworkHttpError'
-  }
-}
-
-async function readResponseBody(response: Response): Promise<unknown> {
-  try {
-    return await response.json()
-  } catch {
-    return undefined
-  }
+  return product.gatewayBaseUrl.replace(/\/+$/, '')
 }
 
 /**
- * 只读拉取任务中心列表（只发 1 次 GET，不处理分页 next_offset，避免多余请求）。
+ * 千问办公任务中心：只读进度统计（`status`）与「需人工」提示（`claim`）。
  */
-export async function fetchQwenworkTaskCenter(
-  product: QwenworkTasksProductLike,
-  credential: QwenworkTokenCredentialLike,
+export function createQwenworkTaskCheckin(
+  product: { readonly id: string; readonly origin: string; readonly gatewayBaseUrl: string; readonly userAgent: string },
   fetcher?: typeof fetch,
-  accountId = '',
-): Promise<unknown[]> {
-  const doFetch = fetcher ?? getChannelFetcher(product.id, accountId)
-  const response = await doFetch(`${product.origin}${LIST_PATH}`, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${credential.access_token}`,
-      'User-Agent': product.userAgent,
-      Accept: 'application/json',
-    },
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  })
-  if (response.status === 401) {
-    throw new QwenworkHttpError(401, '千问办公任务中心鉴权失效（HTTP 401），请重新登录')
+  options?: QwenworkTaskCheckinOptions,
+): QwenworkTaskCheckin {
+  const now = options?.now ?? (() => Date.now())
+  const gatewayBaseUrl = resolveGatewayBaseUrl(product)
+  const listUrl = `${product.origin}${LIST_URL_PATH}`
+
+  const readAccessToken = (credential: unknown): string =>
+    isCheckinRecord(credential) && typeof credential.access_token === 'string' ? credential.access_token : ''
+
+  const extractTaskRecords = (listBody: unknown): Record<string, unknown>[] => {
+    const raw = (() => {
+      if (!isCheckinRecord(listBody)) return []
+      if (Array.isArray(listBody.tasks)) return listBody.tasks
+      if (isCheckinRecord(listBody.data) && Array.isArray(listBody.data.tasks)) return listBody.data.tasks
+      return []
+    })()
+    return raw.filter(isCheckinRecord)
   }
-  if (!response.ok) {
-    throw new QwenworkHttpError(response.status, `千问办公任务中心列表请求失败（HTTP ${response.status}）`)
-  }
-  return extractTaskList(await readResponseBody(response))
-}
 
-/**
- * 串行领取所有可领的 REWARD_CLAIM 任务奖励。
- *
- * 防刷约束：仅当 `task_type === 'REWARD_CLAIM'` 且未完成、`can_execute === true`、
- * `task_status` 为 ENABLED（或缺省）、`sold_out !== true` 时才发 POST `/claim-reward`；
- * 绝不触碰 EXECUTION / `/pending`。
- * 错误策略：401 立即中止并抛出；其它领取失败只记入 errors；skipped 仅放此前已完成的任务。
- */
-export async function claimQwenworkTaskCenter(
-  product: QwenworkTasksProductLike,
-  credential: QwenworkTokenCredentialLike,
-  fetcher?: typeof fetch,
-  accountId = '',
-): Promise<{
-  claimed: { key: string; title: string; points: number }[]
-  skipped: string[]
-  errors?: string[]
-  earned: number
-  total: number
-}> {
-  const rawList = await fetchQwenworkTaskCenter(product, credential, fetcher, accountId)
-  const doFetch = fetcher ?? getChannelFetcher(product.id, accountId)
-  const normalized: NormalizedTask[] = []
-  for (const raw of rawList) {
-    const task = normalizeTask(raw)
-    if (task !== undefined) normalized.push(task)
-  }
-  const rewardTasks = assignReadableKeys(normalized)
-
-  const claimed: { key: string; title: string; points: number }[] = []
-  const skipped: string[] = []
-  const errors: string[] = []
-  // earned 口径对齐上游 ProviderOnboarding：回答「累计领到多少」（含此前已完成），
-  // 与 status.earned 保持一致，避免 UI 出现「已完成 N 项但累计 0 分」的矛盾展示。
-  let earned = 0
-  let total = 0
-
-  for (const task of rewardTasks) {
-    total += task.points
-    if (task.completed) {
-      earned += task.points
-      skipped.push(task.key)
-      continue
-    }
-    if (!task.claimable) {
-      continue
-    }
-
-    // 与官方 H5 ref-tasks.js 一致：json: true, body: null → JSON.stringify({}) 即 "{}"。
-    const response = await doFetch(
-      `${product.origin}/api/marketing/v1/tasks/${encodeURIComponent(task.taskId)}/claim-reward`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${credential.access_token}`,
-          'User-Agent': product.userAgent,
-          'X-Marketing-CSRF': '1',
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: '{}',
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      },
+  /**
+   * 精确统计「今日已完成」的 EXECUTION 任务数：
+   * 候选 = EXECUTION + COMPLETED + 已结算；对每个候选查详情拿 session_id，
+   * 再查 /api/chat-sessions/{id} 的 created_at 判断是否 >= 本地今日零点。
+   * 任何一步失败（非 2xx / 异常 / 缺字段）按「不计入」保守降级，绝不误报今日已满。
+   */
+  const countTodayCompleted = async (
+    taskRecords: Record<string, unknown>[],
+    doFetch: typeof fetch,
+    authHeaders: Record<string, string>,
+  ): Promise<{ doneToday: number; diagnostics: string[] }> => {
+    const candidates = taskRecords.filter(
+      (t) => t.task_type === 'EXECUTION' && isExecCompleted(t) && isRewardSettled(t),
     )
-    if (response.status === 401) {
-      throw new QwenworkHttpError(401, `千问办公领取奖励鉴权失效（HTTP 401，任务 ${task.taskId}），请重新登录`)
-    }
-    if (!response.ok) {
-      const errBody = await readResponseBody(response)
-      const reason = isRecord(errBody)
-        ? (typeof errBody.code === 'string' && errBody.code !== ''
-            ? errBody.code
-            : (typeof errBody.message === 'string' ? errBody.message : ''))
-        : ''
-      errors.push(`${task.title}: HTTP ${response.status}${reason !== '' ? `: ${reason}` : ''}`)
-      continue
-    }
-    const body = await readResponseBody(response)
-    // H5 若显式返回非 COMPLETED 的 status，视为未领取成功。
-    if (isRecord(body) && typeof body.status === 'string' && body.status !== 'COMPLETED') {
-      errors.push(`${task.title}: status=${body.status}`)
-      continue
-    }
-    claimed.push({ key: task.key, title: task.title, points: task.points })
-    earned += task.points
+    const diagnostics: string[] = []
+    if (candidates.length === 0) return { doneToday: 0, diagnostics }
+    const localMidnight = new Date(now())
+    localMidnight.setHours(0, 0, 0, 0)
+    const sinceMs = localMidnight.getTime()
+    const sessionCreatedCache = new Map<string, number | null>()
+
+    const flags = await Promise.all(candidates.map(async (task): Promise<boolean> => {
+      const taskId = String(task.task_id ?? '')
+      if (!taskId) return false
+      let detail: Record<string, unknown> | undefined
+      try {
+        const res = await doFetch(`${product.origin}/api/marketing/tasks/${encodeURIComponent(taskId)}`, {
+          method: 'GET',
+          headers: authHeaders,
+          signal: AbortSignal.timeout(PRECHECK_TIMEOUT_MS),
+        })
+        if (!res.ok) {
+          diagnostics.push(`任务 ${taskId} 详情查询失败（HTTP ${res.status}）`)
+          return false
+        }
+        const body: unknown = await res.json().catch(() => undefined)
+        detail = mergeDetailRecord(body)
+      } catch (err) {
+        diagnostics.push(`任务 ${taskId} 详情查询异常：${err instanceof Error ? err.message : String(err)}`)
+        return false
+      }
+      if (!detail) {
+        diagnostics.push(`任务 ${taskId} 详情响应解析失败`)
+        return false
+      }
+      const completedAtRaw = typeof detail.completed_at === 'string'
+        ? detail.completed_at
+        : typeof detail.finished_at === 'string' ? detail.finished_at : ''
+      if (completedAtRaw !== '') {
+        const ms = Date.parse(completedAtRaw)
+        if (Number.isFinite(ms)) return ms >= sinceMs
+      }
+      const sessionId = typeof detail.session_id === 'string' ? detail.session_id : ''
+      if (sessionId === '') {
+        diagnostics.push(`任务 ${taskId} 详情缺少 session_id`)
+        return false
+      }
+      let createdAtMs = sessionCreatedCache.get(sessionId)
+      if (createdAtMs === undefined) {
+        try {
+          const res = await doFetch(`${gatewayBaseUrl}/api/chat-sessions/${encodeURIComponent(sessionId)}`, {
+            method: 'GET',
+            headers: authHeaders,
+            signal: AbortSignal.timeout(PRECHECK_TIMEOUT_MS),
+          })
+          if (!res.ok) {
+            diagnostics.push(`任务 ${taskId} 会话查询失败（HTTP ${res.status}）`)
+            createdAtMs = null
+          } else {
+            const body: unknown = await res.json().catch(() => undefined)
+            const rec = mergeDetailRecord(body)
+            const rawCreatedAt = rec && typeof rec.created_at === 'string' ? rec.created_at : ''
+            const ms = rawCreatedAt === '' ? NaN : Date.parse(rawCreatedAt)
+            createdAtMs = Number.isFinite(ms) ? ms : null
+            if (createdAtMs === null) diagnostics.push(`任务 ${taskId} 会话缺少 created_at`)
+          }
+        } catch (err) {
+          diagnostics.push(`任务 ${taskId} 会话查询异常：${err instanceof Error ? err.message : String(err)}`)
+          createdAtMs = null
+        }
+        sessionCreatedCache.set(sessionId, createdAtMs)
+      }
+      return createdAtMs !== null && createdAtMs >= sinceMs
+    }))
+    return { doneToday: flags.filter(Boolean).length, diagnostics }
   }
 
-  return {
-    claimed,
-    skipped,
-    ...(errors.length > 0 ? { errors } : {}),
-    earned,
-    total,
-  }
-}
+  const status: QwenworkTaskCheckin['status'] = async (credential, call) => {
+    const accessToken = readAccessToken(credential)
+    if (accessToken === '') throw new Error('千问办公凭据缺少 access_token')
+    const doFetch = fetcher ?? getChannelFetcher(product.id, call?.accountId ?? '')
+    const authHeaders = qwenworkGatewayHeaders(product, accessToken)
 
-/**
- * 构造可直接挂进 provider-onboarding 表的 `ProviderOnboarding` 实现。
- */
-export function createQwenworkOnboarding(
-  product: QwenworkTasksProductLike,
-  fetcher?: typeof fetch,
-): ProviderOnboarding {
-  return {
-    status: async (credential: unknown, call?: { readonly accountId?: string }) => {
-      const tokenCredential = extractCredential(credential)
-      const rawList = await fetchQwenworkTaskCenter(product, tokenCredential, fetcher, call?.accountId ?? '')
-      const tasks: Record<string, boolean> = {}
-      const titles: Record<string, string> = {}
-      const points: Record<string, number> = {}
-      let earned = 0
-      let total = 0
-      const normalized: NormalizedTask[] = []
-      for (const raw of rawList) {
-        const task = normalizeTask(raw)
-        if (task !== undefined) normalized.push(task)
-      }
-      for (const task of assignReadableKeys(normalized)) {
-        tasks[task.key] = task.completed
-        titles[task.key] = task.title
-        points[task.key] = task.points
-        total += task.points
-        if (task.completed) earned += task.points
-      }
-      return { tasks, earned, total, titles, points }
-    },
-    claim: async (credential: unknown, call?: { readonly accountId?: string }) => {
-      const tokenCredential = extractCredential(credential)
-      const result = await claimQwenworkTaskCenter(product, tokenCredential, fetcher, call?.accountId ?? '')
-      return {
-        claimed: result.claimed,
-        skipped: result.skipped,
-        ...(result.errors !== undefined ? { errors: result.errors } : {}),
-        earned: result.earned,
-        total: result.total,
-      }
-    },
+    let listRes: Response
+    try {
+      listRes = await doFetch(listUrl, {
+        method: 'GET',
+        headers: authHeaders,
+        signal: AbortSignal.timeout(PRECHECK_TIMEOUT_MS),
+      })
+    } catch (err) {
+      throw new Error('千问任务状态查询失败：' + (err instanceof Error ? err.message : String(err)))
+    }
+    if (listRes.status === 401 || listRes.status === 403) {
+      throw new Error(`千问办公任务列表鉴权失败（HTTP ${listRes.status}）`)
+    }
+    if (!listRes.ok) {
+      throw new Error(`千问任务状态查询失败：列表请求失败（HTTP ${listRes.status}）`)
+    }
+    const listBody: unknown = await listRes.json().catch(() => undefined)
+    const taskRecords = extractTaskRecords(listBody)
+    const completedInList = taskRecords.filter((t) => t.task_type === 'EXECUTION' && isExecCompleted(t)).length
+
+    if (isQuotaFullSignal(listBody)) {
+      return { active: true, doneToday: completedInList, quotaFull: true, coversToday: true }
+    }
+    const { doneToday, diagnostics } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
+    // 满额判据用精确「今日完成数」doneToday >= 3，而不是列表里 completedInList >= 3 && executable.length === 0：
+    // 列表中的历史 COMPLETED 任务会跨零点残留，按字面条件会把昨天的完成误报成今日已满。
+    // doneToday 判定失败时保守不计入，绝不误报今日已满。
+    const quotaFull = doneToday >= DAILY_QUOTA
+    return {
+      active: true,
+      doneToday,
+      quotaFull,
+      coversToday: quotaFull,
+      ...(diagnostics.length > 0 ? { diagnostics } : {}),
+    }
   }
+
+  const claim: QwenworkTaskCheckin['claim'] = async (credential, call) => {
+    const accessToken = readAccessToken(credential)
+    if (accessToken === '') {
+      return { kind: 'failed', code: 401, message: '千问办公凭据缺少 access_token' }
+    }
+    const doFetch = fetcher ?? getChannelFetcher(product.id, call?.accountId ?? '')
+    const authHeaders = qwenworkGatewayHeaders(product, accessToken)
+
+    let listBody: unknown
+    try {
+      const listRes = await doFetch(listUrl, {
+        method: 'GET',
+        headers: authHeaders,
+        signal: AbortSignal.timeout(PRECHECK_TIMEOUT_MS),
+      })
+      if (listRes.status === 401 || listRes.status === 403) {
+        return { kind: 'failed', code: listRes.status, message: `千问办公任务列表鉴权失败（HTTP ${listRes.status}）` }
+      }
+      if (!listRes.ok) {
+        return { kind: 'failed', code: listRes.status, message: `千问任务领取失败：列表请求失败（HTTP ${listRes.status}）` }
+      }
+      listBody = await listRes.json()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return { kind: 'failed', code: -1, message: '千问任务领取失败：' + msg }
+    }
+
+    const taskRecords = extractTaskRecords(listBody)
+    const executable = taskRecords.filter(isBrowserExecutableExec)
+
+    if (isQuotaFullSignal(listBody)) {
+      return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE, coversToday: true }
+    }
+    const { doneToday } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
+    if (doneToday >= DAILY_QUOTA) {
+      return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE, coversToday: true }
+    }
+    if (executable.length === 0) {
+      return { kind: 'inactive', message: '当前暂无需要前往官方客户端完成的任务' }
+    }
+    return {
+      kind: 'inactive',
+      message: '千问办公任务中心的任务需要在官方客户端内真实完成对话后才会结算积分，请前往千问办公客户端完成今日任务（插件不再自动领取）',
+      actionRequired: true,
+    }
+  }
+
+  return { claim, status }
 }

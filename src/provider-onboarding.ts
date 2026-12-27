@@ -45,8 +45,6 @@ import { claimRaccoonLoginReward, fetchRaccoonOnboardingStatus } from './raccoon
 import { claimMagicrewOnboardingTasks, fetchMagicrewOnboardingStatus } from './magicrew-checkin.js'
 import { getChannelFetcher } from './channel-http-client.js'
 import { MAGICREW, MAGICREW_INTL, type MagicrewProduct } from './magicrew-product.js'
-import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
-import { createQwenworkOnboarding } from './qwenwork-tasks.js'
 import type { ClaimOutcome } from './credits.js'
 import type { LoomyCredential } from './loomy.js'
 import type { RaccoonCredential } from './raccoon.js'
@@ -103,9 +101,6 @@ export function createProviderOnboarding(
   deps: ProviderOnboardingDeps = {},
 ): Readonly<Record<string, ProviderOnboarding>> {
   return {
-    // 千问办公任务中心（只领 REWARD_CLAIM 可领奖励，不刷 EXECUTION）。
-    qwenwork: createQwenworkOnboarding(QWENWORK, undefined),
-    qwenworkintl: createQwenworkOnboarding(QWENWORKINTL, undefined),
     /**
      * Loomy 新手任务（8 项，合计 10000 分，**一次性**）。
      *
