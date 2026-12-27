@@ -101,6 +101,7 @@ describe('fetchQwenworkBalanceDetailed', () => {
       expect(headers.get('User-Agent')).toBe(product.userAgent)
       expect(headers.get('x-client-source')).toBe('desktop')
       expect(headers.get('x-mule-language')).toBe('zh-CN')
+      expect(headers.get('content-type')).toBeNull()
     }
   })
 

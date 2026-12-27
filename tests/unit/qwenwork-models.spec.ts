@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   QWENWORK,
   QWENWORKINTL,
-  qwenworkProductById,
 } from '../../src/qwenwork-product.js'
 import {
   type QwenworkCredential,
@@ -39,7 +38,7 @@ function sampleCred(overrides: Partial<QwenworkCredential> = {}): QwenworkCreden
 }
 
 describe('qwenwork product configs', () => {
-  it('defines exact cn and intl product constants and lookup', () => {
+  it('defines exact cn and intl product constants', () => {
     expect(QWENWORK).toMatchObject({
       id: 'qwenwork', site: 'cn', displayName: '千问办公',
       origin: 'https://qwenwork.cn', gatewayBaseUrl: 'https://gateway.qwenwork.cn',
@@ -57,10 +56,21 @@ describe('qwenwork product configs', () => {
       desktopUserDataDirs: ['QwenWork', 'QwenWorkIntl'],
     })
     expect(QWENWORK.fallbackModels).toHaveLength(16)
-    expect(QWENWORKINTL.fallbackModels.length).toBeGreaterThan(0)
-    expect(qwenworkProductById('qwenwork')).toBe(QWENWORK)
-    expect(qwenworkProductById('qwenworkintl')).toBe(QWENWORKINTL)
-    expect(qwenworkProductById('other')).toBeUndefined()
+    expect(QWENWORKINTL.fallbackModels).toHaveLength(10)
+  })
+
+  it('fallbackModels 对齐：国内站每个 id 都在真机 chat-modes-cn.json 的模型 id 集合中，且 protocol 一致', () => {
+    // 防止以后再次往兜底清单写入真机目录中不存在的幽灵模型 ID。
+    // 国际站真机 10 模型（qwen3.8-flash / glm-5.3 / gpt-6.1-sol / qwen3.8-max / deepseek-flash /
+    // glm-5.3-flash / kimi-k3.1-pro / qwen4-max / minimax-m4 / minimax-m3.1-flash）无 fixture 可对，
+    // 仅在 QWENWORKINTL.fallbackModels 断言数量（见上一用例 === 10）。
+    const models = parseQwenworkChatModes(loadFixture('chat-modes-cn.json'))
+    const byId = new Map(models.map(m => [m.id, m]))
+    for (const fb of QWENWORK.fallbackModels) {
+      const real = byId.get(fb.id)
+      expect(real, `国内站兜底模型「${fb.id}」不在真机模型清单中`).toBeDefined()
+      expect(fb.protocol, `兜底模型「${fb.id}」protocol 与真机目录不一致`).toBe(real!.protocol)
+    }
   })
 
   it('★★ 双站桌面端候选目录互不交叉（CN 不得把国际站目录当回退）', () => {
@@ -225,15 +235,18 @@ describe('credential helpers', () => {
     expect(isUsableQwenworkCredential(undefined, now)).toBe(false)
   })
 
-  it('builds gateway headers from token or credential', () => {
-    for (const h of [qwenworkGatewayHeaders('tok-abc', QWENWORK), qwenworkGatewayHeaders(sampleCred({ access_token: 'tok-abc' }), QWENWORK)]) {
+  it('builds gateway headers from token or credential; GET omits Content-Type, jsonBody adds it', () => {
+    for (const h of [qwenworkGatewayHeaders(QWENWORK, 'tok-abc'), qwenworkGatewayHeaders(QWENWORK, sampleCred({ access_token: 'tok-abc' }))]) {
       expect(h).toMatchObject({
         Authorization: 'Bearer tok-abc',
         'User-Agent': 'QwenWork/2.9.1 (Windows; x64)',
         'x-client-source': 'desktop',
         'x-mule-language': 'zh-CN',
-        'Content-Type': 'application/json',
       })
+      expect(h['Content-Type']).toBeUndefined()
+    }
+    for (const h of [qwenworkGatewayHeaders(QWENWORK, 'tok-abc', { jsonBody: true }), qwenworkGatewayHeaders(QWENWORK, sampleCred({ access_token: 'tok-abc' }), { jsonBody: true })]) {
+      expect(h['Content-Type']).toBe('application/json')
     }
   })
 })
@@ -251,6 +264,7 @@ describe('fetchQwenworkCatalog', () => {
     const headers = new Headers(init.headers)
     expect(headers.get('authorization')).toBe('Bearer T1')
     expect(headers.get('x-client-source')).toBe('desktop')
+    expect(headers.get('content-type')).toBeNull()
   })
 
   it('throws an error containing status code on non-2xx (401)', async () => {

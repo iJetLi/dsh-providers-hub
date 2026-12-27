@@ -372,7 +372,7 @@ export function createQwenworkTaskCheckin(
     }
     const { doneToday, diagnostics: todayDiagnostics } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
     if (doneToday >= DAILY_QUOTA) {
-      return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE }
+      return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE, coversToday: true }
     }
     if (executable.length === 0) {
       return { kind: 'inactive', message: '当前暂无可自动完成的任务' }
@@ -383,6 +383,11 @@ export function createQwenworkTaskCheckin(
     let completedPoints = 0
     let consecutiveUnconfirmed = 0
     let unconfirmedTotal = 0
+    // STARTED 且 completion_rewards 未结算的「疑似满额候选」计数：仅记录诊断，绝不直接据此判满额。
+    let unconfirmedStarted = 0
+    // 单轮尝试上限（Spec T1.2 L66）：min(executable.length, DAILY_QUOTA - doneToday)，避免满额后乱刷。
+    const maxAttemptsThisRound = Math.max(0, Math.min(executable.length, DAILY_QUOTA - doneToday))
+    let attemptsThisRound = 0
     let limitReached = false
     let pendingConsecutiveFailures = 0
     let attempted = false
@@ -405,8 +410,10 @@ export function createQwenworkTaskCheckin(
 
     for (const task of executable) {
       if (stopLoop || limitReached || authFailure || doneToday + freshCompletedCount >= DAILY_QUOTA) break
+      if (attemptsThisRound >= maxAttemptsThisRound) break
       const taskId = String(task.task_id ?? '')
       if (!taskId) continue
+      attemptsThisRound += 1
       if (attempted) await sleep(interTaskDelayMs)
       attempted = true
       const title = String(task.title || task.name || taskId)
@@ -466,7 +473,7 @@ export function createQwenworkTaskCheckin(
           headers: postHeaders,
           body: JSON.stringify({
             session_id: sessionId,
-            session_name: ('Jet Hub · ' + title).slice(0, 50),
+            session_name: title.slice(0, 50),
             marketing_task_id: taskId,
             created_at: new Date(startedMs).toISOString(),
             updated_at: new Date(startedMs).toISOString(),
@@ -519,6 +526,9 @@ export function createQwenworkTaskCheckin(
       // Step D: 按绝对偏移轮询确认（STARTED 继续轮询，绝不据此判满额）
       let confirmed = false
       let confirmedDetail: Record<string, unknown> | undefined
+      // 是否在整个轮询过程中观察到「latest_execution_status === 'STARTED' 且 completion_rewards 未结算」
+      // 的详情（疑似满额候选；只记录诊断，不下满额结论）。一旦观测到即保持为 true。
+      let unconfirmedDetailStartedUnsettled = false
       const baseMs = now()
       for (const offset of pollOffsetsMs) {
         if (offset > 0) await sleep(Math.max(0, baseMs + offset - now()))
@@ -590,6 +600,11 @@ export function createQwenworkTaskCheckin(
           confirmedDetail = detail
           break
         }
+        if (detail && detail.latest_execution_status === 'STARTED') {
+          const cr = isCheckinRecord(detail.completion_rewards) ? detail.completion_rewards : undefined
+          const pts = cr ? Number(cr.points) : 0
+          if (!(Number.isFinite(pts) && pts > 0)) unconfirmedDetailStartedUnsettled = true
+        }
         if (detailFailure !== undefined) pollErrors.push(detailFailure)
       }
       if (authFailure) break
@@ -605,9 +620,23 @@ export function createQwenworkTaskCheckin(
         errors.push(`${title}: 上报后未确认完成`)
         consecutiveUnconfirmed += 1
         unconfirmedTotal += 1
+        if (unconfirmedDetailStartedUnsettled) unconfirmedStarted += 1
         if (consecutiveUnconfirmed >= 2) stopLoop = true
       }
     }
+
+    // 循环结束后的最终精确复核（Spec T1.2 L68-69）：本轮刚确认结算的 freshCompletedCount 个
+    // 任务在初次列表快照里可能仍是 STARTED，直接重查列表会漏算；因此按
+    // `finalTodayCompleted = doneToday + freshCompletedCount` 合成保守下线（只增不减），
+    // 并重算一次 countTodayCompleted 与合成值取 max，确保本轮完成 3 个时 finalTodayCompleted >= 3。
+    let finalTodayCompleted = doneToday + freshCompletedCount
+    try {
+      const { doneToday: refreshed } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
+      finalTodayCompleted = Math.max(finalTodayCompleted, refreshed)
+    } catch {
+      // 复核失败不影响主流程：保持合成值。
+    }
+    if (finalTodayCompleted >= DAILY_QUOTA) limitReached = true
 
     // 返回值严格按优先级判定：authFailure > 满额 > claimed > 失败/未确认 > inactive
     if (authFailure) {
@@ -615,7 +644,7 @@ export function createQwenworkTaskCheckin(
       return { kind: 'failed', code: authFailure.status, message: authFailure.message + suffix }
     }
     if (limitReached && freshCompletedCount === 0) {
-      return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE }
+      return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE, coversToday: true }
     }
     if (freshCompletedCount > 0) {
       let summaryText = `本次完成 ${freshCompletedCount} 个任务，+${completedPoints} 积分`
@@ -632,8 +661,10 @@ export function createQwenworkTaskCheckin(
       }
     }
     const diagFirst = pollErrors[0] ?? errors[0]
-    if (unconfirmedTotal >= 2) {
-      const baseMsg = '任务已上报但连续 2 个未获服务端完成确认（可能已达今日额度上限或结算延迟），请稍后再试'
+    if (unconfirmedTotal >= 2 || unconfirmedStarted >= 1) {
+      const baseMsg = unconfirmedStarted >= 1
+        ? '任务已上报但轮询结束仍为 STARTED 且奖励未结算（疑似已达今日额度上限或结算延迟），请稍后再试'
+        : '任务已上报但连续 2 个未获服务端完成确认（可能已达今日额度上限或结算延迟），请稍后再试'
       return { kind: 'failed', code: -1, message: diagFirst ? `${baseMsg}：${diagFirst}` : baseMsg }
     }
     if (errors.length > 0 || pollErrors.length > 0) {

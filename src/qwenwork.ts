@@ -116,15 +116,21 @@ export function parseQwenworkCredential(raw: string | undefined): QwenworkCreden
   }
 }
 
-export function qwenworkGatewayHeaders(tokenOrCred: QwenworkCredential | string, product: QwenworkProduct): Record<string, string> {
-  const token = typeof tokenOrCred === 'string' ? tokenOrCred : tokenOrCred.access_token
-  return {
+export function qwenworkGatewayHeaders(
+  product: Pick<QwenworkProduct, 'userAgent'>,
+  accessTokenOrCred: QwenworkCredential | string,
+  options?: { readonly jsonBody?: boolean },
+): Record<string, string> {
+  const token = typeof accessTokenOrCred === 'string' ? accessTokenOrCred : accessTokenOrCred.access_token
+  const headers: Record<string, string> = {
     'Authorization': `Bearer ${token}`,
     'User-Agent': product.userAgent,
     'x-client-source': 'desktop',
     'x-mule-language': 'zh-CN',
-    'Content-Type': 'application/json',
   }
+  // 默认（GET 调用）不带 Content-Type；仅 POST/JSON 请求体（jsonBody: true）才带。
+  if (options?.jsonBody === true) headers['Content-Type'] = 'application/json'
+  return headers
 }
 
 // protocol/default_protocol 含 gemini 即判 gemini（与 Spec「或」语义及参考实现一致，即便两者其一指向别处也优先 gemini）。
@@ -227,7 +233,7 @@ export function parseQwenworkChatModes(payload: unknown): QwenworkCatalogModel[]
 export async function fetchQwenworkCatalog(product: QwenworkProduct, credential: QwenworkCredential, fetcher: typeof fetch, signal?: AbortSignal): Promise<QwenworkCatalogModel[]> {
   const res = await fetcher(`${product.gatewayBaseUrl}/api/desktop/chat-modes`, {
     method: 'GET',
-    headers: qwenworkGatewayHeaders(credential, product),
+    headers: qwenworkGatewayHeaders(product, credential),
     ...(signal ? { signal } : {}),
   })
   if (!res.ok) {

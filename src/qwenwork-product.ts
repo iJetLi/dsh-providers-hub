@@ -102,8 +102,3 @@ export const QWENWORKINTL: QwenworkProduct = {
   fallbackModels: INTL_FALLBACK_MODELS,
 }
 
-export function qwenworkProductById(id: string): QwenworkProduct | undefined {
-  if (id === QWENWORK.id) return QWENWORK
-  if (id === QWENWORKINTL.id) return QWENWORKINTL
-  return undefined
-}

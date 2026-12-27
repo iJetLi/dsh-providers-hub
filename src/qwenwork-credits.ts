@@ -18,6 +18,7 @@
 
 import { getChannelFetcher } from './channel-http-client.js'
 import type { CreditBalance, CreditPackage } from './credits.js'
+import { qwenworkGatewayHeaders } from './qwenwork.js'
 
 /** 与上游 QWENWORK 产品对象结构化兼容的最小接口（避免依赖并行模块）。 */
 export interface QwenworkCreditsProductLike {
@@ -90,18 +91,6 @@ function walletTierOf(record: Record<string, unknown>): 'daily' | 'monthly' | 'l
 
 type TierEnds = { daily?: number; monthly?: number; longterm?: number }
 
-function gatewayHeaders(
-  product: QwenworkCreditsProductLike,
-  credential: QwenworkTokenCredentialLike,
-): Record<string, string> {
-  return {
-    Authorization: 'Bearer ' + credential.access_token,
-    'User-Agent': product.userAgent,
-    'x-client-source': 'desktop',
-    'x-mule-language': 'zh-CN',
-  }
-}
-
 interface RawJsonResponse {
   readonly ok: boolean
   readonly status: number
@@ -117,7 +106,7 @@ async function requestJson(
 ): Promise<RawJsonResponse> {
   const response = await fetcher(url, {
     method: 'GET',
-    headers: gatewayHeaders(product, credential),
+    headers: qwenworkGatewayHeaders(product, credential.access_token),
     signal: AbortSignal.timeout(timeoutMs),
   })
   let body: Record<string, unknown> | undefined
