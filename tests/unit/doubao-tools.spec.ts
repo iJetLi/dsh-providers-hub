@@ -192,7 +192,12 @@ describe('★★★ 工具契约只在首轮 / 工具清单变化时重发（202
   })
 
   it('旧会话缓存没有工具签名 ⇒ 保守补发一次契约；首轮无工具 ⇒ 不产生空契约', () => {
-    const chatModel = DOUBAO_FALLBACK_MODELS.find((model) => model.modeId === '1')!
+    /**
+     * ⚠️ 2026-12-27（GitHub #331）：兜底表里**已没有 `modeId: '1'`**的条目
+     *（`'0'` / `'3'` 都改走工作模式）⇒ 旧写法 `find(modeId === '1')` 会返回
+     * `undefined`，测试挂在这一行而不是断言上。改按 key 取「豆包 快速」。
+     */
+    const chatModel = DOUBAO_FALLBACK_MODELS.find((model) => model.key === '0')!
     const legacy = JSON.parse(buildDoubaoChatBody({
       provider: 'doubao',
       model: chatModel.key,

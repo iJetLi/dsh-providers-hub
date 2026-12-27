@@ -107,7 +107,15 @@ describe('doubao model catalog parsing', () => {
     expect(disabled[0].reasoning).toBeUndefined()
   })
 
-  it('does not transfer task efforts to a default chat route, regardless of menu order', () => {
+  /**
+   * ⚠️ 2026-12-27（GitHub #331）**语义反转**：路由统一为工作模式后，
+   * `default_mode: 1` 不再把整条模型降级到对话模式 ——
+   * 工作模式菜单里的档位声明**是**这条路由的真实能力，必须保留。
+   *
+   * （旧用例名是「does not transfer task efforts to a default chat route」，
+   * 那时路由会落到 `'1'`，转移档位属于谎报能力；现在路由就是 `'3'`。）
+   */
+  it('keeps task-menu efforts now that the route is work mode, regardless of menu order', () => {
     const model = { model_item_key: 'shared', name: 'Shared', default_mode: 1 }
     const chat = { mode_id: '1', show_reasoning_effort: false, model_list: { item_list: [model] } }
     const task = { mode_id: '3', show_reasoning_effort: true, model_list: { item_list: [{
@@ -115,9 +123,75 @@ describe('doubao model catalog parsing', () => {
     }] } }
     for (const modes of [[chat, task], [task, chat]]) {
       expect(doubaoRemoteModels({ mode_list: { item_list: modes } })).toEqual([
-        { key: 'shared', name: 'Shared', modeId: '1', tags: [] },
+        {
+          key: 'shared', name: 'Shared', modeId: '3', tags: [],
+          reasoning: { efforts: [{ id: '7', name: '最高' }] },
+        },
       ])
     }
+  })
+
+  /**
+   * ⚠️⚠️ GitHub #331（2026-12-27）：上游**不只用 `mode_id` 标识工作模式菜单**。
+   *
+   * `menu_conf_v2` 里还有两种等价写法：`agent_mode: 1` 与
+   * `default_conversation_mode: 'office'`。旧实现只认 `mode_id` ⇒ 这类菜单下的
+   * 模型拿不到 `menuMode`，退化成按 `default_mode` 猜，chat/task 双入口时偏向 `'1'`。
+   */
+  describe('工作模式菜单的三种写法（#331）', () => {
+    const model = { model_item_key: 'shared', name: 'Shared' }
+    const withEfforts = {
+      ...model, reasoning_effort_config: { option_list: [{ level: 7, name: '最高' }] },
+    }
+    /**
+     * ⚠️ 判据必须落在 **`itemId` 的取值来源**上：`modeId` 现在恒为 `'3'`，
+     * 无论菜单能否被识别都一样 ⇒ 只断言 `modeId` 是**恒真**的，
+     * 抓不到「菜单没认出来」（该变异实测全绿）。两个菜单给不同 `item_id`，
+     * 只有认出工作菜单才会选到 `10002`。
+     */
+    const chatRow = { ...withEfforts, item_id: 7 }
+    const taskRow = { ...withEfforts, item_id: 10002 }
+    const cases = [
+      ['mode_id', { mode_id: '3', show_reasoning_effort: true, model_list: { item_list: [taskRow] } }],
+      ['agent_mode', { agent_mode: 1, show_reasoning_effort: true, model_list: { item_list: [taskRow] } }],
+      ['default_conversation_mode', { default_conversation_mode: 'office', show_reasoning_effort: true, model_list: { item_list: [taskRow] } }],
+    ] as const
+
+    it.each(cases)('以 %s 标识的工作菜单同样产出 modeId=3、档位与工作菜单的 itemId', (_kind, menu) => {
+      const models = doubaoRemoteModels({
+        // 同一模型同时在对话菜单（item_id=7）与工作菜单：必须选工作菜单那一条
+        mode_list: {
+          item_list: [
+            { mode_id: '1', show_reasoning_effort: false, model_list: { item_list: [chatRow] } },
+            menu,
+          ],
+        },
+      })
+      expect(models).toHaveLength(1)
+      expect(models[0]).toMatchObject({
+        key: 'shared',
+        modeId: '3',
+        itemId: 10002,
+        reasoning: { efforts: [{ id: '7', name: '最高' }] },
+      })
+    })
+
+    it('★ 只有对话菜单时也产出 modeId=3（路由与请求体同源）', () => {
+      const models = doubaoRemoteModels({
+        mode_list: { item_list: [{ mode_id: '1', model_list: { item_list: [{ ...model, item_id: 0 }] } }] },
+      })
+      expect(models[0]).toMatchObject({ key: 'shared', modeId: '3', itemId: 0 })
+      // 对话菜单没有档位声明 ⇒ 不得凭空造出 reasoning
+      expect(models[0]?.reasoning).toBeUndefined()
+    })
+
+    it('★ agent_mode 出现在模型行上时**不得**被误判成菜单（形状守卫）', () => {
+      const models = doubaoRemoteModels({
+        mode_list: { item_list: [{ model_list: { item_list: [{ ...model, agent_mode: 1, item_id: 10001 }] } }] },
+      })
+      // 没有可识别的菜单 ⇒ 走 default_mode 兜底，但输出仍是工作模式
+      expect(models[0]).toMatchObject({ key: 'shared', modeId: '3' })
+    })
   })
 
   describe('模型目录同时包含完整项和引用项', () => {
@@ -255,11 +329,22 @@ describe('doubao stream frame parsing', () => {
 })
 
 describe('doubao chat body', () => {
-  it('routes chat models to agent_mode 2 / mode_id 1', () => {
+  /**
+   * ⚠️ 2026-12-27（GitHub #331）：路由参数**统一为工作模式**，
+   * 旧契约「chat 模型走 `agent_mode=2` / `mode_id='1'`」已被推翻。
+   * 这里锁的是新契约：连「只在对话菜单里存在」的 `'0'` 也走工作模式三件套，
+   * 但 `model_item_key` 与 `need_deep_think` 仍是它自己的 `0`。
+   */
+  it('routes every model (including chat-only "0") to agent_mode 1 / mode_id 3', () => {
     const body = JSON.parse(buildDoubaoChatBody({ provider: 'doubao', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], model: '0' }, DOUBAO_FALLBACK_MODELS[0]!))
-    expect(body.option.agent_mode).toBe(2)
-    expect(body.option.conversation_init_ext.mode_id).toBe('1')
+    expect(body.option.agent_mode).toBe(1)
+    expect(body.option.conversation_mode).toBe(2)
+    expect(body.ext.agent_mode).toBe('1')
+    expect(body.option.conversation_init_ext.mode_id).toBe('3')
+    expect(body.option.aggregate_params.mode_id).toBe('3')
+    expect(body.option.aggregate_params.conversation_mode).toBe('2')
     expect(body.option.conversation_init_ext.model_item_key).toBe('0')
+    expect(body.option.need_deep_think, 'item_id 仍取该模型自己的真实值').toBe(0)
   })
 
   it('routes task models to agent_mode 1 / mode_id 3', () => {
@@ -350,7 +435,7 @@ describe('doubao chat body', () => {
     expect(body.ext.use_deep_think).toBe('0')
   })
 
-  it('chat 模式显式思考档位走 fallbackItemId=3', () => {
+  it('显式思考档位与工作模式路由并存（路由不再看模式号）', () => {
     const key = 'chat-with-efforts'
     const model = {
       key,
@@ -365,10 +450,14 @@ describe('doubao chat body', () => {
       reasoningEffort: '7' as GenerateOptions['reasoningEffort'],
     }
     const body = JSON.parse(buildDoubaoChatBody(selected, model))
-    expect(body.option.agent_mode).toBe(2)
-    expect(body.option.conversation_init_ext.mode_id).toBe('1')
-    expect(body.option.need_deep_think).toBe(3)
-    expect(body.ext.use_deep_think).toBe('3')
+    expect(body.option.agent_mode).toBe(1)
+    expect(body.option.conversation_init_ext.mode_id).toBe('3')
+    /**
+     * ⚠️ 2026-12-27（GitHub #331）：旧特例「对话路由 + 显式档位 ⇒ itemId=3」已随
+     * 模式统一**不存在**；工作模式下一律 `10001`（`0/3/5/9` 取自身）。
+     */
+    expect(body.option.need_deep_think).toBe(10001)
+    expect(body.ext.use_deep_think).toBe('10001')
     expect(body.option.conversation_init_ext.reasoning_effort).toBe('7')
     expect(body.option.model_config.reasoning_effort).toBe('7')
     expect(body.option.aggregate_params.reasoning_effort).toBe('7')

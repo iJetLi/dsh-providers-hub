@@ -746,6 +746,46 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
 | 对话（`modeId='1'`） | key `'3'` 或显式 `reasoningEffort` | `3` |
 | 对话（`modeId='1'`） | 其余情况 | `0` |
 
+> ⚠️ **上表两行「对话模式」已失效**（2026-12-27，GitHub #331）：路由统一为工作模式后
+> 不再有 `modeId='1'` 的请求，兜底值按 **7.3** 的新表。
+
+### 7.3 ⚠️⚠️ 路由统一为工作模式（GitHub #331，2026-12-27）
+
+**改动**：所有豆包请求的四个路由字段统一为工作模式 ——
+`mode_id='3'` / `agent_mode=1` / `conversation_mode=2` / `ext.agent_mode='1'`。
+四处**必须同源**（目录、兜底表、目录外合成条目、请求体），否则面板显示的模式与实际请求不符：
+
+| 位置 | 变化 |
+|---|---|
+| `src/doubao-upstream.ts` `doubaoRemoteModels()` | 输出 `modeId` **恒为 `'3'`**；旧的「有唯一 `default_mode` 就用它，否则 chat 优先」推导**已删除** |
+| 同上 · 菜单识别 | 新增 `doubaoMenuModeOf()`：除 `mode_id` 外，还认 **`agent_mode === 1`** 与 **`default_conversation_mode === 'office'`** 两种工作菜单写法 |
+| 同上 · 选行 | 档位与 `item_id` **优先取工作模式行**；整条 key 无工作行时才回落到对话行（`'0'` / `'3'` 这类只存在于对话菜单的模型） |
+| `src/doubao-adapter.ts` `DOUBAO_FALLBACK_MODELS` | `'0'` / `'3'` 的 `modeId` 由 `'1'` 改为 `'3'`，并显式给 `itemId: 0` / `itemId: 3` |
+| 同上 `resolveRemoteModel()` | 目录外合成条目同样 `modeId: '3'`（仍保留 `synthesized: true`、不编造 `contextWindow`） |
+| 同上 `buildDoubaoChatBody()` | 路由四件套改成常量；`isTask` 分支删除 |
+
+**`need_deep_think` / `use_deep_think` 的兜底规则逐字保留**（这是另一套语义，别顺手改）：
+
+| 条件 | 兜底值 |
+|---|---|
+| key `0` / `3` / `5` / `9` | 自身 |
+| 其余 key（含目录外合成） | `10001` |
+
+⚠️ 对话模式那条「显式 `reasoningEffort` ⇒ `itemId=3`」的**特例已随模式统一消失** ——
+它本来就是给 `agent_mode=2` 的对话路由用的。
+
+**为什么必须加形状守卫**：模型行本身也可能带 `agent_mode`。`doubaoMenuModeOf()` 只在
+`model_item_key` 与 `item_list` **都不存在**时才把 `agent_mode===1` 当菜单信号，
+否则模型行会被误标成菜单节点，连带影响「引用项」判定与档位一致性比较。
+
+**变异验证**（三条各自独立变红，别当同义反复删掉）：
+
+| 变异 | 结果 |
+|---|---|
+| `modeId` 退回「唯一 default_mode / chat 优先」推导 | **7 failed** |
+| 删掉 `agent_mode` 菜单推断 | **1 failed**（判据是 `itemId` 取自哪个菜单 —— 只断言 `modeId` 会**恒真**） |
+| 请求体退回按 `remote.modeId` 二分 | **1 failed** |
+
 > ⚠️ 这些数字来自**作者真机抓包（Qwen 4 Max 文本 / 图片）**，仓内**没有**对应 fixture。
 > 单测里的目录、SSE 帧与图片 URI 全是**合成数据**，只能锁住代码语义，不是抓包证据。
 

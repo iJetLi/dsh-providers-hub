@@ -165,9 +165,9 @@ export function estimateDoubaoBodyTokens(body: string): number {
 }
 
 export const DOUBAO_FALLBACK_MODELS: readonly DoubaoRemoteModel[] = [
-  { key: '0', name: '豆包 快速', modeId: '1', tags: [] },
+  { key: '0', name: '豆包 快速', modeId: '3', itemId: 0, tags: [] },
 
-  { key: '3', name: '豆包 专家', modeId: '1', tags: [] },
+  { key: '3', name: '豆包 专家', modeId: '3', itemId: 3, tags: [] },
   { key: '9', name: '豆包 2.1 Auto', modeId: '3', tags: ['小额免费'] },
   { key: 'seed-lite-7b', name: '豆包 2.1 Lite', modeId: '3', tags: ['限时优惠 0.01x'] },
   { key: '5', name: '豆包 2.1 Pro', modeId: '3', tags: ['0.65x'] },
@@ -363,7 +363,11 @@ function resolveRemoteModel(model: string, catalog: readonly DoubaoRemoteModel[]
   // 「这条是合成的、我们并不知道它的真实窗口」⇒ 不给窗口兜底。
   // 删掉这个标记 = 给未知 id 编造 `contextWindow: 128000`，`model-catalog-parity`
   // 会**确定性地红**（不是 flaky，实测连续 3 次复现）。
-  return { key: model, name: model, modeId: '1', tags: [], synthesized: true }
+  //
+  // ⚠️ 2026-12-27（GitHub #331）：模式号改为**工作模式** `'3'`，与目录/兜底表/请求体
+  // 三处同源。此前这里是 `'1'`（对话模式），于是「目录外 id」既不上报档位、
+  // 又用对话模式路由，与其余模型的行为分叉。
+  return { key: model, name: model, modeId: '3', tags: [], synthesized: true }
 }
 
 interface DoubaoChatSession {
@@ -488,16 +492,28 @@ export function buildDoubaoChatBody(
     parts.push(toolContract)
   }
   const prompt = parts.join('\n').trim()
-  const isTask = remote.modeId === '3'
+  /**
+   * ⚠️⚠️ **路由参数统一为工作模式**（GitHub #331，2026-12-27）：
+   * `mode_id='3'` / `agent_mode=1` / `conversation_mode=2` / `ext.agent_mode='1'`。
+   *
+   * 旧实现按 `remote.modeId` 二分（`'1'` = 对话 + `agent_mode=2` / `conversation_mode=1`）。
+   * 报障者实测：同一模型既在对话菜单又在工作菜单时，目录推导会偏向对话模式，
+   * 于是**同一条渠道请求落在两套额度上**（对话额度 / 工作模式额度）。
+   * 现在目录（`doubao-upstream.ts`）、兜底表、合成条目、请求体**四处同源**。
+   *
+   * ⚠️ `need_deep_think` / `use_deep_think` 的取值规则**逐字保留**（`0/3/5/9` 与 `10001`
+   * 三档），只改路由三件套 —— 思考档位是另一套语义，不要顺手改。
+   */
+  const modeId = '3'
+  const agentMode = 1
+  const conversationMode = 2
   const localMessageId = 'msg_' + randomUUID()
   const uniqueKey = 'uk_' + randomUUID()
-  const modeId = isTask ? '3' : '1'
-  const agentMode = isTask ? 1 : 2
-  const conversationMode = isTask ? 2 : 1
   let reasoningEffort = '4'
-  const fallbackItemId = isTask
-    ? (remote.key === '5' || remote.key === '9' ? Number(remote.key) : 10001)
-    : (remote.key === '3' || options.reasoningEffort !== undefined ? 3 : 0)
+  // ⚠️ `0 / 3 / 5 / 9` 取自身，其余一律 `10001`（旧规则**逐字保留**，勿改）。
+  //    对话模式那条「显式档位 ⇒ itemId=3」的特例随模式统一而消失 ——
+  //    它本来是给 `agent_mode=2` 的对话路由用的，现在没有对话路由了。
+  const fallbackItemId = ['0', '3', '5', '9'].includes(remote.key) ? Number(remote.key) : 10001
   const needDeepThink = remote.itemId ?? fallbackItemId
   if (options.reasoningEffort !== undefined) {
     const selected = String(options.reasoningEffort)

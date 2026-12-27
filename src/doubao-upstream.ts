@@ -365,6 +365,31 @@ function doubaoModeId(value: unknown): DoubaoModeId | undefined {
   return value === 1 || value === '1' ? '1' : value === 3 || value === '3' ? '3' : undefined
 }
 
+/**
+ * 菜单节点的模式号（GitHub #331，2026-12-27）。
+ *
+ * 上游**不只用 `mode_id` 标识菜单**：`menu_conf_v2` 里还有两种等价写法 ——
+ * `agent_mode === 1` 与 `default_conversation_mode === 'office'` 都表示**工作模式**。
+ * 旧实现只认 `mode_id` ⇒ 这类菜单下的模型拿不到 `menuMode`，于是退化成
+ * 「按 `default_mode` 猜」，在 chat/task 双入口时偏向对话模式（`'1'`）。
+ *
+ * ⚠️ `agent_mode` 这条**必须加形状守卫**：模型行本身也可能带 `agent_mode`，
+ * 把模型行误判成菜单节点会改变档位一致性比较的口径（引用项判定会连带受影响）。
+ * 菜单节点不含 `model_item_key`、也不含 `item_list`（那是 `model_list` 的字段）。
+ */
+function doubaoMenuModeOf(record: Record<string, unknown>): DoubaoModeId | undefined {
+  const direct = doubaoModeId(record.mode_id)
+  if (direct !== undefined) return direct
+  if (record.default_conversation_mode === 'office') return '3'
+  const agentMode = record.agent_mode
+  if ((agentMode === 1 || agentMode === '1')
+    && record.model_item_key === undefined
+    && record.item_list === undefined) {
+    return '3'
+  }
+  return undefined
+}
+
 export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel[] {
   type Appearance = {
     readonly referenceOnly: boolean
@@ -385,7 +410,7 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
     }
     if (typeof node !== 'object' || node === null) return
     const record = node as Record<string, unknown>
-    const mode = doubaoModeId(record.mode_id) ?? menuMode
+    const mode = doubaoMenuModeOf(record) ?? menuMode
     const enabled = typeof record.show_reasoning_effort === 'boolean' ? record.show_reasoning_effort : reasoningEnabled
     const key = record.model_item_key
     if ((typeof key === 'string' || typeof key === 'number') && key !== '') {
@@ -422,12 +447,27 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
     const menu = rows.filter((row) => row.menuMode !== undefined)
     const candidates = menu.length > 0 ? menu : rows
     const modeOf = (row: Appearance): DoubaoModeId => row.menuMode ?? row.defaultMode ?? '1'
-    const modes = new Set(candidates.filter((row) => row.menuMode !== undefined || row.defaultMode !== undefined).map(modeOf))
-    const defaults = new Set(candidates.flatMap((row) => row.defaultMode === undefined ? [] : [row.defaultMode]))
-    const preferred = defaults.size === 1 ? [...defaults][0] : undefined
-    // Prefer an unambiguous default present in the menu. On conflict, avoid task billing if chat exists.
-    const modeId = preferred !== undefined && modes.has(preferred) ? preferred : modes.has('1') || !modes.has('3') ? '1' : '3'
-    const chosen = candidates.filter((row) => modeOf(row) === modeId)
+    /**
+     * ⚠️⚠️ **统一产出工作模式 `'3'`**（GitHub #331，2026-12-27）。
+     *
+     * 旧实现按「有唯一 `default_mode` 就用它，否则 chat 优先」推导 ——
+     * 于是同一个模型既在对话菜单又在工作菜单、而 `default_mode` 不唯一时，
+     * **一律落到对话模式 `'1'`**。这正是报障者说的「部分路径仍落到对话模式」。
+     * 请求路由（`mode_id` / `agent_mode` / `conversation_mode`）现在统一由
+     * `doubao-adapter.ts` 的 `buildDoubaoChatBody()` 发工作模式，这里必须同源，
+     * 否则目录展示的模式与实际请求不符。
+     *
+     * 档位与 `item_id` 仍**优先取工作模式行**（同一 key 在不同菜单下 item_id 不同）；
+     * 只有整个 key 完全没有工作模式行时才回落到对话行 —— 那是「只在对话菜单里存在」
+     * 的模型（如 `0` / `3`），保留它们真实的基础信息，而不是丢掉。
+     */
+    const modeId: DoubaoModeId = '3'
+    const taskRows = candidates.filter((row) => modeOf(row) === '3')
+    const chosen = taskRows.length > 0
+      ? taskRows
+      : candidates.filter((row) => modeOf(row) === '1').length > 0
+        ? candidates.filter((row) => modeOf(row) === '1')
+        : candidates
     const ids = new Set(chosen.flatMap(row => row.itemId === undefined ? [] : [row.itemId]))
     const itemId = ids.size === 1 ? [...ids][0] : undefined
     const declarations = chosen.filter((row) => !row.referenceOnly)
