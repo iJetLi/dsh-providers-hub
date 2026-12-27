@@ -44,7 +44,7 @@ export interface QwenworkMaasBrokerOptions {
   getHostToken: () => Promise<{ token: string; accountKey: string; endpoint: string }>
   fetchForEndpoint?: (endpoint: string) => typeof fetch
   now?: () => number
-  /** 显式注入 fetch（低于 fetchForEndpoint（优先级：fetchForEndpoint > fetchImpl > 全局 fetch）），便于测试或自定义代理。 */
+  /** 显式注入 fetch（低于 fetchForEndpoint；优先级：fetchForEndpoint > fetchImpl > getChannelFetcher(product.id)），便于测试或自定义代理。 */
   fetchImpl?: typeof fetch
   /** 换票 T1 被服务端拒绝（401/403）时回调；返回 true 表示已刷新 T1，broker 会重新 getHostToken 重试一次。 */
   onHostAuthFailure?: (host: { token: string; accountKey: string; endpoint: string }) => Promise<boolean>

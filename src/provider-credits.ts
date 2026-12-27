@@ -1472,12 +1472,8 @@ export function createProviderCredits(
         ),
     },
     /**
-     * AgnesCode 国内站（2026-11-19，本 fork 独有）。
-     *
-     * ⚠️ 两站**必须是两条 entry**（与 monkeycode / minimax 同纪律）：
-     *    `createProviderCredits` 是**按 provider id 显式登记**的表，
-     *    只写一条会让另一站的积分行恒「无余额实现」（面板显示查询失败）。
-     *    实现完全共用，只在 `product` 上分叉。
+     * 千问办公（国内站 qwenwork + 国际站 qwenworkintl，两条独立 entry）。
+     * 余额走三档钱包折算，每日签到走任务中心 EXECUTION 任务（只读预检 + claim）。
      */
     qwenwork: {
       fetchBalanceDetailed: async (credential, call) => {

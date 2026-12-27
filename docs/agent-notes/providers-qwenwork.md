@@ -24,7 +24,7 @@
 | `desktopUserDataDirs`（`%APPDATA%` 下） | `['QwenWorkCN']`（国内版独占；**不得**回退读 `QwenWork`） | `['QwenWork', 'QwenWorkIntl']`（`QwenWork` 是国际版官方目录；不读 `QwenWorkCN`） |
 | `settingsNamespace` | `llm-qwenwork` | `llm-qwenworkintl` |
 
-注册表 label 分别为 `千问办公` 与 `千问办公 (国际)`（`src/provider-registry.ts` 的 `PROVIDER_REGISTRY`），能力均为 `balance: true, dailyCheckin: true`（`dailyCheckin` 注册在 `provider-credits.ts` 每日签到域，`onboardingTasks` 未开启），`creditPackages: true`、`rateLimit: true`、`channel: true`。
+注册表 label 分别为 `千问办公` 与 `千问办公 (国际版)`（`src/provider-registry.ts` 的 `PROVIDER_REGISTRY`），能力均为 `balance: true, dailyCheckin: true`（`dailyCheckin` 注册在 `provider-credits.ts` 每日签到域，`onboardingTasks` 未开启），`creditPackages: true`、`rateLimit: true`、`channel: true`。
 
 ## 2. 三种登录方式与同一身份判重（`src/qwenwork-oauth.ts`、`src/qwenwork-auth.ts`）
 

@@ -3,7 +3,7 @@
  *
  * - 凭据读写完全走宿主凭据库 `ctx.credentials`（`resolve(credentialRef(ref))` 读取、
  *   `set(credentialRef(ref), JSON.stringify(cred))` 写入、`unset` 删除），与 magicrew/loomy 一致。
-  * - 续期只依据凭据本身是否可续（有 `refresh_token`）与是否临期（`shouldRefreshNow`），
+ * - 续期只依据凭据本身是否可续（有 `refresh_token`）与是否临期（`shouldRefreshNow`），
  *   **绝不按账号池的 `enabled` / `refreshable` 过滤是否发刷新**（仅同步无 RT 标记）。
  * - 写回前重读凭据库比对 `refresh_token`：若用户在刷新在途期间重新登录写入了新凭据，
  *   放弃本次旧刷新结果，绝不覆盖用户的新登录态。

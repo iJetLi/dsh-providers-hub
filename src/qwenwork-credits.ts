@@ -33,11 +33,11 @@ export interface QwenworkTokenCredentialLike {
   readonly access_token: string
 }
 
- const WALLETS_PATH = '/api/v1/adapter/user/wallets'
- const ACCOUNT_CONTEXT_PATH = '/api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing'
+const WALLETS_PATH = '/api/v1/adapter/user/wallets'
+const ACCOUNT_CONTEXT_PATH = '/api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing'
 
- /** 请求超时（毫秒），与上游积分查询 30s 口径一致。 */
- const REQUEST_TIMEOUT_MS = 30_000
+/** 请求超时（毫秒），与上游积分查询 30s 口径一致。 */
+const REQUEST_TIMEOUT_MS = 30_000
  /** 辅助接口（account-context）超时（毫秒）。 */
 const CONTEXT_TIMEOUT_MS = 8_000
 

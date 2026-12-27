@@ -2100,4 +2100,22 @@ describe('BUG-1 fetchForAccount 的 default 账号键不再被归零（显式指
     expect(captured.length).toBeGreaterThan(0)
     expect(captured.every((id) => id === 'default'), '显式赋 default 的账号 id 不应被归零为空串').toBe(true)
   })
+
+  it('推理路径（MaaS broker）在 accountIdOverride 为 default 时同样不归零', async () => {
+    const captured: string[] = []
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2', base_url: MAAS_BASE, ttl_ms: 3600_000 })
+      return sseResponse(OAI_SSE)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => T1,
+      fetchFor: (accountId) => { captured.push(accountId); return srv.fetchImpl },
+      accountIdOverride: 'default',
+    })
+    const chunks = await drain(adapter.stream(makeGenOptions('flash', { maxTokens: 128 })))
+    expect(textOf(chunks)).toBe('你好')
+    expect(captured.length).toBeGreaterThan(0)
+    expect(captured.every((id) => id === 'default'), '推理路径也不应把显式 default 账号 id 归零').toBe(true)
+  })
 })
