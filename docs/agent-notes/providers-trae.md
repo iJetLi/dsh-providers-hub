@@ -1856,13 +1856,28 @@ x-alicdn-da-ups-status / server-timing / server
 | `agent_type: chat` + `is_custom_model: true` + `provider: deepseek` + **`x-app-id` 头** | **200** `task_created` → `model_config` → `tool_cache_data` → `agent_status` → 再报 `unknown agent type: chat`（render 阶段） |
 | 同组合但**不**带 `x-app-id` | 200 但只回一个 `error`（`x-app-id is nil`） |
 
+**准入的判据是 `(agent_type, agent_id)` 这一对**（2026-12-27 继续二分，同一路径同头）：
+
+| `agent_id` | 结果 |
+|---|---|
+| **`solo_agent`** | **403 `[U002]`**（无论 `agent_type` 是什么） |
+| **`chat`** | **200**（registry 通过 → `task_created` / `model_config` / `agent_status`） |
+| `solo` / `cue_agent` / `code_agent` / `ai_got` / `default_agent` / 空 | 200 + `unsupported agent (type: …, id: …)` |
+| `null`（= 我们现在的 v3Body）+ `agent_type: solo_agent` | **403 `[U002]`** |
+
+⇒ **`solo_agent` 这个身份（`agent_type` 或 `agent_id` 任一为它、且 `agent_id` 不是 `chat`）就被 403**；
+**不是账号被限、不是路径黑名单、不是请求形状/体积/版本/出口。**
+
 **结论（最终版）**：
 
-1. **403 `[U002]` 由 `agent_type: "solo_agent"` 触发** —— 该取值现在被网关拒绝；同一路径换任何别的 `agent_type` 都能过准入。
-   ⇒ **不是账号被限、不是路径黑名单、不是请求形状/体积/版本/出口。**
+1. **403 `[U002]` 由 `solo_agent` 这个 agent 身份触发**（`agent_id: "solo_agent"` 或 `agent_type: "solo_agent"` + `agent_id: null`）；
+   换成 `agent_id: "chat"` 就能过准入。
 2. `agent/v3` 与 `cue_agent/v3` 是**两个家族**：`cue_agent` 是官方 cue（内联）用的，`agent/v3` 是 chat 家族（`agent_type: chat` 能一路走到 render）。
-3. `agent/v3` + `agent_type: chat` 目前卡在 `failed to render user input message: unknown agent type: chat`
-   ⇒ 还差 render 阶段的形状（很可能要发 `agent_type` 之外的东西，或该家族另有约定）。
+3. `agent/v3` + `agent_id: "chat"` 能建任务，但 render 阶段恒报
+   `failed to render user input message: failed to retrieve user input context: unknown agent type: chat`
+   —— 把 `agent_type` 换成 `solo_agent`/`cue_agent`/`solo`、把 `agent_type` 塞进 `user_input`、加 `render_context`、
+   加 `session_type`/`is_solo_mode` **都不改变这句话** ⇒ render 的注册表里没有 `chat` 这个条目，
+   而它有 `solo_agent`（正是被准入挡掉的那个）⇒ **当前无可行组合**（要么准入挡 render 支持的类型，要么 render 不认准入放行的类型）。
 4. 官方 solo 走 `cue_agent/v3`，但它对 body 只回**统一的** `param is invalid`（不点名），需要继续逆向官方 `v3Body` 形状才能对齐。
 
 **下一步**：优先把 `agent_type` 从 `solo_agent` 改掉并补齐 `x-app-id`，再看 `chat` 家族缺什么（这比换端点小得多）；
