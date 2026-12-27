@@ -559,14 +559,21 @@ export class QwenworkAuth extends Service {
     }
 
     const originalRefreshToken = initial.refresh_token
+    const originalAccessToken = initial.access_token
     try {
       const next = await refreshQwenworkCredential(this.product, initial, this.fetcherFor(accountId))
       if (!this.active || this.isRefWriteBlocked(refName, generation)) return undefined
 
-      // ⚠️ 写回前再次确认凭据库中的 refresh_token 与发起刷新时一致（防并发覆盖用户刚写入的新 token）。
+      // ⚠️ 写回前再次确认凭据库中的凭据未被外部并发更新（防覆盖用户刚写入的新登录/导入结果）。
+      // 千问刷新常不轮换 refresh_token（Spec §2.4），故除 RT 外须比对发起刷新时的 AT：
+      // 若库内 AT 已被改成别的值、且又不是本次刷新响应的新 AT，说明外部新登录/导入已更新，放弃旧刷新写回。
       const latestRaw = await this.currentCredential(refName)
-      if (!latestRaw || latestRaw.refresh_token !== originalRefreshToken) {
-        this.warn(`[qwenwork] 跳过 ${refName} 续期写回：凭据库中的 refresh_token 已在刷新期间变更`)
+      if (
+        !latestRaw
+        || latestRaw.refresh_token !== originalRefreshToken
+        || (latestRaw.access_token !== originalAccessToken && latestRaw.access_token !== next.access_token)
+      ) {
+        this.warn(`[qwenwork] 跳过 ${refName} 续期写回：凭据库中的凭据已在刷新期间被外部更新`)
         return undefined
       }
 

@@ -1040,3 +1040,124 @@ describe('QwenworkAuth Task 4 墓碑代次、落库去重与死方法收敛', ()
     expect(updatedIds).not.toContain('t2')
   })
 })
+
+describe('T4.1 续期并发判据（属性测试，mulberry32 固定种子 2000 轮）', () => {
+  function mulberry32(seed: number): () => number {
+    let a = seed >>> 0
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0
+      let t = a
+      t = Math.imul(t ^ (t >>> 15), t | 1)
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    }
+  }
+
+  it('P1 外部新写入（含同 RT、新 AT）不被在途旧刷新覆盖；同 AT 或 RT 已变仍放行', async () => {
+    const rand = mulberry32(20261226)
+    const ref = QWENWORK.defaultCredentialRef
+    for (let iter = 0; iter < 2000; iter++) {
+      const origAt = 'at-orig-' + iter
+      const origRt = 'rt-orig-' + iter
+      const refreshAt = 'at-refresh-' + iter
+      // mode 0: 外部同 RT 新 AT（旧判据漏掉、必须靠 AT 判据拦截）
+      // mode 1: 外部新 RT 新 AT（旧判据已拦截）
+      // mode 2: 外部同 RT 且 AT 与本次刷新结果一致（等同本次刷新结果，应放行写回）
+      // mode 3: 无外部写入（正常写回）
+      const mode = Math.floor(rand() * 4)
+      const extAt = mode === 2 ? refreshAt : 'at-external-' + iter
+      const extRt = mode === 1 ? 'rt-external-' + iter : origRt
+      const extWrite = mode !== 3
+      const { ctx, data, store } = makeCtx({ [ref]: makeCred({ access_token: origAt, refresh_token: origRt, expires_at: Date.now() + 60_000 }) })
+      const { pool } = makePool([{ id: 'a1', credentialRef: ref }])
+      let release!: () => void
+      let started!: () => void
+      const gate = new Promise<void>((resolve) => { release = resolve })
+      const fetchStarted = new Promise<void>((resolve) => { started = resolve })
+      const fetchImpl = vi.fn(async () => {
+        started()
+        await gate
+        // 响应：同 RT 不轮换（Spec §2.4）、新 AT
+        return jsonRes({ token: refreshAt, expires_in: 3600 })
+      })
+      const auth = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: fetchImpl as unknown as typeof fetch, warnImpl: vi.fn() })
+      cleanups.push(() => auth.stop())
+      const flight = auth.refreshAccount(ref, pool, 'a1')
+      await fetchStarted
+      // 在刷新在途时由外部写入新凭据（直接用 store 写入模拟「其他实例写库」，不 bump 本实例代次）
+      if (extWrite) {
+        store.set(credentialRef(ref), JSON.stringify(makeCred({ access_token: extAt, refresh_token: extRt, expires_at: Date.now() + 120_000 })))
+      }
+      release()
+      await flight.catch(() => undefined)
+      const finalRaw = JSON.parse(data.get(credentialRef(ref))!) as QwenworkCredential
+      const externalShouldWin = mode === 0 || mode === 1
+      if (externalShouldWin) {
+        expect(finalRaw.access_token).toBe(extAt)
+        expect(finalRaw.refresh_token).toBe(extRt)
+      } else {
+        expect(finalRaw.access_token).toBe(refreshAt)
+      }
+    }
+  }, 180_000)
+
+  it('P2 非终态 401/403/429/5xx/网络错绝不误标 refreshable:false', async () => {
+    const rand = mulberry32(778899)
+    const ref = QWENWORK.defaultCredentialRef
+    const kinds = ['401', '403', '429', '500', '502', '503', 'network'] as const
+    let successCount = 0
+    for (let iter = 0; iter < 2000; iter++) {
+      const kind = kinds[Math.floor(rand() * kinds.length)]!
+      const rt = 'rt-f-' + iter
+      const at = 'at-f-' + iter
+      const { ctx } = makeCtx({ [ref]: makeCred({ access_token: at, refresh_token: rt, expires_at: Date.now() + 60_000 }) })
+      const { pool, updateAccount, accounts } = makePool([{ id: 'a1', credentialRef: ref, refreshable: true }])
+      const fetchImpl = vi.fn(async (): Promise<Response> => {
+        if (kind === 'network') throw new Error('socket hang up')
+        return jsonRes({ error: 'invalid_grant', error_description: 'upstream timeout transient' }, Number(kind))
+      })
+      const auth = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: fetchImpl as unknown as typeof fetch, warnImpl: vi.fn() })
+      cleanups.push(() => auth.stop())
+      await expect(auth.refreshAccount(ref, pool, 'a1')).rejects.toThrow()
+      expect(updateAccount).not.toHaveBeenCalledWith('a1', { refreshable: false })
+      expect(accounts[0].refreshable).toBe(true)
+      successCount++
+    }
+    expect(successCount).toBe(2000)
+  }, 180_000)
+
+  it('P3 改绑后（logout/invalidateRef 或新登录 bump 代次）旧在途刷新不写回、不复活旧 ref', async () => {
+    const rand = mulberry32(556677)
+    const ref = QWENWORK.defaultCredentialRef
+    for (let iter = 0; iter < 2000; iter++) {
+      const rt = 'rt-g-' + iter
+      const { ctx, data } = makeCtx({ [ref]: makeCred({ access_token: 'at-g-' + iter, refresh_token: rt, expires_at: Date.now() + 60_000 }) })
+      const { pool } = makePool([{ id: 'a1', credentialRef: ref }])
+      let release!: () => void
+      let started!: () => void
+      const gate = new Promise<void>((resolve) => { release = resolve })
+      const fetchStarted = new Promise<void>((resolve) => { started = resolve })
+      const fetchImpl = vi.fn(async () => {
+        started()
+        await gate
+        return jsonRes({ token: 'at-late-' + iter, expires_in: 3600 })
+      })
+      const auth = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: fetchImpl as unknown as typeof fetch, warnImpl: vi.fn() })
+      cleanups.push(() => auth.stop())
+      const flight = auth.refreshAccount(ref, pool, 'a1')
+      await fetchStarted
+      if (rand() < 0.5) {
+        await auth.invalidateRef(ref)
+      } else {
+        // 新登录成功落库：saveLoginCredential 无 expectedGeneration 会 bump 代次
+        await auth.saveLoginCredential(makeCred({ access_token: 'at-newlogin-' + iter, refresh_token: 'rt-newlogin-' + iter, expires_at: Date.now() + 999_000 }))
+      }
+      const before = data.get(credentialRef(ref))
+      release()
+      await flight.catch(() => undefined)
+      const after = data.get(credentialRef(ref))
+      expect(after).toBe(before)
+      if (!before) expect(after).toBeUndefined()
+    }
+  }, 180_000)
+})

@@ -619,7 +619,7 @@ function siteOfSiteField(value: unknown): 'cn' | 'intl' | undefined {
   return undefined
 }
 
-function desktopCredentialOwnershipMismatch(
+export function desktopCredentialOwnershipMismatch(
   product: QwenworkProduct,
   decrypted: Record<string, unknown>,
   claims: Record<string, unknown>,
@@ -634,7 +634,7 @@ function desktopCredentialOwnershipMismatch(
     add('endpoints.apiOrigin', siteOfOriginish(endpoints['apiOrigin']))
     add('endpoints.authOrigin', siteOfOriginish(endpoints['authOrigin']))
     add('endpoints.openApiBase', siteOfOriginish(endpoints['openApiBase']))
-    add('endpoints.openApiBase', siteOfSiteField(endpoints['site']))
+    add('endpoints.site', siteOfSiteField(endpoints['site']))
   }
   add('openApiBase', siteOfOriginish(decrypted['openApiBase']))
   add('decrypted.site', siteOfSiteField(decrypted['site']))
