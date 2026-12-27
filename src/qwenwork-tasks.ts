@@ -1,27 +1,22 @@
 /**
- * 千问办公（Qwenwork）任务中心「每日任务签到」模块（接入 provider-credits 每日签到域）。
+ * 千问办公（Qwenwork）任务中心「每日任务进度」模块（接入 provider-credits 每日签到域）。
  *
  * ## 协议与边界
  * - 千问办公无传统签到端点，每日签到能力挂任务中心 `task_type === 'EXECUTION'` 的每日任务（每日上限 3 个）。
- * - 通过登记 pending + 上报对话轮次（turns/report）驱动任务进度，完成后按上游结算积分。
- * - 单次 claim 最多执行 3 个 EXECUTION 任务；`REWARD_CLAIM` 领奖任务不在本模块处理。
+ * - 本模块**只读**：`status()` 与 `claim()` 都不发送任何 POST，绝不伪造桌面会话/对话回合上报。
+ * - 每日任务积分需用户在千问办公官方客户端内真实完成对话后由上游结算；`claim()` 在仍有可执行任务时返回
+ *   `actionRequired: true` 提示用户前往官方客户端完成，插件不自动领取。
  * - 今日已完成数按「任务绑定会话的 created_at >= 本地今日零点」精确统计，跨零点历史 COMPLETED 不占用今日额度。
- * - `STARTED` 仅表示「未结算 / 可能达上限」，绝不作为满额依据；满额只认服务端显式业务信号。
+ * - 满额只认服务端显式业务信号或今日完成数达到每日上限；`STARTED` 绝不作为满额依据。
  */
 
 import { getChannelFetcher } from './channel-http-client.js'
 import { qwenworkGatewayHeaders } from './qwenwork.js'
 import type { ClaimOutcome } from './credits.js'
 
-/** 千问办公每日任务（EXECUTION）签到选项。 */
+/** 千问办公任务中心进度选项。 */
 export interface QwenworkTaskCheckinOptions {
   readonly now?: () => number
-  readonly sleep?: (ms: number) => Promise<void>
-  readonly randomUUID?: () => string
-  /** 相对任务会话开始时刻的轮询偏移（毫秒），默认 [0, 1000, 3000, 7000, 12000]。 */
-  readonly pollOffsetsMs?: readonly number[]
-  /** 相邻任务之间的间隔（毫秒），默认 2000。 */
-  readonly interTaskDelayMs?: number
 }
 
 /** 只读预检结果：status() 绝不发任何 POST。 */
@@ -45,12 +40,6 @@ export interface QwenworkTaskCheckin {
 const DAILY_QUOTA = 3
 const QUOTA_FULL_MESSAGE = '今日 3 个任务奖励已全部领取（今日任务额度已满）'
 const LIST_URL_PATH = '/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true'
-
-/** 整轮写请求（POST）预算硬上界：极端故障下也绝不打请求风暴。 */
-const MAX_POST_WRITES = 16
-const PENDING_TIMEOUT_MS = 10_000
-const REPORT_TIMEOUT_MS = 10_000
-const DETAIL_TIMEOUT_MS = 8_000
 const PRECHECK_TIMEOUT_MS = 15_000
 
 const QUOTA_FLAG_KEYS = ['daily_limit_reached', 'daily_quota_exceeded', 'quota_exceeded'] as const
@@ -70,7 +59,7 @@ function isExecCompleted(obj: unknown): boolean {
 }
 
 /**
- * 解包任务/会话详情：顶层字段优先于 data 包裹层（Spec/简报解析顺序
+ * 解包任务/会话详情：顶层字段优先于 data 包裹层（解析顺序
  * `body.latest_execution_status ?? body.data?.latest_execution_status ?? body.status ?? body.data?.status`）。
  * 返回合并后的记录；响应不是对象（解析失败）时返回 undefined。
  */
@@ -124,23 +113,6 @@ function isQuotaFullSignal(body: unknown): boolean {
   return false
 }
 
-function execTaskPoints(task: Record<string, unknown>, detail?: unknown): number {
-  let points = 0
-  if (Array.isArray(task.benefits)) {
-    for (const b of task.benefits) {
-      if (isCheckinRecord(b) && b.benefit_type === 'POINTS') {
-        const q = Number(b.quantity)
-        if (Number.isFinite(q) && q > 0) points += q
-      }
-    }
-  }
-  if (points === 0 && isCheckinRecord(detail) && isCheckinRecord(detail.completion_rewards)) {
-    const p = Number(detail.completion_rewards.points)
-    if (Number.isFinite(p) && p > 0) points = p
-  }
-  return points
-}
-
 function isBrowserExecutableExec(t: Record<string, unknown>): boolean {
   const extra = isCheckinRecord(t.extra) ? t.extra : undefined
   const platforms = extra && Array.isArray(extra.allowed_platforms) ? extra.allowed_platforms : []
@@ -163,8 +135,8 @@ function resolveGatewayBaseUrl(product: { readonly gatewayBaseUrl: string }): st
 }
 
 /**
- * 千问办公任务中心 EXECUTION 签到：登记 pending → 上报桌面会话与回合 → 轮询确认完成。
- * 单轮最多确认 3 个任务；连续 2 个未确认立即止损，避免无效刷写。
+ * 千问办公任务中心：只读进度统计（`status`）与「需人工」提示（`claim`）。
+ * 绝不发送任何 POST，绝不伪造桌面会话/对话回合上报。
  */
 export function createQwenworkTaskCheckin(
   product: { readonly id: string; readonly origin: string; readonly gatewayBaseUrl: string; readonly userAgent: string },
@@ -172,10 +144,6 @@ export function createQwenworkTaskCheckin(
   options?: QwenworkTaskCheckinOptions,
 ): QwenworkTaskCheckin {
   const now = options?.now ?? (() => Date.now())
-  const sleep = options?.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
-  const randomUUID = options?.randomUUID ?? (() => crypto.randomUUID())
-  const pollOffsetsMs = options?.pollOffsetsMs ?? [0, 1000, 3000, 7000, 12000]
-  const interTaskDelayMs = options?.interTaskDelayMs ?? 2000
   const gatewayBaseUrl = resolveGatewayBaseUrl(product)
   const listUrl = `${product.origin}${LIST_URL_PATH}`
 
@@ -309,9 +277,8 @@ export function createQwenworkTaskCheckin(
       return { active: true, doneToday: completedInList, quotaFull: true, coversToday: true }
     }
     const { doneToday, diagnostics } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
-    // 口径说明（I5）：满额判据用精确「今日完成数」doneToday >= 3，而不是列表里
-    // completedInList >= 3 && executable.length === 0 —— 列表中的历史 COMPLETED 任务会跨零点残留，
-    // 按字面条件会把昨天的完成误报成今日已满（导致当天不再重试补领）。
+    // 满额判据用精确「今日完成数」doneToday >= 3，而不是列表里 completedInList >= 3 && executable.length === 0：
+    // 列表中的历史 COMPLETED 任务会跨零点残留，按字面条件会把昨天的完成误报成今日已满。
     // doneToday 判定失败时保守不计入，绝不误报今日已满。
     const quotaFull = doneToday >= DAILY_QUOTA
     return {
@@ -330,10 +297,6 @@ export function createQwenworkTaskCheckin(
     }
     const doFetch = fetcher ?? getChannelFetcher(product.id, call?.accountId ?? '')
     const authHeaders = qwenworkGatewayHeaders(product, accessToken)
-    const postHeaders = {
-      ...qwenworkGatewayHeaders(product, accessToken, { jsonBody: true }),
-      'X-Marketing-CSRF': '1',
-    }
 
     let listBody: unknown
     try {
@@ -360,308 +323,18 @@ export function createQwenworkTaskCheckin(
     if (isQuotaFullSignal(listBody)) {
       return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE, coversToday: true }
     }
-    const { doneToday, diagnostics: todayDiagnostics } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
+    const { doneToday } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
     if (doneToday >= DAILY_QUOTA) {
       return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE, coversToday: true }
     }
     if (executable.length === 0) {
       return { kind: 'inactive', message: '当前暂无可自动完成的任务' }
     }
-
-    const freshCompletedIds = new Set<string>()
-    let freshCompletedCount = 0
-    let completedPoints = 0
-    let consecutiveUnconfirmed = 0
-    let unconfirmedTotal = 0
-    // STARTED 且 completion_rewards 未结算的「疑似满额候选」计数：仅记录诊断，绝不直接据此判满额。
-    let unconfirmedStarted = 0
-    // 单轮尝试上限（Spec T1.2）：min(executable.length, DAILY_QUOTA - doneToday)，避免满额后乱刷。
-    const maxAttemptsThisRound = Math.max(0, Math.min(executable.length, DAILY_QUOTA - doneToday))
-    let attemptsThisRound = 0
-    let limitReached = false
-    let pendingConsecutiveFailures = 0
-    let attempted = false
-    let postWrites = 0
-    let stopLoop = false
-    let authFailure: { status: number; message: string } | undefined
-    const errors: string[] = []
-    const pollErrors: string[] = []
-    // 今日精确统计时的降级诊断（详情/会话查询失败等）并入错误来源，供返回 message 诊断参考。
-    for (const d of todayDiagnostics) pollErrors.push(d)
-
-    const reservePost = (): boolean => {
-      if (postWrites >= MAX_POST_WRITES) {
-        stopLoop = true
-        return false
-      }
-      postWrites += 1
-      return true
+    return {
+      kind: 'inactive',
+      message: '千问办公任务中心的任务需要在官方客户端内真实完成对话后才会结算积分，请前往千问办公客户端完成今日任务（插件不再自动领取）',
+      actionRequired: true,
     }
-
-    for (const task of executable) {
-      if (stopLoop || limitReached || authFailure || doneToday + freshCompletedCount >= DAILY_QUOTA) break
-      if (attemptsThisRound >= maxAttemptsThisRound) break
-      const taskId = String(task.task_id ?? '')
-      if (!taskId) continue
-      attemptsThisRound += 1
-      if (attempted) await sleep(interTaskDelayMs)
-      attempted = true
-      const title = String(task.title || task.name || taskId)
-
-      // Step A: 登记 pending（10s 超时；401/403 立即中止；连续 2 次非鉴权失败止损）
-      if (!reservePost()) break
-      let pendingSoldOut = false
-      let pendingContinue = false
-      try {
-        const res = await doFetch(
-          `${product.origin}/api/marketing/v1/campaigns/task-center/tasks/${encodeURIComponent(taskId)}/pending`,
-          { method: 'POST', headers: postHeaders, body: '{}', signal: AbortSignal.timeout(PENDING_TIMEOUT_MS) },
-        )
-        if (res.status === 401 || res.status === 403) {
-          authFailure = { status: res.status, message: `千问办公任务登记鉴权失败（HTTP ${res.status}）` }
-          break
-        }
-        if (!res.ok) {
-          errors.push(`任务 ${taskId} 登记失败（HTTP ${res.status}）`)
-          pendingContinue = true
-        } else {
-          const body: unknown = await res.json().catch(() => undefined)
-          if (isQuotaFullSignal(body)) {
-            limitReached = true
-            stopLoop = true
-            break
-          }
-          pendingSoldOut = (isCheckinRecord(body) && body.sold_out === true)
-            || (isCheckinRecord(body) && isCheckinRecord(body.data) && body.data.sold_out === true)
-        }
-      } catch (err) {
-        errors.push(`任务 ${taskId} 登记异常：${err instanceof Error ? err.message : String(err)}`)
-        pendingContinue = true
-      }
-      if (authFailure || limitReached) break
-      if (pendingSoldOut) {
-        pendingConsecutiveFailures = 0
-        continue
-      }
-      if (pendingContinue) {
-        pendingConsecutiveFailures += 1
-        if (pendingConsecutiveFailures >= 2) {
-          stopLoop = true
-          break
-        }
-        continue
-      }
-      pendingConsecutiveFailures = 0
-
-      // Step B: 桌面会话上报（10s 超时）
-      if (!reservePost()) break
-      const startedMs = now()
-      const sessionId = randomUUID()
-      try {
-        const res = await doFetch(`${product.origin}/api/desktop-sessions/report`, {
-          method: 'POST',
-          headers: postHeaders,
-          body: JSON.stringify({
-            session_id: sessionId,
-            session_name: title.slice(0, 50),
-            marketing_task_id: taskId,
-            created_at: new Date(startedMs).toISOString(),
-            updated_at: new Date(startedMs).toISOString(),
-          }),
-          signal: AbortSignal.timeout(REPORT_TIMEOUT_MS),
-        })
-        if (res.status === 401 || res.status === 403) {
-          authFailure = { status: res.status, message: `千问办公会话上报鉴权失败（HTTP ${res.status}）` }
-          break
-        }
-        if (!res.ok) {
-          errors.push(`任务 ${taskId} 会话上报失败（HTTP ${res.status}）`)
-          continue
-        }
-      } catch (err) {
-        errors.push(`任务 ${taskId} 会话上报异常：${err instanceof Error ? err.message : String(err)}`)
-        continue
-      }
-
-      // Step C: 回合上报（10s 超时，保证回合时长至少 3 秒）
-      if (!reservePost()) break
-      const endedMs = Math.max(now(), startedMs + 3000)
-      try {
-        const res = await doFetch(`${product.origin}/api/desktop-sessions/turns/report`, {
-          method: 'POST',
-          headers: postHeaders,
-          body: JSON.stringify({
-            session_id: sessionId,
-            turn_id: randomUUID(),
-            prompt_preview: String(task.prompt || title).slice(0, 200),
-            status: 'completed',
-            started_at: new Date(startedMs).toISOString(),
-            ended_at: new Date(endedMs).toISOString(),
-          }),
-          signal: AbortSignal.timeout(REPORT_TIMEOUT_MS),
-        })
-        if (res.status === 401 || res.status === 403) {
-          authFailure = { status: res.status, message: `千问办公回合上报鉴权失败（HTTP ${res.status}）` }
-          break
-        }
-        if (!res.ok) {
-          errors.push(`任务 ${taskId} 回合上报失败（HTTP ${res.status}）`)
-          continue
-        }
-      } catch (err) {
-        errors.push(`任务 ${taskId} 回合上报异常：${err instanceof Error ? err.message : String(err)}`)
-        continue
-      }
-
-      // Step D: 按绝对偏移轮询确认（STARTED 继续轮询，绝不据此判满额）
-      let confirmed = false
-      let confirmedDetail: Record<string, unknown> | undefined
-      // 是否在整个轮询过程中观察到「latest_execution_status === 'STARTED' 且 completion_rewards 未结算」
-      // 的详情（疑似满额候选；只记录诊断，不下满额结论）。一旦观测到即保持为 true。
-      let unconfirmedDetailStartedUnsettled = false
-      const baseMs = now()
-      for (const offset of pollOffsetsMs) {
-        if (offset > 0) await sleep(Math.max(0, baseMs + offset - now()))
-        let detail: Record<string, unknown> | undefined
-        let detailFailure: string | undefined
-        try {
-          const res = await doFetch(`${product.origin}/api/marketing/tasks/${encodeURIComponent(taskId)}`, {
-            method: 'GET',
-            headers: authHeaders,
-            signal: AbortSignal.timeout(DETAIL_TIMEOUT_MS),
-          })
-          if (res.status === 401 || res.status === 403) {
-            authFailure = { status: res.status, message: `千问办公任务详情鉴权失败（HTTP ${res.status}）` }
-            break
-          }
-          if (!res.ok) {
-            detailFailure = `任务 ${taskId} 详情查询失败（HTTP ${res.status}）`
-          } else {
-            const body: unknown = await res.json().catch(() => undefined)
-            detail = mergeDetailRecord(body)
-            if (isQuotaFullSignal(body)) {
-              limitReached = true
-              stopLoop = true
-              break
-            }
-            if (!detail) detailFailure = `任务 ${taskId} 详情响应解析失败`
-          }
-        } catch (err) {
-          detailFailure = `任务 ${taskId} 详情查询异常：${err instanceof Error ? err.message : String(err)}`
-        }
-        // I1：详情查询失败（非 2xx / 解析失败 / 异常）时回退查一次原列表接口，
-        // 从列表里找该 taskId 的状态作为本 offset 的判定；列表回退也失败才记 pollErrors。
-        if (!detail && detailFailure !== undefined) {
-          let fallbackRes: Response | undefined
-          try {
-            fallbackRes = await doFetch(listUrl, {
-              method: 'GET',
-              headers: authHeaders,
-              signal: AbortSignal.timeout(PRECHECK_TIMEOUT_MS),
-            })
-          } catch (err) {
-            pollErrors.push(detailFailure + `；列表回退异常：${err instanceof Error ? err.message : String(err)}`)
-            continue
-          }
-          if (fallbackRes.status === 401 || fallbackRes.status === 403) {
-            authFailure = { status: fallbackRes.status, message: `千问办公任务列表鉴权失败（HTTP ${fallbackRes.status}）` }
-            break
-          }
-          if (!fallbackRes.ok) {
-            pollErrors.push(detailFailure + `；列表回退失败（HTTP ${fallbackRes.status}）`)
-            continue
-          }
-          const fallbackBody: unknown = await fallbackRes.json().catch(() => undefined)
-          if (isQuotaFullSignal(fallbackBody)) {
-            limitReached = true
-            stopLoop = true
-            break
-          }
-          const listTask = extractTaskRecords(fallbackBody)
-            .find((t) => String(t.task_id ?? '') === taskId)
-          detail = listTask ? mergeDetailRecord(listTask) : undefined
-          if (!detail) {
-            pollErrors.push(detailFailure + `；列表回退未找到该任务`)
-            continue
-          }
-        }
-        if (isExecCompleted(detail)) {
-          confirmed = true
-          confirmedDetail = detail
-          break
-        }
-        if (detail && detail.latest_execution_status === 'STARTED') {
-          const cr = isCheckinRecord(detail.completion_rewards) ? detail.completion_rewards : undefined
-          const pts = cr ? Number(cr.points) : 0
-          if (!(Number.isFinite(pts) && pts > 0)) unconfirmedDetailStartedUnsettled = true
-        }
-        if (detailFailure !== undefined) pollErrors.push(detailFailure)
-      }
-      if (authFailure) break
-      if (limitReached) break
-      if (confirmed) {
-        if (!freshCompletedIds.has(taskId)) {
-          freshCompletedIds.add(taskId)
-          freshCompletedCount += 1
-          completedPoints += execTaskPoints(task, confirmedDetail)
-          consecutiveUnconfirmed = 0
-        }
-      } else {
-        errors.push(`${title}: 上报后未确认完成`)
-        consecutiveUnconfirmed += 1
-        unconfirmedTotal += 1
-        if (unconfirmedDetailStartedUnsettled) unconfirmedStarted += 1
-        if (consecutiveUnconfirmed >= 2) stopLoop = true
-      }
-    }
-
-    // 循环结束后的最终精确复核（Spec T1.2）：本轮刚确认结算的 freshCompletedCount 个
-    // 任务在初次列表快照里可能仍是 STARTED，直接重查列表会漏算；因此按
-    // `finalTodayCompleted = doneToday + freshCompletedCount` 合成保守下线（只增不减），
-    // 并重算一次 countTodayCompleted 与合成值取 max，确保本轮完成 3 个时 finalTodayCompleted >= 3。
-    let finalTodayCompleted = doneToday + freshCompletedCount
-    try {
-      const { doneToday: refreshed } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
-      finalTodayCompleted = Math.max(finalTodayCompleted, refreshed)
-    } catch {
-      // 复核失败不影响主流程：保持合成值。
-    }
-    if (finalTodayCompleted >= DAILY_QUOTA) limitReached = true
-
-    // 返回值严格按优先级判定：authFailure > 满额 > claimed > 失败/未确认 > inactive
-    if (authFailure) {
-      const suffix = freshCompletedCount > 0 ? `（本轮已完成 ${freshCompletedCount} 个任务后凭据失效）` : ''
-      return { kind: 'failed', code: authFailure.status, message: authFailure.message + suffix }
-    }
-    if (limitReached && freshCompletedCount === 0) {
-      return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE, coversToday: true }
-    }
-    if (freshCompletedCount > 0) {
-      let summaryText = `本次完成 ${freshCompletedCount} 个任务，+${completedPoints} 积分`
-      if (limitReached) summaryText += '（今日额度已满）'
-      if (errors.length > 0 || unconfirmedTotal > 0) summaryText += '；部分任务未成功'
-      if (!limitReached) summaryText += '（今日额度尚未领满，下个时段将自动补领）'
-      return {
-        kind: 'claimed',
-        credit: completedPoints,
-        streakDays: 0,
-        isStreakDay: false,
-        coversToday: limitReached,
-        delayedMessage: summaryText,
-      }
-    }
-    const diagFirst = pollErrors[0] ?? errors[0]
-    if (unconfirmedTotal >= 2 || unconfirmedStarted >= 1) {
-      const baseMsg = unconfirmedStarted >= 1
-        ? '任务已上报但轮询结束仍为 STARTED 且奖励未结算（疑似已达今日额度上限或结算延迟），请稍后再试'
-        : '任务已上报但连续 2 个未获服务端完成确认（可能已达今日额度上限或结算延迟），请稍后再试'
-      return { kind: 'failed', code: -1, message: diagFirst ? `${baseMsg}：${diagFirst}` : baseMsg }
-    }
-    if (errors.length > 0 || pollErrors.length > 0) {
-      const joined = [...errors, ...pollErrors].join('；').slice(0, 200)
-      return { kind: 'failed', code: -1, message: '任务领取未完成：' + joined }
-    }
-    return { kind: 'inactive', message: '当前未领到任务积分（任务可能已领完、未结算或仅限客户端完成）' }
   }
 
   return { claim, status }
