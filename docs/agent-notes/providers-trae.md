@@ -1827,6 +1827,43 @@ x-alicdn-da-ups-status / server-timing / server
 ⚠️ 两条 CDN 链路的头集合**不同**（火山给 `x-dsa-*`，阿里一个都没有），所以**缺失任何一个都
 是正常情况**，只拼存在的；`x-tt-trace-host` **刻意不收**（每次不同，不能当「同一实例」的判据）。
 
+
+### 2026-12-27 逆向官方客户端（Trae CN 1.107.1）：`[U002]` 的根因是**端点家族**
+
+用户更新本机 `Trae CN` 后要求逆向查「为什么」。结论是**路径用错了家族**，不是账号被限、也不是形状/版本/出口问题。
+
+**官方客户端的 API 清单**（`%LOCALAPPDATA%\Programs\Trae CN\resources\app\extensions\ai-completion\`，
+`dist/extension.js` 的端点映射表 + `resource/aiserver/cueMain.js` 的 `CommonApi` 类）：
+
+| 用途 | 官方路径 |
+|---|---|
+| 对话（chat） | `api/ide/v1/llm_raw_chat` |
+| 对话（fusion 融合模型） | `api/ide/v2/llm_raw_chat` |
+| agent 任务（cue / 内联智能体） | `api/cue_agent/v3/create_agent_task` |
+| cue 的意图更新 / 工具结果回填 | `api/cue_agent/v3/update_intent` / `api/cue_agent/v3/commit_toolcall_result` |
+| 其余 IDE 接口 | `api/ide/v1/*`（model_list / get_resource_upload_url / features / …） |
+
+⚠️ **全 app 搜索（`*.js|*.cjs|*.mjs`）里没有 `api/agent/v3/...`（非 `cue_agent`）这个路径** ——
+而本插件沿 magpie-community 的第三方实现打的正是 `api/agent/v3/create_agent_task`。
+
+**同账号、同身份头、同 body 的 A/B（2026-12-27 本机实测）**：
+
+| 请求 | 结果 |
+|---|---|
+| `POST api/agent/v3/create_agent_task`（sealed 或 plaintext JSON 都试） | **403** `{"code":4011,"message":"access_rejected [U002]"}` |
+| `POST api/cue_agent/v3/create_agent_task`（同一 body） | **200** `event:error` + `{"code":4001,"message":"We're sorry, the param is invalid…"}` ⇒ **已过准入**，只是 schema 不同 |
+| `POST api/ide/v1/llm_raw_chat`（`{}` 空体） | **200** SSE（同样在流内报 param invalid）⇒ 端点可达 |
+| `POST api/ide/v1/get_resource_upload_url` | 正常业务响应（说明 `api/ide/v1/*` 家族没被挡） |
+| `POST api/agent/v3/create_agent_task` 用 `{}` 空体 | **400** `binding: expr_path=conversation_id, cause=missing required param` ⇒ **参数校验发生在准入之前** |
+
+⇒ **`[U002]` 是「非官方 `agent/v3` 路径」的准入拒绝**（与账号、凭证、请求形状、体积、版本号、出口都无关）。
+账号本身可用：同账号在 `cue_agent/v3` 与 `ide/v1` 家族上都通过了准入。
+
+**下一步（未做）**：把对话改走 `api/ide/v1/llm_raw_chat` 或 `api/cue_agent/v3/create_agent_task`，
+需要逆向这两个端点的**请求/响应 schema**（官方是 AES-256-GCM 载荷 + `X-Request-Pin`/`X-Requested-At`，
+但 `cue_agent` 对 **plaintext JSON 也接受**，会先做参数校验 —— 这对移植是有利的）。
+这是**协议级移植**，不是修 bug 的小改；开工前必须先确认上游是否长期封 `agent/v3`。
+
 ### 测试与反向验证
 
 - 行为级测试 `tests/unit/trae-access-rejected.spec.ts`（19 例）：分类矩阵（含 401/429/500 边界、`msg` / `error.message` / 空 `message` 兜底）、有池/无池首响应即拒绝、P1（401→refresh→403）与 P2（429→rotate→403）的循环内守卫、401+access_rejected 仍 refresh 的边界、msg/error.message 经 adapter 的最终文案、P9（refresh 后凭据为空时 status 仍 401）、真 401 与 429 与裸 4011 与流内 4011 对照组，以及宿主 `classifyRateLimitFailure` / `looksLikeMissingModel` / 网关 `failureToOpenAiError` / `normalizeUpstreamFailure` 的交叉守卫。另有 `tests/unit/trae-errors.spec.ts` 23 例（含 `access-rejected` 在四个分类谓词与冷却表上的断言）。
