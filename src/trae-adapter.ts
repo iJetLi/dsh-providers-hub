@@ -26,6 +26,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { AccountPool } from './account-pool.js'
 import { createModelCatalog, isCatalogFreshFor, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { reasoningRankOf } from './reasoning-ladder.js'
+import { tokensOfText } from './token-estimate.js'
 import { RemoteCatalogGate } from './remote-catalog-gate.js'
 import { broadcastCatalogChanged } from './catalog-broadcast.js'
 import {
@@ -962,15 +963,26 @@ export function estimateTraeInputTokens(openaiBody: {
  *   把一次真正的端点拒绝误判成上下文超限，进而触发无谓的压缩）。
  */
 export function estimateTraeMessageTokens(openaiBody: { messages?: unknown }): number {
-  const charsOf = (value: unknown): number => {
-    if (typeof value === 'string') return value.length
-    if (Array.isArray(value)) return value.reduce<number>((sum, item) => sum + charsOf(item), 0)
+  /**
+   * ⚠️⚠️ **必须按 CJK 加权**（2026-12-27，与 `token-estimate.ts` 同一口径）。
+   *
+   * 原来是纯 `chars / 4`：**中文**被低估 2–4 倍 ⇒ 12 万中文字（≈真实 12 万 token、
+   * 早已越过闸门）估成 3 万，低于阈值 ⇒ 上游 `[U001]` 被归成 `INVALID_REQUEST`
+   * （终态、不压缩），而正确处置是 `CONTEXT_WINDOW_EXCEEDED`（宿主压一次再试）。
+   * 上面 400/480/512KB 的标定是 **ASCII**；对中文，闸门本应更早触发。
+   *
+   * 口径：CJK 1 token/字、其余 4 字符/token —— ASCII 下**逐字节等价**于原来的
+   * `chars / 4`（480KB ⇒ 120000），不改变已标定的英文行为。
+   */
+  const tokensOf = (value: unknown): number => {
+    if (typeof value === 'string') return tokensOfText(value)
+    if (Array.isArray(value)) return value.reduce<number>((sum, item) => sum + tokensOf(item), 0)
     if (value !== null && typeof value === 'object') {
-      return Object.values(value as Record<string, unknown>).reduce<number>((sum, item) => sum + charsOf(item), 0)
+      return Object.values(value as Record<string, unknown>).reduce<number>((sum, item) => sum + tokensOf(item), 0)
     }
     return 0
   }
-  return Math.ceil(charsOf(openaiBody.messages) / 4)
+  return Math.ceil(tokensOf(openaiBody.messages))
 }
 
 export const TRAE_LIKELY_CONTEXT_LIMIT_TOKENS = 110_000

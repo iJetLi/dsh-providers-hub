@@ -76,6 +76,23 @@ describe('GitHub #303：超长输入 + access_rejected ⇒ 归上下文超限（
       .toBeLessThan(TRAE_LIKELY_CONTEXT_LIMIT_TOKENS)
   })
 
+  /**
+   * ⚠️⚠️ **中文必须按字计**（2026-12-27，同 IL4INH 那类缺陷）。
+   *
+   * 旧实现是纯 `chars / 4`：12 万**中文**字（≈真实 12 万 token、早过闸门）会被估成
+   * **3 万** ⇒ 低于阈值 ⇒ 上游的 `[U001]` 被归成 `INVALID_REQUEST`（终态、不压缩），
+   * 而正确处置是 `CONTEXT_WINDOW_EXCEEDED`（宿主压一次再试）。
+   * 上面 400/480/512KB 的标定是 **ASCII**，对中文闸门本应更早触发。
+   */
+  it('★★ 中文按 1 token/字：12 万中文字必须越过闸门（旧 chars/4 只估 3 万）', () => {
+    const chinese = '一'.repeat(120_000)
+    expect(estimateTraeMessageTokens({ messages: [{ role: 'user', content: chinese }] }))
+      .toBeGreaterThanOrEqual(TRAE_LIKELY_CONTEXT_LIMIT_TOKENS)
+    // ASCII 行为必须**基本不变**（480KB = 491,520 字符 ⇒ 122,880 + 角色开销 1，与既有标定一致）
+    const ascii = estimateTraeMessageTokens({ messages: [{ role: 'user', content: 'x'.repeat(480 * 1024) }] })
+    expect(ascii).toBe(122_880 + 1)
+  })
+
   it('★★ 闸门只看 messages：tools 再大也不算（2026-12-27 三次对照修正）', () => {
     /**
      * 实测（本机，真实 CN 账号）：
