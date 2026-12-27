@@ -456,7 +456,11 @@ export class QwenworkAdapter extends LlmAdapter {
   /** 解析请求 fetcher：fetchImpl 优先，其次 fetchFor(accountId)，最后渠道隔离连接池。 */
   private fetchForAccount(accountId: string): typeof fetch {
     if (this.fetchImpl !== undefined) return this.fetchImpl
-    const effectiveAccountId = accountId === this.accountKey && this.options.accountKey === undefined ? '' : accountId
+    // 显式指定了 accountIdOverride 时，accountId 就是该账号的 id（哪怕恰好叫 default），
+    // 不可按「值等于默认 accountKey」推断归零成渠道级；仅当未显式指定目标账号、
+    // 且 accountId 只是默认 accountKey 时才归零为渠道共享池。
+    const explicit = this.options.accountIdOverride !== undefined
+    const effectiveAccountId = !explicit && accountId === this.accountKey && this.options.accountKey === undefined ? '' : accountId
     if (this.options.fetchFor !== undefined) {
       const custom = this.options.fetchFor(effectiveAccountId)
       if (custom !== undefined) return custom

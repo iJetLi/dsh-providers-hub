@@ -2081,3 +2081,23 @@ describe('Task 3：402 配额分类、状态透传、多模态精确对齐、目
   })
 })
 
+
+describe('BUG-1 fetchForAccount 的 default 账号键不再被归零（显式指定 accountId 时）', () => {
+  it('账号 id 恰为 default 且显式传 accountId 时 fetchFor 收到 default 而不是空串', async () => {
+    const captured: string[] = []
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2', base_url: 'http://127.0.0.1:1', ttl_ms: 3600_000 })
+      return jsonResponse({ catalog: [] })
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => 't1',
+      fetchFor: (accountId) => { captured.push(accountId); return srv.fetchImpl },
+      accountIdOverride: 'default',
+    })
+    // 触发一次需要 fetchForAccount 的请求（用 getHostToken 路径较少，这里直接走 listModels 触发 catalog fetch）
+    await adapter.listModels(QWENWORK.id).catch(() => {})
+    expect(captured.length).toBeGreaterThan(0)
+    expect(captured.every((id) => id === 'default'), '显式赋 default 的账号 id 不应被归零为空串').toBe(true)
+  })
+})
