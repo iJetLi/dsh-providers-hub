@@ -56,6 +56,22 @@ import {
 /** 官方 `llm_utils_chat` 端点路径（保留作 `DSH_TRAE_CHAT_TRANSPORT=legacy` 回退）。 */
 export const LEGACY_CHAT_PATH = '/api/agent/v3/llm_utils_chat'
 
+/**
+ * 非 2xx 时需要透传给适配器的**对账头**（GitHub #329）。
+ *
+ * ⚠️ 火山链路（`x-dsa-*`）与阿里链路（`x-alicdn-*` / `Tengine`）给的集合不同，
+ * 所以这里**两种都收**；缺失是正常情况，只拼存在的那些。
+ */
+const TRACE_HEADER_KEYS = [
+  'x-tt-logid',
+  'x-tt-trace-id',
+  'x-dsa-trace-id',
+  'x-dsa-origin-status',
+  'x-alicdn-da-ups-status',
+  'server-timing',
+  'server',
+] as const
+
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024
 const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024
 const DEFAULT_IDLE_TIMEOUT_MS = 120_000
@@ -957,7 +973,15 @@ export async function openAgentTaskStreamResponse(
     const headers: Record<string, string> = {
       'Content-Type': upstream.headers.get('content-type') ?? 'application/json',
     }
-    for (const key of ['x-tt-logid', 'x-dsa-trace-id', 'x-dsa-origin-status', 'x-tt-trace-id']) {
+    /**
+     * ⚠️⚠️ **两条 CDN 链路的可对账头集合不同**（GitHub #329 报障者第三次实测）：
+     * 火山链路给 `x-dsa-trace-id` / `x-dsa-origin-status`，阿里链路（`server: Tengine`）
+     * **一个 `x-dsa-*` 都没有**，只有 `x-tt-logid` / `x-tt-trace-id` /
+     * `x-alicdn-da-ups-status: endOs,0,403` / `server-timing: …origin;dur=43`。
+     * ⇒ 白名单必须**两种都收**，且**缺失任何一个都算正常**（不是异常分支）。
+     * 源站 43ms 就拒 = 策略性快速失败，`server-timing` 是这条结论的唯一证据。
+     */
+    for (const key of TRACE_HEADER_KEYS) {
       const value = upstream.headers.get(key)
       if (value !== null && value.length > 0) headers[key] = value
     }

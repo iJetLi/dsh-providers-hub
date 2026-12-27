@@ -655,3 +655,44 @@ describe('access_rejected 文案：给出真正有效的动作与对账头（Git
     expect(message).toContain('401/1001')
   })
 })
+
+/**
+ * ⚠️⚠️ **两条 CDN 链路的可对账头集合不同**（GitHub #329 报障者第三次实测）：
+ * 火山链路给 `x-dsa-trace-id` / `x-dsa-origin-status`；阿里链路（`server: Tengine`）
+ * **一个 `x-dsa-*` 都没有**，只有 `x-tt-logid` / `x-tt-trace-id` /
+ * `x-alicdn-da-ups-status: endOs,0,403` / `server-timing: …origin;dur=43`（源站 43ms 拒绝）。
+ * ⇒ 白名单两种都收，且**缺失任何一个都是正常情况**（不走异常分支）。
+ */
+describe('access_rejected 对账头：阿里链路（无 x-dsa-*）同样要能对账', () => {
+  it('★★ 只有 x-alicdn / server-timing / x-tt-logid 时也必须拼进文案（不得因缺 x-dsa-* 而整串为空）', async () => {
+    const response = new Response(U002_BODY, {
+      status: 403,
+      headers: {
+        'content-type': 'application/json',
+        server: 'Tengine',
+        'server-timing': 'inner; dur=16, cdn-cache;desc=MISS,edge;dur=0,origin;dur=43',
+        'x-alicdn-da-ups-status': 'endOs,0,403',
+        'x-tt-logid': '2026122711121847B871AD27EFBDDB32A6',
+        'x-tt-trace-id': '00-26122711121847B871AD27EFBDDB32A6-702B31784DAFD0DC-00',
+      },
+    })
+    const { adapter } = makeHarness({ responses: [response] })
+    const caught = await drain(adapter).then(() => undefined).catch((error: unknown) => error)
+    const message = String((caught as Error).message)
+    expect(message).toContain('上游对账头：')
+    expect(message).toContain('x-tt-logid=2026122711121847B871AD27EFBDDB32A6')
+    expect(message).toContain('x-alicdn-da-ups-status=endOs,0,403')
+    expect(message).toContain('server-timing=')
+    expect(message).toContain('server=Tengine')
+    expect(message, '缺 x-dsa-* 不是异常').not.toContain('x-dsa-trace-id=undefined')
+    expect(message).not.toContain('x-dsa-origin-status=undefined')
+  })
+
+  it('★ 一个对账头都没有时应当整段省略（不出现空的「上游对账头：。」）', async () => {
+    const { adapter } = makeHarness({
+      responses: [new Response(U002_BODY, { status: 403, headers: { 'content-type': 'application/json' } })],
+    })
+    const caught = await drain(adapter).then(() => undefined).catch((error: unknown) => error)
+    expect(String((caught as Error).message)).not.toContain('上游对账头：')
+  })
+})

@@ -795,7 +795,17 @@ export function retryAccessRejectedWithNewConversation(
 /** 从 403 响应头里捞出**能跟上游对账**的那几个（GitHub #329 报障者提供）。 */
 function accessRejectedTraceOf(response: Response): string | undefined {
   const parts: string[] = []
-  for (const key of ['x-tt-logid', 'x-dsa-trace-id', 'x-dsa-origin-status']) {
+  // ⚠️ 两种 CDN 链路的头集合不同（火山 `x-dsa-*` / 阿里 `x-alicdn-*` + `Tengine`），
+  //    缺失是常态（GitHub #329 报障者实测），所以**只拼存在的**，不进异常分支。
+  for (const key of [
+    'x-tt-logid',
+    'x-tt-trace-id',
+    'x-dsa-trace-id',
+    'x-dsa-origin-status',
+    'x-alicdn-da-ups-status',
+    'server-timing',
+    'server',
+  ]) {
     const value = response.headers.get(key)
     if (value !== null && value.length > 0) parts.push(`${key}=${value}`)
   }
