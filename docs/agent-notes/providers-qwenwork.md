@@ -105,8 +105,6 @@
 
 ## 7. 任务中心 / 每日签到：接入每日签到域处理 EXECUTION 任务（`src/qwenwork-tasks.ts`）
 
-> ⚠️ 任务中心模拟桌面会话上报功能**仅保留在本分支本机自用**，不推送、不提 PR、不在公开文案里宣传。
-
 - **列表接口**：`GET {origin}/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true`（注意挂在 `origin` 营销域而非 `gatewayBaseUrl`）。
 - **能力位与注册位置**：`balance: true, dailyCheckin: true`（不开 `onboardingTasks`）。在 `provider-credits.ts` 的每日签到域注册（`claim` + 只读 `fetchStatus` + `precheckStatus: true`），不在 `provider-onboarding.ts` 注册。千问办公没有传统签到端点，用户点击面板「签到 / 一键签到」（或开启自动签到）即触发本签到。
 - **只读预检 `status()`**：`fetchStatus` 调 `createQwenworkTaskCheckin(product, fetcher).status(credential, call)`，只发列表/详情/会话 GET，绝不发 POST；按「任务绑定会话 `created_at` >= 本地今日零点」精确统计 `doneToday`（候选仅 `task_type==='EXECUTION'`、已完成且奖励已结算的任务；详情/会话查询失败按「不计入」保守降级并记入 `diagnostics`，绝不误报今日已满）；`quotaFull` 只认服务端显式满额信号或 `doneToday >= 3`，`coversToday` 仅当 `quotaFull` 时为 true（预检据此跳过写请求）。`status()` 失败会 throw，`provider-credits.ts` 的 `fetchStatus` 用 try/catch 包住并返回 `null`（避免外层把账号直接判 `failed` 而不签到），骨架随后自动回退内部 `claim` 判断。
