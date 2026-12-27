@@ -36,30 +36,20 @@
  *   `userInfo.name` 非空（展示名可用），**或** `userInfo.realUserID` 非空且非哨兵 `"0"`
  *   （合法账号上游偶发返回空昵称，但身份仍可采信，issue #275）。
  *
- * ## ⚠️⚠️ 国际站必须带 `X-Forwarded-For`
+ * ## ⚠️⚠️ 国际站可能被地理路由
  *
  * `agent.minimax.io` 对**所有**路径按请求来源 IP 的**国别**返 `307 → agent.minimaxi.com`
- * （Akamai 判定，见 `src/minimax.ts` 的 `withMinimaxXff`）。大陆出口**恒 307**，
- * 而 fetch 跨 origin 跟随会剥掉 `Authorization` ⇒ 第二跳无凭据 ⇒ **401**。
+ * （Akamai 判定）。大陆出口**恒 307**，而 fetch 跨 origin 跟随会剥掉
+ * `Authorization` ⇒ 第二跳无凭据 ⇒ **401**。
  *
- * 实测（2026-10-23，本机真实国际站凭据）：
- *
- * ```
- * 仅 Bearer            → 307 → agent.minimaxi.com → 401
- * XFF=114.114.114.114  → 307 → 同上 → 401        ← 中国 IP 照样被踢
- * XFF=8.8.8.8 / 1.1.1.1 → 200（不重定向）name="8fsmz"   ✅
- * ```
- *
- * ⇒ 传输必须走 `minimaxFetch`（它保凭据跟随重定向 + 传输级重试），
- *   头必须经 `minimaxHeadersFor`（**只对国际站**附 XFF）。
+ * ⇒ 传输必须走 `minimaxFetch`（它保凭据跟随重定向 + 传输级重试）。
  *
  * ⚠️ **拿不到身份不是错误**：昵称是展示信息，失败一律返回 `undefined`，
  *    由调用方退回内部 id（与 qoder 的 `fetchQoderUserNickname` 同原则）。
  */
 
 import type { MinimaxCredential } from './minimax.js'
-import { minimaxFetch } from './minimax.js'
-import { minimaxHeadersFor } from './minimax.js'
+import { minimaxFetch, minimaxHeaders } from './minimax.js'
 import type { MinimaxProduct } from './minimax-product.js'
 
 /**
@@ -163,15 +153,13 @@ export function parseMinimaxUserIdentity(payload: unknown): MinimaxUserIdentity 
  *
  * @param credential 凭据（只需 `access_token`）。
  * @param fetcher 注入的 fetch（单测用；缺省全局）。
- * @param product 产品（决定 `apiHost` 与**是否附 XFF**）。
- * @param xff 国际站绕地理分流用的来源 IP（用户设置值；国内站**忽略**）。
+ * @param product 产品（决定 `apiHost`）。
  * @returns 身份；**任何失败都返回 `undefined`**（不抛错）。
  */
 export async function fetchMinimaxUserIdentity(
   credential: MinimaxCredential,
   fetcher: typeof fetch = fetch,
   product: MinimaxProduct,
-  xff?: string,
 ): Promise<MinimaxUserIdentity | undefined> {
   const url = `${product.apiHost}${MINIMAX_USERINFO_PATH}${USERINFO_QUERY}`
   try {
@@ -180,11 +168,9 @@ export async function fetchMinimaxUserIdentity(
     //    ② **保凭据跟随 3xx**（国际站 307 到 `agent.minimaxi.com` 时，fetch 会自动
     //       剥掉 `Authorization` ⇒ 第二跳无凭据 ⇒ 401，真机实测过）；
     //    ③ `onGeoRoute` 观测点（本函数用不到，但走同一份实现才有该能力）。
-    // ⚠️ 头必须经 `minimaxHeadersFor`：**只对国际站**附 XFF。
-    //    给国内站附 XFF 是伪造来源（且对国内站无用）。
     const response = await minimaxFetch(url, () => ({
       method: 'GET',
-      headers: minimaxHeadersFor(credential, xff, product.id),
+      headers: minimaxHeaders(credential),
       signal: AbortSignal.timeout(MINIMAX_USERINFO_TIMEOUT_MS),
     }), { fetcher })
 

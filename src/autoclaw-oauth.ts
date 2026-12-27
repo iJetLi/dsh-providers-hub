@@ -17,7 +17,6 @@ import {
 import {
   AUTOCLAW_REFRESH_PATH,
   AUTOCLAW_REFRESH_FALLBACK_PATH,
-  AUTOCLAW_MODEL_CONFIG_PATH,
   AUTOCLAW_REQUEST_TIMEOUT_MS,
   calculateAutoclawSign,
   cleanBearerToken,
@@ -27,6 +26,7 @@ import {
   type AutoclawCredential,
 } from './autoclaw.js'
 import { isDefinitiveRefreshRejection, refreshFailureFromResponse } from './refresh-failure.js'
+import { getChannelFetcher } from './channel-http-client.js'
 
 export const AUTOCLAW_SEND_CODE_PATH = '/userapi/v1/agent-send-code'
 export const AUTOCLAW_LOGIN_PATH = '/userapi/v1/agent-login'
@@ -260,7 +260,7 @@ export async function fetchAutoclawZaiAuthUrl(
   options?: LoginAutoclawWithCodeOptions,
 ): Promise<{ ok: true; value: AutoclawZaiAuthorization } | { ok: false; error: string }> {
   const product = options?.product ?? AUTOCLAW
-  const fetcher = options?.fetchImpl ?? fetch
+  const fetcher = options?.fetchImpl ?? getChannelFetcher(product.id, options?.accountId ?? '')
   const deviceId = resolveDeviceId(product, options?.deviceId)
   const ts = Math.floor(Date.now() / 1000).toString()
   const sign = calculateAutoclawSign(product.appId, ts, product.appKey)
@@ -339,7 +339,7 @@ export async function exchangeAutoclawZaiCode(
   if (trimmedCode === '') return { ok: false, error: '授权码不能为空' }
 
   const product = options?.product ?? AUTOCLAW
-  const fetcher = options?.fetchImpl ?? fetch
+  const fetcher = options?.fetchImpl ?? getChannelFetcher(product.id, options?.accountId ?? '')
   const deviceId = resolveDeviceId(product, options?.deviceId)
   const ts = Math.floor(Date.now() / 1000).toString()
   const sign = calculateAutoclawSign(product.appId, ts, product.appKey)
@@ -653,6 +653,7 @@ export async function refreshAutoclawToken(
     product?: AutoclawProduct
     fetchImpl?: typeof fetch
     deviceId?: string
+    accountId?: string
     /**
      * **单次请求**超时（毫秒）；缺省 {@link AUTOCLAW_REQUEST_TIMEOUT_MS}（60s）。
      *
@@ -668,7 +669,7 @@ export async function refreshAutoclawToken(
   },
 ): Promise<AutoclawCredential> {
   const product = options?.product ?? AUTOCLAW
-  const fetcher = options?.fetchImpl ?? fetch
+  const fetcher = options?.fetchImpl ?? getChannelFetcher(product.id, options?.accountId ?? '')
   const cleanRefresh = cleanBearerToken(refreshToken)
   const deviceId = options?.deviceId ?? 'dsh-autoclaw-device-001'
   const timeoutMs = options?.timeoutMs ?? AUTOCLAW_REQUEST_TIMEOUT_MS
@@ -825,48 +826,13 @@ export async function refreshAutoclawToken(
   throw lastError ?? new Error('AutoClaw token refresh failed on all endpoints')
 }
 
-/**
- * 校验 AutoClaw 凭据是否连通可用。
- */
-export async function testAutoclawConnection(
-  accessToken: string,
-  options?: {
-    product?: AutoclawProduct
-    fetchImpl?: typeof fetch
-  },
-): Promise<boolean> {
-  const product = options?.product ?? AUTOCLAW
-  const fetcher = options?.fetchImpl ?? fetch
-  const ts = Math.floor(Date.now() / 1000).toString()
-  const sign = calculateAutoclawSign(product.appId, ts, product.appKey)
-  const cleanAccess = cleanBearerToken(accessToken)
-
-  const url = `${product.apiBase}${AUTOCLAW_MODEL_CONFIG_PATH}`
-  try {
-    const resp = await fetcher(url, {
-      method: 'GET',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Auth-Appid': product.appId,
-        'X-Auth-TimeStamp': ts,
-        'X-Auth-Sign': sign,
-        'X-Authorization': `Bearer ${cleanAccess}`,
-      },
-      signal: AbortSignal.timeout(15_000),
-    })
-
-    return resp.ok
-  } catch {
-    return false
-  }
-}
-
 // ── 手机短信验证码快速登录模式 ──
 
 export interface SendAutoclawCodeOptions {
   product?: AutoclawProduct
   fetchImpl?: typeof fetch
   deviceId?: string
+  accountId?: string
 }
 
 export interface SendAutoclawCodeResult {
@@ -879,6 +845,7 @@ export interface LoginAutoclawWithCodeOptions {
   product?: AutoclawProduct
   fetchImpl?: typeof fetch
   deviceId?: string
+  accountId?: string
 }
 
 export interface LoginAutoclawWithCodeResult {
@@ -933,7 +900,7 @@ export async function sendAutoclawVerificationCode(
   }
 
   const product = options?.product ?? AUTOCLAW
-  const fetcher = options?.fetchImpl ?? fetch
+  const fetcher = options?.fetchImpl ?? getChannelFetcher(product.id, options?.accountId ?? '')
   const deviceId = resolveDeviceId(product, options?.deviceId)
   const ts = Math.floor(Date.now() / 1000).toString()
   const sign = calculateAutoclawSign(product.appId, ts, product.appKey)
@@ -1002,7 +969,7 @@ export async function loginAutoclawWithCode(
   }
 
   const product = options?.product ?? AUTOCLAW
-  const fetcher = options?.fetchImpl ?? fetch
+  const fetcher = options?.fetchImpl ?? getChannelFetcher(product.id, options?.accountId ?? '')
   const deviceId = resolveDeviceId(product, options?.deviceId)
   const ts = Math.floor(Date.now() / 1000).toString()
   const sign = calculateAutoclawSign(product.appId, ts, product.appKey)
@@ -1125,6 +1092,7 @@ export interface AutoclawSmsLoginFlowOptions {
   timeoutMs?: number
   fetchImpl?: typeof fetch
   deviceId?: string
+  accountId?: string
 }
 
 /**
@@ -1237,7 +1205,7 @@ export async function startAutoclawSmsLoginFlow(
       //     自拼只作**降级**（服务端不可达时至少还能看到页面与原因）。
       const issued = smsLogin
         ? { ok: false as const, error: '' }
-        : await fetchAutoclawZaiAuthUrl(redirectUri, { product, fetchImpl: options?.fetchImpl })
+        : await fetchAutoclawZaiAuthUrl(redirectUri, { product, fetchImpl: options?.fetchImpl, ...(options?.accountId === undefined ? {} : { accountId: options.accountId }) })
       const zaiAuthUrl = issued.ok
         ? ((pendingZaiState = issued.value.state), issued.value.authUrl)
         : buildAutoclawZaiAuthUrl(redirectUri, (pendingZaiState = autoclawZaiState()))
@@ -1471,6 +1439,7 @@ ${smsLogin
             product,
             fetchImpl: options?.fetchImpl,
             deviceId: options?.deviceId,
+            ...(options?.accountId === undefined ? {} : { accountId: options.accountId }),
           })
           if (!exchanged.ok || exchanged.credential === undefined) {
             res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
@@ -1515,6 +1484,7 @@ ${smsLogin
             product,
             fetchImpl: options?.fetchImpl,
             deviceId: options?.deviceId,
+            ...(options?.accountId === undefined ? {} : { accountId: options.accountId }),
           })
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
           res.end(JSON.stringify(resCode))
@@ -1526,6 +1496,7 @@ ${smsLogin
             product,
             fetchImpl: options?.fetchImpl,
             deviceId: options?.deviceId,
+            ...(options?.accountId === undefined ? {} : { accountId: options.accountId }),
           })
           if (resLogin.ok && resLogin.credential) {
             settleOk({ credential: resLogin.credential, phone: jsonBody.phone ?? '' })

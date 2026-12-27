@@ -36,7 +36,6 @@ import {
   describeMinimaxGeoRoute,
   minimaxFetch,
   minimaxHeaders,
-  minimaxHeadersFor,
   normalizeMinimaxModel,
   type MinimaxCredential,
   type MinimaxModelEntry,
@@ -247,8 +246,7 @@ export interface MinimaxAuthOptions {
    * ## 为什么要有它
    *
    * `agent.minimax.io` 按**出口 IP 国别**分流，大陆来源恒被 307 到中国站 ⇒
-   * 报出与「凭据失效」**逐字同形**的 401（issue IKMEVG）。既有的
-   * `X-Forwarded-For` 只是**声明**一个海外 IP，真正换出口要靠代理。
+   * 报出与「凭据失效」**逐字同形**的 401（issue IKMEVG），需要靠代理换出口。
    *
    * ⚠️ 优先级：`fetchImpl`（单测替身）> `fetchFor(accountId)`（生产代理）>
    * 全局 `fetch`。与 `GeminiAuth` 的同名字段**逐字同构**（同一份判据，只换
@@ -467,9 +465,8 @@ export class MinimaxAuth extends Service {
    * 1. **查不到不影响登录**：身份是展示信息，失败一律 `undefined`
    *    （与 qoder 的 `fetchQoderUserNickname` 同原则）；
    * 2. **显式传入的 `nickname` 优先**（调用方可能有更权威的来源）；
-   * 3. **国际站必须带池里的 XFF**：`agent.minimax.io` 对大陆出口恒 307 到
-   *    `agent.minimaxi.com`，跨 origin 跟随会剥掉 `Authorization` ⇒ 401
-   *    （真机实测：无 XFF 时国际站身份**永远**拿不到）。
+   * 3. **国际站可能被地理路由**：`agent.minimax.io` 对大陆出口恒 307 到
+   *    `agent.minimaxi.com`，跨 origin 跟随会剥掉 `Authorization` ⇒ 401。
    *
    * @param options.accountId 落盘到**哪个账号条目**（可选，供代理取出口）。
    *   ⚠️ 它是唯一能让「换 token 之后的身份查询」走对出口的来源 —— 此刻凭据
@@ -479,17 +476,12 @@ export class MinimaxAuth extends Service {
     credential: MinimaxCredential,
     options: { refName: string; nickname?: string; accountId?: string },
   ): Promise<{ accountId?: string; nickname?: string; userId?: string; realUserId?: string }> {
-    // ⚠️ 与 `fetchModels` 同一份 XFF 取法（`typeof` 判一下：单测/旧接线可能传
-    //    只实现部分方法的池替身，直接 `.minimaxXff()` 会抛 TypeError）。
-    const pool = ownAccountPool<AccountPool>(this.ctx)
-    const xff = typeof pool?.minimaxXff === 'function' ? pool.minimaxXff() : undefined
     // ⚠️ 查不到（含抛错、401、非 JSON、空 name 且无有效 realUserID）一律 `undefined`，不阻塞登录。
     const identity = options.nickname === undefined
       ? await fetchMinimaxUserIdentity(
           credential,
           this.fetcherFor(options.accountId ?? ''),
           this.product,
-          xff,
         )
       : undefined
     const nickname = options.nickname ?? identity?.name
@@ -1333,7 +1325,7 @@ export class MinimaxAuth extends Service {
       const response = await minimaxFetch(
         this.product.apiHost + '/matrix/api/v1/commerce/get_membership_info',
         () => {
-          const headers = minimaxHeadersFor(credential, pool?.minimaxXff?.(), this.product.id)
+          const headers = minimaxHeaders(credential)
           headers.set('Content-Type', 'application/json')
           return { method: 'POST', headers, body: '{}', signal: AbortSignal.timeout(10_000) }
         },
@@ -1406,19 +1398,12 @@ export class MinimaxAuth extends Service {
        *（`src/minimax.ts`）—— 本文件不另写判据（同义判据分两处必然漂移）。
        * `buildInit` 每跳重建头，保证跟随后的请求仍带凭据。
        *
-       * ⚠️ 国际站另需附用户设置的 `X-Forwarded-For`（绕开 Akamai 按出口 IP
-       * 的地理分流）。没有它，大陆出口的用户连目录都拿不到 ⇒ provider 在模型
-       * 选择器里整个消失（这是本 issue 的另一个症状面）。
        */
-      // ⚠️ 用 `typeof` 判一下：单测/旧接线可能传只实现部分方法的池替身，
-      //    直接 `.minimaxXff()` 会在那种替身上抛 `TypeError`（`?.` 挡不住）。
-      const pool = ownAccountPool<AccountPool>(this.ctx)
-      const xff = typeof pool?.minimaxXff === 'function' ? pool.minimaxXff() : undefined
       let geoRouted = false
       const response = await minimaxFetch(
         url.toString(),
         () => ({
-          headers: minimaxHeadersFor(credential, xff, this.product.id),
+          headers: minimaxHeaders(credential),
           signal: AbortSignal.timeout(MINIMAX_REQUEST_TIMEOUT_MS),
         }),
         {
@@ -1524,9 +1509,6 @@ export class MinimaxAuth extends Service {
    * | 失败**不告警**（只用 debug） | 老账号 token 可能早已过期，拿不到是常态，不该刷 warn |
    * | 查不到就**保持原样** | 绝不退回用池 id 重算昵称（那是本 issue 的缺陷本身） |
    *
-   * ⚠️ **国际站必须带池里的 XFF**：否则恒 307 → 401（真机实测），
-   *    自愈对国际站账号将**永远**失败且看起来「和国内站一样在跑」。
-   *
    * @returns 被修复的账号 id（供接线层记日志/计数）。
    */
   async repairAccountNicknames(pool: AccountPool): Promise<string[]> {
@@ -1539,10 +1521,6 @@ export class MinimaxAuth extends Service {
       //    下一次启动还会重试，故这里只静默返回（不删任何东西）。
       return repaired
     }
-
-    // ⚠️ 与 `fetchModels` / `persistLogin` **同一份** XFF 取法。
-    const xffPool = ownAccountPool<AccountPool>(this.ctx)
-    const xff = typeof xffPool?.minimaxXff === 'function' ? xffPool.minimaxXff() : undefined
 
     for (const entry of entries) {
       try {
@@ -1560,7 +1538,6 @@ export class MinimaxAuth extends Service {
           credential,
           this.fetcherFor(entry.id),
           this.product,
-          xff,
         )
         if (identity === undefined) {
           // 拿不到就保持原样（绝不退回用池 id 重算昵称 —— 那正是本 issue 的缺陷）。

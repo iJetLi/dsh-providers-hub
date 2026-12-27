@@ -1,5 +1,5 @@
 /**
- * MiniMax Code（中国版 `minimax` / 国际版 `minimaxintl`）的
+ * MiniMax Code（国内站 `minimax` / 国际版 `minimaxintl`）的
  * 「永久/长期/临期三档分档 + 锁定永久积分」**接线**回归。
  *
  * ## 为什么单独守这个（而不是复用 `buddy-permanent-lock.spec.ts` / `astudio-lock-wiring.spec.ts`）
@@ -22,7 +22,7 @@
  * ## 判据分三层（由弱到强）
  *
  * 1. **源码接线**：`index.ts` 里确实建了两个选号器、确实各自接到工厂的
- *    `balance.selector`、确实传了 `lockedError`、国际站确实透传 `xff`。
+ *    `balance.selector`、确实传了 `lockedError`。
  * 2. **registry 契约**：两站都 `permanentLock === true` 且 `usesExpiryWindow === true`。
  * 3. **分档行为**：把**真实上游报文形状**（`details[]` 每条带 `expire_at_ms`
  *    毫秒时间戳）喂给生产解析器 `fetchMinimaxCreditBalance`，再用
@@ -140,13 +140,13 @@ describe('★ MiniMax：`index.ts` 的接线（源码级，守纯文本形态的
     expect(indexCode, '国际版的 balance.selector 必须指向 minimaxIntlBalanceSelector')
       .toMatch(/selector:\s*minimaxIntlBalanceSelector,/)
     // 国内站/国际站**不得**互换实例：误用会让国际站余额查询恒失败
-    //（它不透传 xff ⇒ 被地理分流到中国站 ⇒ 该渠道在聚合轮换里被静默剔除）。
+    //（它不按账号走出口代理 ⇒ 被地理分流到中国站 ⇒ 该渠道在聚合轮换里被静默剔除）。
     expect(indexCode, '中国版不得误用国际站实例')
       .not.toMatch(/product: MINIMAX,[\s\S]{0,400}selector:\s*minimaxIntlBalanceSelector,/)
-    expect(indexCode).toMatch(/lockedError:\s*minimaxLockedError\('MiniMax Code \(中国版\)',\s*'minimax'\)/)
+    expect(indexCode).toMatch(/lockedError:\s*minimaxLockedError\('MiniMax Code',\s*'minimax'\)/)
     expect(indexCode).toMatch(/lockedError:\s*minimaxLockedError\('MiniMax Code \(国际版\)',\s*'minimaxintl'\)/)
     for (const [selector, display] of [
-      ['minimaxBalanceSelector', "minimaxLockedError('MiniMax Code (中国版)', 'minimax')"],
+      ['minimaxBalanceSelector', "minimaxLockedError('MiniMax Code', 'minimax')"],
       ['minimaxIntlBalanceSelector', "minimaxLockedError('MiniMax Code (国际版)', 'minimaxintl')"],
     ] as const) {
       const at = indexCode.indexOf(`selector: ${selector},`)
@@ -193,7 +193,7 @@ describe('★ MiniMax：`index.ts` 的接线（源码级，守纯文本形态的
    */
   it('⚠️ 两站都必须 `reportPickedAccount: true`（逐站切片，不得只数全局次数）', () => {
     for (const [selector, display] of [
-      ['minimaxBalanceSelector', "minimaxLockedError('MiniMax Code (中国版)', 'minimax')"],
+      ['minimaxBalanceSelector', "minimaxLockedError('MiniMax Code', 'minimax')"],
       ['minimaxIntlBalanceSelector', "minimaxLockedError('MiniMax Code (国际版)', 'minimaxintl')"],
     ] as const) {
       const at = indexCode.indexOf(`selector: ${selector},`)
@@ -224,17 +224,13 @@ describe('★ MiniMax：`index.ts` 的接线（源码级，守纯文本形态的
     }
   })
 
-  it('★ 国际站选号器必须透传 XFF（不做 ⇒ 聚合候选被静默剔除）', () => {
-    // `agent.minimax.io` 按出口 IP 把大陆来源 307 到中国站，而中国站不认国际站
-    // token ⇒ 折算恒失败。`pool.minimaxXff()` **每次现读**，不固化成字符串。
-    const start = indexCode.indexOf('const minimaxIntlBalanceSelector = new BuddyBalanceSelector({')
-    expect(start, 'index.ts 里找不到国际站选号器').toBeGreaterThan(-1)
-    const block = indexCode.slice(start, indexCode.indexOf('})', start))
-    expect(block, '国际站选号器必须传 pool.minimaxXff()').toMatch(/pool\.minimaxXff\(\)/)
-    // 中国版**不得**传 xff（它的主机本就在境内，多传一个头会被上游判签名不符）。
-    const cnStart = indexCode.indexOf('const minimaxBalanceSelector = new BuddyBalanceSelector({')
-    const cnBlock = indexCode.slice(cnStart, indexCode.indexOf('})', cnStart))
-    expect(cnBlock, '中国版不得传 xff').not.toMatch(/minimaxXff/)
+  it('★ 两站选号器都不再保留 X-Forwarded-For 相关参数', () => {
+    for (const name of ['minimaxBalanceSelector', 'minimaxIntlBalanceSelector']) {
+      const start = indexCode.indexOf(`const ${name} = new BuddyBalanceSelector({`)
+      expect(start, `index.ts 里找不到 ${name}`).toBeGreaterThan(-1)
+      const block = indexCode.slice(start, indexCode.indexOf('})', start))
+      expect(block).not.toMatch(/minimaxXff|xForwardedFor/i)
+    }
   })
 
   it('★ 锁定文案与 buddy 系分开（MiniMax 没有「资源包」这个概念）', () => {

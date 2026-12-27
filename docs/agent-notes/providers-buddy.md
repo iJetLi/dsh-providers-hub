@@ -1092,13 +1092,31 @@ if (this.options.accountPool && (isRateLimited(errorText, response.status) || ch
 
 #### CodeBuddy Flash 主对话的会话头
 
-- `BuddyProduct.sessionConversationModels` 仅在 CodeBuddy 配置中列入 `deepseek-v4.1-flash`。
+- `BuddyProduct.sessionConversationModels` 目前列了两条：CodeBuddy 的 `deepseek-v4.1-flash`，
+  以及 **WorkBuddy 国际版的 `hy4.1-flash`**（GitHub #234，2026-12-26 按报障者实测量化后加入）。
   主对话需要有效的 `options.sessionId` 和可识别的账号。模块加载时生成随机密钥，
   用 HMAC-SHA256 从产品、账号池 ID、凭据用户 ID 和会话 ID 派生 `X-Conversation-ID`。
   只使用已有的账号标识，不使用令牌。换号或切换会话都会改变会话头，切回原账号和会话时恢复原值。
   密钥不落盘。进程重启或模块重新求值时换钥，仅重挂插件且沿用模块缓存时密钥不变。
 - 每次发送都为请求 ID 和消息 ID 生成同一个新值。请求体中的 `prompt_cache_key`
   沿用原有规则。辅助请求、缺少会话或账号标识的请求、其他模型和 WorkBuddy 仍逐次更新三个头。
+#### #234 的量化结论与「不能按同族扩」的实测（2026-12-26）
+
+- **报障者本机（WorkBuddy 国际版，单账号单模型 `hy4.1-flash`）**：该模型不在白名单时
+  账本累计命中率 **4.0%**（`cacheRead 1,579,584 / input 37,922,132`）；只加
+  `sessionConversationModels: ['hy4.1-flash']`、重启引擎后新增 28 笔测得 **95.5%**
+  （`cacheRead 3,307,392 / input 155,335`）。逐笔看：40 笔 0 命中集中在「会话开场 / 打补丁前 /
+  引擎重启后首笔」，有命中的 46 笔命中率 98.6%。⇒ 会话稳定头确实吃到了上游缓存。
+  边界：1 账号 / 1 模型 / 约 1 小时；「上游按 `X-Conversation-ID` 分桶」仍是推断（读不到上游日志）。
+- **本机反例（同一天，两个真实 WorkBuddy 国际版账号）**：
+  ① 我们账号的 `/v3/config` 下发的 hy 系是 `hy4flash` / `hy4flash-free` / `hy4-preview` /
+  `hy4std` 等，**没有 `hy4.1-flash`** ⇒ 这条白名单对没有该模型的实例是**惰性**的（不改变行为）。
+  ② 把 `hy4flash` 也加进白名单后，上游直接回 **HTTP 403 `code 11140`
+  「账号存在异常行为，已被限制使用 request illegal」**（稳定头连续同值被安全策略判为异常）——
+  正是 `sessionConversationModels` 注释里警告的那一格。
+  ⇒ **白名单只能按模型单独实证扩容，禁止按「同族 / 同前缀」顺手扩**；守卫用例已把这条反例钉住
+  （`tests/unit/buddy-flash-conversation.spec.ts` 断言 WorkBuddy 白名单**不得**含 `hy4flash` /
+  `hy4flash-free`）。
 - **紧急关闭**。若同一会话连续收到 400，先在 DSH 进程环境中设置 `BUDDY_STABLE_CONV=0`，
   恢复逐请求生成三个头。每次发送都会读取开关。若从外部修改启动环境，需重启进程使其继承新值。
   清除变量可恢复默认行为。开关不会清除已有的冷却或封禁标记。

@@ -47,7 +47,7 @@ import type { MinimaxModelAccess } from './minimax-model-access.js'
 import type { AccountPool } from './account-pool.js'
 import { httpErrorCode, collectImages } from './openai-compat.js'
 import { MINIMAX, MINIMAX_INFER_PATH, type MinimaxProduct } from './minimax-product.js'
-import { describeMinimaxGeoRoute, minimaxInferHeadersFor } from './minimax.js'
+import { describeMinimaxGeoRoute } from './minimax.js'
 import { planSessionTitleThinking } from './session-title.js'
 import {
   registerAdapterIdempotent,
@@ -58,6 +58,8 @@ import {
   isMinimaxExpiringWithin,
   minimaxFallbackEntries,
   minimaxFetch,
+  minimaxHeaders,
+  minimaxInferHeaders,
   type MinimaxCredential,
   type MinimaxModelEntry,
 } from './minimax.js'
@@ -236,8 +238,7 @@ export interface MinimaxAdapterOptions {
    *
    * `agent.minimax.io` 按**出口 IP 国别**分流：大陆来源恒被 307 到中国站
    * `agent.minimaxi.com`，而中国站不认国际站 token ⇒ 报出与「凭据失效」
-   * **逐字同形**的 401（issue IKMEVG）。既有的 `X-Forwarded-For` 只是**声明**
-   * 一个海外 IP（上游不信任该头即失效），真正换出口要靠代理。
+   * **逐字同形**的 401（issue IKMEVG）。真正换出口要靠代理。
    *
    * ⚠️ 必须是**函数**而不是一份定好的 fetcher：本适配器在一轮请求内会**换号**
    * （限流 / 额度时 `getAvailableAccount` 换人），出口必须跟着换 —— 固化一份
@@ -273,22 +274,6 @@ export interface MinimaxAdapterOptions {
    * 也挂了池，显式值也是更权威的（调用方明确说了「我代表这个账号」）。
    */
   accountIdOverride?: string
-  /**
-   * 显式指定 X-Forwarded-For（探测路径专用）。
-   *
-   * ## ⚠️ 为什么必须有它（2026-10-24 活体实测）
-   *
-   * 探测适配器刻意**不传 `accountPool`** ⇒ `send()` 里那份「从池读
-   * `minimaxXff()`」的取法在探测路径上**恒空** ⇒ 用户设好的 XFF 在「测试 /
-   * 重测」上不生效 ⇒ 大陆出口的探测恒 307 → 401，报错文案与「凭据失效」
-   * 同形（真机报文 `{"error":"invalid access token"}`），用户会去误删好号。
-   *
-   * ⚠️ XFF 是**只读**的展示性设置，探测带它不违反「探测不写任何状态」的
-   * 既定语义（与 `accountIdOverride` 同一条界线：显式传值，不挂编排）。
-   *
-   * ⚠️ **优先于**池读法（生产池有池可读时以显式值为准，两者一致）。
-   */
-  xffOverride?: string
 }
 
 // ── 请求级账号轮换（issue IKJW32，2026-10-11）────────────────────────────
@@ -959,31 +944,12 @@ export class MinimaxAdapter extends LlmAdapter {
        *
        * ⚠️ 头必须由 `buildInit` **每跳重新构造**（这里每次现读 `current`，
        * 换号后连第一跳也会带上新 token）。
-       *
-       * ⚠️ 国际站另需附用户设置的 `X-Forwarded-For`（绕开 Akamai 按出口 IP
-       * 的地理分流）。**每次现读**池里的设置，不缓存 —— 用户随时可能在面板里改。
-       *
-       * ⚠️ **必须用 `typeof` 判一下**：`accountPool` 是结构化类型（`AccountPool`），
-       * 而单测/旧接线可能传**只实现了一部分方法**的替身 —— 直接
-       * `this.options.accountPool?.minimaxXff()` 会在那种替身上抛 `TypeError`
-       * （`?.` 只挡 `null`/`undefined`，挡不住「对象上没有这个方法」）。
-       * 实测后果：`minimax-adapter.spec.ts` 的轮换组 16 条用例全红。
-       *
-       * ⚠️ **探测路径（无池）必须仍能拿到 XFF**：探测适配器刻意不传
-       * `accountPool`（既定语义：不写任何标记），那 XFF 就读不到 ⇒ 大陆出口
-       * 的「测试」恒 307→401，与「凭据失效」同形（2026-10-24 活体实测：
-       * 用户已设 XFF，`account.test` 仍报 invalid access token）。
-       * 故提供 `xffOverride`：探测槽显式传入池里的当前值 —— 它是**只读**的
-       * 展示性设置，探测带它不违反「不写状态」的语义。
        */
-      const pool = this.options.accountPool
-      const xff = this.options.xffOverride
-        ?? (typeof pool?.minimaxXff === 'function' ? pool.minimaxXff() : undefined)
       return minimaxFetch(
         `${this.product.apiHost}${MINIMAX_INFER_PATH}`,
         () => ({
           method: 'POST',
-          headers: minimaxInferHeadersFor(current, xff, this.product.id),
+          headers: minimaxInferHeaders(current),
           body: JSON.stringify(payload),
           signal: options.signal,
         }),

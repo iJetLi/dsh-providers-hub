@@ -1026,3 +1026,84 @@ describe('单模型合并 · 实现唯一性（历史日树必须复用，不许
     expect(accountLabel('-', new Map([['-', '不该显示']]))).toBe('（未知帐号）')
   })
 })
+
+describe('视觉统一：Token 用量弹窗与设置弹窗同一设计语言', () => {
+  const styles = readFileSync(resolve(here, '../../plugin-src/client/jet-hub-styles.js'), 'utf8')
+  const stripped = styles.replace(/\/\*[\s\S]*?\*\//g, '')
+  const ruleOf = (selector: string): string => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const m = stripped.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`))
+    return m?.[1] ?? ''
+  }
+
+  it('★ 用量弹窗外壳补齐设置同款外框', () => {
+    const body = ruleOf('.dim-jh-modal--ledger')
+    expect(body).toMatch(/width:\s*min\(960px,\s*100%\)/)
+    expect(body).toMatch(/min-height:\s*0/)
+    expect(body).toMatch(/max-height:\s*min\(860px,\s*calc\(100vh - 48px\)\)/)
+    expect(body).toMatch(/border:\s*1px solid var\(--dsw-alias-border-l2,\s*#dfe1e5\)/)
+    expect(body).toMatch(/inset\s+0\s+0\s+0\s+1px/)
+  })
+
+  it('★ 顶栏与滚动体与设置弹窗一致', () => {
+    expect(ruleOf('.dim-jh-modal--ledger .dim-jh-modalHead'))
+      .toMatch(/padding-bottom:\s*10px;[\s\S]*border-bottom:\s*1px solid var\(--dsw-alias-border-l1,\s*#eef0f3\)/)
+    expect(ruleOf('.dim-jh-modal--ledger .dim-jh-modalBody')).toMatch(/padding-right:\s*4px/)
+  })
+
+  it('★★ 分组卡片化：section / 标题 / 筛选 / 日预览 / 卡片头 / 明细容器', () => {
+    const section = ruleOf('.dim-jh-modal--ledger .dim-jh-ledgerSection')
+    expect(section).toMatch(/display:\s*flex/)
+    expect(section).toMatch(/flex-direction:\s*column/)
+    expect(section).toMatch(/gap:\s*10px/)
+    expect(section).toMatch(/padding:\s*14px 16px/)
+    expect(section).toMatch(/border:\s*1px solid var\(--dsw-alias-border-l2,\s*#dfe1e5\)/)
+    expect(section).toMatch(/border-radius:\s*12px/)
+    expect(section).toMatch(/background:\s*var\(--dsw-alias-bg-layer-2,\s*#f7f8fa\)/)
+    expect(section).toMatch(/margin-bottom:\s*12px/)
+
+    const title = ruleOf('.dim-jh-modal--ledger .dim-jh-ledgerSectionTitle')
+    expect(title).toMatch(/font-size:\s*14px/)
+    expect(title).toMatch(/line-height:\s*20px/)
+    expect(title).toMatch(/font-weight:\s*600/)
+    expect(title).toMatch(/margin-bottom:\s*0/)
+    expect(title).toMatch(/border-bottom:\s*1px solid var\(--dsw-alias-border-l1,\s*#eef0f3\)/)
+
+    expect(ruleOf('.dim-jh-modal--ledger .dim-jh-ledgerFilters')).toMatch(/margin-bottom:\s*0/)
+    const peek = ruleOf('.dim-jh-modal--ledger .dim-jh-ledgerDayPeek')
+    expect(peek).toMatch(/background:\s*var\(--dsw-alias-bg-layer-1,\s*#fff\)/)
+    expect(peek).toMatch(/border:\s*1px solid var\(--dsw-alias-border-l1,\s*#eef0f3\)/)
+
+    const card = ruleOf('.dim-jh-modal--ledger .dim-jh-ledgerCard')
+    expect(card).toMatch(/border:\s*1px solid var\(--dsw-alias-border-l2,\s*#dfe1e5\)/)
+    expect(card).toMatch(/border-radius:\s*12px/)
+    expect(card).toMatch(/background:\s*var\(--dsw-alias-bg-layer-1,\s*#fff\)/)
+    expect(ruleOf('.dim-jh-modal--ledger .dim-jh-ledgerCard + .dim-jh-ledgerCard'))
+      .toMatch(/margin-top:\s*12px/)
+    const head = ruleOf('.dim-jh-modal--ledger .dim-jh-ledgerCardHead')
+    expect(head).toMatch(/padding:\s*10px 14px/)
+    expect(head).toMatch(/border-bottom:\s*1px solid var\(--dsw-alias-border-l1,\s*#eef0f3\)/)
+
+    const entries = ruleOf('.dim-jh-modal--ledger .dim-jh-ledgerEntriesSection')
+    expect(entries).toMatch(/margin-top:\s*12px/)
+    expect(entries).toMatch(/margin-bottom:\s*0/)
+    const tools = ruleOf('.dim-jh-modal--ledger .dim-jh-ledgerEntryTools')
+    expect(tools).toMatch(/margin:\s*0/)
+    expect(tools).toMatch(/padding-bottom:\s*8px/)
+    const scroll = ruleOf('.dim-jh-modal--ledger .dim-jh-ledgerTableScroll')
+    expect(scroll).toMatch(/border:\s*1px solid var\(--dsw-alias-border-l1,\s*#eef0f3\)/)
+    expect(scroll).toMatch(/border-radius:\s*10px/)
+    expect(scroll).toMatch(/background:\s*var\(--dsw-alias-bg-layer-1,\s*#fff\)/)
+    expect(scroll).toMatch(/overflow-x:\s*auto/)
+  })
+
+  it('★★ 外层条用了共享分组卡片类名，且 modal 分支「完成」按钮为中性描边', () => {
+    const entriesHooks = client.match(/className: 'dim-jh-ledgerSection dim-jh-ledgerEntriesSection'/g) ?? []
+    expect(entriesHooks.length).toBeGreaterThanOrEqual(1)
+    const modalIdx = client.indexOf("'aria-label': 'Token 用量'")
+    const modal = client.slice(modalIdx, client.indexOf('dim-jh-modalBody', modalIdx))
+    const doneAt = modal.indexOf("'完成'")
+    expect(doneAt).toBeGreaterThan(-1)
+    expect(modal.slice(Math.max(0, doneAt - 160), doneAt)).not.toContain("'data-kind': 'primary'")
+  })
+})

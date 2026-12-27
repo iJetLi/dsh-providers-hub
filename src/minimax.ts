@@ -444,8 +444,7 @@ export async function minimaxFetchFollowRedirects(
    * 与「凭据真失效」**逐字同形**（实测），事后无法区分。故这里把「判定的时机」
    * 卡在 307 这一跳上。
    *
-   * ⚠️ 回调**只做记录/埋点**，不得改变控制流 —— 跟随照常进行（用户可能设了 XFF
-   * 但该 IP 上游不认，此时仍要跟随以拿到真实响应）。
+   * ⚠️ 回调**只做记录/埋点**，不得改变控制流 —— 跟随照常进行（以拿到真实响应）。
    */
   onGeoRoute?: () => void,
 ): Promise<Response> {
@@ -526,52 +525,6 @@ export async function minimaxFetch(
 }
 
 /**
- * 国际站绕过分流用的头名（用户设置值 → 本头）。
- *
- * ⚠️ 抽成常量而不是调用点字面量：**设置侧与请求侧必须是同一个串**，
- * 拼错一处就是「设置保存成功但请求没带上」的静默失效。
- */
-export const MINIMAX_XFF_HEADER = 'X-Forwarded-For'
-
-/**
- * 给请求头附上用户设置的 `X-Forwarded-For`（若有）。
- *
- * ## 它绕的是什么（Gitee issue IKMEVG，2026-10-17 实测）
- *
- * `agent.minimax.io` 对**所有**路径恒返 `307 → agent.minimaxi.com`，
- * 而是否 307 **由 Akamai 按请求来源 IP 的国别判定**：
- *
- * | 来源 IP | 结果 |
- * |---|---|
- * | 美国 `8.8.8.8` / `1.1.1.1`、日本、新加坡、香港 | **留在国际站（200）** |
- * | 中国 `114.114.114.114` / `223.5.5.5` / `180.76.76.76` | **307 → 中国站** |
- * | 内网 `127.0.0.1` / `10.0.0.1` / `::1`、空值、非法串 | 视为无此头 ⇒ **307** |
- *
- * ⇒ 中国大陆出口的用户**永远**拿不到国际站数据面，与 token 有效性无关。
- * 附一个**海外** IP 到本头即可让 Akamai 判定为海外来源。
- *
- * ## ⚠️ 三条必须守的纪律
- *
- * 1. **只对国际站生效**：中国站不需要绕过（它本来就在中国），给它附这个头
- *    纯属伪造来源、徒增风险。故本函数只在 `product.id === 'minimaxintl'` 时被调用
- *    （判据在调用点，见 `minimaxHeadersFor`）。
- * 2. **`undefined` / 空串 ⇒ 一个头都不加**（行为与修复前逐字节一致）。
- * 3. **值必须是 IP 字面量**：校验在 `sanitizeMinimaxXff`（store 层）与 RPC 层
- *    双重把关；本函数**信任入参已归一**，但仍做一次 `trim()` 兜底 ——
- *    因为它是最后一个能拦住「带换行的头注入」的地方。
- */
-export function withMinimaxXff(headers: Headers, xff: string | undefined): Headers {
-  if (typeof xff !== 'string') return headers
-  // ⚠️ **先按原始串查 CR/LF，再 trim**（顺序反了就漏 —— 与 `sanitizeMinimaxXff`
-  //    同一条教训：`'1.2.3.4\r'` 被 trim 后变成合法值，那个 `\r` 就看不出来了）。
-  if (/[\r\n]/.test(xff)) return headers
-  const value = xff.trim()
-  if (value.length === 0) return headers
-  headers.set(MINIMAX_XFF_HEADER, value)
-  return headers
-}
-
-/**
  * 构造业务请求头。
  *
  * ⚠️ MiniMax 的业务端点**只需 Bearer**（实测签到 / 积分 / 目录均如此），
@@ -582,25 +535,6 @@ export function minimaxHeaders(credential: MinimaxCredential): Headers {
   headers.set('Authorization', `Bearer ${credential.access_token}`)
   headers.set('Accept', 'application/json')
   return headers
-}
-
-/**
- * 业务请求头 + 可选的国际站 `X-Forwarded-For`。
- *
- * ⚠️ 凡是**国际站**的业务请求都必须走本函数（而不是裸 `minimaxHeaders`），
- * 否则「用户设置了 XFF 却不生效」——与 `minimaxHeaders` 并存的同义入口是
- * 本仓库明列的缺陷形态，故本文件只保留这一个带参版本供业务路径调用；
- * `minimaxHeaders` 仅作为它的无参底层（测试与 OAuth 路径仍在用）。
- */
-export function minimaxHeadersFor(
-  credential: MinimaxCredential,
-  xff: string | undefined,
-  productId: string,
-): Headers {
-  const headers = minimaxHeaders(credential)
-  // ⚠️ **只对国际站生效**（见 `withMinimaxXff` 纪律 1）。
-  if (productId !== 'minimaxintl') return headers
-  return withMinimaxXff(headers, xff)
 }
 
 /**
@@ -622,19 +556,6 @@ export function minimaxInferHeaders(credential: MinimaxCredential): Headers {
 }
 
 /**
- * 推理请求头 + 可选的国际站 `X-Forwarded-For`（理由见 `minimaxHeadersFor`）。
- */
-export function minimaxInferHeadersFor(
-  credential: MinimaxCredential,
-  xff: string | undefined,
-  productId: string,
-): Headers {
-  const headers = minimaxInferHeaders(credential)
-  if (productId !== 'minimaxintl') return headers
-  return withMinimaxXff(headers, xff)
-}
-
-/**
  * 该 3xx 是否是**国际站被地理路由**（而不是普通域名迁移）。
  *
  * ## 为什么要单独判它（issue IKMEVG）
@@ -644,7 +565,7 @@ export function minimaxInferHeadersFor(
  * 再想区分就**不可能**了。故必须在**跟随之前**看那个 307 的 Location。
  *
  * 判据：`minimax.io` 的响应 307 到 `minimaxi.com`。这就是 Akamai 的
- * 中国 IP 分流规则（海外 IP 不 307，实测见 `withMinimaxXff` 的表）。
+ * 中国 IP 分流规则（海外 IP 不 307）。
  *
  * @param fromHost 请求发起的主机名（`agent.minimax.io`）
  * @param status   HTTP 状态码
@@ -690,9 +611,13 @@ export function isMinimaxGeoRoute(
  * 地理路由的**可操作**提示文案（用户照着这一句就能自救）。
  *
  * ⚠️ 必须同时给出**三条**信息，缺一条用户就卡住：
- * ① 发生了什么（上游按出口 IP 把请求判成了中国区）；
- * ② 怎么自查（先确认自己的出口 IP 到底在哪 —— 否则用户会怀疑是插件坏了）；
- * ③ 两条出路（面板里的 XFF 设置 / 用代理改变出口 IP）。
+ * ① 发生了什么（上游按出口 IP 把请求判成了中国区，且**内网 / 无法解析的地址同样**会被判成）；
+ * ② 不是凭据问题（否则用户会去重登、换 key —— 这是本仓历史上最常见的误判方向）；
+ * ③ 出路（用代理改变出口 IP，并点名三个入口）。
+ *
+ * ⚠️ 2026-12-26（#305）改写时**删掉了原先的「自查出口 IP」那句**：那条建议让用户去第三方
+ * 站点看自己的 IP，对「公司内网/本机代理」的人反而加深困惑（他们会看到 127.0.0.1）。
+ * 现在的口径是「被判成中国区」+「内网也会」，不再要求用户自查。
  *
  * ⚠️⚠️ **文案不能写死"中国大陆"**（真实缺陷，2026-10-17 审计发现）：
  * 判据只是「IP 被判成中国」，而实测**内网 IP（`127.0.0.1` / `10.0.0.1` / `::1`）
@@ -704,17 +629,16 @@ export function isMinimaxGeoRoute(
  *   ⚠️⚠️ **必须透传它**（2026-10-17 自查发现的真实缺陷）：
  *   `geoRouted` 只表示「这次请求**经历过** 307」，**不表示失败原因就是地理路由**。
  *   实测反例：`307 → 402 insufficient_balance_error` 时，旧实现把文案整个换成
- *   地理路由说明 ⇒ 用户看到的全是「去填 IP / 走代理」，而**「去充值」这个唯一
+ *   地理路由说明 ⇒ 用户看到的全是「走代理」，而**「去充值」这个唯一
  *   有效动作彻底消失**（用户会一直折腾网络，永远不知道账号没钱）。
  *   ⇒ 有业务错误原文时，**它必须出现在文案里**。
  */
 export function describeMinimaxGeoRoute(detail?: string): string {
-  const base = 'MiniMax 国际站按**出口 IP 所在区域**分流：当前出口 IP 被判成中国区'
+  const base = 'MiniMax Code (国际版) 按**出口 IP 所在区域**分流：当前出口 IP 被判成中国区'
     + '（内网或无法解析的地址也会被判成中国区），请求已被重定向到中国站 —— '
     + '这不是凭据问题。'
-    + '建议先确认本机出口 IP（例如浏览器打开 ifconfig.me），然后二选一：'
-    + '① 在 Jet Hub 的「MiniMax Code (国际版)」面板里填写一个海外 IP'
-    + '（X-Forwarded-For）；② 用代理把出口 IP 改到海外。'
+    + '请通过代理把出口 IP 切换到海外：可在右上角「渠道代理」、账号卡片「代理」'
+    + '或「设置 → 网络与代理」配置代理。'
   const trimmed = typeof detail === 'string' ? detail.trim() : ''
   if (trimmed.length === 0) return base
   // ⚠️ 业务错误放**前面**：它才是用户当下要做的事（例如余额不足要去充值）。

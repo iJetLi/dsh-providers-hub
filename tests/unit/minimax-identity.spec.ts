@@ -21,7 +21,7 @@
  * | 站点 | 结果 |
  * |---|---|
  * | 国内站 `agent.minimax.cn` | 200、`statusInfo.code=0`、`name="MiniMax000001"` |
- * | 国际站 `agent.minimax.io` | 200、`code=0`、`name="8fsmz"`（**必须带海外 XFF**） |
+ * | 国际站 `agent.minimax.io` | 200、`code=0`、`name="8fsmz"` |
  *
  * ## ⚠️⚠️ 两站的「参数缺失」失败形态**完全不同**（本文件的核心判据来源）
  *
@@ -35,21 +35,7 @@
  *   `realUserID` 可采信（非空且非哨兵 `"0"`）**：缺 `biz_id` 时两者都不满足仍被拒绝，
  *   合法账号上游昵称偶发为空时凭可采信的 `realUserID` 仍采信身份（issue #275）。
  *
- * ## ⚠️⚠️ 国际站必须带 `X-Forwarded-For`（本文件第二组用例守它）
- *
- * `agent.minimax.io` 对**所有**路径按来源 IP 国别返 `307 → agent.minimaxi.com`：
- * 大陆出口**恒 307**，而跨 origin 跟随会**剥掉 `Authorization`** ⇒ 第二跳无凭据
- * ⇒ **401**。实测（2026-10-23）：
- *
- * ```
- * 仅 Bearer            → 307 → agent.minimaxi.com → 401
- * XFF=114.114.114.114  → 307 → 同上 → 401      ← 中国 IP 照样被踢
- * XFF=8.8.8.8          → 200（不重定向）name="8fsmz"      ✅
- * XFF=1.1.1.1          → 200（不重定向）name="8fsmz"      ✅
- * ```
- *
- * ⇒ 必须走 `minimaxFetch`（它保凭据跟随 + 传输级重试），且头必须经
- *   `minimaxHeadersFor`（国际站才附 XFF）。
+ * ⇒ 传输必须走 `minimaxFetch`（它保凭据跟随 + 传输级重试）。
  */
 import { describe, expect, it, vi } from 'vitest'
 import { fetchMinimaxUserIdentity, MINIMAX_USERINFO_PATH } from '../../src/minimax-identity.js'
@@ -134,7 +120,7 @@ describe('★★ MiniMax 账号身份读取（issue IKP8UA）', () => {
     expect(identity, '错误码响应不得被当成有效身份').toBeUndefined()
   })
 
-  it('★ 401（国际站无 XFF 被 307 到中国站后）⇒ 取不到，且不抛错', async () => {
+  it('★ 401（国际站被 307 到中国站后）⇒ 取不到，且不抛错', async () => {
     const fetcher = vi.fn(async () => new Response('', { status: 401 }))
     await expect(
       fetchMinimaxUserIdentity(CRED, fetcher as never, MINIMAX_INTL),
@@ -165,33 +151,6 @@ describe('★★ MiniMax 账号身份读取（issue IKP8UA）', () => {
     expect(calls[0], '端点路径不对').toContain(MINIMAX_USERINFO_PATH)
     expect(calls[0], '缺 device_platform ⇒ 400 code=2').toContain('device_platform=web')
     expect(calls[0], '缺 biz_id ⇒ 200 但数据错').toContain('biz_id=3')
-  })
-
-  /**
-   * ★★ **只对国际站附 XFF**（给国内站附 = 伪造来源，纯增风险）。
-   */
-  it('★★ 国际站带 XFF 时必须附上该头', async () => {
-    const seen: Array<Record<string, string>> = []
-    const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
-      seen.push(Object.fromEntries(new Headers(init.headers as never).entries()))
-      return jsonResponse(INTL_OK)
-    })
-    await fetchMinimaxUserIdentity(CRED, fetcher as never, MINIMAX_INTL, '8.8.8.8')
-    expect(
-      seen[0]?.['x-forwarded-for'] ?? seen[0]?.['X-Forwarded-For'],
-      '★★ 国际站漏 XFF ⇒ 恒 307 到中国站 ⇒ 401（真机实测）',
-    ).toBe('8.8.8.8')
-  })
-
-  it('★ 国内站即使传了 XFF 也不得附该头', async () => {
-    const seen: Array<Record<string, string>> = []
-    const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
-      seen.push(Object.fromEntries(new Headers(init.headers as never).entries()))
-      return jsonResponse(CN_OK)
-    })
-    await fetchMinimaxUserIdentity(CRED, fetcher as never, MINIMAX, '8.8.8.8')
-    const hasXff = Object.keys(seen[0] ?? {}).some((k) => k.toLowerCase() === 'x-forwarded-for')
-    expect(hasXff, '★ 给国内站附 XFF 是伪造来源（且无用）').toBe(false)
   })
 
   it('★ 响应里的 userID 也一并返回（供排障，非展示名）', async () => {
@@ -322,7 +281,6 @@ describe('★★ MinimaxAuth.persistLogin 回填身份（登录路径）', () =>
     identityResponse?: unknown
     identityThrows?: boolean
     product?: typeof MINIMAX
-    xff?: string
   } = {}) {
     const { Context } = await import('@deepseek-ai/cordis')
     const { MinimaxAuth } = await import('../../src/minimax-auth.js')
@@ -335,7 +293,6 @@ describe('★★ MinimaxAuth.persistLogin 回填身份（登录路径）', () =>
       resolve: async () => undefined,
       describe: async () => ({ configured: false, writable: true }),
     })
-    ctx.provide('accountPool', { minimaxXff: () => options.xff } as never)
     const auth = new (MinimaxAuth as never as new (c: unknown, o: unknown) => {
       persistLogin: (c: unknown, o: { refName: string; nickname?: string }) => Promise<{ nickname?: string }>
     })(ctx, {
@@ -414,7 +371,7 @@ describe('★★ MinimaxAuth.persistLogin 回填身份（登录路径）', () =>
     expect('real_user_id' in payload).toBe(false)
   })
 
-  it('★★ 国际站：身份查询必须带上池里的 XFF（否则恒 307 → 401）', async () => {
+  it('★★ 国际站：身份查询仍带签名头（Bearer），且不带 X-Forwarded-For', async () => {
     const seen: Array<Record<string, string>> = []
     const { Context } = await import('@deepseek-ai/cordis')
     const { MinimaxAuth } = await import('../../src/minimax-auth.js')
@@ -423,7 +380,6 @@ describe('★★ MinimaxAuth.persistLogin 回填身份（登录路径）', () =>
       set: async () => {}, resolve: async () => undefined,
       describe: async () => ({ configured: false, writable: true }),
     })
-    ctx.provide('accountPool', { minimaxXff: () => '8.8.8.8' } as never)
     const auth = new (MinimaxAuth as never as new (c: unknown, o: unknown) => {
       persistLogin: (c: unknown, o: { refName: string }) => Promise<{ nickname?: string }>
     })(ctx, {
@@ -434,10 +390,8 @@ describe('★★ MinimaxAuth.persistLogin 回填身份（登录路径）', () =>
       },
     })
     const result = await auth.persistLogin(CRED, { refName: 'MINIMAXINTL_ACCOUNT_X' })
-    expect(
-      seen[0]?.['x-forwarded-for'],
-      '★★ 国际站漏池里的 XFF ⇒ 身份查询恒 401 ⇒ 昵称永远拿不到',
-    ).toBe('8.8.8.8')
+    expect(seen[0]?.['authorization']).toBe(`Bearer ${CRED.access_token}`)
+    expect(seen[0]?.['x-forwarded-for']).toBeUndefined()
     expect(result.nickname).toBe('8fsmz')
   })
 })
@@ -461,7 +415,6 @@ describe('★★ MinimaxAuth.repairAccountNicknames（存量自愈）', () => {
     accounts: Array<{ id: string; credentialRef: string; nickname: string }>
     identityOf?: (token: string) => unknown
     product?: typeof MINIMAX
-    xff?: string
   }) {
     const { Context } = await import('@deepseek-ai/cordis')
     const { MinimaxAuth } = await import('../../src/minimax-auth.js')
@@ -476,7 +429,6 @@ describe('★★ MinimaxAuth.repairAccountNicknames（存量自愈）', () => {
       set: async () => {},
       describe: async () => ({ configured: true, writable: true }),
     })
-    ctx.provide('accountPool', { minimaxXff: () => options.xff } as never)
     const auth = new (MinimaxAuth as never as new (c: unknown, o: unknown) => {
       repairAccountNicknames: (pool: unknown) => Promise<string[]>
     })(ctx, {
@@ -541,8 +493,8 @@ describe('★★ MinimaxAuth.repairAccountNicknames（存量自愈）', () => {
     expect(updates[0]?.id).toBe('minimax-b')
   })
 
-  it('★★ 国际站自愈必须带池里的 XFF（否则恒 307 → 401，自愈永远失败）', async () => {
-    const seen: string[] = []
+  it('★★ 国际站自愈走 minimaxFetch（不带 X-Forwarded-For，凭据照常带）', async () => {
+    const seen: Array<Record<string, string>> = []
     const { Context } = await import('@deepseek-ai/cordis')
     const { MinimaxAuth } = await import('../../src/minimax-auth.js')
     const ctx = new Context() as never as { provide: (n: string, v: unknown) => void }
@@ -550,13 +502,16 @@ describe('★★ MinimaxAuth.repairAccountNicknames（存量自愈）', () => {
       resolve: async () => ({ value: JSON.stringify({ access_token: 'tk', refresh_token: 'r', token_type: 'Bearer' }) }),
       set: async () => {}, describe: async () => ({ configured: true, writable: true }),
     })
-    ctx.provide('accountPool', { minimaxXff: () => '8.8.8.8' } as never)
     const auth = new (MinimaxAuth as never as new (c: unknown, o: unknown) => {
       repairAccountNicknames: (p: unknown) => Promise<string[]>
     })(ctx, {
       product: MINIMAX_INTL,
       fetchImpl: async (_url: string, init: RequestInit) => {
-        seen.push(new Headers(init.headers as never).get('x-forwarded-for') ?? '(无)')
+        const h = new Headers(init.headers as never)
+        seen.push({
+          authorization: h.get('authorization') ?? '',
+          xff: h.get('x-forwarded-for') ?? '(无)',
+        })
         return jsonResponse(INTL_OK)
       },
     })
@@ -564,7 +519,8 @@ describe('★★ MinimaxAuth.repairAccountNicknames（存量自愈）', () => {
       listAccounts: async () => [{ id: 'minimaxintl-1', credentialRef: 'MINIMAXINTL_ACCOUNT_A', nickname: 'minimaxintl-1' }],
       updateAccount: async () => {},
     })
-    expect(seen[0], '★★ 国际站自愈漏 XFF ⇒ 恒 401 ⇒ 昵称永远修不好').toBe('8.8.8.8')
+    expect(seen[0]?.authorization).toBe('Bearer tk')
+    expect(seen[0]?.xff).toBe('(无)')
   })
 
   /**

@@ -15,6 +15,9 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const UUID_V5_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
 const PRODUCT = {
+  // `id` 必填（PR #311 双审把它从可选改必填：可选会给 `pickFetch` 留一条
+  // 静默回落 `globalThis.fetch` 的口子，而那正是本 PR 在消的东西）。
+  id: 'qwenwork',
   gatewayBaseUrl: 'https://gateway.qwenwork.test',
   clientVersion: '2.9.1',
   userAgent: 'QwenWork/2.9.1 (Windows; x64)',

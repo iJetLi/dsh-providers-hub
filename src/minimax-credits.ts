@@ -37,7 +37,7 @@ import {
   MINIMAX_SIGNIN_STATUS_PATH,
   type MinimaxProduct,
 } from './minimax-product.js'
-import { describeMinimaxGeoRoute, minimaxFetch, minimaxHeadersFor, type MinimaxCredential } from './minimax.js'
+import { describeMinimaxGeoRoute, minimaxFetch, minimaxHeaders, type MinimaxCredential } from './minimax.js'
 import { getChannelFetcher } from './channel-http-client.js'
 import { roundCredits, type CheckinStatus, type ClaimOutcome, type CreditBalance, type CreditPackage } from './credits.js'
 import { buildMinimaxSignedSigninRequest, MINIMAX_CHECKIN_UNAVAILABLE_CODE } from './minimax-signin.js'
@@ -328,7 +328,6 @@ async function requestEnvelope(
   init: { method: string; body?: string },
   fetcher: typeof fetch,
   product: MinimaxProduct,
-  xff: string | undefined,
 ): Promise<EnvelopeResult> {
   try {
     // ⚠️ 签到两个端点必须发官方客户端签名形态（2026-12-16 实测：裸请求假成功、
@@ -347,13 +346,9 @@ async function requestEnvelope(
     // ⚠️ 这里返回的是**构造器**：`minimaxFetch` 每跳调用一次，保证跟随重定向时
     // 凭据被**重新附上**（fetch 自动跟随会剥掉 Authorization，issue IKMEVG）。
     const buildInit = (): RequestInit => {
-      // ⚠️ 走 `minimaxHeadersFor`：国际站会附上用户设置的 `X-Forwarded-For`
-      //（绕开 Akamai 按出口 IP 的地理分流，见 `src/minimax.ts` 的 `withMinimaxXff`）。
-      const headers = minimaxHeadersFor(credential, xff, product.id)
+      const headers = minimaxHeaders(credential)
       if (signedSignin.kind === 'signed') {
         // 官方签名头：yy / x-timestamp / x-signature / User-Agent: MiniMaxCode。
-        // Authorization 与 Accept 已由 minimaxHeadersFor 设置，这里只补官方头；
-        // 国际站的 X-Forwarded-For 仍保留。
         for (const name of ['Accept', 'Content-Type', 'User-Agent', 'yy', 'x-timestamp', 'x-signature']) {
           const value = signedSignin.headers.get(name)
           if (value !== null) headers.set(name, value)
@@ -414,8 +409,8 @@ async function requestEnvelope(
      * 与「凭据真失效」**逐字同形**（本机实测），拿它判会把「换个网络就能用」
      * 误报成「请重新登录」（用户重登一百次也没用）。
      *
-     * ⚠️ 只在**真的失败**时用这条文案：若用户设了可用的 XFF、请求成功，
-     * `geoRouted` 为 false（根本没 307），不会走到这里。
+     * ⚠️ 只在**真的失败**时用这条文案：请求成功时 `geoRouted` 为 false
+     *（根本没 307），不会走到这里。
      *
      * ⚠️⚠️ **必须把真实业务错误一起传进去**（自查发现的真实缺陷）：
      * `geoRouted` 只说明「这次请求经历过 307」，**不说明失败原因就是它**。
@@ -568,9 +563,8 @@ export async function fetchMinimaxSigninStatus(
   credential: MinimaxCredential,
   fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
-  xff?: string,
 ): Promise<CheckinStatus | null> {
-  const detailed = await fetchMinimaxSigninStatusDetailed(credential, fetcher, product, xff)
+  const detailed = await fetchMinimaxSigninStatusDetailed(credential, fetcher, product)
   return detailed.status
 }
 
@@ -595,7 +589,6 @@ export async function fetchMinimaxSigninStatusDetailed(
   credential: MinimaxCredential,
   fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
-  xff?: string,
 ): Promise<{ status: CheckinStatus | null; error?: string }> {
   const url = withTimezone(
     product.apiHost,
@@ -603,7 +596,7 @@ export async function fetchMinimaxSigninStatusDetailed(
     resolveMinimaxTimezoneId(),
   )
   const effectiveFetcher = fetcher ?? getChannelFetcher(product.id)
-  const result = await requestEnvelope(url, credential, { method: 'GET' }, effectiveFetcher, product, xff)
+  const result = await requestEnvelope(url, credential, { method: 'GET' }, effectiveFetcher, product)
   if (!result.ok) return { status: null, error: result.message }
   const panel = parseMinimaxSigninPanel(unwrapEnvelopeData(result.payload))
   if (panel === undefined) {
@@ -624,7 +617,6 @@ export async function claimMinimaxDailyCheckin(
   credential: MinimaxCredential,
   fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
-  xff?: string,
 ): Promise<ClaimOutcome> {
   const url = withTimezone(
     product.apiHost,
@@ -632,7 +624,7 @@ export async function claimMinimaxDailyCheckin(
     resolveMinimaxTimezoneId(),
   )
   const effectiveFetcher = fetcher ?? getChannelFetcher(product.id)
-  const result = await requestEnvelope(url, credential, { method: 'POST', body: '{}' }, effectiveFetcher, product, xff)
+  const result = await requestEnvelope(url, credential, { method: 'POST', body: '{}' }, effectiveFetcher, product)
   if (!result.ok) {
     return { kind: 'failed', code: result.code, message: result.message }
   }
@@ -720,9 +712,8 @@ export async function fetchMinimaxCreditBalance(
   credential: MinimaxCredential,
   fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
-  xff?: string,
 ): Promise<CreditBalance | null> {
-  const detailed = await fetchMinimaxCreditBalanceDetailed(credential, fetcher, product, xff)
+  const detailed = await fetchMinimaxCreditBalanceDetailed(credential, fetcher, product)
   return detailed.balance
 }
 
@@ -738,7 +729,6 @@ export async function fetchMinimaxCreditBalanceDetailed(
   credential: MinimaxCredential,
   fetcher?: typeof fetch,
   product: MinimaxProduct = MINIMAX,
-  xff?: string,
 ): Promise<{ balance: CreditBalance | null; error?: string }> {
   /**
    * ★★★ **必须带 `page_size`**（issue #141，2026-11-23 用户报障）。
@@ -807,9 +797,9 @@ export async function fetchMinimaxCreditBalanceDetailed(
    *    这样最坏情况退化成修复前的样子，不会比修复前更差。
    */
   const effectiveFetcher = fetcher ?? getChannelFetcher(product.id)
-  let result = await requestEnvelope(sizedUrl, credential, { method: 'GET' }, effectiveFetcher, product, xff)
+  let result = await requestEnvelope(sizedUrl, credential, { method: 'GET' }, effectiveFetcher, product)
   if (!result.ok) {
-    result = await requestEnvelope(bareUrl, credential, { method: 'GET' }, effectiveFetcher, product, xff)
+    result = await requestEnvelope(bareUrl, credential, { method: 'GET' }, effectiveFetcher, product)
   }
   if (!result.ok) return { balance: null, error: result.message }
   // ⚠️ 余额响应是**平铺**的（`details` / `total_count` 与 `base_resp` 同级，

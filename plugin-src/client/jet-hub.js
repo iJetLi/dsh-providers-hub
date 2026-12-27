@@ -3277,172 +3277,6 @@ function StatusDot({ ok, title }) {
  * - **请求记录**（`cline.requestLog`）：失败以 RPC 错误抛出（本地流水不会
  *   部分失败），故 catch 后显示原因并保留空表。
  */
-/**
- * MiniMax 国际站「绕过分流」设置弹窗（Gitee issue IKMEVG，2026-10-17）。
- *
- * ## 它解决什么
- *
- * `agent.minimax.io`（国际站数据面）会按**出口 IP 所在国家**把中国大陆来源
- * `307` 重定向到 `agent.minimaxi.com`（中国站）。于是大陆网络下：
- *
- * - 国际站账号的**签到 / 积分**请求被导到中国站 ⇒ 中国站不认国际站 token
- *   ⇒ `401 {"error":"invalid access token"}` ⇒ 面板显示「余额查询失败」；
- * - 同一现象也发生在**推理**上（模型「连接测试失败」）。
- *
- * ⇒ 用户看到的是「授权不成功」，实际凭据完全正常，只是**地理位置被分流**。
- *
- * ## 本弹窗给什么
- *
- * 一个输入框填**海外 IP**（如 `8.8.8.8`），后端会把它作为
- * `X-Forwarded-For` 附到国际站请求上，让上游判定为海外来源。
- *
- * ## ⚠️ 三条刻意的产品取舍
- *
- * 1. **默认不填**（空串 = 不附头）。附 `X-Forwarded-For` 本质是**声明一个并非
- *    本机的来源 IP**；上游那条规则是区域路由策略（账单/合规都基于它），
- *    默认伪造来源不该是产品的默认行为。
- * 2. **文案里先给「代理」这条更正当的路**。改出口 IP 是真话；
- *    伪造头是应急手段。文案不藏这一点。
- * 3. **保存后回读后端归一值**：非法输入（主机名 / 逗号链 / 含换行）会被后端
- *    归一成空，UI 立刻显示「未设置」—— 静默保存一个坏值是最糟的形态。
- */
-function MinimaxXffPanel({ rpcCall, value, onSaved, onClose }) {
-  const mounted = React.useRef(true);
-  React.useEffect(() => () => { mounted.current = false; }, []);
-
-  const [draft, setDraft] = React.useState(value ?? '');
-  const [busy, setBusy] = React.useState(false);
-  const [notice, setNotice] = React.useState(null); // { kind: 'ok' | 'bad', text }
-
-  /**
-   * 保存：后端会校验 + 归一，回传**实际生效值**。
-   *
-   * ⚠️ 不能用 `draft` 直接当生效值显示：用户可能填了 `my.proxy.example`，
-   * 后端归一成空串（只接受 IP 字面量）。那时必须让用户**当场看见**没生效。
-   *
-   * @param override 显式要保存的值（「清除设置」按钮传空串）。
-   *   ⚠️ 存在理由是**避开 React 状态异步**：`setDraft('')` 之后立刻读 `draft`
-   *   仍是旧值，只靠状态会让「清除」把旧值又存回去。
-   */
-  const save = async (override) => {
-    const payloadValue = typeof override === 'string' ? override : draft
-    setBusy(true);
-    setNotice(null);
-    try {
-      const res = await rpcCall('minimax.setXff', { xff: payloadValue });
-      if (!mounted.current) return;
-      const next = typeof res?.xff === 'string' ? res.xff : '';
-      setDraft(next);
-      onSaved(next);
-      setNotice(next === ''
-        ? { kind: 'ok', text: '已清除：后续请求不附 X-Forwarded-For（将按真实出口 IP 分流）。' }
-        : { kind: 'ok', text: `已保存并生效：${next}` });
-    } catch (caught) {
-      if (!mounted.current) return;
-      // ⚠️ 后端对非法值返回 `bad-request`（含原因），**原样显示** —— 那句原因
-      //    （「只接受 IPv4 / IPv6 字面量」）就是用户唯一能自救的线索。
-      //
-      // ⚠️⚠️ **必须把 draft 回滚到后端真值 `value`**（真实缺陷，2026-10-17 审计打穿）：
-      //    后端现在是「非法即不写」，故 `value` 仍是**上次成功保存的值**。
-      //    若不回滚，「清除设置」失败（或任何保存失败）后输入框停在空/错的值，
-      //    而实际生效值没变 ⇒ 用户看到界面与真实状态不一致，
-      //    正是这次修复要消灭的那个症状（从「不清后端」缩小到「失败分支不清 UI」）。
-      setDraft(value ?? '');
-      setNotice({
-        kind: 'bad',
-        text: (caught instanceof Error ? caught.message : String(caught))
-          + `（当前生效值未改动：${value === '' ? '未设置' : value}）`,
-      });
-    } finally {
-      if (mounted.current) setBusy(false);
-    }
-  };
-
-  return React.createElement('div', {
-    className: 'dim-jh-modalOverlay',
-    onClick: (event) => { if (event.target === event.currentTarget) onClose(); },
-  },
-  React.createElement('div', {
-    className: 'dim-jh-modal',
-    role: 'dialog',
-    'aria-modal': 'true',
-    'aria-label': 'MiniMax 国际站分流设置',
-  },
-  React.createElement('div', { className: 'dim-jh-modalHead' },
-    React.createElement('div', { className: 'dim-jh-modalTitle' },
-      React.createElement('strong', null, 'MiniMax 国际站分流设置')),
-    React.createElement('div', { className: 'dim-jh-modelPanelActions' },
-      React.createElement('button', {
-        className: 'dim-jh-btn',
-        onClick: onClose,
-      }, '关闭'))),
-  React.createElement('div', { className: 'dim-jh-modalBody' },
-    // ── 原因说明 ──
-    React.createElement('div', { className: 'dim-jh-hint' },
-      'MiniMax 国际站的服务器按**出口 IP 所在国家**分流：中国大陆 IP 会被'
-      + '重定向到中国站，从而出现「余额查询失败」「模型不可用」，'
-      + '而凭据本身是好的。'),
-    // ── 两条出路（先给更正当的那条）──
-    React.createElement('div', { className: 'dim-jh-hint' },
-      '① 推荐：用代理把出口 IP 改到海外（此时无需本设置）；'
-      + '② 应急：在下面填一个海外 IP，让请求被判为海外来源。'),
-    // ── 输入 ──
-    React.createElement('div', { className: 'dim-jh-field' },
-      React.createElement('label', { className: 'dim-jh-fieldLabel', htmlFor: 'dim-jh-minimax-xff' },
-        'X-Forwarded-For（留空 = 不伪造来源）'),
-      React.createElement('input', {
-        id: 'dim-jh-minimax-xff',
-        className: 'dim-jh-input',
-        type: 'text',
-        value: draft,
-        spellCheck: false,
-        autoComplete: 'off',
-        placeholder: '例如 8.8.8.8（只接受 IPv4 / IPv6）',
-        disabled: busy,
-        onChange: (event) => setDraft(event.target.value),
-        onKeyDown: (event) => { if (event.key === 'Enter' && !busy) void save(); },
-      })),
-    // ── 结果 / 错误 ──
-    notice !== null
-      ? React.createElement('div', {
-          className: 'dim-jh-hint',
-          style: notice.kind === 'bad' ? { color: 'var(--dim-danger, #e5534b)' } : undefined,
-        }, notice.text)
-      : null,
-    // ── 风险说明（必须显式写出来）──
-    React.createElement('div', { className: 'dim-jh-hint' },
-      '⚠️ 该值是**声明一个并非本机的来源 IP**，仅在应急时使用；'
-      + '上游若改为不信任该头，本设置会失效（届时仍会如实报错，不会假装成功）。'),
-    // ── 操作 ──
-    React.createElement('div', { className: 'dim-jh-modalActions' },
-      React.createElement('button', {
-        className: 'dim-jh-btn',
-        'data-kind': 'primary',
-        disabled: busy,
-        onClick: () => void save(),
-      }, busy ? '保存中…' : '保存'),
-      /**
-       * ⚠️ 「清除设置」**必须真的落盘**，不能只清输入框。
-       *
-       * 初版写的是 `onClick: () => setDraft('')` —— 只改了本地草稿，
-       * 后端仍是旧值。用户点完看到输入框空了，会以为已经关掉绕过分流，
-       * 而实际请求**仍在带 XFF**（症状：他以为改回了正常行为，其实没有）。
-       * ⇒ 这里直接调后端清空并回读，语义与「保存空值」完全一致。
-       */
-      React.createElement('button', {
-        className: 'dim-jh-btn',
-        disabled: busy || (draft === '' && value === ''),
-        /**
-         * ⚠️ **不要在这里 `setDraft('')`**（2026-10-17 审计指出的细节）：
-         * `save('')` 成功后会回读 `next` 并 `setDraft(next)`；失败时 catch 会把
-         * draft 回滚到真值 `value`。若这里先清空，一旦失败就会出现
-         * 「输入框空、实际仍带 XFF」的不一致。
-         */
-        onClick: () => { void save(''); },
-      }, '清除设置'),
-    ))));
-}
-
 function ClineQuotaPanel({ rpcCall, onClose }) {
   const mounted = React.useRef(true);
   React.useEffect(() => () => { mounted.current = false; }, []);
@@ -4524,9 +4358,9 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
         className: 'dim-jh-btn dim-jh-ledgerExport', onClick: exportEntries,
         disabled: visibleEntries.length === 0, title: '导出当前筛选后的请求明细 CSV',
       }, '导出明细'));
-    if (visibleEntries.length === 0) return React.createElement('div', { key: 'entries' }, toolbar,
+    if (visibleEntries.length === 0) return React.createElement('div', { key: 'entries', className: 'dim-jh-ledgerSection dim-jh-ledgerEntriesSection' }, toolbar,
       React.createElement('div', { className: 'dim-jh-empty' }, '没有符合当前筛选条件的请求。'));
-    return React.createElement('div', { key: 'entries' }, toolbar,
+    return React.createElement('div', { key: 'entries', className: 'dim-jh-ledgerSection dim-jh-ledgerEntriesSection' }, toolbar,
       // ⚠️ 明细表包在**滚动容器**里：9 列是固定像素宽（合计约 912px），
       //    窄屏放不下时横向滚动而不是压缩各列 —— 压缩会把 9 列一起挤变形
       //    （数字列对不齐、模型名断成三行），比横向滚动更糟。
@@ -4830,7 +4664,6 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
           }, phase === 'loading' ? '读取中…' : '刷新'),
           React.createElement('button', {
             className: 'dim-jh-btn',
-            'data-kind': 'primary',
             onClick: onClose,
           }, '完成'))),
       React.createElement('p', {
@@ -6223,28 +6056,6 @@ function ProviderPanel({
     return () => { alive = false; };
   }, [canLockPermanent, provider]);
 
-  /**
-   * 读取 MiniMax 国际站的 `X-Forwarded-For` 设置（issue IKMEVG）。
-   *
-   * ⚠️ **只在 `minimaxintl` 面板读**：其它 provider 的后端分支没有这个能力，
-   * 无条件请求会在控制台留下必然失败的报错（与积分能力矩阵同一教训）。
-   */
-  React.useEffect(() => {
-    if (provider !== 'minimaxintl') return undefined;
-    let alive = true;
-    void (async () => {
-      try {
-        const res = await rpcCall('minimax.getXff', {});
-        if (!alive) return;
-        setMinimaxXff(typeof res?.xff === 'string' ? res.xff : '');
-      } catch (caught) {
-        // 读失败不阻塞面板：保持空串（= 不附头，与后端缺省一致）。
-        console.error('[jet-hub] load minimax xff failed:', caught);
-      }
-    })();
-    return () => { alive = false; };
-  }, [provider]);
-
   /** 切换锁定状态（持久化）。 */
   const togglePermanentLock = async () => {
     if (!canLockPermanent) return;
@@ -6346,15 +6157,6 @@ function ProviderPanel({
    * ⚠️ 关闭即卸载 ⇒ 每次打开重新读一次当前值（不缓存，与后端「每次现读」一致）。
    */
   const [showWindowModal, setShowWindowModal] = React.useState(false);
-  /**
-   * MiniMax 国际站绕地理分流用的 `X-Forwarded-For`（issue IKMEVG）。
-   *
-   * ⚠️ 只有 `minimaxintl` 面板读它。空串 = 未设置（不附头）。
-   * ⚠️ 挂载时读一次即可：它是**面板级配置**，不会因账号变化而变化；
-   *    但保存后会立即用后端回传的归一值刷新（非法输入会被归一成空）。
-   */
-  const [minimaxXff, setMinimaxXff] = React.useState('');
-  const [showMinimaxXff, setShowMinimaxXff] = React.useState(false);
 
   /**
    * 一键领取当前 provider 下全部已启用账号的每日签到积分。
@@ -7160,7 +6962,7 @@ function ProviderPanel({
         return;
       }
       await loadAccounts();
-      setProbeNotice({ tone: 'ok', text: `已从本机浏览器导入${provider === 'magicrewintl' ? 'MagiCrew 国际版' : '超级麦吉'}账号。`, details: [] });
+      setProbeNotice({ tone: 'ok', text: `已从本机浏览器导入${provider === 'magicrewintl' ? 'MagiCrew (国际版)' : '超级麦吉'}账号。`, details: [] });
     } catch (caught) {
       // ⚠️ 错误**留在弹窗内**（同 submitOpencodeEntry）：把整个账号列表切成
       //    错误态会让用户刚看的说明与失败原因一起消失，只能刷新重试。
@@ -8371,6 +8173,10 @@ function ProviderPanel({
         },
       },
       React.createElement('span', { className: 'dim-jh-providerSwitchThumb' }))),
+      provider === 'minimaxintl'
+        ? React.createElement('div', { className: 'dim-jh-probeNotice' },
+            'MiniMax Code (国际版) 按出口 IP 所在国家/地区分流：出口 IP 被判成中国区（内网或无法解析的地址同样会被判成中国区）时，请求会被重定向到中国站，导致「余额查询失败」「模型不可用」（凭据本身正常）。请通过「渠道代理」、账号卡片「代理」或「设置 → 网络与代理」将出口切换至海外 IP。')
+        : null,
       // ⚠️ 2026-10-26 用户要求「信息应该在按钮行上方行，而不是下方行」：
       //    面板级状态提示（探测结果 / 锁定状态 / 领取结果 / 新手任务 / 登录链接 /
       //    补偿卡片）此前是 section 的直接子节点，排在 panelHead **之后** ⇒
@@ -8865,7 +8671,6 @@ function ProviderPanel({
         //    「将刷新积分按钮移动到新建账号右边」）。改前它在「一键领取积分」左侧，
         //    与「新建账号」隔了两个按钮 —— 两者同属「让本页数据变新」的动作，
         //    挨在一起比夹在领取/重测中间更顺手。
-        //    ⚠️ 它必须仍在 minimaxintl 的「国际站分流设置」之前：那个是排障入口。
         canLoadCredits
           // ⚠️ **只显示刷新图标**（用户 2026-10-26 要求「将刷新积分按钮改为图标」）。
           //    与「删除」那枚图标按钮同一套约束：
@@ -8900,31 +8705,6 @@ function ProviderPanel({
             // 环形箭头：缺口圆 + 端点箭头（顺时针方向）
             React.createElement('path', { d: 'M21 12a9 9 0 1 1-3.2-6.9' }),
             React.createElement('path', { d: 'M21 3v5h-5' })))
-          : null,
-        /**
-         * ⚠️ **只给 MiniMax 国际版**（issue IKMEVG）：它的数据面
-         * `agent.minimax.io` 按**出口 IP 国别**把中国大陆来源 307 到中国站，
-         * 于是大陆网络下国际站账号永远拿不到数据面（与 token 有效性无关）。
-         * 这里给一个入口让用户填海外 IP 绕开该分流。
-         *
-         * ⚠️ 其它 provider 一律不渲染（多一个永远无效的按钮只会让用户困惑）。
-         *
-         * ⚠️ **位置必须在「+ 新建账号」之后**（2026-10-17 用户要求
-         * 「minimax国际版的新建账号放在国际站分流之前」）：新建账号是**主操作**，
-         * 分流设置是**排障用的次要入口** —— 次要项排在主操作前面会让用户
-         * 先看到「分流设置」而不是「怎么加账号」。
-         */
-        provider === 'minimaxintl'
-          ? React.createElement('button', {
-              className: 'dim-jh-btn',
-              'data-kind': minimaxXff !== '' ? 'primary' : undefined,
-              title: 'MiniMax 国际站的服务器会按**出口 IP 所在国家**决定把你路由到哪个站：'
-                + '中国大陆 IP 会被 307 重定向到中国站，表现为「余额查询失败 / 模型不可用」。'
-                + '\n\n在此填写一个**海外 IP**（如 8.8.8.8）即可让请求被判为海外来源、留在国际站。'
-                + '\n留空 = 不伪造来源（推荐先用代理改变出口 IP，那是更正当的方式）。'
-                + `\n\n当前：${minimaxXff === '' ? '未设置' : minimaxXff}`,
-              onClick: () => setShowMinimaxXff(true),
-            }, minimaxXff !== '' ? '国际站分流：已绕过' : '国际站分流设置')
           : null,
         // ⚠️ 「供应商开关」**不在这里** —— 它在标题行（见 panelHead 开头那段
         //    注释）。2026-11-06 用户明确「是上面一行，图标，不是文字」，
@@ -9480,8 +9260,7 @@ function ProviderPanel({
                   : {}),
                 // ⚠️ **MiniMax 国际站也要「代理」按钮**：`agent.minimax.io` 按出口
                 // IP 国别分流，大陆来源会被 307 到中国站 ⇒ 与「凭据失效」同形的
-                // 401。给它配一个海外出口是根治手段（既有的 X-Forwarded-For
-                // 只是声明来源 IP，上游不认即失效）。
+                // 401。给它配一个海外出口是根治手段。
                 // ⚠️ 同样**刻意分成独立回调**：它读的是 `minimaxIntlProxy` 字段、
                 // 调 `minimaxintl.*` 端点，与上面两家共用会互相清掉配置。
                 ...(provider === 'minimaxintl'
@@ -9565,15 +9344,6 @@ function ProviderPanel({
       ? React.createElement(ClineQuotaPanel, {
           rpcCall,
           onClose: () => setShowQuota(false),
-        })
-      : null,
-    // MiniMax 国际站分流设置弹窗（issue IKMEVG）：覆盖层，独立 state。
-    showMinimaxXff
-      ? React.createElement(MinimaxXffPanel, {
-          rpcCall,
-          value: minimaxXff,
-          onSaved: (next) => setMinimaxXff(next),
-          onClose: () => setShowMinimaxXff(false),
         })
       : null,
     /**
@@ -9913,7 +9683,8 @@ function MagicrewImportModal({ provider, error, busy, onSubmit, onBrowse, onClos
       React.createElement('div', { className: 'dim-jh-modalActions' },
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: !!busy,
           onClick: () => { if (onSubmit) onSubmit(); },
         }, busy ? '处理中…' : '导入'),
@@ -9975,7 +9746,8 @@ function BaizhiLoginModal({ error, busy, onBrowse, onManual, onClose }) {
       React.createElement('div', { className: 'dim-jh-modalActions' },
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: !!busy,
           onClick: () => {
             if (onBrowse) onBrowse();
@@ -10002,7 +9774,7 @@ function BaizhiLoginModal({ error, busy, onBrowse, onManual, onClose }) {
   );
 }
 function MonkeycodeLoginModal({ provider, error, busy, onBrowse, onManual, onClose }) {
-  const siteName = provider === 'monkeycodeintl' ? 'MonkeyCode 国际站' : 'MonkeyCode';
+  const siteName = provider === 'monkeycodeintl' ? 'MonkeyCode (国际版)' : 'MonkeyCode';
   return React.createElement('div', {
       className: 'dim-jh-modalOverlay',
       onClick: (e) => {
@@ -10032,7 +9804,8 @@ function MonkeycodeLoginModal({ provider, error, busy, onBrowse, onManual, onClo
       React.createElement('div', { className: 'dim-jh-modalActions' },
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: !!busy,
           onClick: () => {
             if (onBrowse) onBrowse();
@@ -11638,7 +11411,6 @@ function GatewayPanel({ status, busy, notice, onToggle, onToggleAllowLan, onRelo
       }, '刷新'),
       React.createElement('button', {
         className: 'dim-jh-btn',
-        'data-kind': 'primary',
         onClick: onClose,
       }, '完成'))),
   React.createElement('div', { className: 'dim-jh-modalBody' },
@@ -14953,7 +14725,42 @@ export function JetHubPage({ rpcCall }) {
               : null,
             React.createElement('p', { className: 'dim-jh-settingsNote' },
               '开启后思考更充分，但思考 token 计入输出、与正文共享额度，'
-              + '长回答更早触顶、首字更慢。感觉太慢可以关掉这一项。')))));
+              + '长回答更早触顶、首字更慢。感觉太慢可以关掉这一项。')),
+          // ⑥ analyzeImage 识图工具总开关（2026-12-26 用户要求）。
+          //
+          // ⚠️ 与「渠道原生搜索」同构：不做乐观更新、读取失败降级为默认值
+          //（开）并给出失败提示（与思考强度同一取向）、切换失败回读对齐。
+          React.createElement('div', { className: 'dim-jh-settingsSection' },
+            React.createElement('div', { className: 'dim-jh-settingsSectionTitle' }, 'analyzeImage 识图工具'),
+            React.createElement('label', {
+              className: analyzeImageFailed
+                ? 'dim-jh-settingsToggleLine dim-jh-settingsToggleLineFailed'
+                : 'dim-jh-settingsToggleLine',
+              title: (analyzeImageFailed
+                ? '⚠️ 开关状态读取失败（多为宿主还在运行旧代码），当前显示的是默认值（开启）。'
+                  + '请完全退出并重新打开 DSH 后再试。'
+                : 'analyzeImage：让纯文本模型也能看图的识图工具（图片经识图模型两段式中转）。'
+                  + '关闭后该工具全局不启用：所有渠道的工具表都不再注入它，模型看不到也无法调用。'),
+            },
+              React.createElement('input', {
+                type: 'checkbox',
+                className: 'dim-jh-switch',
+                checked: analyzeImageOn,
+                // 与「渠道原生搜索」同取向：读取失败时**不禁用**，让用户仍能切一次
+                //（切一次成功就说明宿主其实是新的，失败提示自然消失）。
+                disabled: analyzeImageBusy,
+                onChange: (event) => void toggleAnalyzeImage(event.target.checked),
+              }),
+              React.createElement('span', { className: 'dim-jh-settingsToggleText' },
+                '启用 analyzeImage 识图工具（让纯文本模型也能看图）')),
+            analyzeImageFailed
+              ? React.createElement('div', { className: 'dim-jh-settingsInlineFail', role: 'alert' },
+                '⚠️ 读取不到开关状态（宿主可能仍在运行旧代码）。请完全退出并重新打开 DSH。')
+              : null,
+            React.createElement('p', { className: 'dim-jh-settingsNote' },
+              '开（默认）：codearts 的纯文本模型可以借助该工具识图，与现在的行为一致。'
+              + '关：工具全局不启用 —— 所有渠道发给上游的工具表不再包含 analyzeImage，'
+              + '模型看不到它；已注册的直调路径也会被明确拒绝。')))));
           // 模型同步已移到「网关」面板（2026-11-11，用户实测设置在弹窗里找不到）：
           // 同步的就是网关的模型目录，入口跟着目录走才符合直觉。
   }
@@ -15080,6 +14887,55 @@ export function JetHubPage({ rpcCall }) {
   }, [rpcCall, loadReasoningDefaultStatus]);
 
   React.useEffect(() => { void loadReasoningDefaultStatus(); }, [loadReasoningDefaultStatus]);
+
+  /**
+   * 「analyzeImage 识图工具」总开关（2026-12-26 用户要求）。
+   *
+   * 与 {@link toggleNativeSearch} / `toggleReasoningDefault` **逐字同构**：
+   * 不做乐观更新、读取失败降级为默认值（开）并标记失败、切换失败时回读一次
+   * 与服务端对齐。
+   *
+   * ⚠️ 默认 `true` 而不是 `false`：本功能先于开关上线，读取未回来之前显示「开」
+   * 才与用户此刻的实际体验一致（显示「关」会让他以为功能已经没了）。
+   */
+  const [analyzeImageOn, setAnalyzeImageOn] = React.useState(true);
+  const [analyzeImageBusy, setAnalyzeImageBusy] = React.useState(false);
+  const [analyzeImageFailed, setAnalyzeImageFailed] = React.useState(false);
+
+  const loadAnalyzeImageStatus = React.useCallback(async () => {
+    try {
+      const res = await rpcCall('analyzeImage.getEnabled', {});
+      if (!mounted.current) return;
+      setAnalyzeImageOn(res?.enabled !== false);
+      setAnalyzeImageFailed(false);
+    } catch (caught) {
+      // ⚠️ 宿主可能还是旧代码（没有这条 RPC）⇒ 记 warn 并保留默认「开」，
+      //    不要弹错误：功能本身照常在跑（旧宿主里它是硬编码开启的）。
+      console.warn('[jet-hub] load analyzeImage status failed:', caught);
+      if (!mounted.current) return;
+      setAnalyzeImageOn(true);
+      setAnalyzeImageFailed(true);
+    }
+  }, [rpcCall]);
+
+  const toggleAnalyzeImage = React.useCallback(async (nextEnabled) => {
+    setAnalyzeImageBusy(true);
+    try {
+      const res = await rpcCall('analyzeImage.setEnabled', { enabled: nextEnabled });
+      if (!mounted.current) return;
+      setAnalyzeImageOn(res?.enabled !== false);
+      setAnalyzeImageFailed(false);
+    } catch (caught) {
+      console.error('[jet-hub] toggle analyzeImage failed:', caught);
+      if (!mounted.current) return;
+      // 保留原状态：重新拉一次以确保与服务端一致。
+      await loadAnalyzeImageStatus();
+    } finally {
+      if (mounted.current) setAnalyzeImageBusy(false);
+    }
+  }, [rpcCall, loadAnalyzeImageStatus]);
+
+  React.useEffect(() => { void loadAnalyzeImageStatus(); }, [loadAnalyzeImageStatus]);
 
   /**
    * 「新建账号时自动打开浏览器授权页」开关的写入（2026-11-23）。

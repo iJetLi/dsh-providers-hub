@@ -571,7 +571,7 @@ const QODER_FALLBACK_MODELS: readonly QoderFallbackModel[] = [
 /** Qoder provider 配置（国际版）。 */
 export const QODER: QoderProduct = {
   id: 'qoder',
-  displayName: 'Qoder',
+  displayName: 'Qoder (国际版)',
   authBase: 'https://qoder.com',
   openApiBase: 'https://openapi.qoder.sh',
   inferBase: 'https://api2-v2.qoder.sh',
@@ -728,13 +728,13 @@ const QODER_CN_FALLBACK_MODELS: readonly QoderFallbackModel[] = [
   { id: 'mmodel', name: 'MiniMax-M2.7', contextWindow: 200_000, priceFactor: 0.2 },
 ]
 
-/** Qoder provider 配置（**中国版**）。 */
+/** Qoder provider 配置（**国内站**，展示名不带地域后缀；国际版为 `Qoder (国际版)`）。 */
 export const QODER_CN: QoderProduct = {
   // ⚠️ id 不带连字符：它同时是 cordis 服务名（`qodercnAuth`）、LLM 路由名
   // （`llm-qodercn`）与凭据 ref 前缀（`QODERCN_ACCESS_TOKEN`）的组成部分，
   // 带连字符会让服务名不符合 camelCase 惯例。
   id: 'qodercn',
-  displayName: 'Qoder (中国版)',
+  displayName: 'Qoder',
   // E4：CN endpoint-cache.json + asar `environments.prod`（website/auth/collaboration
   // 三个都指向 qoder.cn，openApi 指向 openapi.qoder.com.cn）。
   authBase: 'https://qoder.cn',

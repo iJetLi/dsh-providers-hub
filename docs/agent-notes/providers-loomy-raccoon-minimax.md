@@ -1751,6 +1751,14 @@ raccoon 在 `51ded6a` 修了这处，**loomy 当时未同步**（同一次审计
 
 #### 解法：面板可设 `X-Forwarded-For`（默认关闭）
 
+> ⚠️ **本节描述的功能已于 2026-12-26（#305）整体移除**：`minimaxXff` 落盘字段、
+> `minimax.getXff/setXff` RPC、`MinimaxXffPanel` 面板、`withMinimaxXff` /
+> `minimaxHeadersFor` / `minimaxInferHeadersFor` 全部删除；地理分流检测
+> （`isMinimaxGeoRoute` / `onGeoRoute` / `describeMinimaxGeoRoute`）**保留**。
+> 现在的解法是**用三级代理换真实海外出口**（全局「网络与代理」/ 页头「渠道代理」/
+> 账号卡片「代理」），渠道页顶部有常驻说明。本章其余内容保留为**历史记录**，
+> 不要照着它去实现「伪造 XFF」。
+
 `state.json` 新增 `minimaxXff` → 面板按钮「国际站分流设置」（**只对
 `minimaxintl` 渲染**）→ RPC `minimax.getXff` / `minimax.setXff`。
 
@@ -2066,7 +2074,7 @@ x-signature = md5(String(Math.floor(nowMs / 1000)) + "I*7Cf%WZ#S&%1RlZJ&C2" + ra
 ```
 
 `requestEnvelope()` 只对 `signin/status` 与 `signin/claim` 走签名形态；`credit/details`
-等其余端点逐字保持原 Bearer 请求。国际站 `X-Forwarded-For` 照旧保留。
+等其余端点逐字保持原 Bearer 请求。~~国际站 `X-Forwarded-For` 照旧保留。~~（**已于 #305 移除**：国际站不再附该头，改由代理换真实出口；见上方「解法」小节的迁移标记）
 
 **2026-12-17 审计跟进（已修）**：
 

@@ -227,10 +227,6 @@ export interface ProviderAccountEntry {
    * 中国站 `agent.minimaxi.com`，而中国站不认国际站 token ⇒ 报出与「凭据失效」
    * **逐字同形**的 401（issue IKMEVG）。本字段存在的理由就是换一个海外出口。
    *
-   * ⚠️ 与既有的 `X-Forwarded-For` 设置（`pool.minimaxXff()`）**互补而非替代**：
-   * XFF 只是**声明**一个海外 IP（上游若不信任该头即失效），本字段是**真正**
-   * 改出口。两者可叠加。
-   *
    * ⚠️ 与 `geminiProxy` / `opencodeProxy` **刻意分成三个字段**：三家语义不同
    * （分份额度 / 能不能连通 / 绕地理分流），共用会让「清掉一家」连带清掉别家。
    *
@@ -2412,6 +2408,30 @@ export interface RpcNativeSearchSetEnabledResponse {
   enabled: boolean
 }
 
+/** RPC: 「analyzeImage 识图工具」总开关的读取响应。 */
+export interface RpcAnalyzeImageGetEnabledResponse {
+  /**
+   * `true`（默认）= `analyzeImage` 按既有行为注册并注入 codearts 文本模型的路由；
+   * `false` = 工具全局不启用（逐请求从所有渠道的工具表里摘掉，execute 兜底拒绝）。
+   */
+  enabled: boolean
+}
+
+/** RPC: 「analyzeImage 识图工具」总开关写入请求。 */
+export interface RpcAnalyzeImageSetEnabledRequest {
+  enabled: boolean
+}
+
+/**
+ * RPC: 「analyzeImage 识图工具」总开关写入响应。
+ *
+ * ⚠️ 回传的是**落盘后重读的值**，不是请求里的值 —— 与 `gateway.setEnabled`
+ * 同取向：客户端一律以后端回传为准，不做乐观更新。
+ */
+export interface RpcAnalyzeImageSetEnabledResponse {
+  enabled: boolean
+}
+
 /** RPC: 「ZCode 会话负载均衡」开关的读取响应。 */
 export interface RpcSessionBalanceGetEnabledResponse {
   /**
@@ -2711,27 +2731,6 @@ export interface RpcPanelEntrySetRequest {
  */
 export interface RpcPanelEntrySetResponse {
   entry: PanelEntry
-}
-
-/**
- * RPC: MiniMax 国际站 `X-Forwarded-For` 设置的读取响应（issue IKMEVG）。
- *
- * ⚠️ `xff` 是**归一后的实际值**，空串表示「未设置 / 不附头」。
- * 客户端照它渲染输入框 —— 不要用用户输入的原文（非法值会被归一成空）。
- */
-export interface RpcMinimaxXffResponse {
-  /** 当前生效的 `X-Forwarded-For`；`''` = 不附头（走真实出口 IP）。 */
-  xff: string
-}
-
-/**
- * RPC: MiniMax 国际站 `X-Forwarded-For` 设置的写入请求。
- *
- * ⚠️ **空串表示清除**（回到「不附头」），不是「设成空值头」——
- * 空值的 `X-Forwarded-For` 在 Akamai 侧与不附头等价，但会污染上游日志。
- */
-export interface RpcMinimaxXffRequest {
-  xff: string
 }
 
 /**

@@ -172,7 +172,7 @@ describe('③ 积分路径也必须走该账号的出口', () => {
   })
 
   it('⚠️ 两个 createProviderCredits 调用点都接了 geminiFetchFor', () => {
-    // ⚠️ 与 minimaxXff（IKMEVG）同型：只接一处 ⇒ 「面板能刷新、聚合折算却失败」。
+    // ⚠️ 只接一处 ⇒ 「面板能刷新、聚合折算却失败」。
     expect(indexSource, 'index.ts 的 creditsTable 没接').toMatch(/geminiFetchFor:\s*geminiFetchForAccount/)
     expect(rpcSource, 'jet-hub-rpc.ts 的 credits 表没接')
       .toMatch(/geminiFetchFor:\s*\(accountId\) => geminiFetchForAccount\(accountId\)/)

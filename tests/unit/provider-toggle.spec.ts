@@ -16,6 +16,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url))
 const source = readFileSync(resolve(HERE, '../../plugin-src/client/jet-hub.js'), 'utf8')
 const styles = readFileSync(resolve(HERE, '../../plugin-src/client/jet-hub-styles.js'), 'utf8')
+const proxyModalSource = readFileSync(resolve(HERE, '../../plugin-src/client/opencode-proxy-modal.js'), 'utf8')
 /**
  * 候选行**来源角标**的纯函数模块。
  *
@@ -429,32 +430,37 @@ describe('供应商开关的接线（源码级回归）', () => {
     expect(source).toContain('`已关闭 (${sections.closed.length})`')
   })
 
-  /**
-   * ⚠️ **按钮顺序：新建账号必须排在「国际站分流」之前**
-   * （2026-10-17 用户要求「minimax国际版的新建账号放在国际站分流之前」）。
-   *
-   * 理由：新建账号是**主操作**，分流设置是**排障用的次要入口**。
-   * 次要项排在主操作前面，会让用户先看到「分流设置」而不是「怎么加账号」。
-   *
-   * ⚠️ 判据用**位置先后**而不是「字符串包含」——后者对顺序完全不敏感，
-   * 把两个按钮调换位置它照样绿（本仓库记过「源码级断言必须锚定片段」）。
-   *
-   * ⚠️ 2026-10-26 起「新建账号」是**纯图标按钮**（文字收进 title/aria-label），
-   *    源码里不再有 `+ 新建账号` 这个字面量 ⇒ 锚点换成它唯一的接线特征
-   *    `newAccountAsksChannel(provider)` 的 onClick 判据。
-   *    这里断言的是**两个片段在同一段 headerActions 里的先后**，不是整份源码
-   *    里字符串谁先出现（`国际站分流设置` 在 title 文案里也出现过一次，
-   *    用裸 indexOf 会取到错误的那个位置）。
-   */
-  it('★★ minimaxintl 面板里「+ 新建账号」排在「国际站分流设置」之前', () => {
-    const newAccountAt = source.indexOf('if (newAccountAsksChannel(provider)) setPendingLogin(false)')
-    const xffAt = source.indexOf("'国际站分流设置'")
-    expect(newAccountAt, '找不到「+ 新建账号」的渲染点').toBeGreaterThan(-1)
-    expect(xffAt, '找不到「国际站分流设置」的渲染点').toBeGreaterThan(-1)
-    expect(
-      newAccountAt,
-      '「+ 新建账号」必须排在「国际站分流设置」之前（主操作在前、排障入口在后）',
-    ).toBeLessThan(xffAt)
+  it('★★ 移除国际站分流设置弹窗，并在 minimaxintl 页头顶部常驻地理分流说明', () => {
+    expect(source, '旧的「国际站分流设置」按钮/弹窗入口必须移除').not.toContain('国际站分流设置')
+    expect(source, 'MinimaxXffPanel 组件必须移除').not.toContain('MinimaxXffPanel')
+    expect(source, '不得再读取 minimax.getXff').not.toContain('minimax.getXff')
+    expect(source, '不得再写入 minimax.setXff').not.toContain('minimax.setXff')
+
+    const start = source.indexOf("React.createElement('div', { className: 'dim-jh-panelHead' }")
+    expect(start, '找不到 panelHead 容器').toBeGreaterThan(-1)
+    const titleRow = source.indexOf("className: 'dim-jh-panelTitleRow'", start)
+    const actions = source.indexOf("className: 'dim-jh-headerActions'", start)
+    expect(titleRow, '找不到标题行').toBeGreaterThan(start)
+    expect(actions, '找不到按钮组').toBeGreaterThan(titleRow)
+    const head = source.slice(start, actions)
+    const noticeAt = head.indexOf("provider === 'minimaxintl'")
+    expect(noticeAt, 'panelHead 里必须为 minimaxintl 渲染常驻说明').toBeGreaterThan(-1)
+    expect(noticeAt, '说明必须排在标题行之后、按钮组之前').toBeGreaterThan(titleRow - start)
+    const noticeEnd = head.indexOf(': null', noticeAt)
+    expect(noticeEnd, '找不到 minimaxintl 说明的结束点').toBeGreaterThan(noticeAt)
+    const notice = head.slice(noticeAt, noticeEnd)
+    expect(notice, '说明必须复用 .dim-jh-probeNotice 且作为直接子节点')
+      .toMatch(/^provider === 'minimaxintl'\s*\?\s*React\.createElement\('div',\s*\{\s*className: 'dim-jh-probeNotice'\s*\}/)
+    expect(notice, '说明不得设 data-tone').not.toContain("'data-tone'")
+    expect(notice, '说明必须提及地理分流与代理配置')
+      // PR #317 统一展示名：与 `src/minimax.ts` 的 `describeMinimaxGeoRoute` 同口径
+      .toMatch(/MiniMax Code \(国际版\) 按出口 IP 所在国家\/地区分流/)
+    expect(notice, '说明必须给出代理出口切换路径')
+      .toContain('请通过「渠道代理」、账号卡片「代理」或「设置 → 网络与代理」将出口切换至海外 IP。')
+    expect(notice, '说明不得出现 Markdown 星号').not.toContain('**')
+    expect(notice, '说明不得提及 X-Forwarded-For').not.toContain('X-Forwarded-For')
+    expect(proxyModalSource, '代理弹窗不得再引导旧的国际站分流设置').not.toContain('国际站分流设置')
+    expect(proxyModalSource, '代理弹窗不得再提及 X-Forwarded-For').not.toContain('X-Forwarded-For')
   })
 
   /**
@@ -462,8 +468,7 @@ describe('供应商开关的接线（源码级回归）', () => {
    *   「新建账号按钮改为图标」+「模型按钮移动到新建账号左边改为图标+模型」。
    *
    * 顺序契约：**模型列表 → 新建账号 → 刷新积分**。
-   * 三条都跟「本页有什么 / 怎么让本页变新」有关，挨在一起；而 minimaxintl 的
-   * 「国际站分流设置」是排障入口，必须排在它们之后。
+   * 三条都跟「本页有什么 / 怎么让本页变新」有关，挨在一起。
    *
    * ⚠️ 锚点必须选**唯一**的接线特征：
    *    - 模型列表：`aria-label': '模型列表'`（弹窗标题里也有「模型列表」三字，

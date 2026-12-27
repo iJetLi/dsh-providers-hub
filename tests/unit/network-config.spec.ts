@@ -114,7 +114,7 @@ describe('network-config：YAML/ENV 启动期加载、fail-fast 校验与三级�
       // ⚠️ **不传 `env`**：让实现自己去拿默认来源（就是 `process.env`）——
       // 只有这样才可能暴露「偷读进程环境」。
       const cfg = loadNetworkConfig({ home: dir })
-      for (const channel of ['gemini', 'opencode', 'qoder', 'monkeycodeintl', 'workbuddy']) {
+      for (const channel of ['gemini', 'opencode', 'qoder', 'monkeycodeintl', 'workbuddy', 'qwenworkintl', 'autoclawintl']) {
         const route = resolveEffectiveProxy(cfg, channel, '', {
           targetUrl: 'https://example.invalid/v1/models',
         })
@@ -174,6 +174,8 @@ describe('network-config：YAML/ENV 启动期加载、fail-fast 校验与三级�
       'agnescodeintl',
       'todayintl',
       'magicrewintl',
+      'qwenworkintl',
+      'autoclawintl',
     ])
   })
 
@@ -258,11 +260,55 @@ channels:
     expect(r6.source).toBe('default')
     if (r6.mode === 'proxy') expect(r6.proxy.url).toBe('http://10.0.0.1:8000')
 
-    // 7. 国内渠道（codearts/qodercn/monkeycode/minimax/doubao/buddy）绝不继承全局 defaults.proxy，始终直连
-    for (const domestic of ['codearts', 'qodercn', 'monkeycode', 'minimax', 'doubao', 'buddy']) {
+    const r6Qw = resolveEffectiveProxy(cfg, 'qwenworkintl', 'any', { targetUrl: 'https://gateway.qwenwork.ai/api/desktop/chat-modes' })
+    expect(r6Qw.mode).toBe('proxy')
+    expect(r6Qw.source).toBe('default')
+    if (r6Qw.mode === 'proxy') expect(r6Qw.proxy.url).toBe('http://10.0.0.1:8000')
+
+    // 7. 国内渠道（codearts/qodercn/monkeycode/minimax/doubao/buddy/qwenwork/autoclaw）绝不继承全局 defaults.proxy，始终直连
+    for (const domestic of ['codearts', 'qodercn', 'monkeycode', 'minimax', 'doubao', 'buddy', 'qwenwork', 'autoclaw']) {
       const rd = resolveEffectiveProxy(cfg, domestic, 'any', { targetUrl: 'https://api.example.cn' })
       expect(rd).toEqual({ mode: 'direct', source: 'none', forcedDirect: false })
     }
+  })
+
+  it('autoclawintl 三级优先级（账号 > 渠道 > 全局）生效，国内站 autoclaw 严格直连', () => {
+    const dir = makeTempConfigDir(`
+defaults:
+  proxy: http://10.0.0.1:8000
+channels:
+  autoclawintl:
+    proxy: http://10.0.0.2:8002
+    accounts:
+      acc-proxy: socks5://10.0.0.3:1080
+      acc-direct: direct
+`)
+    const cfg = loadNetworkConfig({ home: dir, env: {} })
+    const rAccount = resolveEffectiveProxy(cfg, 'autoclawintl', 'acc-proxy', { targetUrl: 'https://autoglm-api.autoglm.ai' })
+    expect(rAccount.mode).toBe('proxy')
+    expect(rAccount.source).toBe('account')
+    if (rAccount.mode === 'proxy') expect(rAccount.proxy.url).toBe('socks5://10.0.0.3:1080')
+
+    const rDirect = resolveEffectiveProxy(cfg, 'autoclawintl', 'acc-direct', { targetUrl: 'https://autoglm-api.autoglm.ai' })
+    expect(rDirect).toEqual({ mode: 'direct', source: 'account', forcedDirect: true })
+
+    const rChannel = resolveEffectiveProxy(cfg, 'autoclawintl', 'acc-other', { targetUrl: 'https://autoglm-api.autoglm.ai' })
+    expect(rChannel.mode).toBe('proxy')
+    expect(rChannel.source).toBe('channel')
+    if (rChannel.mode === 'proxy') expect(rChannel.proxy.url).toBe('http://10.0.0.2:8002')
+
+    const dirGlobal = makeTempConfigDir(`
+defaults:
+  proxy: http://10.0.0.1:8000
+`)
+    const cfgGlobal = loadNetworkConfig({ home: dirGlobal, env: {} })
+    const rGlobal = resolveEffectiveProxy(cfgGlobal, 'autoclawintl', 'acc-1', { targetUrl: 'https://autoglm-api.autoglm.ai' })
+    expect(rGlobal.mode).toBe('proxy')
+    expect(rGlobal.source).toBe('default')
+    if (rGlobal.mode === 'proxy') expect(rGlobal.proxy.url).toBe('http://10.0.0.1:8000')
+
+    const cn = resolveEffectiveProxy(cfgGlobal, 'autoclaw', 'acc-1', { targetUrl: 'https://autoglm-acceleration-api.zhipuai.cn' })
+    expect(cn).toEqual({ mode: 'direct', source: 'none', forcedDirect: false })
   })
 
   it('Gemini 全链路域名一致命中渠道代理，且内置回环与 noProxy 命中直连', () => {
@@ -345,11 +391,13 @@ channels:
         C2A_PROXY_MONKEYCODE: 'http://127.0.0.1:7893',
         C2A_PROXY_MINIMAX: 'http://127.0.0.1:7894',
         C2A_PROXY_DOUBAO: 'http://127.0.0.1:7895',
+        C2A_PROXY_QWENWORK: 'http://127.0.0.1:7896',
+        C2A_PROXY_AUTOCLAW: 'http://127.0.0.1:7897',
       },
       logger: { warn: domesticWarn },
     })
-    expect(domesticWarn).toHaveBeenCalledTimes(5)
-    for (const ch of ['codearts', 'qodercn', 'monkeycode', 'minimax', 'doubao']) {
+    expect(domesticWarn).toHaveBeenCalledTimes(7)
+    for (const ch of ['codearts', 'qodercn', 'monkeycode', 'minimax', 'doubao', 'qwenwork', 'autoclaw']) {
       expect(domesticCfg.warnings.some((w) => w.includes(ch) && w.includes('不支持代理'))).toBe(true)
       expect(resolveEffectiveProxy(domesticCfg, ch, 'acc-1', { targetUrl: 'https://api.example.cn' })).toEqual({
         mode: 'direct',

@@ -216,6 +216,8 @@ describe('老契约后端（SettingsStore）', () => {
       nativeWebSearchEnabled: true,
       // save 未携带会话负载均衡开关 → 写出启用（缺省），读回同值。
       sessionBalanceEnabled: true,
+      // save 未携带 analyzeImage 识图工具开关 → 写出启用（缺省），读回同值。
+      analyzeImageEnabled: true,
       // save 未携带严格手动顺序 → 写出空表（= 全部走余额分档，升级前行为）。
       strictManualOrder: {},
       // 分档窗口同理：缺省即空表（= 全部回落环境变量/默认）
@@ -399,6 +401,8 @@ describe('文件后端（FileStore）', () => {
       nativeWebSearchEnabled: true,
       // 会话负载均衡开关缺省启用 —— 与 2026-10-30 要求的方向一致
       sessionBalanceEnabled: true,
+      // analyzeImage 识图工具开关缺省启用 —— 功能先于开关上线，与升级前行为一致
+      analyzeImageEnabled: true,
       // 严格手动顺序缺省空表 —— 与升级前行为一致（余额分档优先）
       strictManualOrder: {},
       // 分档窗口同理：缺省即空表（= 全部回落环境变量/默认）
@@ -962,6 +966,8 @@ describe('文件后端（FileStore）', () => {
       nativeWebSearchEnabled: true,
       // 会话负载均衡开关同理：写盘时缺省即启用，读回同值。
       sessionBalanceEnabled: true,
+      // analyzeImage 识图工具开关同理：写盘时缺省即启用，读回同值。
+      analyzeImageEnabled: true,
       // 严格手动顺序同理：写盘时缺省即空表（= 余额分档优先），读回同值。
       strictManualOrder: {},
       // 分档窗口同理：缺省即空表（= 全部回落环境变量/默认）

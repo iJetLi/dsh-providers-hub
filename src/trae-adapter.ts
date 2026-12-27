@@ -26,6 +26,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { AccountPool } from './account-pool.js'
 import { createModelCatalog, isCatalogFreshFor, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { reasoningRankOf } from './reasoning-ladder.js'
+import { tokensOfText } from './token-estimate.js'
 import { RemoteCatalogGate } from './remote-catalog-gate.js'
 import { broadcastCatalogChanged } from './catalog-broadcast.js'
 import {
@@ -760,27 +761,266 @@ function errorDetail(body: string): string {
  * - `INVALID_REQUEST` 不在宿主默认重试表内、不被 UI 替换文案；`status: 422`
  *   避免下游把 403 当成 key 失效去重登，也避免网关对 5xx 做可重试处理。
  */
-function traeAccessRejectedError(model: string, body: string): LlmError {
+/**
+ * GitHub #303：`access_rejected` 时是否「换一个全新 `conversation_id` 重试一次」（**默认关**）。
+ *
+ * ## 为什么默认关，而不是直接改语义
+ *
+ * #292 已把 `access_rejected` 定成「**快速失败、不刷新 token、不换号、不写冷却**」，
+ * 并用「只应有 1 次上游请求」的用例钉死 —— 早期实现在 403 上先刷 token 再换号，
+ * 一次网关抖动能把整池封一天。
+ *
+ * 而 #303 的报障者给出了新的现场证据：
+ * - 同一 `conversation_id` 继续发 → **立刻** 403 `[U001]`；
+ * - 克隆会话（换 `conversation_id`）→ 能跑一段时间，然后**再次** 403。
+ *
+ * 这指向「**会话级**状态」，而不是请求形状（我按他的计数重放 113 条/184 工具/78 tool_call/
+ * 1.1MB 与 78 条/184 工具，4 个账号 4/4 全 200）。若确实是会话级，那么换成新会话就能恢复。
+ *
+ * 但「克隆会话能用」也可能只是**风控冷却到期**的巧合（他的话是「允许运行一段时间后重新触发」），
+ * 所以这里先做成**显式开关**：报障者可以自己打开验证，证据成立后再评估是否改成默认开。
+ *
+ * 开法：`DSH_TRAE_RETRY_ACCESS_REJECTED_NEW_CONVERSATION=1`（兼容 `true` / `yes`）。
+ * 语义边界（与 `DSH_TRAE_ROTATE_MACHINE_ID` 同风格）：
+ * - **只重试一次**，且只换 `sessionId`（派生新的 `conversation_id` 与 `session_id`）；
+ * - **不刷新 token、不换账号、不写冷却**（#292 的三条铁律一条不动）；
+ * - 重试仍被拒 → 原样抛**第一次**的 `access_rejected` 错误（诊断信息不丢）。
+ */
+export function retryAccessRejectedWithNewConversation(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const raw = (env.DSH_TRAE_RETRY_ACCESS_REJECTED_NEW_CONVERSATION ?? '').trim().toLowerCase()
+  return raw === '1' || raw === 'true' || raw === 'yes'
+}
+
+/** 从 403 响应头里捞出**能跟上游对账**的那几个（GitHub #329 报障者提供）。 */
+function accessRejectedTraceOf(response: Response): string | undefined {
+  const parts: string[] = []
+  // ⚠️ 两种 CDN 链路的头集合不同（火山 `x-dsa-*` / 阿里 `x-alicdn-*` + `Tengine`），
+  //    缺失是常态（GitHub #329 报障者实测），所以**只拼存在的**，不进异常分支。
+  for (const key of [
+    'x-tt-logid',
+    'x-tt-trace-id',
+    'x-dsa-trace-id',
+    'x-dsa-origin-status',
+    'x-alicdn-da-ups-status',
+    'server-timing',
+    'server',
+  ]) {
+    const value = response.headers.get(key)
+    if (value !== null && value.length > 0) parts.push(`${key}=${value}`)
+  }
+  return parts.length === 0 ? undefined : parts.join(' ')
+}
+
+function traeAccessRejectedError(
+  model: string,
+  body: string,
+  shape?: string,
   /**
-   * ⚠️ 尾句必须**区分两代原因**（GitHub #301）。
+   * 上游那几个**可用于对账**的响应头（`x-tt-logid` / `x-dsa-trace-id` /
+   * `x-dsa-origin-status`）。GitHub #329 报障者明确说：我们发的 `X-Request-Id`
+   * 上游**不回显**，能对账的只有这几个（见 `accessRejectedTraceOf`）。
+   */
+  trace?: string,
+): LlmError {
+  /**
+   * ⚠️ 尾句**不能断言单一成因**（GitHub #301 → #329 两次被自己打脸）。
    *
-   * 2026-12-23 那轮（#292）是「旧 `llm_utils_chat` 端点被上游关掉」，出路确实是升级；
-   * 但 2026-12-26 起又出现**新一代** `access_rejected [U002]`：上游网关对
-   * `create_agent_task` 增加了 SDK 请求头校验（缺 `X-Helios` / `X-Medusa` 就 403）。
-   * 对已经是最新版的用户，继续写「请升级到包含此修复的插件版本」会把人引向
-   * 反复升级/重登（本 issue 的报障者就是这样被误导的）。
+   * - 2026-12-23（#292）：旧 `llm_utils_chat` 端点被上游关掉 ⇒ 出路是升级；
+   * - 2026-12-26（#301）：`[U002]` 一度被归因为「缺 `X-Helios` / `X-Medusa` 头」；
+   * - **2026-12-27（#329）实测推翻上述归因**：本机在**已经发全那两颗头**的最新 master 上，
+   *   用 **0 个工具、最小 body（7KB）、4 个账号 × 4 个模型**逐个打，**全部** `403 4011 [U002]`；
+   *   而同一账号打非 chat 端点（`get_resource_upload_url` / `llm_utils_chat`）仍正常回
+   *   业务错（500 / 4001）⇒ **JWT 有效、主机可达，只是 chat 端点被准入拒绝**；
+   *   同一台机几小时前同样的请求是 200 ⇒ 也**不是**「形状/版本/体积」能解释的。
    *
-   * ⇒ 现在统一说「上游请求形状校验」+ 给出反馈所需的三样。**不再提升级**；
+   * ⇒ 文案只陈述**事实**：端点准入拒绝 + 与凭证无关 + 已知「与工具数/体积无关」；
+   *   **不再**写「请求形状校验」这种单一因果断言（会把人引去改工具数或反复升级/重登）。
    *   也不写频率/额度类词（自动续跑判据是纯正则，见上一段注释）。
    */
   return new LlmError(
     `trae: 上游拒绝了该端点的对话请求（模型 ${model}，HTTP 403 ${errorDetail(body)}）。`
-      + '这是上游网关的请求形状校验（不是凭证失效，刷新或重新登录不会恢复）。'
-      + '若本插件已是最新版本，请把「插件版本 / 模型 / 发生时间 / 这条原文」反馈到仓库 issue：'
-      + '上游会不定期收紧请求头或请求体形状，需要对应适配。',
+      + '这是上游对 `create_agent_task` 的**准入拒绝**（`access_rejected`），不是凭证失效 —— '
+      + '刷新或重新登录不会恢复。'
+      // ⚠️ 这段是实测事实，不是猜测（GitHub #329）：0 工具 / 最小 body / 多账号 / 多模型同样被拒
+      //    ⇒ 先把「改工具数、改上下文、升级插件」这三条常见的错误自救方向挡掉。
+      + '已实测「与请求规模无关」的形态：0 个工具、最小请求体、多个账号与多个模型同样被拒，'
+      + '所以不必先去改工具数或上下文。'
+      /**
+       * ⚠️⚠️ **不要再建议「换出口」**（GitHub #329 报障者实测推翻）：
+       * 同一账号同一模型，**只换网络出口**（国内 IPv6 → 另一运营商/另一省份 IPv4）
+       * 结果**一字不差**；而同一出口只把 JWT 换成无效值，上游回 **401 / code 1001**
+       * ⇒ 这条 403 发生在**鉴权通过之后**、进模型之前，是「该账号 × 该端点」的准入判定，
+       * 与出口、与凭证有效性都无关（`x-dsa-origin-status: 403` 还说明它是**回源**拿到的）。
+       * ⇒ 只给两条真正有效的动作 + 对账所需的东西。
+       */
+      + '这是「该账号 × `create_agent_task` 端点」的准入判定（同一账号只换出口/换 IP 结果一致；'
+      + '无效凭证则回 401/1001 ⇒ 403 在鉴权之后）。可试：① 换一个 trae 账号；'
+      + '② 等上游恢复（有账号 12-26 全部 200、次日 07:47 起持续 403，两小时后仍未恢复）。'
+      + (trace === undefined || trace.length === 0 ? '' : `上游对账头：${trace}。`)
+      // ⚠️ 形状摘要（GitHub #303）：`access_rejected` 的 `[U001]` 只在**长会话的真实请求**上
+      //    出现，本机最小请求 / 大 body / 125 工具 / 图片 / 带工具历史的对照**全部 200**
+      //    ⇒ 没有形状摘要时，报障者能给的只有「原文」，第二次仍然无法定位。
+      //    这里只拼**计数与体积**，绝不含任何内容或凭据（body 里 `extra.auth_token` 是 token）。
+      + (shape === undefined || shape.length === 0 ? '' : `请求形状：${shape}。`)
+      + '若本插件已是最新版本，请把「插件版本 / 模型 / 发生时间 / 这条原文（含请求形状与对账头）」'
+      + '反馈到仓库 issue：上游的端点准入策略会不定期变化，需要对照实测记录。',
     'INVALID_REQUEST',
     { status: 422 },
   )
+}
+
+/**
+ * 把一次 `create_agent_task` 请求压成一段**不含内容**的形状摘要（GitHub #303）。
+ *
+ * 只输出计数与体积：消息条数（按角色分解）、工具数、图片数、工具调用条数、
+ * 序列化 body 体积、以及影响上游形状判定的采样参数。
+ * ⚠️ **绝不拼任何 content / 凭据**：body 里 `extra.auth_token` 就是 token。
+ */
+/**
+ * 粗估一次请求的输入 token（`chars / 4`，只用于**判「是不是撞上下文上限」**）。
+ *
+ * ⚠️ 这不是精确 tokenizer：判据只需分档（100k 量级），误差 ±20% 不影响结论。
+ * 口径：messages 的文本 + tool_calls 的 arguments + tools 的 JSON（三者都要算 —— 实测
+ * 工具表本身就占十几 k）。
+ */
+/**
+ * `access_rejected` 但**输入明显超过实测窗口**时的错误（GitHub #303）。
+ *
+ * ⚠️ 必须抛 `CONTEXT_WINDOW_EXCEEDED` 而不是 `INVALID_REQUEST`：宿主只在前者上
+ * 触发溢出压缩并重试（`dsh-compaction-basic` 的 request-error listener 按码分流）；
+ * 后者是终态，用户只能手动开新会话 —— 而报障者的场景（187k 的长会话）**压缩就能救**。
+ */
+function traeContextOverflowError(model: string, body: string, tokens: number): LlmError {
+  return new LlmError(
+    `trae: 输入约 ${Math.round(tokens / 1000)}k token，超过该端点的实测窗口`
+      + `（约 ${Math.round(TRAE_LIKELY_CONTEXT_LIMIT_TOKENS / 1000)}k 起会被上游拒绝：`
+      + `实测 480KB 文本通过、512KB 被拒，HTTP 403 ${errorDetail(body)}）。`
+      + '这不是凭据问题；已按「上下文超限」上报，宿主会自动压缩后重试；'
+      + '若反复出现，请开新会话或减少一次性的长文本/工具结果。',
+    'CONTEXT_WINDOW_EXCEEDED',
+    { status: 413 },
+  )
+}
+
+export function estimateTraeInputTokens(openaiBody: {
+  messages?: unknown
+  tools?: unknown
+}): number {
+  const charsOf = (value: unknown): number => {
+    if (typeof value === 'string') return value.length
+    if (Array.isArray(value)) return value.reduce<number>((sum, item) => sum + charsOf(item), 0)
+    if (value !== null && typeof value === 'object') {
+      return Object.values(value as Record<string, unknown>).reduce<number>((sum, item) => sum + charsOf(item), 0)
+    }
+    return 0
+  }
+  const total = charsOf(openaiBody.messages) + charsOf(openaiBody.tools)
+  return Math.ceil(total / 4)
+}
+
+/**
+ * `create_agent_task` 的**实测**上下文闸门（GitHub #303，2026-12-26 本机复现）。
+ *
+ * 实测（真实 CN 账号、`deepseek-v4.1-flash`、单条 user 消息）：
+ * - 400KB 文本（≈100k tok）→ **200**
+ * - 480KB 文本（≈120k tok）→ **200**
+ * - 512KB 文本（≈128k tok）→ **403 `access_rejected [U001]`**
+ * - 576KB / 640KB / 720KB → 全部 403 `[U001]`
+ *
+ * ⇒ 这个端点的实际上限约 **128k token**，与「声明 1M（Max 模式）」相差一个数量级；
+ *   而报障者的长会话正好跑到 **187k** 才炸，且**换新会话就好了**（与其 A/B 一致）。
+ *
+ * 取 **110k** 作判据（低于 128k 留 15% 余量）：超过它又收到 `access_rejected` 就判
+ * 「大概率是上下文超限」，抛 `CONTEXT_WINDOW_EXCEEDED` —— 宿主的溢出压缩只认这个码
+ * （`dsh-compaction-basic` 的 request-error listener 第一行就按它分流），
+ * 压缩重试能自救；而判成 `INVALID_REQUEST` 是**终态**（宿主不压缩、不重试），
+ * 用户只能手动开新会话。
+ */
+/**
+ * 只估算 **messages** 的 token（不含 tools）。
+ *
+ * ## 为什么要区分（2026-12-27 本机三次对照，把上一轮的结论修正了）
+ *
+ * | 请求 | body | ≈messages token | 结果 |
+ * |---|---|---|---|
+ * | 400KB 文本，8 工具 | 2678KB | ≈100k | 200 |
+ * | 480KB 文本，8 工具 | ≈3.0MB | ≈120k | 200 |
+ * | **512KB 文本，8 工具** | 3421KB | **≈128k** | **403 `[U001]`** |
+ * | 480KB 文本 + **600KB tools** | **4385KB** | ≈120k | **200** |
+ * | 1000KB **tools 全塞满**（messages 只 'hi'） | 1977KB | ≈0k | **200**（≈256k token 也过） |
+ *
+ * ⇒ ① **不是 body 体积闸门**（4.4MB 的请求能过，3.4MB 的被拒）；
+ *   ② **不是总 token 闸门**（25 万 token 的工具表也能过）；
+ *   ③ 是 **messages/query 文本长度**的闸门（480KB 过、512KB 拒）。
+ *
+ * 这同时解释了 GitHub #303 第二位报障者（@Serika987）的数据：他 `usage.inputTokens`
+ * 到 143k 仍成功、163k 的下一步 ~195k 才 403 —— 因为 `inputTokens` **含工具定义**，
+ * 而闸门只看 messages；他的 185 个工具占了那几十 k。
+ *
+ * ⇒ 判据用 messages-only，别把 tools 算进来（算进来会在「工具很多、消息很少」的会话里
+ *   把一次真正的端点拒绝误判成上下文超限，进而触发无谓的压缩）。
+ */
+export function estimateTraeMessageTokens(openaiBody: { messages?: unknown }): number {
+  /**
+   * ⚠️⚠️ **必须按 CJK 加权**（2026-12-27，与 `token-estimate.ts` 同一口径）。
+   *
+   * 原来是纯 `chars / 4`：**中文**被低估 2–4 倍 ⇒ 12 万中文字（≈真实 12 万 token、
+   * 早已越过闸门）估成 3 万，低于阈值 ⇒ 上游 `[U001]` 被归成 `INVALID_REQUEST`
+   * （终态、不压缩），而正确处置是 `CONTEXT_WINDOW_EXCEEDED`（宿主压一次再试）。
+   * 上面 400/480/512KB 的标定是 **ASCII**；对中文，闸门本应更早触发。
+   *
+   * 口径：CJK 1 token/字、其余 4 字符/token —— ASCII 下**逐字节等价**于原来的
+   * `chars / 4`（480KB ⇒ 120000），不改变已标定的英文行为。
+   */
+  const tokensOf = (value: unknown): number => {
+    if (typeof value === 'string') return tokensOfText(value)
+    if (Array.isArray(value)) return value.reduce<number>((sum, item) => sum + tokensOf(item), 0)
+    if (value !== null && typeof value === 'object') {
+      return Object.values(value as Record<string, unknown>).reduce<number>((sum, item) => sum + tokensOf(item), 0)
+    }
+    return 0
+  }
+  return Math.ceil(tokensOf(openaiBody.messages))
+}
+
+export const TRAE_LIKELY_CONTEXT_LIMIT_TOKENS = 110_000
+
+export function summarizeTraeRequestShape(
+  options: { messages?: unknown, tools?: unknown, maxTokens?: number, maxContextWindow?: number, reasoningEffort?: string },
+  bodyLength: number,
+): string {
+  const messages = Array.isArray(options.messages) ? options.messages as Array<Record<string, unknown>> : []
+  const roles: Record<string, number> = {}
+  let images = 0
+  let toolCalls = 0
+  for (const message of messages) {
+    const role = typeof message?.role === 'string' ? message.role : '?'
+    roles[role] = (roles[role] ?? 0) + 1
+    const content = message?.content
+    if (Array.isArray(content)) {
+      for (const block of content as Array<Record<string, unknown>>) {
+        if (block?.type === 'image' || block?.type === 'image_url') images++
+      }
+    }
+    if (Array.isArray(message?.tool_calls)) toolCalls += (message.tool_calls as unknown[]).length
+  }
+  const roleText = Object.entries(roles).map(([k, v]) => `${k}=${v}`).join('/') || 'none'
+  const tools = Array.isArray(options.tools) ? options.tools.length : 0
+  const parts = [
+    `msgs=${messages.length}(${roleText})`,
+    `tools=${tools}`,
+    `imgs=${images}`,
+    `toolCalls=${toolCalls}`,
+    `body=${Math.round(bodyLength / 1024)}KB`,
+  ]
+  if (typeof options.maxTokens === 'number') parts.push(`maxTokens=${options.maxTokens}`)
+  if (typeof options.maxContextWindow === 'number') parts.push(`ctx=${options.maxContextWindow}`)
+  if (typeof options.reasoningEffort === 'string' && options.reasoningEffort.length > 0) {
+    parts.push(`effort=${options.reasoningEffort}`)
+  }
+  return parts.join(' ')
 }
 
 /** HTTP 状态码映射。 */
@@ -1671,6 +1911,9 @@ export class TraeAdapter extends LlmAdapter {
     // 现场执行 transformToSOLOBody（会对 tools/messages 做浅拷贝以防原地改写共享 schema）。
 
     // 4. 发送请求（401/403 时刷新一次凭据后重试；端点级拒绝直接快速失败）
+    /** GitHub #303：只在显式开关打开时，为 `access_rejected` 换一个全新 conversation 重试一次。 */
+    let conversationRetried = false
+    let continueAfterRetry = false
     let response = await this.send(credential, openaiBody, options)
     if (!response.ok && (response.status === 401 || response.status === 403)) {
       // ⚠️ 端点级拒绝与凭证无关（issue #292）：若在这里照旧 refresh + 重发，
@@ -1682,17 +1925,53 @@ export class TraeAdapter extends LlmAdapter {
       //（状态码因此仍保留原始的 401/403）。
       const preRefreshText = await response.text().catch(() => '')
       if (isTraeEndpointRejection(response.status, preRefreshText)) {
-        throw traeAccessRejectedError(options.model, preRefreshText)
+        // GitHub #303（默认关）：与主路径同一条恢复逻辑 —— 换新 conversation 重发一次。
+        if (!conversationRetried && retryAccessRejectedWithNewConversation()) {
+          conversationRetried = true
+          const freshSessionId = `${String(options.sessionId ?? 'session')}#cr${Date.now().toString(36)}`
+            + Math.random().toString(36).slice(2, 8)
+          response = await this.send(credential, openaiBody, {
+            ...options, sessionId: freshSessionId as unknown as typeof options.sessionId,
+          })
+          if (response.ok) {
+            // 成功即跳出 401/403 分支，交给下方主循环消费这条响应。
+            continueAfterRetry = true
+          }
+        }
+        if (!continueAfterRetry) {
+          // GitHub #303：输入明显超过实测窗口 ⇒ 归「上下文超限」（宿主会压缩重试），
+          // 而不是终态的 INVALID_REQUEST。
+          const estimated = estimateTraeMessageTokens(openaiBody)
+          if (estimated >= TRAE_LIKELY_CONTEXT_LIMIT_TOKENS) {
+            throw traeContextOverflowError(options.model, preRefreshText, estimated)
+          }
+        }
+        if (!continueAfterRetry) throw traeAccessRejectedError(
+          options.model, preRefreshText, summarizeTraeRequestShape(
+            {
+              messages: openaiBody.messages,
+              tools: openaiBody.tools,
+              maxTokens: options.maxTokens,
+              reasoningEffort: options.reasoningEffort,
+            },
+            JSON.stringify(openaiBody).length,
+          ),
+          accessRejectedTraceOf(response),
+        )
       }
-      await this.options.refresh()
-      // 与主路径一致：按本模型选号（跳过正在限流的账号）。
-      const refreshed = await this.options.resolveCredential(options.model, options.sessionId)
-      if (refreshed === undefined || refreshed.access_token.length === 0) {
-        throw new LlmError('trae: credential expired and refresh failed', 'AUTH', { status: response.status })
+      // ⚠️ 换会话重试已成功时**必须跳过**下面的 refresh + 重发：否则会把刚才那条 200
+      // 响应白白丢掉（并多刷一次 token）。只有重试仍失败 / 未启用重试时才走 refresh。
+      if (!continueAfterRetry) {
+        await this.options.refresh()
+        // 与主路径一致：按本模型选号（跳过正在限流的账号）。
+        const refreshed = await this.options.resolveCredential(options.model, options.sessionId)
+        if (refreshed === undefined || refreshed.access_token.length === 0) {
+          throw new LlmError('trae: credential expired and refresh failed', 'AUTH', { status: response.status })
+        }
+        credential = refreshed
+        await identifyAccount(credential)
+        response = await this.send(credential, openaiBody, options)
       }
-      credential = refreshed
-      await identifyAccount(credential)
-      response = await this.send(credential, openaiBody, options)
     }
     // 5. 消费 SSE 流（SOLO → OpenAI 转换）
     //
@@ -1749,7 +2028,35 @@ export class TraeAdapter extends LlmAdapter {
         if (isTraePlanLimitBody(text)) kind = 'hard-plan'
         // 端点级拒绝在「有账号池」与「无账号池」两条路径上行为一致：不写冷却、不换号、如实报错。
         if (kind === 'access-rejected' || isTraeEndpointRejection(status, text)) {
-          throw traeAccessRejectedError(options.model, text)
+          /**
+           * GitHub #303（**默认关**，见 {@link retryAccessRejectedWithNewConversation}）：
+           * 报障者实测「同 conversation 立刻 403、克隆会话能跑一段」。若确认是会话级，
+           * 换全新 `conversation_id`（由新 `sessionId` 派生）重发一次就能恢复。
+           * ⚠️ 这里**不刷新 token、不换号、不写冷却** —— #292 的三条铁律保持不变。
+           */
+          if (!conversationRetried && retryAccessRejectedWithNewConversation()) {
+            conversationRetried = true
+            const freshSessionId = `${String(options.sessionId ?? 'session')}#cr${Date.now().toString(36)}`
+              + Math.random().toString(36).slice(2, 8)
+            response = await this.send(credential, openaiBody, { ...options, sessionId: freshSessionId as unknown as typeof options.sessionId })
+            continue
+          }
+          const estimated = estimateTraeMessageTokens(openaiBody)
+          if (estimated >= TRAE_LIKELY_CONTEXT_LIMIT_TOKENS) {
+            throw traeContextOverflowError(options.model, text, estimated)
+          }
+          throw traeAccessRejectedError(
+            options.model, text, summarizeTraeRequestShape(
+            {
+              messages: openaiBody.messages,
+              tools: openaiBody.tools,
+              maxTokens: options.maxTokens,
+              reasoningEffort: options.reasoningEffort,
+            },
+            JSON.stringify(openaiBody).length,
+          ),
+            accessRejectedTraceOf(response),
+          )
         }
         if (this.options.accountPool && shouldRotateTraeAccount(kind)) {
           // 先标记再换号，避免最后一个账号在预算耗尽时漏记。

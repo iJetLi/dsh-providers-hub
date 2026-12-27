@@ -13,8 +13,8 @@
  *    - 代理 URL（`http://` / `https://` / `socks5://` / `socks5h://`，可选 `user:pass@`）：走该代理。
  * 4. **启动期只做格式校验与 fail-fast，绝不做网络可达性探测**：
  *    避免本地 Clash / mihomo 晚于本服务启动时触发容器健康检查失败或无限重启。
- * 5. **诚实边界**：仅 {@link PROXY_SUPPORTED_CHANNELS} 内的 9 个海外渠道支持代理配置；
- *    国内渠道（`codearts`、`qodercn`、`monkeycode`、`minimax`、`doubao` 等）保持严格直连，
+ * 5. **诚实边界**：仅 {@link PROXY_SUPPORTED_CHANNELS} 内的海外渠道支持代理配置；
+ *    国内渠道（`codearts`、`qodercn`、`monkeycode`、`minimax`、`doubao`、`qwenwork`、`autoclaw` 等）保持严格直连，
  *    配置了代理会打印明确 WARN 告警并忽略，也不继承全局默认代理。
  * 6. **脱敏边界**：所有日志、摘要和校验报错都经过 {@link maskProxyPassword} 脱敏。
  */
@@ -26,7 +26,7 @@ import { join } from 'node:path'
 import { normalizeProxy, type NormalizedProxy } from './opencode.js'
 import { maskProxyPassword } from './proxy-mask.js'
 
-/** 本期已接入统一 HTTP Client 与三级代理支持的海外渠道白名单（精确 9 个海外渠道）。 */
+/** 本期已接入统一 HTTP Client 与三级代理支持的海外渠道白名单。 */
 export const PROXY_SUPPORTED_CHANNELS = [
   'gemini',
   'opencode',
@@ -37,6 +37,8 @@ export const PROXY_SUPPORTED_CHANNELS = [
   'agnescodeintl',
   'todayintl',
   'magicrewintl',
+  'qwenworkintl',
+  'autoclawintl',
 ] as const
 
 export type SupportedProxyChannel = typeof PROXY_SUPPORTED_CHANNELS[number]

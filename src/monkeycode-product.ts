@@ -122,7 +122,7 @@ export const MONKEYCODE: MonkeycodeProduct = {
 }
 
 /**
- * MonkeyCode 国际站的产品常量。
+ * MonkeyCode 国际站的产品常量（展示名 `MonkeyCode (国际版)`）。
  *
  * ⚠️ **契约同构但未真机验证**：`proxy.monkeycode-ai.net/v1/models` 实测同样
  * 返回 405（与国内站逐字节一致的行为），`/api/v1/users/models` 同样要求登录，
@@ -132,7 +132,7 @@ export const MONKEYCODE: MonkeycodeProduct = {
  */
 export const MONKEYCODE_INTL: MonkeycodeProduct = {
   id: 'monkeycodeintl',
-  displayName: 'MonkeyCode 国际版',
+  displayName: 'MonkeyCode (国际版)',
   gatewayBaseUrl: 'https://proxy.monkeycode-ai.net/v1',
   gatewayMessagesPath: '/messages',
   platformBaseUrl: 'https://monkeycode-ai.net',
@@ -198,6 +198,16 @@ export const MONKEYCODE_MAX_CONTEXT = 1_048_576
  */
 export const MONKEYCODE_MAX_OUTPUT_TOKENS = 128_000
 
+/**
+ * `monkeycode-basic/deepseek-v4-flash` 的单次输出上限（tokens）。
+ *
+ * 证据（issue #116 报障人直连网关实测）：`max_tokens` = 65,536 回 200，65,537 与
+ * 128,000 均回 502，正文 `InvalidParameter: Range of max_tokens should be [1, 65536]`。
+ *
+ * ⚠️ 只用于这一条：其余 deepseek 条目没有同样的实测，不要顺手套用。
+ */
+export const MONKEYCODE_BASIC_V4_FLASH_MAX_OUTPUT_TOKENS = 65_536
+
 /** 目录条目（内部中间结构，与 `model-catalog.ts` 的 `CatalogEntry` 同形但更窄）。 */
 export interface MonkeycodeModelEntry {
   readonly id: string
@@ -238,13 +248,14 @@ export interface MonkeycodeModelEntry {
  * 而压缩阈值正是由这个字段算的 —— 谎报的代价比少一条进度条大得多。
  *
  * ⚠️ 输出上限（`maxTokens`）的声明策略与窗口**同源**：只在探测过推理通道的
- * deepseek 系上声明 {@link MONKEYCODE_MAX_OUTPUT_TOKENS}；`glm-5` 仍然省略。
+ * deepseek 系上声明 {@link MONKEYCODE_MAX_OUTPUT_TOKENS}（`monkeycode-basic/deepseek-v4-flash`
+ * 例外，见 {@link MONKEYCODE_BASIC_V4_FLASH_MAX_OUTPUT_TOKENS}）；`glm-5` 仍然省略。
  * 这里**不能**沿用「省略最安全」——省略的代价是宿主拿不到默认输出预算，
  * 适配器退回 4096（见该常量的注释），比少一个进度条严重得多。
  */
 export const MONKEYCODE_GATEWAY_MODELS: readonly MonkeycodeModelEntry[] = [
   { id: 'monkeycode-basic/deepseek-flash', name: 'DeepSeek Flash（basic 额度）', contextWindow: MONKEYCODE_MAX_CONTEXT, maxTokens: MONKEYCODE_MAX_OUTPUT_TOKENS },
-  { id: 'monkeycode-basic/deepseek-v4-flash', name: 'DeepSeek V4 Flash（basic 额度）', contextWindow: MONKEYCODE_MAX_CONTEXT, maxTokens: MONKEYCODE_MAX_OUTPUT_TOKENS },
+  { id: 'monkeycode-basic/deepseek-v4-flash', name: 'DeepSeek V4 Flash（basic 额度）', contextWindow: MONKEYCODE_MAX_CONTEXT, maxTokens: MONKEYCODE_BASIC_V4_FLASH_MAX_OUTPUT_TOKENS },
   { id: 'monkeycode-pro/deepseek-flash', name: 'DeepSeek Flash（pro 额度）', contextWindow: MONKEYCODE_MAX_CONTEXT, maxTokens: MONKEYCODE_MAX_OUTPUT_TOKENS },
   { id: 'monkeycode-pro/deepseek-v4-pro', name: 'DeepSeek V4 Pro（pro 额度）', contextWindow: MONKEYCODE_MAX_CONTEXT, maxTokens: MONKEYCODE_MAX_OUTPUT_TOKENS },
   { id: 'monkeycode-ultra/deepseek-v4-pro', name: 'DeepSeek V4 Pro（ultra 额度）', contextWindow: MONKEYCODE_MAX_CONTEXT, maxTokens: MONKEYCODE_MAX_OUTPUT_TOKENS },

@@ -13,7 +13,7 @@
  * 1. 签到两个端点必须带官方设备参数与 `yy` / `x-timestamp` / `x-signature` 头；
  * 2. `yy` 与 `x-signature` 的摘要逐字符合官方 `bQe()`（独立复算，不调被测函数）；
  * 3. `credit/details` 等非签到端点**逐字节不变**（不带签到签名头）；
- * 4. 国际站 `X-Forwarded-For` 仍保留；
+ * 4. 国际站请求不带 `X-Forwarded-For`；
  * 5. 业务码 `1406010471` 翻成可读中文原因，但仍判失败（不虚报成功）。
  * 6. 签名的 `user_id` 优先取 `real_user_id`（官方 `bQe()` 用 `realUserID`），
  *    缺失才回退 `user_id`；两者都缺失时 **fail-closed**（绝不退回裸 Bearer）；
@@ -212,13 +212,13 @@ describe('接线：业务入口真的发出官方签名请求', () => {
     expect(headers.get('x-signature')).toBe(md5(`${Math.floor(Number(unix) / 1000)}${SALT}{}`))
   })
 
-  it('国际站：签名头之外仍保留 X-Forwarded-For', async () => {
+  it('国际站：签名头齐全且不附 X-Forwarded-For', async () => {
     const { seen, fetcher } = recorder(() => json(makePanel()))
-    await fetchMinimaxSigninStatus(CRED, fetcher, MINIMAX_INTL, '8.8.8.8')
+    await fetchMinimaxSigninStatus(CRED, fetcher, MINIMAX_INTL)
     const { url, headers } = seen[0]!
     expect(new URL(url).origin).toBe('https://agent.minimax.io')
     expect(new URL(url).searchParams.get('lang')).toBe('en')
-    expect(headers.get('x-forwarded-for')).toBe('8.8.8.8')
+    expect(headers.get('x-forwarded-for')).toBeNull()
     expect(headers.get('yy')).toMatch(/^[0-9a-f]{32}$/)
     expect(headers.get('x-signature')).toMatch(/^[0-9a-f]{32}$/)
   })

@@ -165,20 +165,11 @@ export type ProviderExpiry = NonNullable<ProviderRuntime['expiry']>
  *    直接 `createProviderExpiry()` 建表验折算值（`aggregate-expiry.spec.ts` /
  *    `officeace-expiry.spec.ts` / `zcode-expiry-exhausted.spec.ts` / …），
  *    给它们全部补参数是无收益的机械改动。省略时不传该 deps 的那几家
- *    （目前只有 minimax 系需要它）走各自「无 xff」的回落路径 ——
- *    那与中国版的实际行为**完全一致**，只对国际站少一层绕行。
+ *    （目前只有 minimax 系需要它）走各自「无代理」的回落路径 ——
+ *    那与中国版的实际行为**完全一致**。
  */
 export interface ProviderExpiryDeps {
   readonly lobsteraiFetchFor?: (id?: string) => typeof fetch
-  /**
-   * MiniMax 国际站的 `X-Forwarded-For` 绕行头（**惰性**读，用户随时可改）。
-   *
-   * ⚠️ **必须惰性**：与 `createProviderCredits` 的同名字段同因 —— 注册时固化
-   *    成一个字符串会让「改设置后不生效」。
-   * ⚠️ 省略 ⇒ `minimaxExpiry` 收 `undefined` ⇒ **中国版行为不变**，
-   *    国际站在被地理分流到中国站时折算失败（那正是 IKMEVG 的形态）。
-   */
-  readonly minimaxXff?: () => string | undefined
   /**
    * MiniMax **国际站**的按账号 fetcher（PR !145 审计 P0 修法）。
    *
@@ -192,9 +183,6 @@ export interface ProviderExpiryDeps {
    *
    * PR !145 的注释自己点了这个症状，却只把 fetcher 接进了选号器
    *（`BuddyBalanceSelector`）与适配器 —— **折算路径一行没改**。
-   *
-   * ⚠️ 与 {@link minimaxXff} 的关系：**两者互补**。XFF 只是「声明」一个海外 IP
-   *（上游不认该头即失效），本字段是**真正**换出口。
    *
    * ⚠️ 必须**惰性**调用（按 `accountId` 现取）：账号可能随时在面板里改代理。
    */
@@ -443,6 +431,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        getChannelFetcher(AUTOCLAW.id, context?.accountId ?? ''),
       ),
     },
     /**
@@ -464,6 +453,7 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+        getChannelFetcher(AUTOCLAW_INTL.id, context?.accountId ?? ''),
       ),
     },
     // ⚠️ **MonkeyCode 国内站 / 国际站 / 百智云**（本 fork 独有，2026-11-02 审查
@@ -629,8 +619,8 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
 /**
  * Qoder 系的折算（**两个产品共用同一个原语**，只换 product 配置）。
  *
- * ⚠️ 与 {@link buddyFamilyExpiry} 逐字同形：本家没有 XFF / 地理分流需求
- *    （两站各自有独立域名且互不 307），故**不**像 minimax 那样多一个透传参数。
+ * ⚠️ 与 {@link buddyFamilyExpiry} 逐字同形：本家没有地理分流需求
+ *    （两站各自有独立域名且互不 307）。
  *
  * ⚠️ `context.cachedBalance` **在每次折算时现读**（不是建表时固化）：
  *    与 `createProviderCredits` 的同名字段同一纪律。
@@ -656,15 +646,11 @@ function qoderFamilyExpiry(product: QoderProduct, deps: ProviderExpiryDeps): Pro
 /**
  * MiniMax 系的折算（**两个产品共用同一个原语**，只换 product 配置）。
  *
- * ⚠️ 与 {@link buddyFamilyExpiry} 的关键差别：本家还要透传 `deps.minimaxXff`。
+ * ⚠️ 与 {@link buddyFamilyExpiry} 的关键差别：本家按 `accountId` 取出口代理。
  *    国际站按出口 IP 做地理分流（`agent.minimax.io` 307 到中国站，而中国站
  *    不认国际站 token ⇒ `401 invalid access token`，与「凭据真失效」逐字同形，
- *    issue IKMEVG）⇒ 不带 xff 时国际站账号的折算**恒失败**，该渠道在聚合轮换里
- *    被静默剔除（面板却还能正常刷新 —— 两条链路各走各的 xff 取值）。
- *
- * ⚠️ `deps.minimaxXff` **在每次折算时现读**（不是建表时固化成一个字符串）：
- *    用户随时可能在设置里改 XFF，固化会让改动不生效（与 `createProviderCredits`
- *    的同名字段同一纪律）。
+ *    issue IKMEVG）⇒ 不带代理时国际站账号的折算**恒失败**，该渠道在聚合轮换里
+ *    被静默剔除（面板却还能正常刷新）。
  */
 function minimaxFamilyExpiry(product: MinimaxProduct, deps: ProviderExpiryDeps): ProviderExpiry {
   return {
@@ -674,7 +660,6 @@ function minimaxFamilyExpiry(product: MinimaxProduct, deps: ProviderExpiryDeps):
       context?.cachedBalance === undefined
         ? undefined
         : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
-      deps.minimaxXff?.(),
       /**
        * ⚠️ **按账号取出口**（PR !145 审计 P0 修法）。
        *

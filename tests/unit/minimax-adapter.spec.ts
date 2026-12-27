@@ -296,7 +296,7 @@ describe('stream', () => {
       expect(error?.code, '402 必须仍是 QUOTA_EXCEEDED —— 否则用户不知道要去充值')
         .toBe('QUOTA_EXCEEDED')
       // 文案仍要解释地理路由（两者共存，不是互相覆盖）
-      expect(error?.message).toContain('X-Forwarded-For')
+      expect(error?.message).toContain('代理')
       // 且必须带上真实业务错误原文
       expect(error?.message).toContain('insufficient_balance_error')
     } finally {
@@ -319,7 +319,7 @@ describe('stream', () => {
    */
   it('★★★ 地理路由的错误码不可重试（SERVER 会被 DSH 自动重试 5 次）', async () => {
     const originalFetch = globalThis.fetch
-    // 一直 307 → 中国站 → 401（确定性失败，没有 XFF 或 XFF 被忽略）
+    // 一直 307 → 中国站 → 401（确定性失败）
     globalThis.fetch = (async (_url: unknown, init?: { redirect?: string }) => {
       if (init?.redirect === 'manual') {
         return new Response(null, {
@@ -349,7 +349,7 @@ describe('stream', () => {
       // 也不能是被 harness 替换文案的档（会吞掉唯一指路的说明）
       expect(['QUOTA', 'AUTH']).not.toContain(error?.code)
       // 文案仍要给出两条出路
-      expect(error?.message).toContain('X-Forwarded-For')
+      expect(error?.message).toContain('代理')
     } finally {
       globalThis.fetch = originalFetch
     }
@@ -535,11 +535,11 @@ describe('listModels（判别力与门控）', () => {
 describe('providerInfo / prepareCall / registerMinimaxLlm', () => {
   it('providerInfo 回填产品 id 与展示名', () => {
     const adapter = makeAdapter()
-    // ⚠️ 2026-10-15：展示名加了「(中国版)」括注 —— 加国际站后两站并列，
-    //    不带括注用户分不清哪个是国内站（与 `Qoder (中国版)` 同风格）。
-    expect(adapter.providerInfo('minimax')).toEqual({ id: 'minimax', name: 'MiniMax Code (中国版)' })
+    // ⚠️ 2026-10-15：展示名曾加「(中国版)」括注区分两站；命名规范统一后国内站
+    //    不再带后缀（与国际版 `MiniMax Code (国际版)` 仍可区分）。
+    expect(adapter.providerInfo('minimax')).toEqual({ id: 'minimax', name: 'MiniMax Code' })
     // 空串回填产品 id（照实现）
-    expect(adapter.providerInfo('')).toEqual({ id: 'minimax', name: 'MiniMax Code (中国版)' })
+    expect(adapter.providerInfo('')).toEqual({ id: 'minimax', name: 'MiniMax Code' })
   })
 
   it('prepareCall 的 stream 走同一条推理路径（不能只锁 stream() 本身）', async () => {

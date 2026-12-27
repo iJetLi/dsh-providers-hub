@@ -5,8 +5,7 @@
  *
  * `agent.minimax.io` 按**出口 IP 所在国家**分流：中国大陆来源会被 307 到中国站
  * `agent.minimaxi.com`，而中国站不认国际站 token ⇒ 与「凭据失效」**逐字同形**
- * 的 401（issue IKMEVG）。既有的 `X-Forwarded-For` 只**声明**一个海外 IP
- * （上游不信任该头即失效），真正换出口要靠代理。
+ * 的 401（issue IKMEVG），换出口要靠代理。
  *
  * ## 为什么单独成文件（而不是塞进 `jet-hub-rpc.ts` 的 `switch`）
  *

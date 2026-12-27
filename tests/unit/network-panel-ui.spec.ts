@@ -130,6 +130,33 @@ describe('Jet Hub 渠道代理', () => {
     cleanup?.()
   })
 
+  it('minimaxintl 页头顶部常驻地理分流说明，位于标题行与按钮组之间且不调用 minimax.getXff', () => {
+    const rpcCall = vi.fn().mockResolvedValue({ accounts: [] })
+    const tree = mount(__providersPanelForTest, { provider: 'minimaxintl', rpcCall, networkState: network }).render()
+    const head = nodes(tree).find((el) => el.props.className === 'dim-jh-panelHead')!
+    const children = (head.children as Array<Element | null>)
+      .filter((el): el is Element => el !== null && typeof el === 'object' && 'props' in el)
+    const titleIdx = children.findIndex((el) => el.props.className === 'dim-jh-panelTitleRow')
+    const noticeIdx = children.findIndex((el) => el.props.className === 'dim-jh-probeNotice')
+    const actionsIdx = children.findIndex((el) => el.props.className === 'dim-jh-headerActions')
+    expect(titleIdx).toBeGreaterThanOrEqual(0)
+    expect(noticeIdx).toBeGreaterThan(titleIdx)
+    expect(actionsIdx).toBeGreaterThan(noticeIdx)
+    const notice = children[noticeIdx]!
+    expect(notice.props['data-tone']).toBeUndefined()
+    // PR #317：展示名统一为 `MiniMax Code (国际版)`，提示文案与 `src/minimax.ts` 的
+    // `describeMinimaxGeoRoute` 同口径（后端已改，前端不能留旧名）。
+    expect(text(notice)).toContain('MiniMax Code (国际版) 按出口 IP 所在国家/地区分流')
+    expect(text(notice)).toContain('渠道代理')
+    expect(text(notice)).not.toContain('X-Forwarded-For')
+    expect(rpcCall.mock.calls.some(([method]) => method === 'minimax.getXff')).toBe(false)
+    expect(nodes(tree).some((el) => el.type === 'button' && text(el).includes('国际站分流'))).toBe(false)
+
+    const geminiTree = mount(__providersPanelForTest, { provider: 'gemini', rpcCall, networkState: network }).render()
+    const geminiHead = nodes(geminiTree).find((el) => el.props.className === 'dim-jh-panelHead')!
+    expect(nodes(geminiHead).some((el) => el.props.className === 'dim-jh-probeNotice')).toBe(false)
+  })
+
   it('测试当前连接、草稿测试连接与保存严格分流；代理 URL 直接明文展示且不再渲染测试清除后按钮', async () => {
     const onSaved = vi.fn()
     const onClose = vi.fn()

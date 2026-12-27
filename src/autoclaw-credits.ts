@@ -40,6 +40,7 @@ import {
   type AutoclawCredential,
 } from './autoclaw.js'
 import { refreshAutoclawToken } from './autoclaw-oauth.js'
+import { getChannelFetcher } from './channel-http-client.js'
 
 export const AUTOCLAW_WALLETS_PATH = '/agent-assetmgr/api/v2/wallets'
 export const AUTOCLAW_LEDGERS_PATH = '/agent-assetmgr/api/v1/ledgers_std'
@@ -109,6 +110,7 @@ export interface AutoclawCreditsOptions {
   readonly product?: AutoclawProduct
   readonly fetcher?: typeof fetch
   readonly deviceId?: string
+  readonly accountId?: string
   /**
    * 日志出口（可选）；宿主 RPC 层经 `ProviderCallContext.warn` 传入。
    *
@@ -500,7 +502,7 @@ export async function fetchAutoclawBalanceDetailed(
   }
 
   const product = options?.product ?? AUTOCLAW
-  const fetcher = options?.fetcher ?? fetch
+  const fetcher = options?.fetcher ?? getChannelFetcher(product.id, options?.accountId ?? '')
   const url = `${product.apiBase}${AUTOCLAW_WALLETS_PATH}?biz_app_id=${AUTOCLAW_SOURCE_ID}`
 
   try {
@@ -664,7 +666,7 @@ export async function fetchAutoclawLedgerEntries(
   if (!token) return []
 
   const product = options?.product ?? AUTOCLAW
-  const fetcher = options?.fetcher ?? fetch
+  const fetcher = options?.fetcher ?? getChannelFetcher(product.id, options?.accountId ?? '')
   const all: AutoclawLedgerEntry[] = []
   let cursor: string | undefined
 
@@ -775,6 +777,7 @@ async function refreshCredentialForLoginEvent(
     warn?: (message: string) => void
     persist?: (credential: AutoclawCredential) => Promise<void>
     timeoutMs?: number
+    accountId?: string
   },
 ): Promise<AutoclawCredential | undefined> {
   const refreshToken = cleanToken(credential.refresh_token)
@@ -811,6 +814,7 @@ async function refreshAndPersist(
     warn?: (message: string) => void
     persist?: (credential: AutoclawCredential) => Promise<void>
     timeoutMs?: number
+    accountId?: string
   },
 ): Promise<AutoclawCredential | undefined> {
   let fresh: AutoclawCredential
@@ -819,6 +823,7 @@ async function refreshAndPersist(
       product,
       fetchImpl: fetcher,
       deviceId,
+      ...options?.accountId === undefined ? {} : { accountId: options.accountId },
       ...options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs },
     })
   } catch (error) {
@@ -884,7 +889,7 @@ export async function claimAutoclawDailyQuota(
   }
 
   const product = options?.product ?? AUTOCLAW
-  const fetcher = options?.fetcher ?? fetch
+  const fetcher = options?.fetcher ?? getChannelFetcher(product.id, options?.accountId ?? '')
   // ⚠️⚠️ **`device_id` 绝不能回落到写死的常量**（2026-10-17 真机取证修复）。
   //   原写法回落到 `'dsh-autoclaw-device-001'` —— 那意味着**所有**没带
   //   `device_id` 的调用方共用同一个假设备号。上游把 `device_id` 当设备身份，
@@ -907,6 +912,7 @@ export async function claimAutoclawDailyQuota(
   const refreshed = await refreshCredentialForLoginEvent(credential, product, deviceId, fetcher, {
     ...options?.warn === undefined ? {} : { warn: options.warn },
     ...options?.persist === undefined ? {} : { persist: options.persist },
+    ...options?.accountId === undefined ? {} : { accountId: options.accountId },
     timeoutMs: options?.refreshTimeoutMs ?? AUTOCLAW_CLAIM_REFRESH_TIMEOUT_MS,
   })
   const claimToken = cleanToken(refreshed?.access_token) || token

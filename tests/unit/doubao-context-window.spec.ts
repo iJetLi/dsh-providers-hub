@@ -21,8 +21,14 @@
  * ⇒ 正确形态是 issue 自己说的：**远端真实值优先，缺失时走保守兜底**。
  */
 import { describe, expect, it, vi } from 'vitest'
-import { DOUBAO_CONTEXT_WINDOW_FALLBACK, DoubaoAdapter } from '../../src/doubao-adapter.js'
+import {
+  DOUBAO_CONTEXT_WINDOW_FALLBACK,
+  DOUBAO_INPUT_TOO_LONG_CODE,
+  DoubaoAdapter,
+  estimateDoubaoBodyTokens,
+} from '../../src/doubao-adapter.js'
 import { doubaoTotalWindowSize } from '../../src/doubao-upstream.js'
+import { LlmError } from '../../src/llm-error-compat.js'
 
 function makeAdapter(): DoubaoAdapter {
   return new DoubaoAdapter({
@@ -104,5 +110,63 @@ describe('★★ doubaoTotalWindowSize（解析上游 model_extra_params）', ()
     expect(doubaoTotalWindowSize({ total_window_size: -1 })).toBeUndefined()
     expect(doubaoTotalWindowSize({ total_window_size: 'abc' })).toBeUndefined()
     expect(doubaoTotalWindowSize('not-an-object')).toBeUndefined()
+  })
+})
+
+describe('★★★ 豆包上游错误 613020001 在超长输入下归因 CONTEXT_WINDOW_EXCEEDED', () => {
+  const errFrame = `id: 1\nevent: SSE_ERROR\ndata: ${JSON.stringify({ code: DOUBAO_INPUT_TOO_LONG_CODE, message: '' })}\n\n`
+
+  async function runWithText(text: string): Promise<unknown> {
+    const adapter = new DoubaoAdapter({
+      credentialRef: { name: 'DOUBAO_ACCOUNT_TEST' } as never,
+      slots: async () => [{ accountId: 'a1', credential: { cookie: 'sessionid=fake', sgcookie: 's' } as never }],
+      fetchImpl: vi.fn(async () => new Response(errFrame, { status: 200 })) as never,
+    } as never)
+    try {
+      for await (const _ of adapter.stream({
+        provider: 'doubao',
+        model: 'person-glm-5-3-flash-261111',
+        messages: [{ role: 'user', content: [{ type: 'text', text }] }] as never,
+      } as never)) {
+      }
+      return undefined
+    } catch (error) {
+      return error
+    }
+  }
+
+  /**
+   * ⚠️⚠️ **中文场景才是主力，且原来的估算器对它等于不存在**（2026-12-27 对抗审计 P0）。
+   *
+   * 旧实现 `ceil(body.length / 4)`：128k 窗口下的中文对话（约 13 万字，**真实已超窗口**）
+   * 估出来只有 32k token，永远低于门槛 96k ⇒ 613020001 永远归 `SERVER`
+   * ⇒ 宿主不压缩、只白重试 5 轮。按窗口反算：32k/128k/256k 窗口分别需要
+   * 96k/384k/384k 个**中文字**才能触发 —— 前两档根本不可能达到。
+   *
+   * 现在按 CJK 1 token/字 + 其余 4 字符/token，这条用例锁住中文路径。
+   */
+  it('★★ 中文超长（13 万字 ≈ 真实超窗）⇒ 同样归 CONTEXT_WINDOW_EXCEEDED（旧估算器在此恒 SERVER）', async () => {
+    const chinese = '这是一段很长的中文输入，用于验证按字估算而不是按字节估算。'.repeat(5_000)
+    expect(chinese.length).toBeGreaterThan(120_000)
+    expect(estimateDoubaoBodyTokens(chinese), '中文必须按 ≈1 token/字 估').toBeGreaterThan(96_000)
+    const err = await runWithText(chinese)
+    expect(err).toBeInstanceOf(LlmError)
+    expect((err as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
+  })
+
+  it('超长输入命中 613020001 ⇒ 抛 CONTEXT_WINDOW_EXCEEDED 而非 SERVER', async () => {
+    const hugeText = 'a'.repeat(420_000)
+    expect(estimateDoubaoBodyTokens(hugeText)).toBeGreaterThanOrEqual(100_000)
+    const err = await runWithText(hugeText)
+    expect(err).toBeInstanceOf(LlmError)
+    expect((err as LlmError).code).toBe('CONTEXT_WINDOW_EXCEEDED')
+    expect((err as LlmError).message).toContain(String(DOUBAO_INPUT_TOO_LONG_CODE))
+  })
+
+  it('短输入命中 613020001 ⇒ 保持 SERVER，不误触发压缩', async () => {
+    const err = await runWithText('hello')
+    expect(err).toBeInstanceOf(LlmError)
+    expect((err as LlmError).code).toBe('SERVER')
+    expect((err as LlmError).message).toContain(String(DOUBAO_INPUT_TOO_LONG_CODE))
   })
 })

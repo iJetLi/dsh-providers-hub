@@ -477,6 +477,33 @@ dsh
 
 **注意**：代理恢复后**无需重登**：凭据没被标成失效，后台续期会照常在下一轮把它接上。
 
+### 2.8 analyzeImage 识图工具开关
+
+**Jet Hub → 设置 →「analyzeImage 识图工具」**有一个开关，默认**开**：
+
+| 开关 | 效果 |
+|---|---|
+| **开**（默认） | `analyzeImage` 工具按既有行为工作：codearts 的**纯文本模型**可通过它看图（两段式中转，见 3.3），其余渠道不受影响（工具本就不会注入它们的工具表） |
+| **关** | 该工具**全局不启用**：**所有**渠道发给上游的工具表都不再包含 `analyzeImage`（模型看不到、无法调用）；已注册的直调路径（如 PTC `run_code` 里点名调用）也会被明确拒绝并提示去设置页重新打开 |
+
+- **`analyzeImage` 是什么**：让「收不了图」的纯文本模型也能看图的工具 —— 主模型调它 →
+  插件拿本轮图片字节 → 发给专职识图模型（`kimi-k2.6-vl`）→ 把文字结果交回主模型。
+  与 IDE 的同名工具同构，详见 [3.3 重点渠道能力](#33-重点渠道能力与限制详解) 与
+  `docs/agent-notes/providers-codearts.md`。
+- **为什么默认开**：本功能先于开关上线，默认开才与你升级前看到的行为一致；关掉是显式动作。
+- **热切换**：开关改完**对下一次请求立即生效**，无需重启。关闭时工具会**真的从宿主工具
+  注册表注销**（`tools.register()` 返回的 disposer），因此它不会出现在 system prompt 的工具
+  声明里（含 PTC 的 `tools:sdk` 段）；打开时重新注册。
+- **与应急闸的区别**：环境变量 `DSH_DISABLE_ANALYZE_IMAGE=1`（/`true`/`yes`）是**注册期**
+  应急闸 —— 设了就**根本不注册**该工具，需重启才生效；设置页这个开关是**运行时**总闸，
+  关掉会注销注册（不用重启）。两者独立，任一关闭都让工具不可用。
+- **两道纵深**（不是替代上面的注销）：① 适配器层仍逐请求从 `options.tools` 摘除（覆盖「刚关掉、
+  本轮工具表已固化」的时序窗口与非本插件注册的 provider）；② 工具 `execute` 首行再判一次，
+  直调路径（PTC `run_code` 点名调用）会被明确拒绝。
+- **落盘位置**：`$DSH_HOME/jet-hub/state.json` 的 `analyzeImageEnabled` 键，重启后保持。
+- **注意**：若客户端已更新、宿主仍是旧代码，开关会显示「读取不到开关状态」——
+  完全退出并重新打开 DSH 即可。
+
 
 ---
 
@@ -496,8 +523,8 @@ dsh
 | `marvis` | 腾讯 Marvis（应用宝 AI 助手） | QQ / 微信 OAuth（隔离窗口 + 回调拦截） | 余额（钱包额度；**无签到**） |
 | `trae` | TRAE（字节跳动） | 浏览器回调 | 余额 + 签到 |
 | `doubao` | 豆包（字节跳动） | 粘贴浏览器 Cookie | 余额（含套餐到期日）+ 每日签到（默认参与自动签到，可关） |
-| `qoder` | Qoder（阿里系） | 设备码轮询 | 余额 + 每日领取 + **个人资源包逐笔到期**（可选：粘贴网页会话 Cookie 后读官网明细） |
-| `qodercn` | Qoder 中国版 | 同上（共用实现） | 同上 |
+| `qoder` | Qoder (国际版) | 设备码轮询 | 余额 + 每日领取 + **个人资源包逐笔到期**（可选：粘贴网页会话 Cookie 后读官网明细） |
+| `qodercn` | Qoder | 同上（共用实现） | 同上 |
 | `accio` | Accio（阿里） | 浏览器回调 | 余额（三类桶；**无签到**） |
 | `modelscope` | ModelScope（魔搭） | 粘贴 API Key（长期静态 Key） | 魔粒余额 + 每日登录奖励（可关闭自动签到） |
 | `zcode` | ZCode（智谱 z.ai） | OAuth 设备码 | 余额 + 每日领取（含**营销活动**投放，如 1024 程序员节 5 亿 token） |
@@ -507,21 +534,22 @@ dsh
 | `astudio` | AStudio（讯飞） | 本机导入 / 认证页扫码 | 余额 + 每日签到（含积分包 / 永久锁定） |
 | `magicrew` | 超级麦吉 | 本机浏览器导入 / 网页版登录 / 手机号+密码 | 余额 + 每日签到 + 新手任务 |
 | `magicrewintl` | MagiCrew（国际版） | 同上（共用实现） | 余额 + 每日签到 + 新手任务 |
-| `minimax` | MiniMax Code (中国版) | OAuth 设备码 + PKCE | 余额 + 每日签到 |
+| `minimax` | MiniMax Code | OAuth 设备码 + PKCE | 余额 + 每日签到 |
 | `minimaxintl` | MiniMax Code (国际版) | 同上（共用实现） | 余额 + 每日签到 |
 | `monkeycode` | MonkeyCode | 浏览器登录（备用：粘贴 Key + Signing Secret） | 余额 + 每日签到 |
-| `monkeycodeintl` | MonkeyCode 国际站 | 同上（共用实现） | 余额 + 每日签到 |
+| `monkeycodeintl` | MonkeyCode (国际版) | 同上（共用实现） | 余额 + 每日签到 |
 | `agnescode` | AgnesCode | 导入本机桌面客户端登录态（Windows DPAPI） | 余额（订阅积分池；**无签到**） |
-| `agnescodeintl` | AgnesCode（国际版） | 同上（共用实现，`*.agnes-ai.com`） | 余额（订阅积分池；**无签到**） |
-| `today` | Today（国内版） | 粘贴浏览器 Cookie（`todayai.cn`） | 余额（套餐剩余百分比 + 重置时刻；**无签到**） |
-| `todayintl` | Today（国际版） | 粘贴浏览器 Cookie / 邮箱验证码（`today.ai`） | 余额（套餐剩余百分比 + 重置时刻；**无签到**） |
+| `agnescodeintl` | AgnesCode (国际版) | 同上（共用实现，`*.agnes-ai.com`） | 余额（订阅积分池；**无签到**） |
+| `today` | Today | 粘贴浏览器 Cookie（`todayai.cn`） | 余额（套餐剩余百分比 + 重置时刻；**无签到**） |
+| `todayintl` | Today (国际版) | 粘贴浏览器 Cookie / 邮箱验证码（`today.ai`） | 余额（套餐剩余百分比 + 重置时刻；**无签到**） |
 | `lobsterai` | LobsterAI（有道） | 浏览器回调 | 余额 + 每日签到 |
 | `raccoon` | Raccoon Work（商汤） | 微信扫码 / 短信 | 余额 + 每日签到 + 一次性登录奖励 |
 | `cline` | Cline | WorkOS 设备码轮询 | 余额 |
 | `codely` | Codely（Unity 团结引擎） | 设备码轮询 | 余额 + 每日签到 |
 | `baizhi` | 百智云 | 浏览器登录（备用：粘贴 Key） | 余额 + 每日签到 |
 | `qwenwork` | 千问办公 | PKCE 网页授权 / 本机桌面端导入 / 粘贴 PAT 个人令牌 | 余额（三档积分 + 逐钱包精确到期临期折算）+ 任务中心每日任务签到（每日上限 3 个，约 30 积分/个计入月度积分） |
-| `qwenworkintl` | 千问办公 (国际) | 同上（独立国际站账号体系） | 余额（三档积分 + 逐钱包精确到期临期折算）+ 任务中心每日任务签到（每日上限 3 个，约 30 积分/个计入月度积分） |
+| `qwenworkintl` | 千问办公 (国际版) | 同上（独立国际站账号体系） | 余额（三档积分 + 逐钱包精确到期临期折算）+ 任务中心每日任务签到（每日上限 3 个，约 30 积分/个计入月度积分） |
+
 | `qiniu` | Qiniu（七牛云） | 粘贴 API Key | **无**（用量只在控制台可见） |
 | `qurwork` | QuWork（全场景 AI 工作台） | 网页登录（`quwork.cn/chat/login`） | 余额（积分桶；**本次无签到**） |
 | `gemini` | Gemini Code Assist | 浏览器回调 | 余额 |
@@ -1456,8 +1484,8 @@ lobsterai（模型目录每行 `limitedFree` 四件套的**绝对时刻**窗口�
 
 本插件内置按「渠道 + 可选账号」隔离的出网 HTTP 连接池，**严禁也不读取**进程级 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` / `NODE_USE_ENV_PROXY`，避免让本可直连的国内渠道误走代理，也禁止跨渠道/跨账号共用连接池。
 
-- **生效范围（仅以下 9 个海外渠道支持代理）**：`gemini`、`opencode`、`minimaxintl`、`qoder`、`monkeycodeintl`、`workbuddy`、`agnescodeintl`、`todayintl`、`magicrewintl`。
-- **国内与未改造渠道边界（严格直连）**：`codearts`、`qodercn`、`monkeycode`、`minimax`、`doubao` 等国内渠道，以及 `buddy`、`agnescode`、`today`、`magicrew`、`cline`、`trae`、`loomy`、`raccoon` 等国内版/未改造渠道**本期不支持代理且不会继承全局默认代理（`defaults.proxy` / `C2A_PROXY_DEFAULT`）**，数据面同样走隔离直连连接池（不读 `NODE_USE_ENV_PROXY`）；若在配置文件或环境变量中为它们填写代理，启动时会打印明确告警（`WARN`）并忽略，继续直连。
+- **生效范围（仅以下海外渠道支持代理）**：`gemini`、`opencode`、`minimaxintl`、`qoder`、`monkeycodeintl`、`workbuddy`、`agnescodeintl`、`todayintl`、`magicrewintl`、`qwenworkintl`、`autoclawintl`。
+- **国内与未改造渠道边界（严格直连）**：`codearts`、`qodercn`、`monkeycode`、`minimax`、`doubao`、`qwenwork`、`autoclaw` 等国内渠道，以及 `buddy`、`agnescode`、`today`、`magicrew`、`cline`、`trae`、`loomy`、`raccoon` 等国内版/未改造渠道**本期不支持代理且不会继承全局默认代理（`defaults.proxy` / `C2A_PROXY_DEFAULT`）**，数据面同样走隔离直连连接池（不读 `NODE_USE_ENV_PROXY`）；若在配置文件或环境变量中为它们填写代理，启动时会打印明确告警（`WARN`）并忽略，继续直连。
 - **三级继承与覆盖优先级（无兄弟账号借用兜底）**：
   - 层级顺序：**账号级** > **渠道级** > **全局级**（全局默认留空即直连，不再从同渠道其它已登录账号借用代理，首个海外账号只需先配好渠道或全局代理即可登录）；
   - 来源顺序（同一层级内）：**管理面板 > `C2A_*` 环境变量 > `network.yaml`**。
@@ -1467,7 +1495,7 @@ lobsterai（模型目录每行 `limitedFree` 四件套的**绝对时刻**窗口�
   - **代理 URL**：支持 `http://`、`https://`、`socks5://`（可带 `user:pass@` 认证信息）。
 - **管理面板配置与状态徽标（推荐，改完即时生效且优先于环境变量/文件）**：
   - **全局级（设置 → 网络与代理）**：配置全局代理 URL（状态行与输入框回显已脱敏/剥离凭据后的地址标签）与 `noProxy` 直连例外，支持「设为直连」「清空」「测试连接」；保存前弹出影响面确认弹窗（列出受影响与已单独配置而不随「仅应用到未配置项」变动的渠道），提供 **「保存（仅应用到未配置项）」** 与 **「保存并覆盖全部配置」**（原子覆盖面板、文件及环境变量层的渠道与账号覆盖，统一跟随本次全局设置）。
-  - **渠道级（全部 9 个海外渠道页头「渠道代理」）**：支持本地端口预设、HTTP(S)/SOCKS5 填写、「测试当前连接」（未编辑时按当前生效链路实测出口 IP 与延迟）、「测试连接」（编辑草稿后试连新地址）、「强制直连」与「清除渠道覆盖」。
+  - **渠道级（白名单内全部海外渠道页头「渠道代理」）**：支持本地端口预设、HTTP(S)/SOCKS5 填写、「测试当前连接」（未编辑时按当前生效链路实测出口 IP 与延迟）、「测试连接」（编辑草稿后试连新地址）、「强制直连」与「清除渠道覆盖」。
   - **账号级（目前面板「代理」按钮覆盖 `gemini`、`opencode`、`qoder`、`minimaxintl` 4 个渠道；其余支持渠道可通过 `network.yaml` / `C2A_PROXY_<CH>_ACCOUNT_<ID>` 配置）**：按账号单独覆盖出口或强制直连，修改后立即热更新（旧连接池等待在途请求/SSE 流自然排空并关闭，仅在宿主关闭/销毁或临时探测时设有限兜底超时）。
   - **模式与层级徽标**：侧栏海外渠道标签右侧实时标注当前出网层级（`全局` / `渠道` / `直连`）；账号卡片状态区标注账号实际生效层级（`账号代理` / `账号直连` / `渠道代理` / `渠道直连` / `全局代理` / `全局直连` / `直连`）。
 - **文件与环境变量（重启生效，环境变量优先于 YAML）**：`$DSH_HOME/network.yaml`（可用 `C2A_NETWORK_CONFIG` 覆盖路径）与 `C2A_*` 环境变量（`C2A_PROXY_DEFAULT`、`C2A_PROXY_<CH>`、`C2A_PROXY_<CH>_ACCOUNT_<ID>`、`C2A_NO_PROXY`）在进程启动时加载并做格式校验（fail-fast，报错文案不回显原始代理输入且对内部异常做无 scheme/多 `@` 凭据脱敏；**不做**启动期端口连通性探测，避免本地代理客户端晚启动导致容器反复重启）。注：`C2A_PROXY_<CH>_ACCOUNT_<ID>` 仅对 `[A-Za-z0-9._-]` 构成的账号 ID 做 `.`/`-`→`_` 归一化（碰撞时 fail-fast 报错），含空格或其它字符的账号 ID 请直接在面板或 `network.yaml` 的精确 `accounts` 键中配置。

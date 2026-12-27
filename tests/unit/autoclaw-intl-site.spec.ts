@@ -26,6 +26,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createServer, type RequestListener, type Server } from 'node:http'
 import { Context } from '@deepseek-ai/cordis'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -35,6 +36,13 @@ import { createProviderCredits } from '../../src/provider-credits.js'
 import { createProviderExpiry } from '../../src/provider-expiry.js'
 import { clearProviderRuntimes } from '../../src/provider-runtime.js'
 import { AccountPool } from '../../src/account-pool.js'
+import { AutoclawAdapter } from '../../src/autoclaw-adapter.js'
+import { AutoclawAuth } from '../../src/autoclaw-auth.js'
+import { fetchAutoclawBalanceDetailed } from '../../src/autoclaw-credits.js'
+import { fetchAutoclawZaiAuthUrl } from '../../src/autoclaw-oauth.js'
+import { closeAllChannelTransports, getChannelFetcher } from '../../src/channel-http-client.js'
+import { loadNetworkConfig, setActiveNetworkConfig } from '../../src/network-config.js'
+import { resolveChannelRoute } from '../../src/channel-http-client.js'
 
 let isolatedHome: string
 let previousHome: string | undefined
@@ -162,5 +170,150 @@ describe('聚合折算：国际版的 expiry 也必须打到国际站主机', ()
       `★ 折算必须用国际站基址（漏传 product ⇒ 恒 UNUSABLE ⇒ 聚合轮换里静默不可见），`
       + `实际：${[...new Set(hosts)].join(', ')}`,
     ).toBe(true)
+  })
+})
+
+
+describe('★ AutoClaw 全链路出网隔离：账号级代理 > 渠道级代理，国内站严格直连', () => {
+  const servers: Server[] = []
+  const intlHttp = { ...AUTOCLAW_INTL, apiBase: 'http://autoclaw-intl.invalid' }
+
+  async function startProxy(handler: RequestListener): Promise<{ url: string }> {
+    const server = createServer(handler)
+    servers.push(server)
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const addr = server.address()
+    if (typeof addr !== 'object' || addr === null) throw new Error('proxy server address unavailable')
+    return { url: `http://127.0.0.1:${addr.port}` }
+  }
+
+  afterEach(async () => {
+    await closeAllChannelTransports(50)
+    setActiveNetworkConfig(undefined)
+    while (servers.length > 0) {
+      const s = servers.pop()!
+      await new Promise<void>((resolve) => s.close(() => resolve()))
+    }
+  })
+
+  it('Z.ai auth-url、余额查询、Adapter 请求与 AutoclawAuth 均命中账号级代理而非渠道级代理', async () => {
+    const accountHits: string[] = []
+    const channelHits: string[] = []
+    const accountProxy = await startProxy((req, res) => {
+      accountHits.push(req.url ?? '')
+      const target = req.url ?? ''
+      if (target.includes('/autoclaw/chat/completions')) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end('data: {"choices":[{"delta":{"content":"proxied-hi"}}]}\n\ndata: [DONE]\n\n')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      if (target.includes('zai-oauth-url')) {
+        res.end(JSON.stringify({ code: 0, data: { oauth_url: 'https://chat.z.ai/api/oauth/authorize?state=aosi.proxy', state: 'aosi.proxy' } }))
+        return
+      }
+      if (target.includes('/wallets')) {
+        res.end(JSON.stringify({ code: 0, data: { total_balance: 100, wallets: [{ public_wallet_type: 'reward', display_name: '奖励积分', balance: 100, display: true, priority: 10 }] } }))
+        return
+      }
+      if (target.includes('/refresh')) {
+        res.end(JSON.stringify({ code: 0, data: { access_token: 'stub-at-r', refresh_token: 'stub-rt-2', expires_in: 3600 } }))
+        return
+      }
+      res.end(JSON.stringify({}))
+    })
+    const channelProxy = await startProxy((req, res) => {
+      channelHits.push(req.url ?? '')
+      res.writeHead(500, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'channel proxy should not be used' }))
+    })
+
+    setActiveNetworkConfig(loadNetworkConfig({
+      env: {
+        C2A_PROXY_AUTOCLAWINTL: channelProxy.url,
+        C2A_PROXY_AUTOCLAWINTL_ACCOUNT_ACCT_1: accountProxy.url,
+      },
+    }))
+
+    const authUrl = await fetchAutoclawZaiAuthUrl('http://127.0.0.1:18432/auth/callback-zai', { product: intlHttp, accountId: 'acct-1' })
+    expect(authUrl.ok).toBe(true)
+
+    const balance = await fetchAutoclawBalanceDetailed(
+      { access_token: 'tok-intl', refresh_token: 'rt-intl', device_id: 'dev-intl' },
+      { product: intlHttp, accountId: 'acct-1' },
+    )
+    expect(balance.balance?.total).toBe(100)
+
+    const adapter = new AutoclawAdapter({
+      product: intlHttp,
+      resolveCredential: async () => ({ access_token: 'tok-intl', refresh_token: 'rt-intl', device_id: 'dev-intl' }),
+      fetchFor: (accountId) => getChannelFetcher(intlHttp.id, accountId),
+      currentAccountId: () => 'acct-1',
+    })
+    const chunks: string[] = []
+    for await (const chunk of adapter.stream({
+      provider: intlHttp.id,
+      model: 'zai_auto',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    } as never)) {
+      if (chunk.type === 'text-delta') chunks.push(chunk.text)
+    }
+    expect(chunks.join('')).toBe('proxied-hi')
+
+    const ctx = new Context()
+    ctx.provide('credentials', {
+      resolve: async () => undefined,
+      describe: async () => ({ configured: false, writable: true }),
+      set: async () => {},
+      unset: async () => {},
+    } as never)
+    ctx.provide('commands', { register: () => () => {} } as never)
+    const auth = new AutoclawAuth(ctx, {
+      product: intlHttp,
+      fetchForAccount: (accountId) => getChannelFetcher(intlHttp.id, accountId),
+    })
+    await auth.verifyCredentialSite({ access_token: 'tok-intl', refresh_token: 'rt-intl', device_id: 'dev-intl' }, 'acct-1')
+    const refreshed = await auth.refreshCredential({ access_token: 'tok-intl', refresh_token: 'rt-intl', device_id: 'dev-intl' }, 'acct-1')
+    expect(refreshed.access_token).toBe('stub-at-r')
+
+    expect(accountHits.some((u) => u.includes('zai-oauth-url'))).toBe(true)
+    expect(accountHits.some((u) => u.includes('/wallets'))).toBe(true)
+    expect(accountHits.some((u) => u.includes('/autoclaw/chat/completions'))).toBe(true)
+    expect(accountHits.some((u) => u.includes('/refresh'))).toBe(true)
+    expect(channelHits).toEqual([])
+  })
+
+  it('国内站 autoclaw 即使配置渠道级与全局级代理也保持严格直连', async () => {
+    const proxyHits: string[] = []
+    const proxy = await startProxy((req, res) => {
+      proxyHits.push(req.url ?? '')
+      res.writeHead(500, { 'content-type': 'application/json' })
+      res.end('{}')
+    })
+    const directHits: string[] = []
+    const direct = await startProxy((req, res) => {
+      directHits.push(req.url ?? '')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ code: 0, data: { total_balance: 7, wallets: [{ public_wallet_type: 'reward', display_name: '奖励积分', balance: 7, display: true, priority: 10 }] } }))
+    })
+
+    const cnHttp = { ...AUTOCLAW, apiBase: direct.url }
+    setActiveNetworkConfig(loadNetworkConfig({
+      env: {
+        C2A_PROXY_DEFAULT: proxy.url,
+        C2A_PROXY_AUTOCLAW: proxy.url,
+        C2A_PROXY_AUTOCLAW_ACCOUNT_ACCT_1: proxy.url,
+      },
+    }))
+
+    const balance = await fetchAutoclawBalanceDetailed(
+      { access_token: 'tok-cn', refresh_token: 'rt-cn', device_id: 'dev-cn' },
+      { product: cnHttp, accountId: 'acct-1' },
+    )
+    expect(balance.balance?.total).toBe(7)
+    expect(directHits.some((u) => u.includes('/wallets'))).toBe(true)
+    expect(proxyHits).toEqual([])
+    expect(resolveChannelRoute('autoclaw', 'acct-1', 'https://autoglm-acceleration-api.zhipuai.cn/agent-assetmgr/api/v2/wallets').mode).toBe('direct')
+    expect(resolveChannelRoute('autoclawintl', 'acct-1', 'https://autoglm-api.autoglm.ai/agent-assetmgr/api/v2/wallets').mode).toBe('proxy')
   })
 })

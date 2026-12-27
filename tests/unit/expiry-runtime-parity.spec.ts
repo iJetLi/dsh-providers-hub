@@ -65,7 +65,7 @@ import { readFileSync } from 'node:fs'
 
   //    `expire_at_ms`（毫秒时间戳），由 `minimax-credits.ts` 直接写进
   //    `deductionEndTime`。⚠️ 国际站另有**地理分流**（307 到中国站且不认
-  //    国际站 token）⇒ 折算原语必须透传 `xff`，否则「面板能刷新、聚合候选
+  //    国际站 token）⇒ 折算原语必须按账号走出口代理，否则「面板能刷新、聚合候选
   //    却恒折算失败」。两家共用一个 `MinimaxAuth`，但**是两个渠道 id**，
   //    故必须各占一项。
   // ⚠️ magicrew 2026-10-29 加入（**第 8 次复发**，同上成因）：

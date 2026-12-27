@@ -584,6 +584,25 @@ export const WORKBUDDY: BuddyProduct = {
   defaultCredentialRef: 'WORKBUDDY_ACCESS_TOKEN',
   appendSessionParams: true,
   pluginVersion: '5.9.4',
+  /**
+   * 会话级稳定 `X-Conversation-ID`（GitHub #234，2026-12-26 用户本机实测）。
+   *
+   * 报障者在**同一账号**上量到：这个模型不在白名单时，账本累计命中率 **4.0%**
+   * （`cacheRead 1,579,584 / input 37,922,132`）；只加这一条白名单、重启引擎后新增
+   * 28 笔的命中率 **95.5%**（`cacheRead 3,307,392 / input 155,335`），且逐笔看
+   * 「0 命中的 40 笔集中在会话开场 / 补丁前 / 引擎重启后首笔」。
+   *
+   * ⚠️ **只加这一条，别顺手扩到 `hy4flash` / `hy4flash-free`**：
+   * 本机（2026-12-26，真实 WorkBuddy 国际版账号）把 `hy4flash` 加进白名单后，
+   * 上游直接回 **HTTP 403 `code 11140`「账号存在异常行为，已被限制使用 request illegal」**
+   * —— 正是 `sessionConversationModels` 文档里警告的那条（复用同一值被安全策略拦截）。
+   * ⇒ 白名单必须**按模型实证**扩容，不能按「同族」推。
+   *
+   * ⚠️ 另注：本机 `/v3/config` 下发的 hy 系是 `hy4flash` / `hy4flash-free` / `hy4-preview`
+   * 等，**没有** `hy4.1-flash`；该 id 只在报障者的账号下出现。所以这条对没有该模型的
+   * 实例是**惰性**的（不会改变任何行为），只有拿到该模型的账号才生效。
+   */
+  sessionConversationModels: ['hy4.1-flash'],
   // 国际版登录站与 API 域都是 www.workbuddy.ai（本机 5 条真实凭据的 iss 全是此值，
   // 且本产品的 `apiDomain` 自引入起就从未是 `.cn`）。
   // ⚠️ 这里列的是 `.ai` 的各 realm 主机形态。**没有 `.cn` 条目**：本机与 git 历史

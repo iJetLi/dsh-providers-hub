@@ -20,7 +20,6 @@ import {
 import {
   probeAutoclawLocalCredential,
   refreshAutoclawToken,
-  testAutoclawConnection,
   sendAutoclawVerificationCode,
   loginAutoclawWithCode,
   startAutoclawSmsLoginFlow,
@@ -43,6 +42,7 @@ import {
 } from './expiry-sync.js'
 import { isTerminalRefreshFailure, refreshFailureFromResponse } from './refresh-failure.js'
 import { resolveServiceName } from './service-name.js'
+import { getChannelFetcher } from './channel-http-client.js'
 
 /**
  * 计算一条凭据的**账号身份**（同账号判据）。
@@ -144,6 +144,7 @@ export interface AutoclawAuthOptions {
   readonly product?: AutoclawProduct
   readonly serviceName?: string
   readonly fetcher?: typeof fetch
+  readonly fetchForAccount?: (accountId: string) => typeof fetch
 }
 
 export interface AutoclawStatusResult {
@@ -191,8 +192,10 @@ export class AutoclawAuth extends Service {
     this.credentialRefName = this.product.defaultCredentialRef
   }
 
-  private get fetchImpl(): typeof fetch {
-    return this.options.fetcher ?? fetch
+  private fetcherFor(accountId?: string): typeof fetch {
+    return this.options.fetcher
+      ?? this.options.fetchForAccount?.(accountId ?? '')
+      ?? getChannelFetcher(this.product.id, accountId ?? '')
   }
 
   /**
@@ -227,14 +230,14 @@ export class AutoclawAuth extends Service {
    * ⚠️ 尤其 `'401'` 这个**子串**判据：任何报文里带 `401` 三个字符都会命中，
    * 包括 `"request id 401xy"` 之类的无关内容。
    */
-  async refreshCredential(credential: AutoclawCredential): Promise<AutoclawCredential> {
+  async refreshCredential(credential: AutoclawCredential, accountId?: string): Promise<AutoclawCredential> {
     if (!isAutoclawRefreshable(credential)) {
       throw new RefreshTokenExpiredError('AutoClaw refresh_token 为空，无法续期')
     }
     try {
       const refreshed = await refreshAutoclawToken(credential.refresh_token, {
         product: this.product,
-        fetchImpl: this.fetchImpl,
+        fetchImpl: this.fetcherFor(accountId),
         deviceId: credential.device_id,
       })
       return refreshed
@@ -336,7 +339,7 @@ export class AutoclawAuth extends Service {
 
     let refreshed: AutoclawCredential
     try {
-      refreshed = await this.refreshCredential(credential)
+      refreshed = await this.refreshCredential(credential, accountId)
     } catch (error) {
       /**
        * ⚠️⚠️ **判终态之前必须重读凭据**（2026-10-27 第二轮审计打穿，红队与实现
@@ -607,9 +610,13 @@ export class AutoclawAuth extends Service {
    * @param cred - 待落盘的凭据。
    * @throws 校验失败时抛出**指向性**错误（告诉用户去哪个客户端登录）。
    */
-  async verifyCredentialSite(cred: AutoclawCredential): Promise<void> {
+  async verifyCredentialSite(cred: AutoclawCredential, accountId?: string): Promise<void> {
     try {
-      const detail = await fetchAutoclawBalanceDetailed(cred, { product: this.product })
+      const detail = await fetchAutoclawBalanceDetailed(cred, {
+        product: this.product,
+        fetcher: this.fetcherFor(accountId),
+        ...(accountId === undefined ? {} : { accountId }),
+      })
       if (detail.balance === null || detail.balance === undefined) {
         const site = this.product.id === 'autoclawintl' ? '国际版' : '国内版'
         throw new Error(
@@ -642,7 +649,7 @@ export class AutoclawAuth extends Service {
 
     // ⚠️⚠️ 归属校验（判据与文案见 {@link verifyCredentialSite} 的类注释）。
     //    失败即拒绝落盘，而不是把一条「永远查不到余额」的凭据写进去。
-    await this.verifyCredentialSite(cred)
+    await this.verifyCredentialSite(cred, options?.accountId)
 
     const accountId = options?.accountId ?? `${this.product.id}-${Date.now().toString(36)}`
     // ⚠️⚠️ **refName 的前缀必须按产品派生**（2026-10-20 修）：
@@ -678,10 +685,11 @@ export class AutoclawAuth extends Service {
   /**
    * 发送手机验证码（免桌面端快速登录模式）。
    */
-  async sendVerificationCode(phone: string): Promise<SendAutoclawCodeResult> {
+  async sendVerificationCode(phone: string, accountId?: string): Promise<SendAutoclawCodeResult> {
     return sendAutoclawVerificationCode(phone, {
       product: this.product,
-      fetchImpl: this.fetchImpl,
+      fetchImpl: this.fetcherFor(accountId),
+      ...(accountId === undefined ? {} : { accountId }),
     })
   }
 
@@ -692,10 +700,12 @@ export class AutoclawAuth extends Service {
     phone: string,
     code: string,
     refName?: string,
+    accountId?: string,
   ): Promise<LoginAutoclawWithCodeResult> {
     const res = await loginAutoclawWithCode(phone, code, {
       product: this.product,
-      fetchImpl: this.fetchImpl,
+      fetchImpl: this.fetcherFor(accountId),
+      ...(accountId === undefined ? {} : { accountId }),
     })
     if (res.ok && res.credential && refName) {
       const ref = credentialRef(refName)
@@ -720,7 +730,8 @@ export class AutoclawAuth extends Service {
       try {
         const outcome = await claimAutoclawDailyQuota(res.credential, {
           product: this.product,
-          ...(this.options.fetcher === undefined ? {} : { fetcher: this.options.fetcher }),
+          fetcher: this.fetcherFor(accountId),
+          ...(accountId === undefined ? {} : { accountId }),
         })
         if (outcome.kind === 'claimed') {
           this.ctx.logger?.info?.(
@@ -756,10 +767,11 @@ export class AutoclawAuth extends Service {
    * Z.ai 那一步是「邮箱 + 密码（+ 可能的邮箱验证码）」的多步授权，3 分钟偏紧 ⇒
    * 国际版对齐 accio 的 **600 秒**；国内短信仍是 180 秒（输个验证码够用）。
    */
-  async startLogin(options?: { refName?: string; timeoutMs?: number }): Promise<StartedAutoclawSmsLoginFlow> {
+  async startLogin(options?: { refName?: string; timeoutMs?: number; accountId?: string }): Promise<StartedAutoclawSmsLoginFlow> {
     return startAutoclawSmsLoginFlow({
       product: this.product,
-      fetchImpl: this.fetchImpl,
+      fetchImpl: this.fetcherFor(options?.accountId),
+      ...(options?.accountId === undefined ? {} : { accountId: options.accountId }),
       timeoutMs: options?.timeoutMs
         ?? (this.product.id === AUTOCLAW_INTL.id ? 600_000 : undefined),
     })
@@ -815,17 +827,23 @@ export class AutoclawAuth extends Service {
     state: string,
     navigateUri: string,
     refName: string,
+    accountId?: string,
   ): Promise<LoginAutoclawWithCodeResult> {
     const res = await exchangeAutoclawZaiCode(code, state, navigateUri, {
       product: this.product,
-      fetchImpl: this.fetchImpl,
+      fetchImpl: this.fetcherFor(accountId),
+      ...(accountId === undefined ? {} : { accountId }),
     })
     if (res.ok && res.credential) {
       const ref = credentialRef(refName)
       await this.ctx.credentials.set(ref, JSON.stringify(res.credential))
       // 与短信登录同口径：登录后立刻领一次每日积分（失败不反噬登录）。
       try {
-        await claimAutoclawDailyQuota(res.credential, { product: this.product })
+        await claimAutoclawDailyQuota(res.credential, {
+          product: this.product,
+          fetcher: this.fetcherFor(accountId),
+          ...(accountId === undefined ? {} : { accountId }),
+        })
       } catch (error) {
         this.ctx.logger?.warn?.(
           `[autoclaw] OAuth 登录后自动领取每日积分失败（不影响登录）：`

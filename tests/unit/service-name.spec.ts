@@ -355,10 +355,14 @@ describe('★ 注册面守卫加固（递归 + 计数 + 参数形状）', () => 
     expect(total).toBe(28) // 26 个 super + 2 个 provide
   })
 
-  it('ownAccountPool 的 5 个生产调用点：minimax-auth 4 + zcode-auth 1（qwenwork-auth 死方法已删、无调用点），且两文件不得退回裸读（A4/A5）', () => {
-    // ⚠️ 2026-12-26（Task 4 删除 QwenworkAuth 死方法 scheduleRefresh/runScheduledRefresh 后，
-    //    qwenwork-auth.ts 不再 import ownAccountPool；这里同步把计数从 7 改为 5，
-    //    并保留对 qwenwork-auth.ts 不得退回裸读 ctx.accountPool 的守卫。
+  /**
+   * ⚠️ 计数从 **7** 降到 **4** 是 GitHub #305 的**预期结果**，不是回归：
+   * `minimax-auth` 原来的 4 处里有 3 处只为读 `pool.minimaxXff()`（身份查询、目录拉取、
+   * 会员信息），该功能（伪造 `X-Forwarded-For`）在 #305 里被整体移除 ⇒ 那 3 处一并删除。
+   * 现在剩 1 处（`refreshAccountCredential` 回写池），职责仍然是「绝不退回裸读 `ctx.accountPool`」。
+   * 将来再加 owner-pool 读取点时，**同步改这里的期望值**（宁可改数字，不要删断言）。
+   */
+  it('ownAccountPool 的 3 个生产调用点：minimax-auth 1 + zcode-auth 1 + qwenwork-auth 1（本地 Task4 已删 scheduleRefresh 死方法），且三文件不得退回裸读（A4/A5）', () => {
     const callFiles: string[] = []
     let total = 0
     for (const [file, code] of TS_CODES) {
@@ -369,19 +373,19 @@ describe('★ 注册面守卫加固（递归 + 计数 + 参数形状）', () => 
         callFiles.push(file)
       }
     }
-    expect(total).toBe(5)
-    expect([...new Set(callFiles)].sort()).toEqual(['minimax-auth.ts', 'zcode-auth.ts'])
+    expect(total).toBe(3)
+    expect([...new Set(callFiles)].sort()).toEqual(['minimax-auth.ts', 'qwenwork-auth.ts', 'zcode-auth.ts'])
 
     const minimax = TS_CODES.find(([file]) => file === 'minimax-auth.ts')?.[1] ?? ''
     const zcode = TS_CODES.find(([file]) => file === 'zcode-auth.ts')?.[1] ?? ''
     const bareRead = /ctx\s*(?:\.\s*accountPool\b|\??\.\s*get\s*\(\s*['"`]accountPool['"`]|\s*\[\s*['"`]accountPool['"`]\s*\])/
     expect(minimax).not.toMatch(bareRead)
     expect(zcode).not.toMatch(bareRead)
-    expect((minimax.match(/ownAccountPool\s*</g) ?? []).length).toBe(4)
+    expect((minimax.match(/ownAccountPool\s*</g) ?? []).length).toBe(1)
     expect((zcode.match(/ownAccountPool\s*</g) ?? []).length).toBe(1)
     const qwenwork = TS_CODES.find(([file]) => file === 'qwenwork-auth.ts')?.[1] ?? ''
     expect(qwenwork).not.toMatch(bareRead)
-    expect((qwenwork.match(/ownAccountPool\s*</g) ?? []).length).toBe(0)
+    expect((qwenwork.match(/ownAccountPool\s*</g) ?? []).length).toBe(1)
   })
 })
 

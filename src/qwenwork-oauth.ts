@@ -9,6 +9,7 @@ import { createDecipheriv, createHash, randomBytes, randomUUID } from 'node:cryp
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir, hostname, userInfo } from 'node:os'
 import { join } from 'node:path'
+import { getChannelFetcher } from './channel-http-client.js'
 import { QWENWORK, QWENWORKINTL, type QwenworkProduct } from './qwenwork-product.js'
 import { RefreshFailureError, refreshFailureFromResponse } from './refresh-failure.js'
 import { decodeJwtPayload, normalizeExpiresAtMs, type QwenworkCredential } from './qwenwork.js'
@@ -316,7 +317,7 @@ export async function pollQwenworkDeviceToken(options: {
   now?: () => number
 }): Promise<QwenworkCredential> {
   const { product, nonce, verifier } = options
-  const fetcher = options.fetchImpl ?? globalThis.fetch
+  const fetcher = options.fetchImpl ?? getChannelFetcher(product.id)
   const intervalMs = options.intervalMs ?? DEFAULT_POLL_INTERVAL_MS
   const timeoutMs = options.timeoutMs ?? DEFAULT_POLL_TIMEOUT_MS
   const deadline = Date.now() + timeoutMs
@@ -433,7 +434,7 @@ export async function refreshQwenworkCredential(
   credential: QwenworkStoredCredential,
   fetchImpl?: typeof fetch,
 ): Promise<QwenworkCredential> {
-  const fetcher = fetchImpl ?? globalThis.fetch
+  const fetcher = fetchImpl ?? getChannelFetcher(product.id)
   const refreshToken = credential.refresh_token
   if (!refreshToken) throw new Error('缺少 refresh_token，无法续期千问办公凭据')
   const teamId = typeof credential.team_id === 'string' ? credential.team_id.trim() : ''
@@ -502,7 +503,7 @@ export async function exchangeQwenworkPat(
 ): Promise<QwenworkStoredCredential> {
   const trimmed = pat.trim()
   if (!trimmed) throw new Error('千问办公 PAT 不能为空')
-  const fetcher = fetchImpl ?? globalThis.fetch
+  const fetcher = fetchImpl ?? getChannelFetcher(product.id)
   // 对齐 ref-qwenwork/src/protocol/auth/pat-exchange.ts：请求体字段为 personal_token。
   const response = await fetcher(`${product.gatewayBaseUrl}/api/v1/jobToken/exchange`, {
     method: 'POST',
@@ -684,7 +685,7 @@ export async function importQwenworkDesktopCredential(
   if (!authFile || !localStateFile) {
     const dirs = product.desktopUserDataDirs.map((d) => `%APPDATA%\\${d}`).join(' 或 ')
     const hint = product.site === 'cn'
-      ? '（若本机只装了国际站桌面端，请改用「千问办公国际版」渠道导入或网页授权 / PAT 登录）'
+      ? '（若本机只装了国际站桌面端，请改用「千问办公 (国际版)」渠道导入或网页授权 / PAT 登录）'
       : ''
     return { ok: false, reason: `未在${dirs} 找到桌面端 auth-v2.dat 与 Local State 文件：请确认本机已安装并登录对应站点的千问办公桌面端${hint}` }
   }

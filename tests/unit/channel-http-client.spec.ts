@@ -195,7 +195,7 @@ channels:
     expect(await resp.json()).toEqual({ error: 'upstream_bad_gateway' })
   })
 
-  it('9 个海外渠道启用独立代理池，国内兄弟及 5 个直连渠道始终走直连且不共享连接池', async () => {
+  it('11 个海外渠道启用独立代理池，国内兄弟及直连渠道始终走直连且不共享连接池', async () => {
     const proxyHits: Array<{ host?: string; url?: string }> = []
     const proxyServer = await startServer((req, res) => {
       proxyHits.push({ host: req.headers.host, url: req.url })
@@ -215,11 +215,13 @@ channels:
         C2A_PROXY_MONKEYCODE: proxyServer.url,
         C2A_PROXY_MINIMAX: proxyServer.url,
         C2A_PROXY_DOUBAO: proxyServer.url,
+        C2A_PROXY_QWENWORK: proxyServer.url,
+        C2A_PROXY_AUTOCLAW: proxyServer.url,
       },
     })
 
-    // 4 个新增海外渠道全部经由代理出网，且各自持有独立连接池实例
-    const overseas = ['workbuddy', 'agnescodeintl', 'todayintl', 'magicrewintl'] as const
+    // 海外渠道全部经由代理出网，且各自持有独立连接池实例
+    const overseas = ['workbuddy', 'agnescodeintl', 'todayintl', 'magicrewintl', 'qwenworkintl', 'autoclawintl'] as const
     const transports = new Set<unknown>()
     for (const ch of overseas) {
       const t = getChannelTransport(ch, 'acc-1', 'https://api.overseas.invalid/v1', { config: cfg })
@@ -233,10 +235,10 @@ channels:
       expect(res.status).toBe(200)
       expect(await res.json()).toEqual({ proxied: true })
     }
-    expect(proxyHits).toHaveLength(4)
+    expect(proxyHits).toHaveLength(overseas.length)
 
-    // 国内直连渠道（含国内兄弟 buddy/agnescode/today/magicrew 与 5 个禁用渠道）绝不走代理
-    const domestic = ['buddy', 'agnescode', 'today', 'magicrew', 'codearts', 'qodercn', 'monkeycode', 'minimax', 'doubao'] as const
+    // 国内直连渠道（含国内兄弟 buddy/agnescode/today/magicrew/qwenwork/autoclaw 与禁用渠道）绝不走代理
+    const domestic = ['buddy', 'agnescode', 'today', 'magicrew', 'qwenwork', 'autoclaw', 'codearts', 'qodercn', 'monkeycode', 'minimax', 'doubao'] as const
     for (const ch of domestic) {
       const res = await channelFetch(ch, 'acc-1', `${directServer.url}/ping`, { method: 'GET' }, {
         config: cfg,
@@ -259,7 +261,7 @@ channels:
       expect(route.mode, `★ ${ch} 不得继承全局代理（判据必须用非回环目标，否则 noProxy 会掩掉）`)
         .toBe('direct')
     }
-    expect(proxyHits).toHaveLength(4)
+    expect(proxyHits).toHaveLength(overseas.length)
   })
 
   it('proxy ↔ direct 来回切换时回收所有旧连接池，且国内数据面免疫 NODE_USE_ENV_PROXY', async () => {

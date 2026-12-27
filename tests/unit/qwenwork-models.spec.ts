@@ -48,7 +48,7 @@ describe('qwenwork product configs', () => {
       desktopUserDataDirs: ['QwenWorkCN'],
     })
     expect(QWENWORKINTL).toMatchObject({
-      id: 'qwenworkintl', site: 'intl', displayName: '千问办公国际版',
+      id: 'qwenworkintl', site: 'intl', displayName: '千问办公 (国际版)',
       origin: 'https://qwenwork.ai', gatewayBaseUrl: 'https://gateway.qwenwork.ai',
       clientId: 'cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a', redirectUri: 'qwenwork://',
       clientVersion: '2.9.1', userAgent: 'QwenWork/2.9.1 (Windows; x64)',

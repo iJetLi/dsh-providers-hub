@@ -755,13 +755,18 @@ const STYLES = `
    与「32 项撑满 640px」的位移差从约 380px 降到约 340px —— 仍有位移，但
    视觉上不再像「跳了一下」；再往上兜（如 480px）会让表单型小弹窗空出一大片。 */
 .dim-jh-modal { display: flex; flex-direction: column; width: min(560px, 100%); min-height: min(300px, calc(100vh - 48px)); max-height: min(640px, calc(100vh - 48px)); padding: 20px 22px; border-radius: 14px; background: var(--dsw-alias-bg-layer-1, #fff); box-shadow: 0 16px 48px rgba(0,0,0,0.22); }
-/* Token 用量弹窗：比通用弹窗宽一档（960px），高度上限 700px（2026-10-26 用户指定）。
+/* Token 用量弹窗：比通用弹窗宽一档（960px），高度上限 860px。
+   ⚠️ 数值沿革（别照抄旧注释）：2026-10-26 用户指定过 700px；2026-12-26（PR #307）为与
+   「设置」弹窗（940）视觉对齐、且明细表十余行 + 汇总 3 张卡片常需更多可视高度，改为
+   **860px**（仍低于通用 .dim-jh-modal 的 640 之上、也低于设置弹窗的 940，1080p 下
+   遮罩内边距 24px×2 之后仍有余量）。
    ⚠️ 这里同时把 min-height 压回 0：通用 .dim-jh-modal 的 min-height 是 300px
    （为居中时兜住「列表变短导致整体跳动」），但本弹窗的内容永远够高，
    那条兜底只会让它下边框多空出一截 —— 本弹窗要的是「上下收紧」。
-   max-height 取 700px：比通用 640px 高、比原 820px 矮；1080p 下遮罩内边距
-   24px×2 之后仍有余量，汇总区 3 张卡片 + 明细表十余行的常见形态不出滚动条。 */
-.dim-jh-modal--ledger { width: min(960px, 100%); min-height: 0; max-height: min(700px, calc(100vh - 48px)); }
+   max-height 取 860px：比通用 640px 高、**高于**早前的 820px（改版原因见上一条注释）；
+   1080p 下遮罩内边距 24px×2 之后仍有余量，汇总区 3 张卡片 + 明细表十余行的常见形态
+   不出滚动条。 */
+.dim-jh-modal--ledger { width: min(960px, 100%); min-height: 0; max-height: min(860px, calc(100vh - 48px)); border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-label-primary, #fff) 8%, transparent), 0 16px 48px rgba(0, 0, 0, 0.38); }
 .dim-jh-modalHead { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .dim-jh-modalTitle { min-width: 0; display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; font-size: 15px; line-height: 22px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); }
 .dim-jh-modalSubtitle { overflow: hidden; font-size: 12px; line-height: 18px; font-weight: 400; color: var(--dsw-alias-label-tertiary, #8f959e); text-overflow: ellipsis; white-space: nowrap; }
@@ -818,6 +823,8 @@ const STYLES = `
 .dim-jh-modalBody .dim-jh-empty { padding: 24px; }
 .dim-jh-settingsModal .dim-jh-modalHead { padding-bottom: 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
 .dim-jh-settingsModal .dim-jh-modalBody { padding-right: 4px; }
+.dim-jh-modal--ledger .dim-jh-modalHead { padding-bottom: 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-modal--ledger .dim-jh-modalBody { padding-right: 4px; }
 
 /* 每行一个模型：左侧名称 + id，右侧开关 */
 /* ⚠️ grid-template-columns: minmax(0, 1fr) 是**必须的**，不能省。
@@ -1000,19 +1007,33 @@ const STYLES = `
    此前三段之间只靠一个 16px 的 margin，而每段内部又各有若干行 12px 灰字，
    视觉上连成一片 —— 用户找不到「下一块从哪开始」。
 
-   做法：段间用**一条上边框 + 更大的上间距**切开，段内保持原有的紧凑。
-   ⚠️ 用 border-top 而不是背景色块：弹窗会被截图，色块在深色主题下还要另配
-   一整套 token（本文件别处同理，见 .dim-jh-gatewayCards 的注释）。
+   做法（2026-12-26 改版，PR #307）：每段升级为**圆角卡片** —— 1px 边框 + 12px 圆角 +
+   --dsw-alias-bg-layer-2 底色 + 14/16 内边距，与「设置」弹窗的 .dim-jh-settingsSection
+   同一套规格语言；相邻卡片**另加** margin-top + 上边框（两段之间仍有明确分界）。
+   ⚠️ 历史告诫已作废，但请读一下再改：本条原写「用 border-top 而不是背景色块，因为
+   色块在深色主题下还要另配一整套 token」。现在的实现**用的就是色块**，判断依据是
+   「底色取自主题变量 --dsw-alias-bg-layer-2（含 fallback），不需要另配 token」——
+   真正不能做的是**硬编码颜色**，不是色块本身。若将来要改成硬编码色，请先回到本告警。
    ⚠️ 第一段**不要**上边框（它紧跟在弹窗标题下，加线会像多出一条分隔条）。 */
-.dim-jh-gatewaySection { display: block; }
-.dim-jh-gatewaySection + .dim-jh-gatewaySection {
-  margin-top: 12px; padding-top: 10px;
-  border-top: 1px solid var(--dsw-alias-border-l2, #eef0f3);
+.dim-jh-gatewayModal {
+  width: min(840px, 100%);
+  max-height: min(940px, calc(100vh - 48px));
+  border: 1px solid var(--dsw-alias-border-l2, #dfe1e5);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-label-primary, #fff) 8%, transparent),
+    0 16px 48px rgba(0, 0, 0, 0.38);
 }
-/* 段标题比正文说明重一档，作为「这块讲什么」的锚点。
-   ⚠️ 不能沿用 .dim-jh-modalHint 那套 12px 灰字 —— 段标题与段内说明同为灰色时，
-   分隔线的效果会被抵消（用户仍然分不清哪一行是标题）。 */
-.dim-jh-gatewaySectionTitle { margin: 0; font-size: 13px; line-height: 19px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); }
+.dim-jh-gatewayModal .dim-jh-modalHead { padding-bottom: 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-gatewayModal .dim-jh-modalBody { padding-right: 4px; }
+.dim-jh-gatewaySection { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); border-radius: 12px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); }
+.dim-jh-gatewaySection + .dim-jh-gatewaySection {
+  margin-top: 12px; padding-top: 14px;
+  border-top: 1px solid var(--dsw-alias-border-l2, #dfe1e5);
+}
+.dim-jh-gatewaySectionTitle { margin: 0; font-size: 14px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); padding-bottom: 6px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-gatewaySection > .dim-jh-settingsSection { background: var(--dsw-alias-bg-layer-1, #fff); border: 1px solid var(--dsw-alias-border-l1, #eef0f3); border-radius: 10px; padding: 12px 14px; }
+.dim-jh-gatewayModal .dim-jh-modelRow { background: var(--dsw-alias-bg-layer-1, #fff); border: 1px solid var(--dsw-alias-border-l1, #eef0f3); border-radius: 8px; }
+.dim-jh-gatewayModal .dim-jh-modelRow:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 4%, var(--dsw-alias-bg-layer-1, #fff)); border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 24%, var(--dsw-alias-border-l2, #dfe1e5)); }
 /* 段内第一行紧跟段标题，不再叠那 6px。 */
 .dim-jh-gatewaySectionTitle + .dim-jh-modalHint { margin-top: 3px; }
 /* 弹窗末尾那条安全提示：与上面三段拉开，且**不属于任何一段**（它是整个弹窗的脚注）。 */
@@ -1051,10 +1072,13 @@ const STYLES = `
    分组判据在 openai-gateway-panel.js 的 groupGatewayEntries（纯函数，可单测）。
    ⚠️ 本文件整体是 JS 模板字符串，注释里**不能出现反引号**（会提前终止字符串）。 */
 .dim-jh-gatewayCards { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
-/* 卡片：细边框 + 圆角，与复用的分组头（.dim-jh-modelGroup）同一种规格语言。
+/* 卡片：1px 边框 + 圆角 + 卡片底色（2026-12-26 随 #307 与「设置」弹窗对齐；
+   早期是与 .dim-jh-modelGroup 同款 .5px —— 现在同族里 .dim-jh-gatewayCardHead
+   仍是 .5px，**这是刻意的**：外层 1px 表达「这是一张卡」，内部头部的 .5px 表达
+   「这是卡内的分隔」，两级不同才不糊成一片）。
    ⚠️ min-width: 0 是**必需**的：卡片是 grid 项，默认 min-width: auto 会被
    内部长 id 撑开，从而把整个弹窗顶出横向滚动条（模型列表踩过同一个坑）。 */
-.dim-jh-gatewayCard { min-width: 0; border: .5px solid var(--dsw-alias-border-l3, #e5e5e5); border-radius: 10px; overflow: hidden; }
+.dim-jh-gatewayCard { min-width: 0; border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); border-radius: 10px; background: var(--dsw-alias-bg-layer-1, #fff); overflow: hidden; }
 /* 卡片头：吸顶。清单很长时滚到底部仍要能看出「我在哪一家」。
    背景用不透明层色，否则卡内行会从下面透出来。 */
 .dim-jh-gatewayCardHead { position: sticky; top: 0; z-index: 2; display: flex; align-items: flex-start; flex-wrap: wrap; gap: 4px 8px; min-width: 0; padding: 6px 8px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); border-bottom: .5px solid var(--dsw-alias-border-l3, #e5e5e5); }
@@ -1409,6 +1433,16 @@ col.dim-jh-ledgerColAccount { width: 12.68%; }
 .dim-jh-ledgerTable .dim-jh-ledgerError { cursor: help; font-weight: 600; }
 .dim-jh-ledgerTable .dim-jh-ledgerSuccess { color: var(--dsw-alias-state-success-primary, #25803c); }
 .dim-jh-ledgerPagination { display: flex; align-items: center; justify-content: flex-end; gap: 7px; padding: 7px 0; color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 11px; }
+.dim-jh-modal--ledger .dim-jh-ledgerSection { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); border-radius: 12px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); margin-bottom: 12px; }
+.dim-jh-modal--ledger .dim-jh-ledgerSectionTitle { font-size: 14px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); padding-bottom: 6px; margin-bottom: 0; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-modal--ledger .dim-jh-ledgerFilters { margin-bottom: 0; }
+.dim-jh-modal--ledger .dim-jh-ledgerDayPeek { background: var(--dsw-alias-bg-layer-1, #fff); border: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-modal--ledger .dim-jh-ledgerCard { border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); border-radius: 12px; background: var(--dsw-alias-bg-layer-1, #fff); }
+.dim-jh-modal--ledger .dim-jh-ledgerCard + .dim-jh-ledgerCard { margin-top: 12px; }
+.dim-jh-modal--ledger .dim-jh-ledgerCardHead { padding: 10px 14px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-modal--ledger .dim-jh-ledgerEntriesSection { margin-top: 12px; margin-bottom: 0; }
+.dim-jh-modal--ledger .dim-jh-ledgerEntryTools { margin: 0; padding-bottom: 8px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-modal--ledger .dim-jh-ledgerTableScroll { border: 1px solid var(--dsw-alias-border-l1, #eef0f3); border-radius: 10px; background: var(--dsw-alias-bg-layer-1, #fff); overflow-x: auto; }
 /* ══════════════════════════════════════════════════════════════════════════
    「Token 用量」的**内嵌外壳**（pane 形态）—— 右侧栏标签页用。
 
@@ -3532,6 +3566,28 @@ col.dim-jh-ledgerColAccount { width: 12.68%; }
 .dim-jh-networkImpactText { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4e5969); }
 .dim-jh-networkImpactList { max-height: 180px; overflow-y: auto; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-primary, #1f2329); }
 .dim-jh-networkWarning { margin: 0; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #b45309) 10%, transparent); font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-warn-primary, #b45309); }
+
+.dim-jh-todayModal { width: min(560px, 100%); min-height: 0; max-height: min(680px, calc(100vh - 48px)); border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-label-primary, #fff) 8%, transparent), 0 16px 48px rgba(0, 0, 0, 0.38); }
+.dim-jh-todayModal .dim-jh-modalHead { padding-bottom: 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-todayModal .dim-jh-modalBody { padding-right: 4px; text-align: left; }
+.dim-jh-todayModal .dim-jh-modalActions { padding-top: 12px; border-top: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-todaySection { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); border-radius: 12px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); }
+.dim-jh-todaySectionTitle { font-size: 14px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-primary, #1f2329); padding-bottom: 6px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-jh-todayTabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.dim-jh-todayTab[data-active="true"] { border-color: var(--dsw-alias-brand-primary, #1677ff); color: var(--dsw-alias-brand-primary, #1677ff); background: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 10%, var(--dsw-alias-bg-layer-3, #fff)); font-weight: 600; }
+.dim-jh-todayExplain { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1, #eef0f3); border-radius: 8px; background: var(--dsw-alias-bg-layer-3, #fff); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-todayExplain p { margin: 0; }
+.dim-jh-todayNotice { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-jh-todayField { display: flex; flex-direction: column; gap: 6px; }
+.dim-jh-todayFieldLabel { font-size: 12px; line-height: 18px; font-weight: 600; color: var(--dsw-alias-label-secondary, #4e5969); }
+.dim-jh-todaySection .dim-jh-input { padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l2, #d0d3d9); border-radius: 8px; background: var(--dsw-alias-bg-layer-3, #fff); color: var(--dsw-alias-label-primary, #1f2329); }
+.dim-jh-todaySection .dim-jh-input:hover:not(:disabled) { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 50%, var(--dsw-alias-border-l2, #d0d3d9)); }
+.dim-jh-todaySection .dim-jh-input:focus { outline: none; border-color: var(--dsw-alias-brand-primary, #1677ff); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary, #1677ff) 18%, transparent); }
+.dim-jh-todayTextarea { min-height: 112px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; resize: vertical; }
+.dim-jh-todayOtpRow { display: flex; align-items: center; gap: 8px; }
+.dim-jh-todayOtpRow > .dim-jh-input { flex: 1 1 auto; min-width: 0; width: auto; }
+.dim-jh-todaySuccess { margin: 0; padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #15803d) 10%, transparent); font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-success-primary, #15803d); }
+.dim-jh-todayError { margin: 0; padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d93025) 8%, transparent); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-danger, #b3261e); }
 `
 
 

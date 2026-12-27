@@ -105,7 +105,7 @@ describe('network-probe-rpc：network.probeExit 硬编码目标与分流自测',
         },
       }),
     )
-    for (const intlChannel of ['workbuddy', 'agnescodeintl', 'todayintl', 'magicrewintl']) {
+    for (const intlChannel of ['workbuddy', 'agnescodeintl', 'todayintl', 'magicrewintl', 'qwenworkintl', 'autoclawintl']) {
       const res = await handleNetworkProbeRpc(
         {} as never,
         {},
@@ -125,24 +125,26 @@ describe('network-probe-rpc：network.probeExit 硬编码目标与分流自测',
         },
       })
     }
-    const qodercnRes = await handleNetworkProbeRpc(
-      {} as never,
-      {},
-      'network.probeExit',
-      { channel: 'qodercn' },
-      { unitTestProbeUrl: `${directEcho.url}/ip` },
-    )
-    expect(qodercnRes).toMatchObject({
-      ok: true,
-      value: {
-        channel: 'qodercn',
-        effectiveMode: 'direct',
-        source: 'domestic_direct',
-        proxyLabel: 'direct',
-        exitIp: '100.64.0.1',
-        status: 200,
-      },
-    })
+    for (const domesticChannel of ['qodercn', 'qwenwork', 'autoclaw']) {
+      const domesticRes = await handleNetworkProbeRpc(
+        {} as never,
+        {},
+        'network.probeExit',
+        { channel: domesticChannel },
+        { unitTestProbeUrl: `${directEcho.url}/ip` },
+      )
+      expect(domesticRes, domesticChannel).toMatchObject({
+        ok: true,
+        value: {
+          channel: domesticChannel,
+          effectiveMode: 'direct',
+          source: 'domestic_direct',
+          proxyLabel: 'direct',
+          exitIp: '100.64.0.1',
+          status: 200,
+        },
+      })
+    }
   })
 
   it('强制禁止外部传入 probeUrl（探测目标硬编码不可覆盖），同时校验支持渠道边界', async () => {

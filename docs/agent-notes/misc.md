@@ -896,8 +896,8 @@ DSH 启动器在**第一个插件加载前**调 `installProxyFromEnvironment`
    **必须在循环内按 `currentAccountId` 现取**。固化在循环外的症状是
    「换了号还是超时」，且**零报错**。
 4. **积分路径有两份表**（`src/index.ts` 的 `creditsTable` 与 `src/jet-hub-rpc.ts`
-   的 `credits`），只接一处 ⇒ 「面板能刷新、聚合折算却失败」。这与 `minimaxXff`
-   （issue IKMEVG）是**完全同型**的坑。
+   的 `credits`），只接一处 ⇒ 「面板能刷新、聚合折算却失败」。这与 MiniMax 国际站的
+   「按账号取出口」（issue IKMEVG；原先的 `minimaxXff` 伪造已随 #305 移除）是**完全同型**的坑。
 
 ⚠️ `ProviderCallContext` 新增 `accountId` 的理由：账号 id 与 `credentialRef`
 **没有可逆映射**（ref 由 RPC 随机生成），而按账号取出口必须知道 id。

@@ -187,8 +187,10 @@ describe('★★ 选号器必须接上 fetchBalanceDetailed（否则锁定时说
       // 国际站余额恒查不到而静默剔除）；「fetchFor 那层真在位」由
       // `tests/unit/minimax-proxy.spec.ts` 的「credits 表 fetchBalanceDetailed
       // 按 call.accountId 取出口」**行为级**守着 —— 与上面 Qoder 的注释同一个分工。
-      ['minimaxIntlBalanceSelector', /fetchMinimaxCreditBalanceDetailed\(\s*credential,\s*[\s\S]*?\bproduct,\s*pool\.minimaxXff\(\),?\s*\)/],
-      ['autoclawIntlBalanceSelector', /fetchAutoclawBalanceDetailed\(credential, \{ product \}\)/],
+      ['minimaxIntlBalanceSelector', /fetchMinimaxCreditBalanceDetailed\(\s*credential,\s*[\s\S]*?\bproduct,?\s*\)/],
+      ['autoclawIntlBalanceSelector', /fetchAutoclawBalanceDetailed\(credential, \{\s*product,\s*fetcher:/],
+      // 国内站：形态必须与上面那条**同构**（PR #313 把两站都改成「注入 fetcher + 透传 accountId」）
+      ['autoclawBalanceSelector', /fetchAutoclawBalanceDetailed\(credential, \{\s*product,\s*fetcher:/],
       ['astudioBalanceSelector', /fetchAstudioBalanceDetailed\(credential, product === undefined \? \{\} : \{ product \}\)/],
     ]
     for (const [name, pattern] of perProduct) {
@@ -200,17 +202,12 @@ describe('★★ 选号器必须接上 fetchBalanceDetailed（否则锁定时说
   /**
    * ★ **反例守卫**：`src/index.ts` 里不许再出现「选号路径直接调薄封装当唯一取数」
    * 这类**新增的未接详细变体**实例 —— 由上面的集合相等兜住。
-   *
-   * 但还有一条独立的坑：`minimaxIntl` 的详细变体**必须**带 `pool.minimaxXff()`。
-   * 不给 xff 会让请求落到别的区域 ⇒ 余额恒查不到，而**症状与「真的没钱」一样**
-   * （都是 `null`），只有这条源码断言能区分。
    */
-  it('★ minimax 国际站的详细变体必须带 xff（漏了 ⇒ 余额恒查不到且症状与没钱相同）', () => {
-    const block = selectorBlockOf('minimaxIntlBalanceSelector')!
-    expect(block).toContain('pool.minimaxXff()')
-    // 中国站不得带 xff（那是国际站的地理分流）。
-    const cn = selectorBlockOf('minimaxBalanceSelector')!
-    expect(cn).not.toContain('minimaxXff')
+  it('★ minimax 两站的详细变体都不再带 X-Forwarded-For', () => {
+    for (const name of ['minimaxIntlBalanceSelector', 'minimaxBalanceSelector']) {
+      const block = selectorBlockOf(name)!
+      expect(block).not.toContain('minimaxXff')
+    }
   })
 })
 

@@ -120,6 +120,34 @@ async function stableId(Adapter: typeof BuddyAdapter, product: BuddyProduct) {
   return calls[0].id
 }
 
+it('★ GitHub #234：CODDBUDDY 白名单原样，WORKBUDDY 精确含 hy4.1-flash（不得按同族扩到 hy4flash）', () => {
+  expect(CODEBUDDY.sessionConversationModels).toEqual(['deepseek-v4.1-flash'])
+  expect(WORKBUDDY.sessionConversationModels).toEqual(['hy4.1-flash'])
+  // 本机实测：给 hy4flash 加稳定头会被上游 403 code 11140「request illegal」拦掉
+  // ⇒ 这条反例是**有意**钉住的，将来谁想「顺手扩一族」先看 #234 的实测。
+  expect(WORKBUDDY.sessionConversationModels).not.toContain('hy4flash')
+  expect(WORKBUDDY.sessionConversationModels).not.toContain('hy4flash-free')
+})
+
+it('★ GitHub #234：WORKBUDDY 的 hy4.1-flash 走会话稳定头（同会话同账号稳定、跨账号隔离）', async () => {
+  const model = 'hy4.1-flash'
+  const { calls, send } = probe({ product: WORKBUDDY })
+  await send('same-session', undefined, model)
+  await send('same-session', undefined, model)
+  expect(calls).toHaveLength(2)
+  expect(calls[0].id).toBe(calls[1].id)
+  expect(calls[0].request).not.toBe(calls[1].request)
+  for (const call of calls) expect(call.id).not.toBe(call.request)
+  // 跨账号必须隔离（缓存分桶按账号，复用会串味）
+  const other = probe({ product: WORKBUDDY, resolveCredential: async () => ({ ...a, user_id: b.user_id }) })
+  await other.send('same-session', undefined, model)
+  expect(other.calls[0].id).not.toBe(calls[0].id)
+  // 换会话必须换头（否则不同对话共用缓存桶）
+  const another = probe({ product: WORKBUDDY })
+  await another.send('other-session', undefined, model)
+  expect(another.calls[0].id).not.toBe(calls[0].id)
+})
+
 it('M1 模块重新求值后同产品、账号、会话换钥，各自模块内稳定', async () => {
   const first = await import('../../src/buddy-adapter.js')
   const id = await stableId(first.BuddyAdapter, CODEBUDDY)

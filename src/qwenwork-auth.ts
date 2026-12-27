@@ -13,13 +13,16 @@ import { randomBytes } from 'node:crypto'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import { credentialRef, type CredentialRef } from '@deepseek-ai/dsh-credentials'
 import type { AccountPool } from './account-pool.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import { shouldRefreshNow, syncAccountExpiry, type ExpiryAccessors } from './expiry-sync.js'
-import { resolveServiceName } from './service-name.js'
+import { ownAccountPool, resolveServiceName } from './service-name.js'
 import { isTerminalRefreshFailure } from './refresh-failure.js'
 import { QWENWORK, type QwenworkProduct } from './qwenwork-product.js'
 import {
+  fetchQwenworkCatalog,
   isUsableQwenworkCredential,
   parseQwenworkCredential,
+  type QwenworkCatalogModel,
   type QwenworkCredential,
 } from './qwenwork.js'
 import {
@@ -29,6 +32,10 @@ import {
   startQwenworkLoginFlow,
   type QwenworkLoginFlowHandle,
 } from './qwenwork-oauth.js'
+import {
+  QwenworkMaasSessionBroker,
+  type MaasSessionCredential,
+} from './qwenwork-maas.js'
 declare module '@deepseek-ai/cordis' {
   interface Context {
     /** 千问办公国内站认证服务实例。 */
@@ -133,6 +140,9 @@ export class QwenworkAuth extends Service {
   private readonly revokedRefs = new Set<string>()
   /** 按目标 ref 跟踪在途登录句柄，删号时主动 close 中止轮询。 */
   private readonly loginHandlesByRef = new Map<string, Set<QwenworkLoginFlowHandle>>()
+  private readonly maasBrokers = new Map<string, QwenworkMaasSessionBroker>()
+  /** 最近一次见到的账号池引用（供 resolveMaasSession(accountId) 按 id 查 credentialRef）。 */
+  private lastSeenPool?: AccountPool
   constructor(ctx: Context, options: QwenworkAuthOptions)
   constructor(ctx: Context, options?: QwenworkAuthOptions)
   constructor(ctx: Context, options: QwenworkAuthOptions = { product: QWENWORK }) {
@@ -169,7 +179,7 @@ export class QwenworkAuth extends Service {
   private fetcherFor(accountId?: string): typeof fetch {
     if (this.fetchImpl) return this.fetchImpl
     if (this.fetchForAccount) return this.fetchForAccount(accountId ?? '')
-    return fetch
+    return getChannelFetcher(this.product.id, accountId ?? '')
   }
 
 
@@ -360,7 +370,7 @@ export class QwenworkAuth extends Service {
 
     const rawHandle = startQwenworkLoginFlow({
       product: this.product,
-      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+      fetchImpl: this.fetcherFor(options?.accountId),
       ...(options?.openBrowser || this.openBrowserImpl ? { openBrowser: options?.openBrowser ?? this.openBrowserImpl! } : {}),
       ...(this.pollIntervalMs !== undefined ? { intervalMs: this.pollIntervalMs } : {}),
       ...(this.pollTimeoutMs !== undefined ? { timeoutMs: this.pollTimeoutMs } : {}),
@@ -425,7 +435,7 @@ export class QwenworkAuth extends Service {
    * Task 9 推荐顺序：先拿纯凭据 → RPC 层查重 → 再落库入池（或传 options / saveCredential）。
    */
   async loginWithPat(pat: string, options?: QwenworkLoginTargetOptions): Promise<QwenworkCredential> {
-    const credential = await exchangeQwenworkPat(this.product, pat, this.fetchImpl)
+    const credential = await exchangeQwenworkPat(this.product, pat, this.fetcherFor(options?.accountId))
     if (options?.refName || options?.pool || options?.accountId) {
       const { credential: saved } = await this.saveLoginCredential(credential, options)
       return saved
@@ -441,7 +451,7 @@ export class QwenworkAuth extends Service {
   async importDesktopLogin(options?: QwenworkLoginTargetOptions): Promise<QwenworkCredential> {
     const result = await this.importDesktopImpl(
       this.product,
-      this.fetchImpl ? { fetchImpl: this.fetchImpl } : undefined,
+      { fetchImpl: this.fetcherFor(options?.accountId) },
     )
     if (!result.ok || !result.credential) {
       const reason = result.reason ? `：${result.reason}` : ''
@@ -463,6 +473,7 @@ export class QwenworkAuth extends Service {
    */
   async refreshAccount(refName: string, pool?: AccountPool, accountId?: string, force = true): Promise<void> {
     if (!this.active || this.stopped) return
+    if (pool) this.lastSeenPool = pool
     const seedTargets: Array<[string, { pool?: AccountPool; accountId?: string }]> = []
     if (accountId !== undefined) {
       seedTargets.push([`id:${accountId}`, { pool, accountId }])
@@ -641,10 +652,12 @@ export class QwenworkAuth extends Service {
   /**
    * 读取一份可用凭据：若快过期且可刷新，先触发一次续期后重读；仍不可用则抛错。
    */
-  async getUsableCredential(refName: string): Promise<QwenworkCredential> {
+  async getUsableCredential(refName: string, accountId?: string): Promise<QwenworkCredential> {
     let cred = await this.currentCredential(refName)
     if (cred && !isUsableQwenworkCredential(cred) && cred.refresh_token) {
-      await this.refreshAccount(refName)
+      // ⚠️ 必须透传 accountId（PR #311 正向审计）：漏传时 `refreshAccount` 只能按**渠道**取
+      //    fetcher ⇒ 用户给这个账号配的「账号级代理」在续期这条窄路径上被静默降级成渠道级。
+      await this.refreshAccount(refName, undefined, accountId)
       cred = await this.currentCredential(refName)
     }
     if (!cred || !isUsableQwenworkCredential(cred)) {
@@ -663,4 +676,96 @@ export class QwenworkAuth extends Service {
     await this.invalidateRef(options?.refName ?? this.credentialRefName)
   }
 
+  private fallbackCatalog(): QwenworkCatalogModel[] {
+    return this.product.fallbackModels.map(m => ({
+      id: m.id,
+      displayName: m.name,
+      protocol: m.protocol,
+      contextWindow: m.contextWindow ?? 200_000,
+      inputModalities: m.supportsImage ? (['text', 'image'] as const) : (['text'] as const),
+      supportsReasoning: m.supportsReasoning ?? false,
+      ...(m.rateMultiplier !== undefined ? { rateMultiplier: m.rateMultiplier } : {}),
+    }))
+  }
+
+  async fetchModels(pool?: AccountPool): Promise<QwenworkCatalogModel[]> {
+    let credential: QwenworkCredential | undefined
+    let accountId: string | undefined
+    if (pool) {
+      const first = pool.listAccountsByProvider(this.product.id).find(a => a.credentialRef)
+      if (first?.credentialRef) {
+        accountId = first.id
+        try {
+          credential = await this.getUsableCredential(first.credentialRef, accountId)
+        } catch {
+          credential = await this.currentCredential(first.credentialRef)
+        }
+      }
+    }
+    if (!credential) {
+      credential = await this.currentCredential(this.credentialRefName)
+      if (credential && !isUsableQwenworkCredential(credential) && credential.refresh_token) {
+        await this.refresh()
+        credential = await this.currentCredential(this.credentialRefName)
+      }
+    }
+    if (!credential || !isUsableQwenworkCredential(credential)) {
+      this.warn(`[qwenwork] 无可用凭据拉取模型目录，回退离线目录（${this.product.fallbackModels.length} 个模型）`)
+      return this.fallbackCatalog()
+    }
+    try {
+      const remote = await fetchQwenworkCatalog(this.product, credential, this.fetcherFor(accountId))
+      if (remote.length > 0) return remote
+      this.warn(`[qwenwork] 远端目录为空，回退离线目录`)
+    } catch (error) {
+      this.warn(`[qwenwork] 拉取远端模型目录失败，回退离线目录：${toQwenworkErrorMessage(error)}`)
+    }
+    return this.fallbackCatalog()
+  }
+
+  private broker(refName: string, accountId?: string): QwenworkMaasSessionBroker {
+    const cacheKey = accountId ? `${refName}:${accountId}` : refName
+    let broker = this.maasBrokers.get(cacheKey)
+    if (!broker) {
+      broker = new QwenworkMaasSessionBroker({
+        product: this.product,
+        getHostToken: async () => {
+          const cred = await this.getUsableCredential(refName, accountId)
+          return {
+            token: cred.access_token,
+            accountKey: cred.user_id ?? cred.sub ?? cred.access_token.slice(0, 16),
+            endpoint: this.product.gatewayBaseUrl,
+          }
+        },
+        fetchImpl: this.fetcherFor(accountId),
+      })
+      this.maasBrokers.set(cacheKey, broker)
+    }
+    return broker
+  }
+
+  /**
+   * 用 T1 铸造 MaaS T2：传入 `accountId` 时优先读池里该 id 对应条目的 `credentialRef`，
+   * 未传或找不到对应条目时回退默认 ref。
+   */
+  async resolveMaasSession(sessionId?: string, accountId?: string): Promise<MaasSessionCredential> {
+    let refName = this.credentialRefName
+    if (accountId !== undefined) {
+      const pool = this.lastSeenPool ?? ownAccountPool<AccountPool>(this.ctx)
+      const entry = pool?.listAccountsByProvider(this.product.id).find(a => a.id === accountId)
+      if (entry?.credentialRef) refName = entry.credentialRef
+    }
+    return this.broker(refName, accountId).resolve(sessionId)
+  }
+
+  /** 别名：规格文档中亦写作 `resolveMaasCredential`。 */
+  async resolveMaasCredential(sessionId?: string, accountId?: string): Promise<MaasSessionCredential> {
+    return this.resolveMaasSession(sessionId, accountId)
+  }
+
+  invalidateMaasSession(sessionId?: string, accessToken?: string, accountId?: string): void {
+    for (const broker of this.maasBrokers.values()) {
+      broker.invalidate(sessionId, accessToken)
+    }
+  }
 }

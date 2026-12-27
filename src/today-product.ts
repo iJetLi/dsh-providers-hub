@@ -46,7 +46,7 @@ export interface TodayProduct {
 export const TODAY: TodayProduct = {
   id: 'today',
   realm: 'cn',
-  displayName: 'Today (国内版)',
+  displayName: 'Today',
   appBase: 'https://todayai.cn',
   apiBase: 'https://api.todayai.cn',
   authBase: 'https://auth.todayai.cn',

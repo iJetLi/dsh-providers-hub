@@ -188,10 +188,10 @@ describe('★ AutoClaw：`index.ts` 的接线（源码级，按渠道切片）',
         indexCode.indexOf(`const ${name} = new BuddyBalanceSelector({`),
         indexCode.indexOf('\n  const ', indexCode.indexOf(`const ${name} = new BuddyBalanceSelector({`) + 10),
       )
-      const line = ctor.match(/fetchBalance:[^\n]*/)
+      const line = ctor.match(/fetchBalance:[\s\S]*?\n\s*\}\),/)
       expect(line, `${name} 的构造函数里必须注入 fetchBalance`).not.toBeNull()
       expect(line![0], `${name} 必须把 product 形参传给 fetchAutoclawCreditBalance`)
-        .toMatch(/\(credential, product\)\s*=>\s*fetchAutoclawCreditBalance\(credential, \{ product \}\)/)
+        .toMatch(/\(credential, product, selCtx\)\s*=>\s*fetchAutoclawCreditBalance\(credential, \{[\s\S]*?\n\s*product,/)
       expect(line![0], `★ ${name} 的 fetchBalance 不得写死 ${other}（会打到对方站点，余额恒 null）`)
         .not.toContain(other)
       expect(block.length).toBeGreaterThan(50)

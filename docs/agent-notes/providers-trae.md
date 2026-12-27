@@ -1791,8 +1791,97 @@ token；该脚本是本地草稿、未入库）：
   3. **不写限流冷却**：`recordsTraeRateLimit('access-rejected') === false`，`TRAE_COOLDOWN_MS['access-rejected'] = 0`（防未知类别 1 小时兜底）；`isTraeTerminalError('access-rejected') === false`（不拉黑账号、不影响续期）。
   4. **错误码与文案说真话**：抛 `LlmError(..., 'INVALID_REQUEST', { status: 422 })`（经 `./llm-error-compat.js`）。
      - **为什么不用 `AUTH`**：`code === 'AUTH'` 会触发宿主 `failureMessage` 把 message 整体替换为「API 密钥无效/请登录」（`docs/agent-notes/client-ui.md` 红线）。
-     - **为什么不用 `RATE_LIMIT` / 429 / 不写「限流」字样**：`DEFAULT_RETRYABLE_CODES` 含 `RATE_LIMIT`（宿主默认自动重试 5 次），`rate-limit-resume.ts` 与 `account-probe.ts` 的正则**不认否定句**（写「非限流」也会命中！），会触发自动续跑与探测风暴。故文案刻意不含 `限流/受限/解禁/重置/配额/额度/rate limit/throttl` 等词，只陈述「上游拒绝了该端点的对话请求（HTTP 403 access_rejected），这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复」。**尾句已于 2026-12-26（issue #301）改写**：不再写「请升级到包含此修复的插件版本」——那针对的是 12-23 旧端点关闭那一代原因，对已是最新版的用户纯属误导；现改为「上游网关的请求形状校验」+ 请反馈「插件版本 / 模型 / 发生时间 / 原文」，详见下面的 #301 一节。
+     - **为什么不用 `RATE_LIMIT` / 429 / 不写「限流」字样**：`DEFAULT_RETRYABLE_CODES` 含 `RATE_LIMIT`（宿主默认自动重试 5 次），`rate-limit-resume.ts` 与 `account-probe.ts` 的正则**不认否定句**（写「非限流」也会命中！），会触发自动续跑与探测风暴。故文案刻意不含 `限流/受限/解禁/重置/配额/额度/rate limit/throttl` 等词，只陈述「上游拒绝了该端点的对话请求（HTTP 403 access_rejected），这是上游端点级拒绝而非凭证失效，刷新或重新登录不会恢复」。**尾句几经改写，最终定稿见下面的 #329 一节**：
+  - 2026-12-26（#301）删掉「请升级到包含此修复的插件版本」（那是 12-23 旧端点关闭那一代原因，对已是最新版用户纯属误导）；
+  - 同一版把尾句写成「上游网关的**请求形状校验**」——**这句在 #329 被实测推翻**（0 个工具的最小请求同样 403），
+  - 2026-12-27（`rc.27`/`rc.28`）定稿为「**该账号 × 端点**的准入判定」，并附**上游对账头**。
+
      - **网关出口实情**：`failureToOpenAiError` 保留 `status: 422`，但 `type` 是 `server_error`（**不是** `invalid_request_error`），`code` 为 `INVALID_REQUEST`；`normalizeUpstreamFailure` 因 `looksLikeMissingModel` 为 false 原样透传。用例直接断言 `gw.status` / `gw.body.error.type` / `gw.body.error.code` 与 `norm.type`。
+
+### 2026-12-27（#329）：`[U002]` = 「该账号 × 端点」准入拒绝 —— 三方独立证据
+
+| 变量 | 实测 | 结论 |
+|---|---|---|
+| 请求形状 / 工具数 / 体积 | 本机：111 个真实形状工具(234KB) / 111 个短工具(119KB) / 40 工具(90KB) / **0 工具(7KB)** / 1 工具（空 properties / enum / 嵌套 / required / additionalProperties:false 各一发）→ **全 403** | **不是**形状或体积 |
+| 账号 | 本机 4 个账号 × 4 个模型；报障者 @laotuzi-sh 3 个账号 **3/3** 403 | **不是**单账号问题 |
+| 端点 | 报障者：`create_agent_task` 与旧 `llm_utils_chat` **两个端点都 403** | 两条对话路径都被挡 |
+| 出口 / IP / CDN | #329 报障者：国内 IPv6 与「另一运营商/另一省份 IPv4」→ 403 **响应体一字不差**；1 小时 26 分后落到**另一条 CDN**（`Tengine` vs `volc-dcdn`）仍 403 | **不是**出口级 |
+| 凭证有效性 | 同出口同 IP 只把 JWT 换成无效值 → **401 / code 1001** | 403 发生在**鉴权之后** |
+| 版本号身份 | `X-Ide-Version` 试 0.1.38(默认/20250620/20260701/空串)、0.1.52、0.1.60、0.1.70、0.1.80、0.2.0 → **全 403** | **不是**版本白名单 |
+| 是否回源 | `x-dsa-origin-status: 403`（火山）/ `x-alicdn-da-ups-status: endOs,0,403`（阿里）/ `server-timing: …origin;dur=43` | 403 来自**源站**，且是策略性快速失败 |
+| 时间 | 12-26 同账号同模型 7 次全 200；12-27 07:47 起持续 403（≥4 小时未恢复，3 个不同账号一致） | 上游策略在**滚动变化** |
+
+**结论**：`access_rejected [U002]` 是源站对「**这一个账号 × 这一个端点**」的准入判定，插件侧
+**没有任何可调项**（形状/体积/版本/出口/凭证全部证伪）。有效动作只有两条：**换一个 trae 账号**、
+**等上游恢复**。
+
+**对账头（诊断用，`rc.27`/`rc.28`）**：非 2xx 响应原来在 `trae-agent-task.ts` 被重装成新
+`Response` 时**只复制 `Content-Type`**，导致 `x-tt-logid` 等全部丢失（这解释了为什么此前所有
+`403` 报错都「对不上账」）。现在按白名单透出并拼进错误文案：
+
+```
+x-tt-logid / x-tt-trace-id / x-dsa-trace-id / x-dsa-origin-status
+x-alicdn-da-ups-status / server-timing / server
+```
+
+⚠️ 两条 CDN 链路的头集合**不同**（火山给 `x-dsa-*`，阿里一个都没有），所以**缺失任何一个都
+是正常情况**，只拼存在的；`x-tt-trace-host` **刻意不收**（每次不同，不能当「同一实例」的判据）。
+
+
+### 2026-12-27 逆向与探针：`[U002]` 的真因是 **`agent_type: "solo_agent"` 被拒**（不是路径、不是账号）
+
+⚠️ 本节**修正了同一轮里我先写下的「路径家族黑名单」结论** —— 那一版是错的，保留过程如下，避免后来者重犯。
+
+**官方客户端（Trae CN 1.107.1）的 API 清单**（`extensions/ai-completion/dist/extension.js` 的端点映射 +
+`resource/aiserver/cueMain.js` 的 `CommonApi` 类）：
+
+| 用途 | 官方路径 |
+|---|---|
+| 对话（chat） | `api/ide/v1/llm_raw_chat`（fusion：`api/ide/v2/llm_raw_chat`） |
+| cue（内联智能体） | `api/cue_agent/v3/create_agent_task` / `update_intent` / `commit_toolcall_result` |
+| 其余 IDE | `api/ide/v1/*` |
+
+整份官方包里**没有** `api/agent/v3/...`（非 `cue_agent`）—— 但**这并不等于该路径被封**（见下）。
+
+**`agent/v3/create_agent_task` 上的探针矩阵（同一账号、同一身份头）**：
+
+| 请求 | 结果 |
+|---|---|
+| body `{}` | **400** `binding: expr_path=conversation_id, cause=missing required parameter` |
+| 逐步补齐绑定参数（`conversation_id`→`session_id`→`user_id`→`device_id`→`agent_type`→`model_name`→`config_name`→`ide_version`→`user_input`） | 每步都只是**下一个缺参**，说明**该路径完全可解析、被正常路由** |
+| 9 个必填字段的最小 body（`agent_type: solo_agent`） | **403** `[U002]` |
+| 我们的 43 字段明文 body（含 `conversation_id`） | **403** `[U002]` |
+| 去掉 `extra.auth_token` / `raw_rules` / `mcp_*` | 仍 **403**（与这些字段无关） |
+| **只把 `agent_type` 换成** `solo` / `chat` / `ai_got` / `code_agent` | **200 SSE**（`unsupported agent (type: …, id: )` 或继续往下走） |
+| `agent_type: chat` + `is_custom_model: true` + `provider: deepseek` + **`x-app-id` 头** | **200** `task_created` → `model_config` → `tool_cache_data` → `agent_status` → 再报 `unknown agent type: chat`（render 阶段） |
+| 同组合但**不**带 `x-app-id` | 200 但只回一个 `error`（`x-app-id is nil`） |
+
+**准入的判据是 `(agent_type, agent_id)` 这一对**（2026-12-27 继续二分，同一路径同头）：
+
+| `agent_id` | 结果 |
+|---|---|
+| **`solo_agent`** | **403 `[U002]`**（无论 `agent_type` 是什么） |
+| **`chat`** | **200**（registry 通过 → `task_created` / `model_config` / `agent_status`） |
+| `solo` / `cue_agent` / `code_agent` / `ai_got` / `default_agent` / 空 | 200 + `unsupported agent (type: …, id: …)` |
+| `null`（= 我们现在的 v3Body）+ `agent_type: solo_agent` | **403 `[U002]`** |
+
+⇒ **`solo_agent` 这个身份（`agent_type` 或 `agent_id` 任一为它、且 `agent_id` 不是 `chat`）就被 403**；
+**不是账号被限、不是路径黑名单、不是请求形状/体积/版本/出口。**
+
+**结论（最终版）**：
+
+1. **403 `[U002]` 由 `solo_agent` 这个 agent 身份触发**（`agent_id: "solo_agent"` 或 `agent_type: "solo_agent"` + `agent_id: null`）；
+   换成 `agent_id: "chat"` 就能过准入。
+2. `agent/v3` 与 `cue_agent/v3` 是**两个家族**：`cue_agent` 是官方 cue（内联）用的，`agent/v3` 是 chat 家族（`agent_type: chat` 能一路走到 render）。
+3. `agent/v3` + `agent_id: "chat"` 能建任务，但 render 阶段恒报
+   `failed to render user input message: failed to retrieve user input context: unknown agent type: chat`
+   —— 把 `agent_type` 换成 `solo_agent`/`cue_agent`/`solo`、把 `agent_type` 塞进 `user_input`、加 `render_context`、
+   加 `session_type`/`is_solo_mode` **都不改变这句话** ⇒ render 的注册表里没有 `chat` 这个条目，
+   而它有 `solo_agent`（正是被准入挡掉的那个）⇒ **当前无可行组合**（要么准入挡 render 支持的类型，要么 render 不认准入放行的类型）。
+4. 官方 solo 走 `cue_agent/v3`，但它对 body 只回**统一的** `param is invalid`（不点名），需要继续逆向官方 `v3Body` 形状才能对齐。
+
+**下一步**：优先把 `agent_type` 从 `solo_agent` 改掉并补齐 `x-app-id`，再看 `chat` 家族缺什么（这比换端点小得多）；
+`cue_agent` 路线留作备选（需逆向官方 body）。
 
 ### 测试与反向验证
 
@@ -1810,6 +1899,121 @@ token；该脚本是本地草稿、未入库）：
 - M16/M19 的原「重装 Response」经查是**死代码**（该响应在未命中端点拒绝后会随 refresh 重发被覆盖，失败路径只读 `response.status`）⇒ 按简化方案**删除**，不再有可变异点；保留 P9 锁「401 → refresh → resolveCredential 为空 ⇒ 抛 AUTH 且 `failure.status` 仍是 401」。
 - 未纳入本轮（记录为后续）：401/403 预读 `response.text()` 没有空闲超时/大小上限（P8：body 永不结束时会在预读处挂住）；`{"message":"not access_rejected"}` 仍因子串命中（否定句未收紧，word boundary 也解决不了否定）。
 - PR2（`create_agent_task` 主通道）在此之上把主对话切到官方客户端协议 `/api/agent/v3/create_agent_task`；PR1 合入后即使回退旧通道也能立刻给出真实原因而不是假 `AUTH` 和 60s 冷却。**两个 PR 均已合入 master**（#293 → `c5f87062`，#294 → `1844c277`）：默认走新通道，`DSH_TRAE_CHAT_TRANSPORT=legacy` 可回退。
+
+## `access_rejected` 的可选恢复：换全新 conversation 重试一次（#303，默认关）
+
+- 报障者 A/B（2026-12-26，`0.3.0-rc.8`）：
+  - 同一 `conversation_id` **继续发** → **立刻** 403 `access_rejected [U001]`；
+  - **克隆会话**（换 `conversation_id`）→ 能跑一段时间，**之后再次** 403。
+  ⇒ 指向**会话级**状态，而不是请求形状（按他给的计数重放：113 条 / 184 工具 / 78 `tool_call` /
+  1.1MB body，以及 78 条 / 184 工具，**4 个账号 4/4 全 200**；同 conversation 轮换 `session_id`
+  连发 45 轮也全 200）。
+- 但「克隆会话能用」也可能只是**风控冷却到期**的巧合 ⇒ 先做成**显式开关**，不默认开：
+  `DSH_TRAE_RETRY_ACCESS_REJECTED_NEW_CONVERSATION=1`（兼容 `true` / `yes`）。
+- 语义边界（#292 的三条铁律一条不动）：**只重试一次**、只换 `sessionId`（因此派生新的
+  `conversation_id` 与 `session_id`）、**不刷新 token、不换账号、不写冷却**；重试仍被拒 →
+  抛**第一次**的 `access_rejected`（诊断信息不丢）。
+- 两个抛错点都要覆盖：401/403 的**预读**分支（`preRefreshText`）与主循环的 `!response.ok` 分支。
+  预读分支里重试成功后必须**跳过**随后的 `refresh()` + 重发，否则会把刚拿到的 200 响应丢掉。
+- 守卫：`trae-access-rejected.spec.ts` 断言「默认关 → 只 1 次请求」「打开 → 2 次请求且两次
+  `conversation_id` 不同、重试成功出字、不 refresh/不换号/不写冷却」「打开但两次都 403 → 仍抛
+  INVALID_REQUEST/422 且不 refresh/不换号/不写冷却」。
+
+## 系统提示怎么到达上游：官方用 `raw_rules`，我们用 `query`（2026-12-26 记录）
+
+- 官方 Trae CN 客户端（据 magpie 插件 0.2.95/0.2.96 的逆向说明）把「系统话」作为**始终应用的规则
+  `raw_rules`** 发送；**它很长时 Trae 会静默省略**——社区在 Trae CN 上实测 **70,000 字符能到达、
+  90,000 字符不能到达**。这是**静默截断**，不是报错。
+- 本插件的请求体里 **`raw_rules` 恒为 `[]`**（自 `buildAgentTaskRequest` 起就是这样），系统提示
+  被拼进 `query` / `user_input.messages` 的对话文本里。⇒ ① 我们**不会**踩「系统提示太长被吞」那个坑；
+  ② 但也与官方形状**不一致**——若将来要逐字节对齐官方请求（例如为了过新的形状校验），
+  这是**第一个差别点**。
+  改动它要连带考虑：`raw_rules` 与 `query` 里已有的系统文本会不会**重复注入**（模型看到两遍规则），
+  以及超长时的截断行为（我们不能依赖上游静默省略来「自动瘦身」）。
+- 相关但不同的闸：`access_rejected` 是网关的形状/状态拒绝（见上节与 #301 节）；`raw_rules` 超长是
+  **内容被丢弃**，两者报错形态完全不同（后者不报错，只是模型「没看到规则」）。
+
+## `access_rejected [U001]`（GitHub #303，2026-12-26）：**已定位为上下文长度闸门（≈128k token）**
+
+> ✅ **2026-12-27 修正结论（三次对照，推翻上一版的「总 token 闸门」）**：
+> 闸门是 **messages/query 文本长度**，**不是** body 体积、**也不是**总 token。
+>
+> | 请求 | body | ≈messages token | 结果 |
+> |---|---|---|---|
+> | 400KB 文本 + 8 工具 | 2678KB | ≈100k | **200** |
+> | 480KB 文本 + 8 工具 | ≈3.0MB | ≈120k | **200** |
+> | **512KB 文本 + 8 工具** | 3421KB | **≈128k** | **403 `[U001]`** |
+> | **480KB 文本 + 600KB tools** | **4385KB** | ≈120k | **200** |
+> | 1000KB **tools**、messages 只 `hi`（≈256k token 全在工具表） | 1977KB | ≈0k | **200** |
+>
+> ⇒ 4.4MB 的请求能过、3.4MB 的被拒；25 万 token 的工具表也能过 ⇒ 只看 messages。
+> 因此判据用 `estimateTraeMessageTokens()`（**messages-only**），不要用含 tools 的总量：
+> 「工具很多、消息很少」的会话若按总量判，会把一次真正的端点拒绝误判成超限、触发无谓压缩。
+>
+> 这条同时解释了第二位报障者（@Serika987）的数据：他 `usage.inputTokens` 到 143k 仍成功、
+> ~195k 才 403 —— 因为 `inputTokens` **含 185 个工具的定义**，而闸门只看 messages。
+>
+> ---
+>
+> ✅ **2026-12-26 深夜首次复现**：`[U001]` 与请求**形状无关**，与**输入长度**强相关（当时判为总 token，已被上表修正）。
+> 真实 CN 账号、`deepseek-v4.1-flash`、单条 user 消息、8 个工具：
+>
+> | 输入文本 | ≈token | 结果 |
+> |---|---|---|
+> | 400KB | ≈100k | **200** |
+> | 432/448/464/480KB | ≈108–120k | **200** |
+> | **512KB** | **≈128k** | **403 `access_rejected [U001]`** |
+> | 576KB / 640KB / 672KB / 704KB / 720KB / 800KB | ≥144k | 全部 **403 `[U001]`** |
+>
+> ⇒ 该端点实际上限约 **128k token**，而我们（Max 模式默认开）**声明 1M**。
+> 报障者「跑到 187,186 token 才停」「克隆会话就好了」与此完全吻合：克隆换的是新会话，
+> 历史变短 ⇒ 回到窗内。
+>
+> **修法**：`access_rejected` 且**估算输入 ≥ 110k token** 时改抛
+> `CONTEXT_WINDOW_EXCEEDED`（实测留 15% 余量）。宿主的溢出压缩只认这个码
+>（`dsh-compaction-basic` 的 request-error listener 按码分流）⇒ 压缩重试能自救；
+> 判成 `INVALID_REQUEST` 是**终态**，用户只能手动开新会话。
+> 估算口径 `chars / 4`，**messages + tools 都算**（工具表本身十几 k，漏算会漏判）。
+> 三条铁律不变：仍不刷新 token、不换号、不写冷却。
+>
+> ⚠️ **仍未做**：把「声明的 `contextWindow`」降到 128k 附近（现在是 Max 模式的 1M）。
+> 那是更根本的修法（让 DSH 提前压缩），但会影响所有 trae 模型的目录展示与压缩时机，
+> 且我们只实测了 `deepseek-v4.1-flash` 一个模型 —— 需要先按模型实测窗口再改。
+>
+### 历史记录（定位之前，保留原文）
+
+
+
+- **报障**：`0.3.0-rc.7`（已含 #301 的两头）上，`trae/deepseek-v4.1-flash-1214` 的**长会话**
+  （turn 36，`request/header` 里 125 个工具、maxTokens 64000、contextWindow 1000000）返回
+  `HTTP 403 {"code":4011,"message":"access_rejected [U001]"}`。同账号最小请求、以及带那 125 个工具
+  定义（约 211KB body）的请求**都 200**。
+- **本机复现矩阵（3/4 个真实 CN 账号，全部 200）**——以下都不是触发条件：
+
+| 变体 | body | 结果 |
+|---|---|---|
+| 基线 1 条消息 | 38KB | 200 |
+| 50 / 100 / 200 轮历史（×1KB） | 721KB / 1.4MB / 2.7MB | 200 |
+| 单条 user 消息 300KB | 2.0MB | 200 |
+| `maxTokens=64000` + `reasoningEffort=extra_high` + ctx 1e6 | 39KB | 200 |
+| 历史里含**工具表里不存在**的 `tool_call` | ~40KB | 200 |
+| 历史里 30 轮 `run_mcp` | ~90KB | 200 |
+| 1 / 6 张图片 | — | 200 |
+| 300 个工具 / 125 个带 `required` 的 schema | — | 200 |
+| 40KB system 消息 / `mcp__x__y` / 带点工具名 / `analyzeImage`+124 | — | 200 |
+| 去掉 pin / 去 `X-Requested-At` / ±30min 时延 / 去 trace 头 | — | **400**（pin 相关，不是 403） |
+
+- **同一 conversation 连发**：第 1–3 次 200，**第 4 次起 `code=4000105`**（#298 已修：适配器每
+  三次换一次 `session_id` + 只重发一次）。这与 `[U001]` 是**不同**的错误码，别混。
+- **结论（如实）**：`[U001]` 的判据在本机**不可复现**；已知事实只有「不是凭证、不是 #301 的两个头、
+  不是 body 体积/消息条数/工具数/图片/工具历史」。最可能是**会话级/账号级的风险控制**或某个我们没想到的
+  形状字段。
+- **本轮落地的动作**：`access_rejected` 的报错文案里加**请求形状摘要**（只有计数与体积，绝不含内容或凭据）：
+  `请求形状：msgs=44(user=22/assistant=21/tool=1) tools=125 imgs=0 toolCalls=12 body=312KB maxTokens=64000 effort=extra_high`。
+  下一次报障时「原文」就自带可定位的形状，不必再让用户手工统计。
+  - 实现：`summarizeTraeRequestShape()`（`trae-adapter.ts` 导出，供单测直接用），两个抛错点都带上。
+  - 守卫：`tests/unit/trae-access-rejected.spec.ts` 断言文案含 `请求形状：`/`msgs=`/`tools=`/`body=…KB`，
+    且**不含** `auth_token` / `Bearer`（body 的 `extra.auth_token` 就是 token）。
 
 ## 2026-12-26 起的新关卡：缺 `X-Helios` / `X-Medusa` 就被 `access_rejected [U002]`（issue #301）
 

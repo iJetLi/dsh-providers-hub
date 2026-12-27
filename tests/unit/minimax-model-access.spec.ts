@@ -41,11 +41,10 @@ function fixture(product = MINIMAX, resolveCredential?: MinimaxAdapterOptions['r
 }
 
 describe.each([MINIMAX, MINIMAX_INTL])('$id 账号权限', product => {
-  it('使用对应站点和当前账号的网络通道（X10：intl 带 XFF、cn 不带；Bearer + JSON）', async () => {
+  it('使用对应站点和当前账号的网络通道（Bearer + JSON，不附 X-Forwarded-For）', async () => {
     const http = vi.fn(async (_url: string, _init: RequestInit) => Response.json(body('upgrade')))
     const fetchFor = vi.fn(() => http as unknown as typeof fetch)
     const ctx = new Context()
-    ctx.provide('accountPool', { minimaxXff: () => '203.0.113.7' } as never)
     const auth = new MinimaxAuth(ctx, { product, fetchFor })
     try {
       const rules = await auth.fetchModelAccess(credential('tok_secret'), 'acct-1')
@@ -55,8 +54,7 @@ describe.each([MINIMAX, MINIMAX_INTL])('$id 账号权限', product => {
       const headers = new Headers(http.mock.calls[0]?.[1]?.headers as HeadersInit)
       expect(headers.get('Authorization')).toBe('Bearer tok_secret')
       expect(headers.get('Content-Type')).toBe('application/json')
-      // 少了 XFF ⇒ 国际站恒被 307 到中国站；国内站不得伪造来源（只对 minimaxintl 生效）。
-      expect(headers.get('X-Forwarded-For')).toBe(product.id === MINIMAX_INTL.id ? '203.0.113.7' : null)
+      expect(headers.get('X-Forwarded-For')).toBeNull()
       expect(rules?.get(model)).toBe('membership')
     } finally { auth.stopRenewPatrol() }
   })

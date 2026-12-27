@@ -7,6 +7,7 @@ import type { CreditBalance } from '../../src/credits.js'
 import { DOUBAO_FALLBACK_MODELS, DoubaoAdapter } from '../../src/doubao-adapter.js'
 import { doubaoTagSuffix } from '../../src/doubao-upstream.js'
 
+const DAY_MS = 86_400_000
 const credential = { cookie: 'sessionid=fake-agg; ttwid=x' }
 
 function jsonFetch(body: unknown, status = 200): typeof fetch {
@@ -18,7 +19,7 @@ function jsonFetch(body: unknown, status = 200): typeof fetch {
 
 describe('doubaoExpiry（豆包临期额度折算）', () => {
   it('扣费包有唯一 end_time 且 remaining > 0 时返回真实到期时间戳', async () => {
-    const endMs = 1_797_937_149_723
+    const endMs = Date.now() + 7 * DAY_MS
     const fetchImpl = jsonFetch({
       code: 0,
       data: {
@@ -41,7 +42,7 @@ describe('doubaoExpiry（豆包临期额度折算）', () => {
   })
 
   it('仅有多个不同 end_time 或无 end_time 的可用余额包时返回 NEVER（不编造假过期时间）', async () => {
-    const endA = 1_797_937_149_723
+    const endA = Date.now() + 7 * DAY_MS
     const fetchMixed = jsonFetch({
       code: 0,
       data: {
@@ -55,7 +56,7 @@ describe('doubaoExpiry（豆包临期额度折算）', () => {
               feature_group: 'membership',
               window_limits: [
                 { total_amount: '600', used_amount: '0', end_time: endA },
-                { total_amount: '400', used_amount: '0', end_time: endA + 86_400_000 },
+                { total_amount: '400', used_amount: '0', end_time: endA + DAY_MS },
               ],
             },
           ],
@@ -97,7 +98,7 @@ describe('doubaoExpiry（豆包临期额度折算）', () => {
   })
 
   it('cached 命中有效 CreditBalance 时直接采用缓存且不发起网络请求', async () => {
-    const cachedExpiry = 1_800_000_000_000
+    const cachedExpiry = Date.now() + 30 * DAY_MS
     const fetchImpl = jsonFetch({ code: 0, data: {} })
     const cachedBalance: CreditBalance = {
       packages: [

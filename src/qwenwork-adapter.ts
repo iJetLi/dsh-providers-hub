@@ -22,6 +22,7 @@ import { nextUtc8DayStartMs } from './model-queue.js'
 import { QWENWORK, type QwenworkProduct, type QwenworkProtocol } from './qwenwork-product.js'
 import { createModelCatalog, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { fetchQwenworkCatalog, type QwenworkCatalogModel, type QwenworkCredential } from './qwenwork.js'
+import { getChannelFetcher } from './channel-http-client.js'
 import {
   QwenworkMaasSessionBroker,
   maasRequestHeaders,
@@ -281,7 +282,7 @@ export interface QwenworkAdapterOptions {
   accountPool?: AccountPool
   /** 刷新指定凭据（首次 401 重铸 T2 失败后可尝试一次再重读）。 */
   refresh?: (forCredential?: QwenworkCredential) => Promise<void>
-  /** 按账号解析隔离 fetcher；优先级 fetchImpl > fetchFor(accountId) > globalThis.fetch。 */
+  /** 按账号解析隔离 fetcher；优先级 fetchImpl > fetchFor(accountId) > getChannelFetcher。 */
   fetchFor?: (accountId: string) => typeof fetch | undefined
   currentAccountId?: () => string
   accountIdOverride?: string
@@ -390,7 +391,7 @@ export class QwenworkAdapter extends LlmAdapter {
 
   private getBroker(accountKey: string, poolMode: boolean, tokenProvider?: () => Promise<string>): QwenworkMaasSessionBroker {
     if (!poolMode && this.externalBroker !== undefined) return this.externalBroker
-    const key = poolMode ? accountKey : this.accountKey
+    const key = poolMode ? accountKey : (this.options.accountIdOverride || this.accountKey)
     const existing = this.accountBrokers.get(key)
     if (existing !== undefined) return existing
     const fetcher = this.fetchForAccount(key)
@@ -452,14 +453,15 @@ export class QwenworkAdapter extends LlmAdapter {
     return broker
   }
 
-  /** 解析请求 fetcher：fetchImpl 优先，其次 fetchFor(accountId)，最后全局 fetch。 */
+  /** 解析请求 fetcher：fetchImpl 优先，其次 fetchFor(accountId)，最后渠道隔离连接池。 */
   private fetchForAccount(accountId: string): typeof fetch {
     if (this.fetchImpl !== undefined) return this.fetchImpl
-    if (accountId !== '' && this.options.fetchFor !== undefined) {
-      const custom = this.options.fetchFor(accountId)
+    const effectiveAccountId = accountId === this.accountKey && this.options.accountKey === undefined ? '' : accountId
+    if (this.options.fetchFor !== undefined) {
+      const custom = this.options.fetchFor(effectiveAccountId)
       if (custom !== undefined) return custom
     }
-    return globalThis.fetch.bind(globalThis)
+    return getChannelFetcher(this.product.id, effectiveAccountId)
   }
 
   /** 当前目录分桶键：账号 id 优先，否则 accountKey。 */
@@ -992,7 +994,7 @@ export class QwenworkAdapter extends LlmAdapter {
           // 铁律：本 broker 属于 accountKeyForAttempt，绝不调全局 resolveCredential 取别的账号 T1 写进本键
           return this.currentTokens.get(accountKeyForAttempt) ?? ''
         })
-        : this.getBroker(this.accountKey, false)
+        : this.getBroker(accountKeyForAttempt, false)
 
       try {
         const attempt = await this.attemptOnce({
