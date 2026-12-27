@@ -405,10 +405,17 @@ describe('TraeAdapter.stream 端点级拒绝快速失败（issue #292）', () =>
       /**
        * GitHub #301：尾句**不得再提「升级」**。12-26 那轮是上游新增 SDK 请求头校验
        * （缺 `X-Helios` / `X-Medusa`），报障者本来就是最新版，被这句引去反复升级/重登。
-       * 现在必须指向「请求形状变更 + 反馈三样」。
+       *
+       * ⚠️ GitHub #329（2026-12-27）又推翻「形状校验」这个**单一因果断言**：
+       * 最新 master（已发全两颗头）上，**0 工具 / 最小 body / 4 账号 × 4 模型全部 403 [U002]**，
+       * 而同一账号打非 chat 端点仍正常回业务错 ⇒ 不是形状、不是版本、不是体积。
+       * ⇒ 现在只陈述事实（准入拒绝 + 与凭证无关 + 与规模无关），并**明确禁止**
+       *   「请求形状校验」这种会把人引去改工具数的措辞。
        */
       expect(message).not.toContain('请升级到包含此修复的插件版本')
-      expect(message).toContain('请求形状校验')
+      expect(message).toContain('准入拒绝')
+      expect(message).toContain('不必先去改工具数或上下文')
+      expect(message, '不得再断言「形状校验」是成因').not.toContain('请求形状校验')
       expect(message).toContain('插件版本')
       /**
        * GitHub #303：`access_rejected` 必须带**形状摘要**（`[U001]` 只在长会话真实请求上出现，
