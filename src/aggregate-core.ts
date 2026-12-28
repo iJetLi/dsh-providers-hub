@@ -339,3 +339,38 @@ export function interleaveByProvider<T extends { provider: string }>(
   }
   return out
 }
+
+function measureTokenChars(value: unknown, acc: { total: number; cjk: number }): void {
+  if (typeof value === 'string') {
+    acc.total += value.length
+    for (let i = 0; i < value.length; i += 1) {
+      const code = value.charCodeAt(i)
+      if (code >= 0x4e00 && code <= 0x9fff) acc.cjk += 1
+    }
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) measureTokenChars(item, acc)
+    return
+  }
+  if (value !== null && typeof value === 'object') {
+    const rec = value as Record<string, unknown>
+    if (rec.type === 'image') return
+    for (const [k, v] of Object.entries(rec)) {
+      if (k === 'data' || k === 'dataUrl' || k === 'base64') continue
+      measureTokenChars(v, acc)
+    }
+  }
+}
+
+export function estimateAggregateInputTokens(options: {
+  system?: unknown
+  messages?: unknown
+  tools?: unknown
+}): number {
+  const acc = { total: 0, cjk: 0 }
+  if (options.system !== undefined) measureTokenChars(options.system, acc)
+  if (Array.isArray(options.messages)) measureTokenChars(options.messages, acc)
+  if (Array.isArray(options.tools)) measureTokenChars(options.tools, acc)
+  return Math.floor((acc.total - acc.cjk) / 4 + acc.cjk / 2)
+}

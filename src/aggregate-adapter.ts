@@ -59,6 +59,7 @@ import { bindAggregateDispatch } from './aggregate-dispatch-context.js'
 import {
   NEVER,
   UNUSABLE,
+  estimateAggregateInputTokens,
   interleaveByProvider,
   pickDiversified,
   rankCandidates,
@@ -67,6 +68,7 @@ import {
   type ExpiryProbe,
   type RankedCandidate,
 } from './aggregate-core.js'
+export { estimateAggregateInputTokens } from './aggregate-core.js'
 import { CANONICAL_REASONING_EFFORTS, translateReasoningEffort } from './reasoning-ladder.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
 // ⚠️ 目录落地的**广播**也只留一份实现（`catalog-broadcast.ts`）：12 家适配器都由
@@ -245,37 +247,6 @@ export const AGGREGATE_CONTEXT_WINDOW_DEGRADED_TTL_MS = 30_000
  * 本常量只是「目录一直不刷新」时的兜底上界。要改它之前先读这段。
  */
 export const AGGREGATE_CONTEXT_OVERFLOW_TTL_MS = 10 * 60_000
-
-function measureTokenChars(value: unknown, acc: { total: number; cjk: number }): void {
-  if (typeof value === 'string') {
-    acc.total += value.length
-    for (let i = 0; i < value.length; i += 1) {
-      const code = value.charCodeAt(i)
-      if (code >= 0x4e00 && code <= 0x9fff) acc.cjk += 1
-    }
-    return
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) measureTokenChars(item, acc)
-    return
-  }
-  if (value !== null && typeof value === 'object') {
-    const rec = value as Record<string, unknown>
-    if (rec.type === 'image') return
-    for (const [k, v] of Object.entries(rec)) {
-      if (k === 'data' || k === 'dataUrl' || k === 'base64') continue
-      measureTokenChars(v, acc)
-    }
-  }
-}
-
-export function estimateAggregateInputTokens(options: Pick<GenerateOptions, 'system' | 'messages' | 'tools'>): number {
-  const acc = { total: 0, cjk: 0 }
-  if (options.system !== undefined) measureTokenChars(options.system, acc)
-  if (Array.isArray(options.messages)) measureTokenChars(options.messages, acc)
-  if (Array.isArray(options.tools)) measureTokenChars(options.tools, acc)
-  return Math.floor((acc.total - acc.cjk) / 4 + acc.cjk / 2)
-}
 
 /**
  * **冷帧**（目录尚未推导出来）时 `resolveModel` 声明的上下文窗口。
