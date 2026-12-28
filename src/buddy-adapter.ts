@@ -489,7 +489,17 @@ export function serializeMessages(
       // 都一样）——2026-10-12 用户报 `step-5-preview` / `space-bunny` 同错即此。
       // 与之相对，`reasoning_content` 与 `tool_calls.arguments` 实测**不拦**，
       // 故下面两条**刻意不**改写（改了既换不来放行，又破坏回读证据）。
-      const text = rewriteTencentContentFingerprints(contentToText(content), provider)
+      /**
+       * ⚠️ **`content` 也可能直接是字符串**（`Array.isArray` 为 false 时上面的块
+       * 提取得到空列表）——旧实现因此**把这类 assistant 的正文整段丢掉**，
+       * 发出去的 `content` 是空串：既丢了模型自己说过的话，又正好是严格上游
+       * （`kimi-k3.2-flash`）判 `400 存在空白消息` 的形态（GitHub #335）。
+       * 现在直接取字符串作为正文（风控指纹改写照旧作用在正文上）。
+       */
+      const text = rewriteTencentContentFingerprints(
+        typeof message.content === 'string' ? message.content : contentToText(content),
+        provider,
+      )
       // 挂起的工具结果图片必须在 assistant 之前发出（对齐官方适配器）：
       // 否则它们会漂到这条 assistant 之后，与产生它的 tool_call 脱节。
       // ⚠️ 延后正文一并带上（它已无处可去），否则会被下一条 user 消息吞掉。
@@ -519,8 +529,12 @@ export function serializeMessages(
        * （当前轮判定依赖 assistant 在历史里的位置）。字符串 content 的空串问题是
        * 另一条线，不在本次修复里扩大改动面。
        */
-      const rawIsNonEmptyString = typeof message.content === 'string' && message.content.trim().length > 0
-      if (!rawIsNonEmptyString && text.length === 0 && toolCalls.length === 0) continue
+      /**
+       * ⚠️ 用 `trim()` 判空：`content: '   '` 这类「只有空白」的正文同样会被严格上游
+       * 判成空消息 ⇒ 也要整条不发。字符串正文已在上面提进 `text`，故不再需要
+       * 「字符串豁免」那条特例。
+       */
+      if (text.trim().length === 0 && toolCalls.length === 0) continue
       wire.push({
         role: 'assistant',
         // 正文为空且有工具调用时 content 必须为 null（对齐 openai_chat.rs）。

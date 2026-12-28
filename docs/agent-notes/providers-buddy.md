@@ -2376,7 +2376,8 @@ e2e 规格（`buddy-fingerprint-roles.e2e.spec.ts` / `buddy-first-message-role.e
    `lobsterai-adapter.ts` / `openai-compat.ts`（qoder / qodercn 等复用）/
    `trae-adapter.ts`。只修一家 = 换一家渠道继续复发。守卫见
    `tests/unit/reasoning-only-assistant-drop.spec.ts`（四家逐个断言）。
-2. **`content` 是字符串的 assistant 不得被牵连**：本层块提取只认数组
+2. **`content` 是字符串的 assistant 必须把字符串正文当正文**（`0.3.0-rc.36` 补）：
+   本层块提取只认数组
    （`Array.isArray` 为 false ⇒ 块列表为空 ⇒ `text` 为空），若判据写成
    「text 为空且无 tool_calls 就丢」，这类消息会被静默删除，而 trae 的「当前轮」
    判定依赖 assistant 在历史里的**位置** ⇒ 历史轮图片被重复上传
@@ -2397,3 +2398,20 @@ tool_calls 的正常形态，删掉会破坏 assistant/tool 配对。
 **未验证**：上游那一步（`content: ''` 是否 400、改 `null` 是否能过）**没有独立复现** ——
 最小头集直连 `copilot.tencent.com/v2/chat/completions` 被 openresty 回
 `401 Authorization Required`（真实请求还带准入类头），故该因果采信报障者真机日志。
+
+### 连带修正：trae 的「当前轮图片」判定不能跨过被丢掉的 assistant
+
+**症状**（对抗审计抓到的最小复现）：上一轮只流 reasoning 就被用户停止 ⇒ 那条 assistant 现在**整条不发**
+⇒ wire 上「历史 user」与「当前 user」**相邻**。而 `flattenMessagesWithImages`
+（`src/trae-agent-task.ts`）原来**只按 assistant 找轮次边界**，于是会一路回溯穿过两条 user，
+把**上一轮的历史图片**当成本轮图片：`uploadUrlCalls` 0→1、prompt 里历史图
+从 `[历史图片]` 变成 `[Image #1]`（重复上传 + 旧图当新图 + 计入 20MiB 预算）。
+
+**修法**：回溯时「**相邻两条 user ⇒ 前一条属于已结束的上一轮**」即停（判据排除
+「前一条是工具结果载体」的情形 —— 工具回灌时 `user` 后紧跟载体 user，那不是新轮边界）。
+
+**回归**：`tests/unit/trae-agent-task.spec.ts` 的 `E2 端到端：上一轮只有 reasoning 被打断 ⇒
+历史图不得被当成本轮图重传`（断言只上传 1 张、`image_id` 只有当前那张、prompt 里历史图仍是占位符）。
+
+⚠️ 这条是**为什么不能只改序列化层**的活例子：删一条消息会改变**下游**对「轮次」的推断，
+凡是按「assistant = 边界」写的逻辑（trae 的图片 flatten）都要一起审。

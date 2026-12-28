@@ -301,6 +301,25 @@ export function flattenMessagesWithImages(messages: unknown): { prompt: string, 
     if (role === 'system' || role === 'developer') continue
     if (role === 'user' || role === 'tool' || role === 'function') {
       turnStart = i
+      /**
+       * ⚠️⚠️ **连续两条 user ⇒ 前一条属于已结束的上一轮**（GitHub #335 连带修正）。
+       *
+       * 序列化层现在会把「只有 reasoning 的半截 assistant」整条丢掉（上游对空
+       * `content` 回 400），于是「上一轮只有 reasoning 被停止 → 用户再发一句纯文本」
+       * 在 wire 上变成**两条相邻 user**。原来只按 `assistant` 找轮次边界，这里会
+       * 一路回溯穿过两条 user，把**上一轮的历史图片**误判成当前轮：
+       * 实测 `uploadUrlCalls` 从 0 变 1、prompt 里历史图从 `[历史图片]` 变成
+       * `[Image #1]`（重复上传 + 把旧图当新图）。对抗审计抓到的最小复现即此。
+       *
+       * 判据只认「相邻 user 且**前一条不是工具结果载体**」：工具回灌场景下
+       * `user` 后面常紧跟承载 tool-result 的 user，那不是新轮边界。
+       */
+      const next = isRecord(messages[i + 1]) ? String(messages[i + 1].role ?? '').toLowerCase() : ''
+      const prev = i >= 1 && isRecord(messages[i - 1]) ? String(messages[i - 1].role ?? '').toLowerCase() : ''
+      if (role === 'user' && (next === 'user' || next === '') && prev === 'user'
+        && !hasOnlyToolResultCarrierText(messages[i - 1]?.content)) {
+        break
+      }
       continue
     }
     if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0 && turnStart < messages.length) {

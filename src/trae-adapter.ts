@@ -603,7 +603,9 @@ export function serializeTraeMessages(
             arguments: normalizeToolArguments(String(block.arguments)),
           },
         }))
-      const text = contentToText(content)
+      // ⚠️ `content` 可能是字符串（`Array.isArray` 为 false）⇒ 旧实现会把正文整段丢掉、
+      //    只发出空串（既是丢内容，又撞严格上游的「空消息」校验，GitHub #335）。
+      const text = typeof message.content === 'string' ? message.content : contentToText(content)
       /**
        * ⚠️⚠️ 正文与 `tool_calls` **都为空** ⇒ **整条不发**（GitHub #335）。
        *
@@ -628,8 +630,8 @@ export function serializeTraeMessages(
        * （当前轮判定依赖 assistant 在历史里的位置）。字符串 content 的空串问题是
        * 另一条线，不在本次修复里扩大改动面。
        */
-      const rawIsNonEmptyString = typeof message.content === 'string' && message.content.trim().length > 0
-      if (!rawIsNonEmptyString && text.length === 0 && toolCalls.length === 0) continue
+      // ⚠️ `trim()` 判空：只有空白的正文同样会被严格上游判成空消息。
+      if (text.trim().length === 0 && toolCalls.length === 0) continue
       // 正文为空且有工具调用时 content 必须为 null（对齐 Go 端：纯 tool_calls
       // 的 assistant 不回写空 content）。
       wire.push({

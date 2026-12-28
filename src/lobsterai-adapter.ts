@@ -739,7 +739,9 @@ export function serializeMessages(
           typeof block === 'object' && block !== null && (block as { type?: unknown }).type === 'reasoning')
         .map((block) => String(block.text))
         .join('')
-      const text = contentToText(content)
+      // ⚠️ `content` 可能是字符串（`Array.isArray` 为 false）⇒ 旧实现会把正文整段丢掉、
+      //    只发出空串（既是丢内容，又撞严格上游的「空消息」校验，GitHub #335）。
+      const text = typeof message.content === 'string' ? message.content : contentToText(content)
       // 挂起的工具结果图片必须在 assistant 之前发出，否则会漂到这条
       // assistant 之后，与产生它们的工具调用脱节。延后正文一并带上。
       flushToolImages(pendingOwnParts)
@@ -768,8 +770,8 @@ export function serializeMessages(
        * （当前轮判定依赖 assistant 在历史里的位置）。字符串 content 的空串问题是
        * 另一条线，不在本次修复里扩大改动面。
        */
-      const rawIsNonEmptyString = typeof message.content === 'string' && message.content.trim().length > 0
-      if (!rawIsNonEmptyString && text.length === 0 && toolCalls.length === 0) continue
+      // ⚠️ `trim()` 判空：只有空白的正文同样会被严格上游判成空消息。
+      if (text.trim().length === 0 && toolCalls.length === 0) continue
       wire.push({
         role: 'assistant',
         // 正文为空且有工具调用时 content 必须为 null（OpenAI 规范）。

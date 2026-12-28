@@ -56,10 +56,10 @@ describe('GitHub #335：reasoning-only 的 assistant 半截消息必须整条丢
     const wire = serialize([user('1+1=?'), reasoningOnly(), user('继续')])
     const assistants = wire.filter((m) => m.role === 'assistant')
     expect(assistants, '只剩 reasoning 的 assistant 不得出现在 wire 里').toHaveLength(0)
-    // ⚠️ 关键判据：**不得**出现 content 为空串的 assistant（正是上游 400 的触发形态）
+    // ⚠️ 全 wire 扫一遍「空 content」：上面已断言 assistant 数为 0，
+    //    这里再按**整条 wire** 兜一次（防止将来引入别的 assistant 出口时静默复发）。
     for (const m of wire) {
-      if (m.role !== 'assistant') continue
-      expect(m.content, 'assistant 的 content 不得是空串').not.toBe('')
+      expect(m.content, `role=${String(m.role)} 的 content 不得是空串`).not.toBe('')
     }
     // 其余消息必须原样保留（不能顺手把 user 也吞了）
     expect(wire.filter((m) => m.role === 'user')).toHaveLength(2)
@@ -76,6 +76,12 @@ describe('GitHub #335：reasoning-only 的 assistant 半截消息必须整条丢
     const assistants = wire.filter((m) => m.role === 'assistant')
     expect(assistants, '工具调用那条必须保留').toHaveLength(1)
     expect(assistants[0]?.content, '纯 tool_calls 的 assistant content 必须是 null').toBeNull()
+    // ⚠️ 只断 `content:null` 不够：tool_calls 被削掉也照样「过」——名字/参数/id 都要断。
+    const calls = assistants[0]?.tool_calls as Array<Record<string, any>> | undefined
+    expect(Array.isArray(calls), 'tool_calls 必须存在').toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(calls![0]?.id).toBe('call-1')
+    expect(calls![0]?.function?.name).toBe('read_file')
   })
 
   it.each(serializers)('★ %s：正常正文的 assistant 逐字节不变（含工具调用）', (_name, serialize) => {
@@ -92,10 +98,21 @@ describe('GitHub #335：reasoning-only 的 assistant 半截消息必须整条丢
    * 而 trae 的「当前轮」判定依赖 assistant 在历史里的位置 ⇒ 历史轮图片被重跑上传
    * （`trae-agent-task.spec.ts` 的 E 端到端用例当场变红）。
    */
-  it.each(serializers)('★ %s：字符串 content 的 assistant 必须保留（不被当空正文丢掉）', (_name, serialize) => {
+  it.each(serializers)('★★ %s：字符串 content 的正文必须被**发出**（不丢文本、不发空串）', (_name, serialize) => {
     const wire = serialize([user('起点'), { role: 'assistant', content: '这是旧图' }, user('继续')])
     const assistants = wire.filter((m) => m.role === 'assistant')
     expect(assistants, '字符串 content 的 assistant 不得被删除').toHaveLength(1)
+    /**
+     * ⚠️⚠️ 这条比「保留消息」强得多：**旧实现把字符串正文整段丢掉**，发出去的是
+     * `content: ''` —— 既丢内容，又正好撞严格上游的「空消息」校验（GitHub #335）。
+     * 现在字符串正文被提进 `text`，必须逐字出现在 wire 里。
+     */
+    expect(String(assistants[0]?.content), '字符串正文必须原样发出').toBe('这是旧图')
+  })
+
+  it.each(serializers)('★ %s：只有空白的 assistant（content: "   "）也要整条不发', (_name, serialize) => {
+    const wire = serialize([user('起点'), { role: 'assistant', content: '   ' }, user('继续')])
+    expect(wire.filter((m) => m.role === 'assistant'), '空白正文等同空消息').toHaveLength(0)
   })
 
   it.each(serializers)('★ %s：整段历史只有 user 时不受影响', (_name, serialize) => {
