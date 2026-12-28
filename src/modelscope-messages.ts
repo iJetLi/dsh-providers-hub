@@ -19,7 +19,7 @@
  * —— 请求根本没被受理，且反代把它当「上游不可用」静默跳过，用户完全看不出来。
  *
  * ⇒ 包装形状与 `openai-compat.ts` / `buddy-adapter.ts` / `llm-adapter.ts`
- * 保持同口径，并配 `tests/unit/modelscope-messages.spec.ts` 的逐字节用例。
+ * 保持同口径。工具声明和空列表的回归测试见 `tests/unit/modelscope-usage.spec.ts`。
  *
  * ## ⚠️ 刻意**不**复用 `openai-compat.serializeMessages`（本项目已有先例）
  *
@@ -114,17 +114,17 @@ export interface ModelscopePayloadInput {
  *   折成**第一条** `messages[]` 成员；空串/undefined 时原样不动；
  * - `max_tokens` **只放行安全正整数** —— 0 / 负数 / NaN 会让 DSH 侧抛
  *   `INVALID_MODEL_MAX_TOKENS`，把整轮对话搞崩（不是降级，是崩）；
- * - `tools` **恒带**（哪怕是空数组）：带工具的请求必须让上游看到 `tools`
- *   字段的存在，这是 `invalid_parameter_error` 那条事故的修法的一半
- *   （另一半是包装形状本身）。
+ * - 无工具时省略 `tools`，XiYanSQL 和 Xing4.0-29B-Intent 会拒绝空数组（HTTP 400）。
+ *   有工具时仍将每个工具包装为 OpenAI 的 function 格式。
  */
 export function buildModelscopePayload(input: ModelscopePayloadInput): Record<string, unknown> {
+  const tools = buildModelscopeTools(input.tools)
   return {
     model: input.model,
     messages: foldSystemIntoMessages(input.messages, input.system),
     stream: true,
     stream_options: { include_usage: true },
-    tools: buildModelscopeTools(input.tools),
+    ...(tools.length > 0 ? { tools } : {}),
     ...typeof input.temperature === 'number' && Number.isFinite(input.temperature)
       ? { temperature: input.temperature }
       : {},

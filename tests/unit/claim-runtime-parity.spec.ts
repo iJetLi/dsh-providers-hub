@@ -1311,7 +1311,14 @@ describe('★ 千问双站 precheckStatus 为 true 时具备 fetchStatus', () =>
     }
   })
 
-  it('千问双站 fetchStatus 在本地完成 3 个但无显式信号时 todayCheckedIn=false（不拦截 claim）', async () => {
+  /**
+   * ⚠️ 口径修订（2026-12-28 双审后）：`todayCheckedIn` 跟随 `coversToday` 的**混合口径** ——
+   * 服务端信号 ||（本地今日完成 >= 3 **且无可执行任务**）。原 PR 只认服务端信号，
+   * 而真机 fixture 里没有任何满额字段 ⇒ 水位线永不推进、自动签到无限空转
+   * （实测 26.5h / 64 轮 / 512 次 GET）。本用例给的是「3 个已完成、无可执行任务」，
+   * 因此现在**应拦截**（todayCheckedIn=true），不再每次都白跑 claim()。
+   */
+  it('千问双站 fetchStatus 在本地完成 3 个且无可执行任务、无显式信号时 todayCheckedIn=true（本地兜底拦截）', async () => {
     applyOnce()
     const nowIso = new Date().toISOString()
     const tasks = ['t1', 't2', 't3'].map((taskId) => ({
@@ -1336,7 +1343,7 @@ describe('★ 千问双站 precheckStatus 为 true 时具备 fetchStatus', () =>
       const credits = runtimeOf(id)?.credits
       const result = await credits!.fetchStatus!({ access_token: 't-' + id }, { accountId: id } as never)
       expect(result, id + ' fetchStatus 不应为 null').not.toBeNull()
-      expect(result!.todayCheckedIn, id + ' 本地完成 3 个不应触发骨架预检拦截').toBe(false)
+      expect(result!.todayCheckedIn, id + ' 本地兜底：达阈值且无可执行任务 ⇒ 应拦截（避免每轮白跑 claim）').toBe(true)
       expect(result!.taskProgress?.doneToday, id).toBe(3)
     }
   })

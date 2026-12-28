@@ -148,6 +148,36 @@ it('★ GitHub #234：WORKBUDDY 的 hy4.1-flash 走会话稳定头（同会话�
   expect(another.calls[0].id).not.toBe(calls[0].id)
 })
 
+/**
+ * ⚠️⚠️ **白名单必须是「精确 model id / 精确产品」**（2026-12-28 双审 a1029adv 补）。
+ *
+ * 对抗审计实测：把 `includes(model)` 改成 `startsWith(m)`、或把条件放宽成
+ * 「任意产品 + 该 id」时，`buddy-flash-conversation + buddy-adapter + buddy-growth`
+ * **409 条全绿** —— 也就是说这两条边界当时**没有任何守卫**。这里把它们钉住：
+ *
+ * 1. 同族近似 id（`hy4.1-flash-x` / `-legal` / 尾随空格 / 大写 / `hy4flash`）**不得**稳定
+ *    —— 本仓实测 `hy4flash` 加稳定头会被上游 `403 code 11140` 拦掉（#234 记录），
+ *    任何「顺手扩一族」都会把 403 带回来；
+ * 2. **CODEBUDDY 的 `hy4.1-flash` 也不得稳定** —— 白名单是 per-product 配置，
+ *    不是「这个 id 就稳定」。
+ */
+it('★★ 白名单只认「精确 id × 精确产品」：同族近似 id 与 CODEBUDDY 都必须是逐请求随机', async () => {
+  const nearIds = ['hy4.1-flash-x', 'hy4.1-flash-legal', 'hy4.1-flash ', 'HY4.1-FLASH', 'hy4flash', 'hy4flash-free']
+  for (const model of nearIds) {
+    const { calls, send } = probe({ product: WORKBUDDY })
+    await send('same-session', undefined, model)
+    await send('same-session', undefined, model)
+    expect(calls, model).toHaveLength(2)
+    expect(calls[0].id, `${model} 不得套用稳定头（会被上游 403/11140 拦）`).not.toBe(calls[1].id)
+  }
+
+  // 同一个 id 在 CODEBUDDY 下不得稳定（白名单按产品分别配置）
+  const { calls, send } = probe({ product: CODEBUDDY })
+  await send('same-session', undefined, 'hy4.1-flash')
+  await send('same-session', undefined, 'hy4.1-flash')
+  expect(calls[0].id, 'CODEBUDDY 的白名单不含 hy4.1-flash').not.toBe(calls[1].id)
+})
+
 it('M1 模块重新求值后同产品、账号、会话换钥，各自模块内稳定', async () => {
   const first = await import('../../src/buddy-adapter.js')
   const id = await stableId(first.BuddyAdapter, CODEBUDDY)

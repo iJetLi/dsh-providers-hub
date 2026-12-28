@@ -228,12 +228,94 @@ describe('doubao model catalog parsing', () => {
       expect(models[0]?.reasoning).toBeUndefined()
     })
 
-    it('★ agent_mode 出现在模型行上时**不得**被误判成菜单（形状守卫）', () => {
+    /**
+     * ⚠️⚠️ 这条用例**必须断言会随守卫变化的值**（双审 F3，2026-12-28）。
+     *
+     * 旧版只断言 `modeId === '3'` —— 而 #331 之后 `modeId` **恒为** `'3'`，
+     * 于是「删掉形状守卫」这个变异**全绿（270 passed）**，等于没测。
+     * 实测（对抗审计给出的 payload）：模型行带 `agent_mode:1` 时，
+     * 守卫是否存在会改变 `itemId`（7 ↔ 10001）与 `reasoning`。
+     */
+    it('★★ agent_mode 出现在模型行上时**不得**被误判成菜单（形状守卫，判 itemId 来源）', () => {
+      const chatRow = { ...model, item_id: 7 }
       const models = doubaoRemoteModels({
-        mode_list: { item_list: [{ model_list: { item_list: [{ ...model, agent_mode: 1, item_id: 10001 }] } }] },
+        mode_list: {
+          item_list: [
+            // 对话菜单：同 key 的普通模型行（item_id 7）
+            { mode_id: '1', model_list: { item_list: [chatRow] } },
+            // 模型行**自己**带 agent_mode:1 —— 不得被当成菜单节点
+            {
+              model_list: {
+                item_list: [
+                  { ...model, agent_mode: 1, item_id: 10001, show_reasoning_effort: true,
+                    reasoning_effort_config: { option_list: [{ level: 7, name: '最高' }] } },
+                ],
+              },
+            },
+          ],
+        },
       })
-      // 没有可识别的菜单 ⇒ 走 default_mode 兜底，但输出仍是工作模式
-      expect(models[0]).toMatchObject({ key: 'shared', modeId: '3' })
+      expect(models).toHaveLength(1)
+      // 守卫在：该行不被当菜单 ⇒ 同一 key 仍有对话菜单行可用 ⇒ itemId 取 7、且不继承假档位
+      expect(models[0]).toMatchObject({ key: 'shared', modeId: '3', itemId: 7 })
+      expect(models[0]?.reasoning, '模型行的 show_reasoning_effort 不得被当成菜单能力').toBeUndefined()
+    })
+
+    /**
+     * ⚠️ 双审 F4（2026-12-28）：`default_conversation_mode === 'office'` 这条推断
+     * 原来**没有**形状守卫，模型行带该字段会被误标成任务菜单行，
+     * 把同 key 的 `itemId` 从工作菜单的 10002 变成 `undefined`。
+     */
+    /**
+     * ⚠️⚠️ 双审 A（2026-12-28）：窗口量的**兜底不能跨菜单**。
+     *
+     * 原写法 `chosen.find(...) ?? rows.find(...)`：当「选中的工作行没有
+     * `total_window_size`、而对话行有」时，会拿到对话行的窗口 ——
+     * 实测 `itemId:10002`（工作行）配 `contextWindow:131072`（对话行），
+     * 正是 PR #332 想消灭的形态。
+     */
+    it('★★ 选中的工作行没有窗口量时**不得**取对话菜单的窗口（兜底不跨菜单）', () => {
+      const withWindow = (window: number, itemId: number) => ({
+        ...model, item_id: itemId, model_extra_params: { total_window_size: window },
+      })
+      const models = doubaoRemoteModels({
+        mode_list: {
+          item_list: [
+            { mode_id: '1', model_list: { item_list: [withWindow(131_072, 7)] } },
+            // 选中的工作行：有 item_id 但**没有** total_window_size
+            { mode_id: '3', model_list: { item_list: [{ ...model, item_id: 10002 }] } },
+          ],
+        },
+      })
+      expect(models[0]).toMatchObject({ key: 'shared', modeId: '3', itemId: 10002 })
+      expect(models[0]?.contextWindow, '不许拿对话菜单的 131072 冒充工作行的窗口').toBeUndefined()
+    })
+
+    it('★ 不属于任何菜单的行仍然可以作为窗口量来源（兜底的合法用途）', () => {
+      const models = doubaoRemoteModels({
+        // 顶层 model_list 里另有一条同 key 的普通声明（menuMode undefined）
+        model_list: { item_list: [{ ...model, model_extra_params: { total_window_size: 262_144 } }] },
+        mode_list: {
+          item_list: [
+            { mode_id: '3', model_list: { item_list: [{ ...model, item_id: 10002 }] } },
+          ],
+        },
+      })
+      expect(models[0]).toMatchObject({ key: 'shared', modeId: '3', itemId: 10002, contextWindow: 262_144 })
+    })
+
+    it('★★ 模型行带 default_conversation_mode:"office" 时也不得被误判成菜单', () => {
+      const models = doubaoRemoteModels({
+        mode_list: {
+          item_list: [
+            { mode_id: '1', model_list: { item_list: [{ ...model, item_id: 7 }] } },
+            { mode_id: '3', model_list: { item_list: [{ ...model, item_id: 10002 }] } },
+            // 模型行（在非菜单层级）带 office 字段
+            { model_list: { item_list: [{ ...model, default_conversation_mode: 'office', item_id: 10001 }] } },
+          ],
+        },
+      })
+      expect(models[0]).toMatchObject({ key: 'shared', modeId: '3', itemId: 10002 })
     })
   })
 
@@ -378,20 +460,97 @@ describe('doubao chat body', () => {
    * 这里锁的是新契约：连「只在对话菜单里存在」的 `'0'` 也走工作模式三件套，
    * 但 `model_item_key` 与 `need_deep_think` 仍是它自己的 `0`。
    */
-  it('routes every model (including chat-only "0") to agent_mode 1 / mode_id 3', () => {
+  /**
+   * ⚠️ 双审 C（2026-12-28）：`modeId` 现在是**目录元数据**，没有请求路径读它
+   * （路由四件套是常量）。它的值仍要与「统一工作模式」一致，否则面板展示会与实际请求分叉；
+   * 这条同时锁住「兜底表被改回 `'1'`」这类变异（原先实测 270 全绿）。
+   */
+  /**
+   * ⚠️⚠️ 口径（2026-12-28 用户拍板）：**只有工作模式模型走工作模式**。
+   * 兜底表里 `'0'`（豆包快速）/`'3'`（豆包专家）只在对话菜单存在 ⇒ 必须 `'1'`，
+   * 否则会消耗会员付费额度（用户明确不接受）。
+   */
+  it('★ 兜底表的 modeId 与真实菜单一致：0/3 是对话，工作模型是工作模式', () => {
+    const of = (key: string) => DOUBAO_FALLBACK_MODELS.find((m) => m.key === key)?.modeId
+    expect(of('0'), '只在对话菜单').toBe('1')
+    expect(of('3'), '只在对话菜单').toBe('1')
+    for (const key of ['9', '5', 'person-deepseek-v4-1-flash-261017', 'person-qwen4-max']) {
+      expect(of(key), key + ' 是工作模式模型').toBe('3')
+    }
+  })
+
+  it('★★ 目录外自定义 id（合成条目）必须走**对话模式**，不得烧会员额度', () => {
+    const synth = { key: 'my-custom-id', name: 'my-custom-id', modeId: '1', tags: [], synthesized: true }
+    const body = JSON.parse(buildDoubaoChatBody(
+      { provider: 'doubao', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], model: 'my-custom-id' },
+      synth,
+    ))
+    expect(body.option.agent_mode, '自定义 id 用对话路由').toBe(2)
+    expect(body.option.conversation_mode).toBe(1)
+    expect(body.option.conversation_init_ext.mode_id).toBe('1')
+    expect(body.option.aggregate_params.mode_id).toBe('1')
+    expect(body.option.aggregate_params.agent_mode).toBe('2')
+    expect(body.ext.agent_mode).toBe('2')
+  })
+
+  it('只在对话菜单的 "0" 走对话路由（agent_mode 2 / mode_id 1）', () => {
     const body = JSON.parse(buildDoubaoChatBody({ provider: 'doubao', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], model: '0' }, DOUBAO_FALLBACK_MODELS[0]!))
+    expect(body.option.agent_mode).toBe(2)
+    expect(body.option.conversation_mode).toBe(1)
+    expect(body.ext.agent_mode).toBe('2')
+    expect(body.option.conversation_init_ext.mode_id).toBe('1')
+    expect(body.option.aggregate_params.mode_id).toBe('1')
+    expect(body.option.aggregate_params.conversation_mode).toBe('1')
+    expect(body.option.aggregate_params.agent_mode).toBe('2')
+    expect(body.option.conversation_init_ext.model_item_key).toBe('0')
+    expect(body.option.need_deep_think, 'item_id 仍取该模型自己的真实值').toBe(0)
+  })
+
+  /**
+   * ⚠️⚠️ 这条走**真实 `DoubaoAdapter.stream()`**（不是手搓 `buildDoubaoChatBody`），
+   * 目的是锁住 `resolveRemoteModel()` 对「目录外 id」的合成条目 —— 用户拍板要求
+   * **自定义 id 绝不烧会员额度**，所以合成条目必须是对话模式（`mode_id:'1'`）。
+   * 直接测 `buildDoubaoChatBody` 抓不到这条：合成条目由 adapter 内部生成。
+   */
+  it('★★ 目录外 id（真实 stream 路径）发出的 mode_id 必须是 1', async () => {
+    let body: Record<string, any> | undefined
+    const adapter = new DoubaoAdapter({
+      credentialRef: credentialRef('DOUBAO_TEST'),
+      slots: async () => [{ accountId: 'test', credential: { cookie: 'sessionid=test' } }],
+      fetchImpl: async (_url: unknown, init?: { body?: unknown }) => {
+        body = JSON.parse(String(init?.body)) as Record<string, any>
+        return new Response('id: 0\nevent: SSE_REPLY_END\ndata: {"end_type":3}\n\n', { headers: { 'Content-Type': 'text/event-stream' } })
+      },
+    })
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({
+        provider: 'doubao',
+        model: 'my-custom-id-not-in-catalog',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      } as never)) void _chunk
+    }).rejects.toBeDefined()
+    expect(body, '必须真的发出过请求').toBeDefined()
+    expect(body!.option.agent_mode, '自定义 id 用对话路由').toBe(2)
+    expect(body!.option.conversation_mode).toBe(1)
+    expect(body!.option.conversation_init_ext.mode_id).toBe('1')
+    expect(body!.option.aggregate_params.mode_id).toBe('1')
+  })
+
+  it('★★ 工作模式模型走工作路由，且五处路由字段同源', () => {
+    const model = DOUBAO_FALLBACK_MODELS.find((m) => m.key === 'person-deepseek-v4-1-flash-261017')!
+    const body = JSON.parse(buildDoubaoChatBody({ provider: 'doubao', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], model: model.key }, model))
     expect(body.option.agent_mode).toBe(1)
     expect(body.option.conversation_mode).toBe(2)
     expect(body.ext.agent_mode).toBe('1')
     expect(body.option.conversation_init_ext.mode_id).toBe('3')
     expect(body.option.aggregate_params.mode_id).toBe('3')
+    expect(body.option.aggregate_params.agent_mode).toBe('1')
     expect(body.option.aggregate_params.conversation_mode).toBe('2')
-    expect(body.option.conversation_init_ext.model_item_key).toBe('0')
-    expect(body.option.need_deep_think, 'item_id 仍取该模型自己的真实值').toBe(0)
   })
-
   it('routes task models to agent_mode 1 / mode_id 3', () => {
-    const model = DOUBAO_FALLBACK_MODELS.find((m) => m.modeId === '3')!
+    // ⚠️ 兜底表现在**全部** modeId='3' ⇒ 按 modeId 取会恒取第一项「豆包 快速 '0'」，
+    //    名字里的「任务模型」名不副实。按 key 显式取（双审 F5）。
+    const model = DOUBAO_FALLBACK_MODELS.find((m) => m.key === 'person-deepseek-v4-1-flash-261017')!
     const body = JSON.parse(buildDoubaoChatBody({ provider: 'doubao', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], model: model.key }, model))
     expect(body.option.agent_mode).toBe(1)
     expect(body.option.conversation_init_ext.mode_id).toBe('3')
@@ -478,7 +637,7 @@ describe('doubao chat body', () => {
     expect(body.ext.use_deep_think).toBe('0')
   })
 
-  it('显式思考档位与工作模式路由并存（路由不再看模式号）', () => {
+  it('显式思考档位与对话路由并存（路由由模型模式决定）', () => {
     const key = 'chat-with-efforts'
     const model = {
       key,
@@ -493,8 +652,8 @@ describe('doubao chat body', () => {
       reasoningEffort: '7' as GenerateOptions['reasoningEffort'],
     }
     const body = JSON.parse(buildDoubaoChatBody(selected, model))
-    expect(body.option.agent_mode).toBe(1)
-    expect(body.option.conversation_init_ext.mode_id).toBe('3')
+    expect(body.option.agent_mode).toBe(2)
+    expect(body.option.conversation_init_ext.mode_id).toBe('1')
     /**
      * ⚠️ 2026-12-27（GitHub #331）：旧特例「对话路由 + 显式档位 ⇒ itemId=3」已随
      * 模式统一**不存在**；工作模式下一律 `10001`（`0/3/5/9` 取自身）。

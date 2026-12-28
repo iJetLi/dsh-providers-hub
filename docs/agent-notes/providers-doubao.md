@@ -723,7 +723,7 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
 ### 7.1 目录字段与两个路由字段
 
 `brief_list` 的模型目录行可能带 `item_id`。`doubaoRemoteModels` 只统计**最终选中模式**
-（`modeId`：`1` = 对话、`3` = 工作任务）下的出现行：
+（`modeId`：`1` = 对话、`3` = 工作任务 —— ⚠️ 自 2026-12-27 起**恒为 `3`**，见 7.2）下的出现行：
 
 - `item_id` 接受 **number 或纯数字字符串**，统一转为 number；`0` 是合法编号，必须用
   `??` 保留（改成 `||` 会错误回落到兜底编号）。
@@ -747,79 +747,64 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
 | 对话（`modeId='1'`） | 其余情况 | `0` |
 
 > ⚠️ **上表两行「对话模式」已失效**（2026-12-27，GitHub #331）：路由统一为工作模式后
-> 不再有 `modeId='1'` 的请求，兜底值按 **7.3** 的新表。
+> 不再有 `modeId='1'` 的请求，兜底值按 **7.2** 的新表。
 
-### 7.3 ⚠️⚠️ 路由统一为工作模式（GitHub #331，2026-12-27）
+### 7.2 双路由口径：**目录里的工作模式模型才走工作模式**（GitHub #331 + 2026-12-28 修订）
 
-**改动**：所有豆包请求的四个路由字段统一为工作模式 ——
-`mode_id='3'` / `agent_mode=1` / `conversation_mode=2` / `ext.agent_mode='1'`。
-四处**必须同源**（目录、兜底表、目录外合成条目、请求体），否则面板显示的模式与实际请求不符：
+**最终口径**（2026-12-28 用户拍板，修订 rc.30 的「一律工作模式」）：
+
+| 模型来源 | 判定 | 请求路由 |
+|---|---|---|
+| 目录里**有工作菜单行**（`mode_id=3` / `agent_mode=1` / `default_conversation_mode='office'`） | `modeId='3'` | 工作模式：`mode_id='3'` / `agent_mode=1` / `conversation_mode=2` / `ext.agent_mode='1'` |
+| 目录里**只有对话菜单行**（如 `'0'` / `'3'`） | `modeId='1'` | 对话模式：`mode_id='1'` / `agent_mode=2` / `conversation_mode=1` |
+| **目录外自定义 id**（`resolveRemoteModel` 合成条目） | `modeId='1'` | 对话模式（**绝不烧会员额度**） |
+
+> ⚠️ **为什么不是「一律工作模式」**：工作模式消耗的是**会员付费额度**。`v0.3.0-rc.30` 曾把
+> 所有请求统一成工作模式（含目录外 id、仅对话菜单模型），用户明确**不接受**；
+> 现收敛为「只有目录里的工作模式模型走工作模式」。#331 的原始缺陷（同模型双菜单、
+> `default_mode` 不唯一时**一律 chat 优先**）仍然修掉：只要工作菜单里有它，就走工作模式。
+
+**四处改动**：
 
 | 位置 | 变化 |
 |---|---|
-| `src/doubao-upstream.ts` `doubaoRemoteModels()` | 输出 `modeId` **恒为 `'3'`**；旧的「有唯一 `default_mode` 就用它，否则 chat 优先」推导**已删除** |
-| 同上 · 菜单识别 | 新增 `doubaoMenuModeOf()`：除 `mode_id` 外，还认 **`agent_mode === 1`** 与 **`default_conversation_mode === 'office'`** 两种工作菜单写法 |
-| 同上 · 选行 | 档位与 `item_id` **优先取工作模式行**；整条 key 无工作行时才回落到对话行（`'0'` / `'3'` 这类只存在于对话菜单的模型） |
-| `src/doubao-adapter.ts` `DOUBAO_FALLBACK_MODELS` | `'0'` / `'3'` 的 `modeId` 由 `'1'` 改为 `'3'`，并显式给 `itemId: 0` / `itemId: 3` |
-| 同上 `resolveRemoteModel()` | 目录外合成条目同样 `modeId: '3'`（仍保留 `synthesized: true`、不编造 `contextWindow`） |
-| 同上 `buildDoubaoChatBody()` | 路由四件套改成常量；`isTask` 分支删除 |
+| `src/doubao-upstream.ts` `doubaoRemoteModels()` | `modeId = 有工作行 ? '3' : '1'`；新增 `doubaoMenuModeOf()` 认三种工作菜单写法 |
+| 同上 · 选行 | 档位 / `item_id` **优先取工作模式行**，无工作行才取对话行 |
+| 同上 · 窗口量 | `chosen` 优先；兜底**只允许「不属于任何菜单」的行**（不许跨菜单） |
+| `src/doubao-adapter.ts` 兜底表 | `'0'` / `'3'` 保持 `modeId='1'`（仅对话菜单），但显式给 `itemId: 0` / `itemId: 3` |
+| 同上 `resolveRemoteModel()` | 合成条目 `modeId='1'`（仍 `synthesized: true`、不编造 `contextWindow`） |
+| 同上 `buildDoubaoChatBody()` | 按 `remote.modeId` 二分回两套路由四件套 |
 
-**`need_deep_think` / `use_deep_think` 的兜底规则逐字保留**（这是另一套语义，别顺手改）：
+**形状守卫**：`doubaoMenuModeOf()` 的判据是「**不是模型行**」（`model_item_key` 为空）。
 
-| 条件 | 兜底值 |
-|---|---|
-| key `0` / `3` / `5` / `9` | 自身 |
-| 其余 key（含目录外合成） | `10001` |
+- ⚠️ **不要**再加 `item_list === undefined`（PR #332 实测）：工作菜单节点自身也可能带 `item_list`；
+- ⚠️ 两条推断（`agent_mode === 1` **与** `default_conversation_mode === 'office'`）**都要**过守卫
+  （双审 F4）：原先 `office` 分支直接 `return '3'`，模型行带该字段会把 `itemId` 从 10002 变成 `undefined`。
 
-⚠️ 对话模式那条「显式 `reasoningEffort` ⇒ `itemId=3`」的**特例已随模式统一消失** ——
-它本来就是给 `agent_mode=2` 的对话路由用的。
+**`need_deep_think` / `use_deep_think`**：统一规则 `0/3/5/9` 取自身、其余 `10001`，**两种模式共用**
+（兜底表已给 `'0'`/`'3'` 显式 `itemId`，故对话模式下仍是 `0`/`3`）。
 
-**为什么必须加形状守卫**：模型行本身也可能带 `agent_mode`。`doubaoMenuModeOf()` 只在
-`model_item_key` 与 `item_list` **都不存在**时才把 `agent_mode===1` 当菜单信号，
-否则模型行会被误标成菜单节点，连带影响「引用项」判定与档位一致性比较。
+⚠️ 与旧实现相比这些值会变（旧实现按 `isTask` 分两条规则）：
 
-**变异验证**（三条各自独立变红，别当同义反复删掉）：
+| 形态 | 旧值 | 新值 |
+|---|---|---|
+| 只在对话菜单的 `5` / `9` | `0` / `0` | `5` / `9` |
+| 任务菜单里的 `0` / `3`（无显式 itemId 时） | `10001` | `0` / `3` |
+
+**变异验证（2026-12-28 双审 + 本轮回炉实测）**：
 
 | 变异 | 结果 |
 |---|---|
-| `modeId` 退回「唯一 default_mode / chat 优先」推导 | **7 failed** |
-| 删掉 `agent_mode` 菜单推断 | **1 failed**（判据是 `itemId` 取自哪个菜单 —— 只断言 `modeId` 会**恒真**） |
-| 请求体退回按 `remote.modeId` 二分 | **1 failed** |
+| 路由恒工作模式（rc.30 旧行为） | **4 failed** |
+| 合成条目 `modeId` 改回 `'3'` | **1 failed** |
+| `modeId` 退回「唯一 default_mode / chat 优先」 | **6–8 failed** |
+| 删掉菜单推断（`agent_mode`） | **1 failed** |
+| 删掉形状守卫（`hasModelKey`） | **2 failed**（补断言前实测 270 全绿 = 恒真） |
+| 删掉 `office` 分支守卫 | **1 failed** |
+| 窗口量兜底回退成「任意行」 | **1 failed** |
+| `aggregate_params.agent_mode` 改成 `'2'` | **1 failed**（补断言前全绿） |
 
-> ⚠️ 这些数字来自**作者真机抓包（Qwen 4 Max 文本 / 图片）**，仓内**没有**对应 fixture。
-> 单测里的目录、SSE 帧与图片 URI 全是**合成数据**，只能锁住代码语义，不是抓包证据。
-
-同一模式下，`default_model` 和 `support_models[]` 可能只引用模型键及菜单编号。
-仅含 `model_item_key` 和可选 `item_id` 的引用仍参与选路，但不参与思考档位的一致性比较。
-档位只取自所选模式的完整声明。没有完整声明、完整项缺少档位、显式关闭或声明冲突时，
-仍不公开档位。目录结构与实测对照见 [#279 的记录](https://github.com/iJetLi/dsh-providers-hub/pull/279#issuecomment-7926129861)。
-
-豆包声明的 `3 / 4 / 5 / 6 / 7` 分别对应 `low / medium / high / xhigh / max`
-（`6 → xhigh` 而不是 `extra_high` 是刻意取舍，已由文档与测试锁定）。
-网关直连（`/v1/chat/completions`、`/v1/responses`、`/v1/models`、`/v1/reasoning-efforts`）
-与聚合路由已按目标模型实际声明的档位翻译，原生数字字符串仍可直接指定。
-例如仅有 `3 / 5 / 6` 时，`medium` 同距取高落到 `5`，`max` 落到 `6`。
-其他渠道的数字 id 保持原义。
-
-**auto 自动路由当前不含 doubao**：`AUTO_PROVIDERS` = `codearts / loomy / zcode / buddy /
-workbuddy / marvis`，所以 `auto-adapter.ts` 里把 `target.provider` 传给
-`translateReasoningEffort` 的那处透传是**前瞻**，对所有现有 auto 目标行为等价（保留它：
-通用正确、将来接 doubao 时就位）。将来把 doubao 加入 `AUTO_PROVIDERS` 时还要处理
-gateway → `jet-hub-auto` 一层看到的 provider 是 `jet-hub-auto`（不是 `doubao`）的问题
-⇒ 需另想办法，不能只靠这处透传。
-
-**已知边界 / follow-up**（本次不改行为）：
-
-- `doubaoRemoteModels` 的 `referenceOnly` 是白名单启发式：own keys 只认
-  `model_item_key` / `item_id`。上游给引用项加任何新字段（`name` / `sort` / `tag_list`…）
-  它就不再算引用 ⇒ 被当作完整声明、因无档位把整组档位抑制（fail-closed，方向安全但旧病复发）。
-- `sameEfforts` 用 `JSON.stringify` 比较各完整声明的档位，对 key 顺序敏感：
-  内容相同但 key 顺序不同会判冲突并隐藏档位（保守，刻意不改比较实现）。
-- `reasoning-default.ts` 的 `strongestDeclaredEffort` / `weakestThinkingEffort` 与
-  `session-title.ts` 仍不认豆包数字 id（`reasoningRankOf('3')` 为 `undefined`）⇒
-  恢复档位后「默认最强档」与标题降档对 doubao 还不生效，属 follow-up。
-
-### 7.2 切换模型重建会话、`model_choice` 拦截与清缓存
+### 7.3 切换模型重建会话、`model_choice` 拦截与清缓存
 
 - 会话缓存条目新增 `modelKey`（写入时为 `remote.key`）。读缓存时
   `cachedConversation?.modelKey !== remote.key` 即视为未命中：请求带
@@ -835,7 +820,7 @@ gateway → `jet-hub-auto` 一层看到的 provider 是 `jet-hub-auto`（不是 
   已收下本轮 user 消息（ACK 一到就写过缓存），本地只清缓存；下一轮以空会话重建 —— 与
   既有 `718013001` 的处置同型。
 
-### 7.3 待作者真机确认 / 后续（本轮未改行为）
+### 7.4 待作者真机确认 / 后续（本轮未改行为）
 
 - **`model_choice` 只有一条读取路径**：`STREAM_CHUNK → patch_op[] → patch_value.ext.model_choice`。
   若上游在 notify / ack / 其它层级下发，会被漏掉；当前末值覆盖、大小写敏感。缺真实帧证据，

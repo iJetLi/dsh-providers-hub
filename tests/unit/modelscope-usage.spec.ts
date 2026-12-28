@@ -26,6 +26,26 @@ function makeAdapter(): ModelscopeAdapter {
   } as never)
 }
 
+describe('ModelScope 工具声明', () => {
+  const input = { model: 'XingChen-AGI/Xing4.0-29B-Intent', messages: [{ role: 'user', content: 'hi' }] }
+
+  it('未传工具或显式传空数组时省略 tools', () => {
+    expect(buildModelscopePayload(input)).not.toHaveProperty('tools')
+    expect(buildModelscopePayload({ ...input, tools: [] })).not.toHaveProperty('tools')
+  })
+
+  it('有工具时保留函数包装、参数和顺序', () => {
+    const tools = [
+      { name: 'lookup', description: '查询', parameters: { type: 'object', properties: { id: { type: 'string' } } } },
+      { name: 'ping', description: '' },
+    ]
+    expect(buildModelscopePayload({ ...input, tools }).tools).toEqual([
+      { type: 'function', function: tools[0] },
+      { type: 'function', function: { name: 'ping' } },
+    ])
+  })
+})
+
 describe('ModelScope 用量', () => {
   it('请求体带 stream_options.include_usage', () => {
     const body = buildModelscopePayload({ model: 'Qwen/Qwen3-8B', messages: [{ role: 'user', content: 'hi' }] })
@@ -55,6 +75,7 @@ describe('ModelScope 用量', () => {
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit]
     expect(String(url)).toContain('/chat/completions')
     expect(init.method).toBe('POST')
+    expect(JSON.parse(String(init.body))).not.toHaveProperty('tools')
     const usage = chunks.find((c) => c.type === 'usage')
     expect(usage, '没有产出 usage 块').toBeDefined()
     expect(usage?.usage?.inputTokens).toBe(12)

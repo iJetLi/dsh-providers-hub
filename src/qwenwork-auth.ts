@@ -306,9 +306,27 @@ export class QwenworkAuth extends Service {
     }
 
     if (options?.expectedGeneration !== undefined) {
-      const entryRefChanged = options.refName !== undefined && options.refName !== refName
-      if ((entryRefChanged && this.isRefWriteBlocked(options.refName!, options.expectedGeneration))
-        || this.currentGeneration(refName) !== options.expectedGeneration
+      const startRef = options.refName
+      const entryRefChanged = startRef !== undefined && startRef !== refName
+      /**
+       * ⚠️⚠️ **代次比较只在「写入目标 = 本次登录起点」时才成立**（2026-12-28，双审 P1 回归）。
+       *
+       * 真实缺陷：`account.create` 的网页分支**每次都生成新的占位 accountId + 新 ref**，
+       * `startLogin` 取的是**新占位 ref** 的代次（0）；而 `identityMatch` 命中
+       * 「同一身份的已有卡」时写入目标是**旧卡 ref**（它的代次在首次登录后被
+       * `bumpGeneration` 加成 1）⇒ `1 !== 0` ⇒ 抛「账号在登录期间已被删除或登出」，
+       * **同进程内对同一身份再点「新建账号」的网页登录必失败**，且报错原因是假的
+       * （实测：旧卡 AT 仍是旧值、新 ref 无凭据 → 上层删占位并判失败）。
+       *
+       * 合并到已有卡这条路只做**迟到校验**：目标 ref 未被墓碑（删除/登出）即可 ——
+       * 用 `currentGeneration(targetRef)` 传进去，`isRefWriteBlocked` 就只剩
+       * 「服务已停 / 已登出」两个判据。
+       */
+      if (entryRefChanged) {
+        if (this.isRefWriteBlocked(refName, this.currentGeneration(refName))) {
+          throw new Error('千问办公账号在登录期间已被删除或登出，放弃迟到凭据写入')
+        }
+      } else if (this.currentGeneration(refName) !== options.expectedGeneration
         || this.isRefWriteBlocked(refName, options.expectedGeneration)) {
         throw new Error('千问办公账号在登录期间已被删除或登出，放弃迟到凭据写入')
       }

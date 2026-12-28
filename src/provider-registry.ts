@@ -1308,8 +1308,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
      * - `permanentLock` / `usesExpiryWindow` 省略：上游只给聚合标量、
      *   没有逐包到期时间，两档都以「包带到期时间」为前提。
      *
-     * ⚠️ **声明序必须在 marvis 之前**（登记位置约定；左栏自 PR #276 起按显示名
-     *    排序、不再消费声明序）：`provider-registry.spec.ts` 锁了
+     * ⚠️ **声明序必须在 marvis 之前**（登记位置约定；左栏顺序由 `providerOrder`
+     *    或显示名 A–Z 决定，**不消费**声明序）：`provider-registry.spec.ts` 锁了
      *    「marvis / magicrew / magicrewintl 紧邻 aggregate 之前」的声明序。
      */
     id: 'qurwork',
@@ -1430,7 +1430,7 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
   {
     // Magicrew（超级麦吉国内站，2026-10-29 接入）。
     // ⚠️ 登记位置约定（用户明确）：**排在 aggregate 之前 = 倒数第二**。
-    //    左栏自 PR #276 起由 `buildRailSections` 按显示名排序、不再消费声明序
+    //    左栏顺序由 `providerOrder` 或显示名 A–Z 决定、**不消费**声明序
     //    （旧口径「未自定义 providerOrder 时左栏按声明序渲染」已作废）；这里保留
     //    相对位置约定与守卫。守卫见 `provider-registry.spec.ts` 的
     //    「★ magicrew 的声明序在 aggregate 之前（= 倒数第二）」那条（还锁了 `ia - im === 1`）。

@@ -22,14 +22,35 @@
  *   token 走另一套预算，见 `image-budget.ts`）。
  */
 
-const CJK = /[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/
+/**
+ * 「按 1 token/字」的字符类别。
+ *
+ * ⚠️⚠️ 覆盖面是**故意宽**的（2026-12-28 双审 a1029adv）：原正则只有 BMP 的
+ * `[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]`，于是
+ * **中文标点、全角字母数字、CJK 扩展 B+、emoji 全都落到「4 字符/token」**——
+ * 实测 `'，。'×130000`（26 万字符）只估 65k、`'😀'×200000` 只估 100k（都 < 110k 闸门），
+ * 而真实 tokenizer 是 13 万 / 40 万级 ⇒ 长中文会话仍被判成 `INVALID_REQUEST`（旧 bug 复活）。
+ *
+ * 现在的判据按**码点**（`for…of` 天然按码点迭代，代理对不再被拆成两个 0.25）：
+ * CJK 统一表意（含扩展 A/B+）· CJK 标点（`\u3000-\u303f`）· 平假名/片假名 ·
+ * 韩文音节 · 全角形式（`\uff00-\uffef`：全角字母数字与全角标点）· emoji 及符号（`\u{1f300}-\u{1faff}` 等）。
+ *
+ * ⚠️ 这仍然是**估算**：`0.6 token/中文字` 是官方口径，这里按 1 取高（保守方向）。
+ * 高估的代价是「多压一次」，低估的代价是「报成 SERVER / 白重试且不压缩」。
+ */
+const CJK = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/
+const WIDE_CODE_POINT = /[\u{1f000}-\u{1faff}\u{20000}-\u{3ffff}]/u
 
-/** 把一段文本按 CJK 加权折成 token 数。 */
+/** 把一段文本按码点加权折成 token 数（CJK/宽字符 1、其余 4 字符/token）。 */
 export function tokensOfText(text: string): number {
   if (text.length === 0) return 0
-  let cjk = 0
-  for (const ch of text) if (CJK.test(ch)) cjk += 1
-  return Math.ceil(cjk + (text.length - cjk) / 4)
+  let wide = 0
+  let codePoints = 0
+  for (const ch of text) {
+    codePoints += 1
+    if (CJK.test(ch) || WIDE_CODE_POINT.test(ch)) wide += 1
+  }
+  return Math.ceil(wide + (codePoints - wide) / 4)
 }
 
 const SKIP_KEYS = new Set(['data', 'dataUrl', 'base64', 'image_url', 'attachmentId'])

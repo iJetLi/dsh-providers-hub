@@ -1845,7 +1845,7 @@ class SettingsStore implements JetHubStore {
       preferredRotation: sanitizePreferredRotation(value.preferredRotation),
       // 老文档没新键 → 按老布尔迁移（只有明确 false 才是「仅设置页」）；两者都没有 → 仅侧栏。
       panelEntry: sanitizePanelEntry(value.panelEntry, value.sidebarEntryEnabled),
-      // 老文档没这个键 → 空数组（未自定义）；弹窗按声明顺序兜底，侧栏按名称排序。
+      // 老文档没这个键 → 空数组（未自定义）；弹窗按声明顺序兜底，侧栏按名称 A–Z（有自定义顺序则按它）。
       providerOrder: sanitizeProviderOrder(value.providerOrder),
       // 老文档没这个键 → false（兼容旧客户端的已关闭组排序偏好；当前侧栏不消费）。
       closedProviderFollowsOrder: sanitizeClosedProviderFollowsOrder(value.closedProviderFollowsOrder),
@@ -2372,7 +2372,7 @@ class FileStore implements JetHubStore {
         preferredRotation: sanitizePreferredRotation(value.preferredRotation),
         // 老文档没新键 → 按老布尔迁移（与 `SettingsStore` 同一判据）；两者都没有 → 仅侧栏。
         panelEntry: sanitizePanelEntry(value.panelEntry, value.sidebarEntryEnabled),
-        // 老文档没这个键 → 空数组（未自定义）；弹窗按声明顺序兜底，侧栏按名称排序。
+        // 老文档没这个键 → 空数组（未自定义）；弹窗按声明顺序兜底，侧栏按名称 A–Z（有自定义顺序则按它）。
         providerOrder: sanitizeProviderOrder(value.providerOrder),
         // 老文档没这个键 → false（兼容旧客户端的已关闭组排序偏好；当前侧栏不消费）。
         closedProviderFollowsOrder: sanitizeClosedProviderFollowsOrder(value.closedProviderFollowsOrder),

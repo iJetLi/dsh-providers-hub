@@ -301,14 +301,22 @@ export function doubaoSubscriptionName(payload: unknown): string | undefined {
  * 目录里的一条模型（来自 `brief_list` 的 `entry_list` 树）。
  *
  * ⚠️ `default_mode` 是**豆包的模式号**：`1` = 对话、`3` = 工作任务。
- * 它决定请求体的 `mode_id` / `agent_mode` / `conversation_mode`（见 `src/doubao-adapter.ts`）。
+ * 历史：它曾决定请求体的 `mode_id` / `agent_mode` / `conversation_mode`；
+ * 自 2026-12-27（GitHub #331）起**请求体恒发工作模式**（见 `src/doubao-adapter.ts`），
+ * `modeId` 仅作为目录元数据保留（`doubaoRemoteModels()` 恒产出 `'3'`）。
  */
 export interface DoubaoRemoteModel {
   /** 上游的 `model_item_key`（请求里用它路由，**不是**显示名）。 */
   readonly key: string
   /** 显示名（实测「豆包 2.1 Pro」「DeepSeek V4.1 Flash」…）。 */
   readonly name: string
-  /** 模式号：1 = 对话，3 = 工作任务。 */
+  /**
+   * 模式号：历史上 `1` = 对话、`3` = 工作任务。
+   *
+   * ⚠️ 口径（2026-12-28 用户拍板）：**有工作菜单行 ⇒ `'3'`；只有对话菜单行 ⇒ `'1'`**。
+   * 该字段**参与请求路由**（`buildDoubaoChatBody()` 按它选 `mode_id` / `agent_mode` /
+   * `conversation_mode`）—— 不要在别处把它当纯元数据。
+   */
   readonly modeId: string
   readonly itemId?: number
   /** 倍率 / 活动标签（实测「0.65x」「限时优惠 0.01x」「小额免费」）。 */
@@ -380,19 +388,23 @@ function doubaoModeId(value: unknown): DoubaoModeId | undefined {
 function doubaoMenuModeOf(record: Record<string, unknown>): DoubaoModeId | undefined {
   const direct = doubaoModeId(record.mode_id)
   if (direct !== undefined) return direct
-  if (record.default_conversation_mode === 'office') return '3'
-  const agentMode = record.agent_mode
   /**
    * ⚠️ 判据只用「**不是模型行**」，**不要**再加 `item_list === undefined`
    * （PR #332 的实测写法，2026-12-27）：工作菜单节点自身也可能带 `item_list`，
    * 多加一条会让这类菜单认不出来、退回对话模式。
    * 模型行一定带非空 `model_item_key`，这一条已足够把模型行排除在外。
+   *
+   * ⚠️⚠️ 这个守卫对**下面两条推断都要加**（双审 F4，2026-12-28）：
+   * `default_conversation_mode === 'office'` 原先直接 `return '3'`，没有形状守卫 ——
+   * 实测「模型行带 `default_conversation_mode:'office'`」会被误标成任务菜单行，
+   * 连带把 `itemId` 从工作菜单的 10002 变成 `undefined`（同 key 双菜单时丢信息）。
    */
   const hasModelKey = (typeof record.model_item_key === 'string' || typeof record.model_item_key === 'number')
     && record.model_item_key !== ''
-  if ((agentMode === 1 || agentMode === '1') && !hasModelKey) {
-    return '3'
-  }
+  if (hasModelKey) return undefined
+  if (record.default_conversation_mode === 'office') return '3'
+  const agentMode = record.agent_mode
+  if (agentMode === 1 || agentMode === '1') return '3'
   return undefined
 }
 
@@ -474,12 +486,17 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
         ? candidates.filter((row) => modeOf(row) === '1')
         : candidates
     /**
-     * ⚠️ 窗口量**先看选中的行**，再退到全部行（采纳 PR #332 的修正）：
-     * 同一 key 在对话菜单与工作菜单下的 `total_window_size` 可能不同，
-     * 先取 `rows` 会让「没被选中的那套菜单」的窗口压过真实路由的窗口。
+     * ⚠️ 窗口量**先看选中的行**（采纳 PR #332 的修正）：同一 key 在对话菜单与工作菜单下的
+     * `total_window_size` 可能不同，先取 `rows` 会让「没被选中的那套菜单」的窗口压过真实路由的窗口。
+     *
+     * ⚠️⚠️ **兜底也不能跨菜单**（双审 A，2026-12-28）：原写法 `chosen.find(...) ?? rows.find(...)`
+     * 在「选中的工作行没有 `total_window_size`、而对话行有」时仍会拿到对话行的窗口 ——
+     * 实测 `itemId:10002`（工作行）配 `contextWindow:131072`（对话行），正是 #332 想消灭的形态。
+     * ⇒ 兜底只允许「**不属于任何菜单**的行」（`menuMode === undefined`）：那不是另一套路由，
+     * 而是同一模型的普通声明。
      */
     const contextWindow = chosen.find((row) => row.contextWindow !== undefined)?.contextWindow
-      ?? rows.find((row) => row.contextWindow !== undefined)?.contextWindow
+      ?? rows.find((row) => row.contextWindow !== undefined && row.menuMode === undefined)?.contextWindow
     const ids = new Set(chosen.flatMap(row => row.itemId === undefined ? [] : [row.itemId]))
     const itemId = ids.size === 1 ? [...ids][0] : undefined
     const declarations = chosen.filter((row) => !row.referenceOnly)

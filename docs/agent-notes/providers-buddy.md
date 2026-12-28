@@ -1099,14 +1099,14 @@ if (this.options.accountPool && (isRateLimited(errorText, response.status) || ch
   只使用已有的账号标识，不使用令牌。换号或切换会话都会改变会话头，切回原账号和会话时恢复原值。
   密钥不落盘。进程重启或模块重新求值时换钥，仅重挂插件且沿用模块缓存时密钥不变。
 - 每次发送都为请求 ID 和消息 ID 生成同一个新值。请求体中的 `prompt_cache_key`
-  沿用原有规则。辅助请求、缺少会话或账号标识的请求、其他模型和 WorkBuddy 仍逐次更新三个头。
+  沿用原有规则。辅助请求、缺少会话或账号标识的请求、其他模型（**WorkBuddy 的其它模型**）仍逐次更新三个头。
 #### #234 的量化结论与「不能按同族扩」的实测（2026-12-26）
 
 - **报障者本机（WorkBuddy 国际版，单账号单模型 `hy4.1-flash`）**：该模型不在白名单时
   账本累计命中率 **4.0%**（`cacheRead 1,579,584 / input 37,922,132`）；只加
   `sessionConversationModels: ['hy4.1-flash']`、重启引擎后新增 28 笔测得 **95.5%**
   （`cacheRead 3,307,392 / input 155,335`）。逐笔看：40 笔 0 命中集中在「会话开场 / 打补丁前 /
-  引擎重启后首笔」，有命中的 46 笔命中率 98.6%。⇒ 会话稳定头确实吃到了上游缓存。
+  引擎重启后首笔」，有命中的 46 笔命中率 98.6%。⇒ 会话稳定头按报障者自报数据看命中了上游缓存（**该数字仓内无法独立复核**）。
   边界：1 账号 / 1 模型 / 约 1 小时；「上游按 `X-Conversation-ID` 分桶」仍是推断（读不到上游日志）。
 - **本机反例（同一天，两个真实 WorkBuddy 国际版账号）**：
   ① 我们账号的 `/v3/config` 下发的 hy 系是 `hy4flash` / `hy4flash-free` / `hy4-preview` /
@@ -2356,3 +2356,62 @@ e2e 规格（`buddy-fingerprint-roles.e2e.spec.ts` / `buddy-first-message-role.e
   —— 该渠道**关不掉**思考：不下发时服务端 `reasoning_tokens` **8/8 无一次为 0**（中位 172）。
 - 它真正的可用性风险是同源的 `MAX_TOKENS_FLOOR`（小预算被思考烧光）。
 - 错误码两套：OfficeAce `ModelArts.81001`，workbuddy `11150`。
+
+## ⚠️⚠️ 纯 reasoning 的半截 assistant 不得发成 `content: ''`（GitHub #335，2026-12-28）
+
+**报障**：用户在某一轮只流出思考内容时点「停止」⇒ 历史里留一条
+`content=[{type:'reasoning'}]` 的 assistant 半截消息（无正文、无 tool_calls）。
+之后切到 `kimi-k3.2-flash`（buddy 与 workbuddy 两个入口都试过）**每轮**都回
+`400 INVALID_REQUEST: 存在空白消息 / a message has empty content`，而同一份脏历史在
+`deepseek-v4.1-flash` 与 ollama 上正常 ⇒ 是**序列化形态**撞上了严格上游的空内容校验，
+不是账号/额度/上游故障。这份脏历史**每轮原样重放**，会话从此报废。
+
+**修法**：正文与 `tool_calls` 都为空 ⇒ **整条不发**。丢它是安全的 —— `reasoning`
+不会被上游当作上下文回灌，这条消息对协议层没有任何信息量；而塞占位符（`' '`）
+等于往历史里注入假正文，污染后续推理，与本仓「不得伪造」的红线冲突。
+
+**两处必须注意**：
+
+1. **同一行判据在仓库里有 4 处逐字相同**：`buddy-adapter.ts` /
+   `lobsterai-adapter.ts` / `openai-compat.ts`（qoder / qodercn 等复用）/
+   `trae-adapter.ts`。只修一家 = 换一家渠道继续复发。守卫见
+   `tests/unit/reasoning-only-assistant-drop.spec.ts`（四家逐个断言）。
+2. **`content` 是字符串的 assistant 必须把字符串正文当正文**（`0.3.0-rc.36` 补）：
+   本层块提取只认数组
+   （`Array.isArray` 为 false ⇒ 块列表为空 ⇒ `text` 为空），若判据写成
+   「text 为空且无 tool_calls 就丢」，这类消息会被静默删除，而 trae 的「当前轮」
+   判定依赖 assistant 在历史里的**位置** ⇒ 历史轮图片被重复上传
+   （`trae-agent-task.spec.ts` 的 E 端到端用例当场变红，实测踩到）。
+   故成立条件是 `!rawIsNonEmptyString && text.length === 0 && toolCalls.length === 0`。
+
+**有 `tool_calls` 但正文为空的那条必须保留**（`content: null`）—— 那是 OpenAI 规范里
+tool_calls 的正常形态，删掉会破坏 assistant/tool 配对。
+
+**变异验证**（三条各自独立变红）：
+
+| 变异 | 结果 |
+|---|---|
+| 任一家把跳过去掉 | **1 failed**（该家自己的用例，逐家覆盖已被证明） |
+| 去掉「字符串 content」豁免 | **1 failed**（字符串 content 那条） |
+| 判据放宽成「有 tool_calls 也跳过」 | **1 failed**（纯 tool_calls content=null 那条） |
+
+**未验证**：上游那一步（`content: ''` 是否 400、改 `null` 是否能过）**没有独立复现** ——
+最小头集直连 `copilot.tencent.com/v2/chat/completions` 被 openresty 回
+`401 Authorization Required`（真实请求还带准入类头），故该因果采信报障者真机日志。
+
+### 连带修正：trae 的「当前轮图片」判定不能跨过被丢掉的 assistant
+
+**症状**（对抗审计抓到的最小复现）：上一轮只流 reasoning 就被用户停止 ⇒ 那条 assistant 现在**整条不发**
+⇒ wire 上「历史 user」与「当前 user」**相邻**。而 `flattenMessagesWithImages`
+（`src/trae-agent-task.ts`）原来**只按 assistant 找轮次边界**，于是会一路回溯穿过两条 user，
+把**上一轮的历史图片**当成本轮图片：`uploadUrlCalls` 0→1、prompt 里历史图
+从 `[历史图片]` 变成 `[Image #1]`（重复上传 + 旧图当新图 + 计入 20MiB 预算）。
+
+**修法**：回溯时「**相邻两条 user ⇒ 前一条属于已结束的上一轮**」即停（判据排除
+「前一条是工具结果载体」的情形 —— 工具回灌时 `user` 后紧跟载体 user，那不是新轮边界）。
+
+**回归**：`tests/unit/trae-agent-task.spec.ts` 的 `E2 端到端：上一轮只有 reasoning 被打断 ⇒
+历史图不得被当成本轮图重传`（断言只上传 1 张、`image_id` 只有当前那张、prompt 里历史图仍是占位符）。
+
+⚠️ 这条是**为什么不能只改序列化层**的活例子：删一条消息会改变**下游**对「轮次」的推断，
+凡是按「assistant = 边界」写的逻辑（trae 的图片 flatten）都要一起审。

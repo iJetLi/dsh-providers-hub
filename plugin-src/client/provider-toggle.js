@@ -84,9 +84,19 @@ export function buildRailSections(providers, statuses, order = null) {
   const { pinned, channels } = splitPinnedProviders(providers);
   // splitPinnedProviders 创建了新数组，排序不会改注册表、弹窗拖拽顺序或聚合候选。
   const seq = Array.isArray(order) ? order : [];
-  if (seq.length > 0) {
-    const rank = new Map();
-    seq.forEach((id, index) => { if (!rank.has(id)) rank.set(id, index); });
+  /**
+   * ⚠️⚠️ 先把 `order` 收窄到**现存 provider**（双审 a3234pos 边角，2026-12-28）：
+   *
+   * `sanitizeProviderOrder`（`jet-hub-store.ts`）**刻意不校验 provider 合法性**（合法集合随版本变化，
+   * 在那里过滤会让旧版本重写文档时丢掉新版本写入的顺序）。于是 `order` 里可能全是已删除的 id。
+   * 原实现此时所有项 rank 都取 `MAX_SAFE_INTEGER`、比较结果全 0 ⇒ 依赖稳定排序**保住声明序**，
+   * 而不是回落到 A–Z —— 实测 `order:['ghost']` 输出声明序。用户拖过一轮后删掉那些渠道就会撞到。
+   * ⇒ 只给「命中现存 id」的项建 rank；**一个都没命中**时回落到 `compareRailNames`（与 order 为空同口径）。
+   */
+  const known = new Set(channels.map((provider) => provider.id));
+  const rank = new Map();
+  for (const id of seq) if (known.has(id) && !rank.has(id)) rank.set(id, rank.size);
+  if (rank.size > 0) {
     const last = Number.MAX_SAFE_INTEGER;
     channels.sort((a, b) => (rank.get(a.id) ?? last) - (rank.get(b.id) ?? last));
   } else {

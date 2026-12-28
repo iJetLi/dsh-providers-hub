@@ -1251,6 +1251,62 @@ describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审�
     expect(subtreeContains(find(node => node.props?.['data-provider'] === 'codearts')!, selected()!)).toBe(true)
   })
 
+  /**
+   * ⚠️⚠️ **拖拽排序不得改变当前选中项**（对抗审计 a3234adv 抓到的真回归，2026-12-28）。
+   *
+   * 机理：`railSections` 的依赖含 `providerOrder` ⇒ 顺序一变就生成新对象 ⇒ 自动选中
+   * effect（仅在 `providerTouchedRef.current === false` 时跑）会把 `selected` 重设成
+   * 新的第一个渠道。而 `providerTouchedRef` 原先**只**在点击左栏时置位 ⇒
+   * 「本次会话还没点过左栏 + 拖一次顺序」⇒ 右面板内容被切走（实测 zcode → codearts）。
+   *
+   * 修法：`commitProviderOrder` 里也置位（拖拽同样是用户接管选择）。
+   */
+  it('★★ 拖动排序后，当前选中的供应商不得跳走（未点过左栏也一样）', async () => {
+    page = (await import('../../plugin-src/client/jet-hub.js') as unknown as { JetHubPage: (p: unknown) => unknown }).JetHubPage
+    const committedOrders: unknown[] = []
+    const rpcCall = async (method: string, args?: unknown) => {
+      if (method === 'provider.getOrder') {
+        return { order: ['zcode', 'codearts', 'buddy', 'accio'], closedFollowsOrder: true }
+      }
+      if (method === 'provider.setOrder') {
+        committedOrders.push((args as { order?: unknown })?.order)
+        return {}
+      }
+      if (method === 'provider.status') return { statuses: { accio: { closed: true }, buddy: { closed: true } } }
+      return {}
+    }
+    await render({ rpcCall })
+    // 打开「设置」→「打开供应商开关」，弹窗才会挂载（默认不渲染）
+    ;(railAction('设置').props.onClick as () => void)()
+    await flush(3)
+    await render({ rpcCall })
+    const entry = findAll((node) => node.type === 'button' && textsIn([node]).includes('打开供应商开关'))[0]
+    expect(entry, '设置弹窗里找不到「打开供应商开关」入口').toBeTruthy()
+    ;(entry!.props.onClick as () => void)()
+    await flush(3)
+    await render({ rpcCall })
+    const selectedId = () => {
+      const tab = find(node => node.props?.role === 'tab' && node.props['aria-selected'] === true)
+      expect(tab, '必须有一个选中项').toBeDefined()
+      // `data-provider` 挂在**行容器**上（tab 的子树里），不在 tab 自身
+      const row = findAll(node => typeof node.props?.['data-provider'] === 'string')
+        .find(node => subtreeContains(node, tab!))
+      expect(row, '选中项必须能对回某个 data-provider 行').toBeDefined()
+      return row!.props['data-provider']
+    }
+    expect(selectedId(), '初始选中 order 里的第一个已打开渠道').toBe('zcode')
+
+    // 模拟用户在「供应商开关」弹窗里把 codearts 拖到最前
+    const panel = find(node => (node.type as { name?: string } | undefined)?.name === 'ProviderSwitchPanel')
+    expect(panel, '必须找到供应商开关弹窗').toBeDefined()
+    const commit = panel!.props?.onCommitOrder as ((next: string[]) => Promise<void> | void) | undefined
+    expect(typeof commit, '弹窗必须暴露 onCommitOrder').toBe('function')
+    await commit!(['codearts', 'zcode', 'buddy', 'accio'])
+    await render({ rpcCall })
+    expect(committedOrders, '顺序必须真的提交到 RPC').toHaveLength(1)
+    expect(selectedId(), '拖拽只改顺序，不得把当前面板切走').toBe('zcode')
+  })
+
   it('★★ 已有状态之后读失败 ⇒ 开关必须保持可点（只降级成「可能旧」，不是「全不可用」）', async () => {
     page = (await import('../../plugin-src/client/jet-hub.js') as unknown as { JetHubPage: (p: unknown) => unknown }).JetHubPage
 

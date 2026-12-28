@@ -93,6 +93,77 @@ describe('GitHub #303：超长输入 + access_rejected ⇒ 归上下文超限（
     expect(ascii).toBe(122_880 + 1)
   })
 
+  /**
+   * ⚠️⚠️ **行为级对照（2026-12-28 双审 a1029pos 要求补）**：
+   * 上面的用例只断言 `estimateTraeMessageTokens()` 的**返回值**，不锁**调用点**；
+   * 既有的行为级用例又只覆盖 ASCII（`'x'.repeat(560*1024)`）。这里补中文这一格：
+   * 同样 403 `access_rejected [U001]`，**中文超长**必须同样归 `CONTEXT_WINDOW_EXCEEDED`。
+   */
+  it('★★ 中文超长 + 403 access_rejected [U001] ⇒ CONTEXT_WINDOW_EXCEEDED（行为级）', async () => {
+    const h = makeHarness({
+      responses: [() => jsonResponse('{"code":4011,"message":"access_rejected [U001]"}', 403)],
+    })
+    const error = await drain(h.adapter, {
+      model: 'deepseek-v4.1-flash-1214',
+      // 12 万中文字：保守口径估算 ≈ 120k token ≥ 110k 阈值
+      messages: [{ role: 'user', content: '一'.repeat(120_000) }],
+    } as unknown as GenerateOptions)
+      .then(() => undefined)
+      .catch((e: unknown) => e as { code?: string, message?: string })
+    expect(error, '必须抛错').toBeDefined()
+    expect(error!.code, '中文超长必须归 CONTEXT_WINDOW_EXCEEDED（不是终态 INVALID_REQUEST）')
+      .toBe('CONTEXT_WINDOW_EXCEEDED')
+  })
+
+  /**
+   * ⚠️⚠️ **`[U002]` 不得被改判成超窗**（对抗审计 a1029adv 抓到的真回归，2026-12-28）。
+   *
+   * `[U002]` 是「账号×端点准入」（#329 实测：最小 body、0 工具、4 账号×4 模型全 403），
+   * 与请求规模无关。原闸门只看 `access_rejected`、不分 U 码 ⇒ **长中文会话**会被估
+   * ≥110k 改判 `CONTEXT_WINDOW_EXCEEDED` ⇒ 宿主播**无谓的溢出压缩并重试**，
+   * 用户看到的原因也变成假的「上下文太长」。
+   */
+  it('★★ 中文超长 + 403 access_rejected [U002] ⇒ 仍是 INVALID_REQUEST（不得谎报超窗）', async () => {
+    const h = makeHarness({
+      responses: [() => jsonResponse('{"code":4011,"message":"access_rejected [U002]"}', 403)],
+    })
+    const error = await drain(h.adapter, {
+      model: 'deepseek-v4.1-flash-1214',
+      messages: [{ role: 'user', content: '一'.repeat(120_000) }],
+    } as unknown as GenerateOptions)
+      .then(() => undefined)
+      .catch((e: unknown) => e as { code?: string })
+    expect(error, '必须抛错').toBeDefined()
+    expect(error!.code, '[U002] 是准入，不是规模').toBe('INVALID_REQUEST')
+  })
+
+  it('★ 认不出 U 码的 access_rejected（上游改文案）也不得升级成超窗', async () => {
+    const h = makeHarness({
+      responses: [() => jsonResponse('{"code":4011,"message":"access_rejected"}', 403)],
+    })
+    const error = await drain(h.adapter, {
+      model: 'deepseek-v4.1-flash-1214',
+      messages: [{ role: 'user', content: '一'.repeat(120_000) }],
+    } as unknown as GenerateOptions)
+      .then(() => undefined)
+      .catch((e: unknown) => e as { code?: string })
+    expect(error!.code).toBe('INVALID_REQUEST')
+  })
+
+  it('★ 对照：中文未达阈值时 403 access_rejected 仍归 INVALID_REQUEST（不得误拦）', async () => {
+    const h = makeHarness({
+      responses: [() => jsonResponse('{"code":4011,"message":"access_rejected [U001]"}', 403)],
+    })
+    const error = await drain(h.adapter, {
+      model: 'deepseek-v4.1-flash-1214',
+      messages: [{ role: 'user', content: '一'.repeat(1_000) }],
+    } as unknown as GenerateOptions)
+      .then(() => undefined)
+      .catch((e: unknown) => e as { code?: string, message?: string })
+    expect(error, '必须抛错').toBeDefined()
+    expect(error!.code).not.toBe('CONTEXT_WINDOW_EXCEEDED')
+  })
+
   it('★★ 闸门只看 messages：tools 再大也不算（2026-12-27 三次对照修正）', () => {
     /**
      * 实测（本机，真实 CN 账号）：

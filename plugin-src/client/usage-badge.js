@@ -3831,8 +3831,18 @@ export function qwenworkProgressNote(results) {
     if (outcome?.actionRequired === true || item?.actionRequired === true || progress.actionRequired === true) anyAction = true;
   }
   if (!hasEntry) return '';
-  const text = anyServerFull && maxDone === 0
-    ? '千问今日任务已满额（服务端确认）'
+  /**
+   * ⚠️⚠️ **`serverQuotaFull` 必须压过 `doneToday`**（双审 P2，2026-12-28）：
+   * 原写法只在 `maxDone === 0` 时才说「已满额（服务端确认）」，于是
+   * 「服务端确认满额 + doneToday=1/2」时摘要显示 `1/3`、`2/3` —— 用户的真实状态
+   * （已满额）被一个**可能陈旧的本地计数**盖掉；而 `jet-hub` 明细又只读 doneToday，
+   * 两块面板于是自相矛盾（摘要说满额、详情说 0/3）。
+   * 现在：只要任一账号确认满额 ⇒ 先给「服务端确认满额」，有精确数就跟在后面。
+   */
+  const text = anyServerFull
+    ? (maxDone > 0
+        ? '千问今日任务 ' + maxDone + '/3（服务端确认满额）'
+        : '千问今日任务已满额（服务端确认）')
     : '千问今日任务 ' + maxDone + '/3';
   return anyAction ? text + '（还有任务需在官方客户端完成）' : text;
 }
@@ -3878,7 +3888,20 @@ function summarizeClaim(result) {
       ? `${summary.claimed} 个账号领取成功`
       : `${summary.claimed} 个账号领取成功，共 ${amount}`);
   }
-  const note = qwenworkProgressNote(result?.results);
+  /**
+   * ⚠️ 按 **provider 门控**（双审 P4）：`summarizeClaim(result)` 不知道来源渠道，
+   * 而 `qwenworkProgressNote` 的文案写死了「千问」。虽然目前只有千问产出 `taskProgress`，
+   * 但一旦别的渠道复用该字段，摘要就会给他们也贴上「千问今日任务」。
+   * ⇒ 只在结果里确实出现千问账号时才算这条 note。
+   */
+  const note = (result?.results || []).some((row) => {
+    const provider = row?.provider ?? row?.outcome?.provider;
+    // provider 未知（老宿主/纯函数调用）时**不排除** —— 只有明确是「别的渠道」才跳过，
+    // 否则老宿主会突然看不到千问进度（那是行为回退，不是加固）。
+    return provider === undefined || provider === 'qwenwork' || provider === 'qwenworkintl';
+  })
+    ? qwenworkProgressNote(result?.results)
+    : '';
   if (summary.alreadyClaimed > 0) parts.push(`${summary.alreadyClaimed} 个今天已领`);
   // 只扣除带有效 taskProgress 的 inactive，普通 inactive 计数不能被整段抹掉。
   const inactiveCount = nonProgressInactiveCount(result?.results, summary.inactive);

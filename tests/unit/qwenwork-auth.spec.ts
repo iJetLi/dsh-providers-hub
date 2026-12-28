@@ -410,6 +410,57 @@ describe('QwenworkAuth 登录与凭据读取', () => {
     expect(openBrowser).toHaveBeenCalled()
   })
 
+  /**
+   * ⚠️⚠️ 双审 P1 回归（2026-12-28，正向 + 对抗**各自独立**命中）：
+   *
+   * `account.create` 的网页分支每次都生成**新的占位 accountId + 新 refName**，`startLogin`
+   * 取的是**新占位 ref** 的代次（0）；而 `identityMatch` 命中「同身份的已有卡」时写入目标是
+   * **旧卡 ref**（代次在首次登录后被 `bumpGeneration` 加成 1）⇒ 旧代码的
+   * `currentGeneration(refName) !== expectedGeneration` 必然成立 ⇒ 抛
+   * 「账号在登录期间已被删除或登出」，**同进程内对同一身份再点「新建账号」的网页登录必失败**，
+   * 且报错原因是假的（旧卡 AT 还是旧值、新 ref 无凭据）。
+   *
+   * 现约定：**合并到已有卡时不做代次等值比较**，只做迟到校验（目标 ref 未被墓碑）。
+   */
+  it('10b. 同身份第二次网页登录（新占位 ref → 合并到已有卡）必须成功并更新旧卡 token', async () => {
+    const { ctx, data } = makeCtx()
+    const { pool } = makePool([
+      { id: 'old-card', credentialRef: 'QWENWORK_ACCOUNT_OLD' },
+    ])
+    const openBrowser = vi.fn(() => true)
+    // 两次登录都返回**同一身份** `u-1`，但 token 不同（第二次必须覆盖旧卡）。
+    let round = 0
+    const fetchImpl = vi.fn(async (url: unknown) => {
+      if (String(url).includes('/api/v1/deviceToken/poll')) {
+        round += 1
+        return jsonRes({ token: `web-at-${round}`, refresh_token: `web-rt-${round}`, expires_in: 3600, user_id: 'u-1' })
+      }
+      return jsonRes({}, 404)
+    })
+    const auth = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: fetchImpl as unknown as typeof fetch, openBrowser })
+    cleanups.push(() => auth.stop())
+
+    // 第一次：写入既有卡 ref（模拟该身份已登录过 → 该 ref 代次被 bump）
+    const first = await auth.saveLoginCredential(
+      makeCred({ user_id: 'u-1', access_token: 'at-first', refresh_token: 'rt-first' }),
+      { pool, refName: 'QWENWORK_ACCOUNT_OLD', accountId: 'old-card' },
+    )
+    expect(first.refName).toBe('QWENWORK_ACCOUNT_OLD')
+
+    // 第二次：走「新建账号」路径 —— 新占位 id + 新 ref，但同一身份
+    await pool.addAccount({
+      id: 'new-card', provider: 'qwenwork', credentialRef: 'QWENWORK_ACCOUNT_NEW', enabled: true,
+    } as never)
+    const handle = auth.startLogin({ pool, accountId: 'new-card', refName: 'QWENWORK_ACCOUNT_NEW' })
+    const cred2 = await handle.result
+    expect(cred2.access_token, '第二次登录必须成功（旧代码在这里抛「已在登录期间被删除或登出」）')
+      .toBe('web-at-1')
+    // 合并到已有卡：旧 ref 的凭据被更新，新占位 ref 不应残留凭据
+    await vi.waitFor(() => expect(JSON.parse(data.get('QWENWORK_ACCOUNT_OLD')!).access_token).toBe('web-at-1'))
+    expect(JSON.parse(data.get('QWENWORK_ACCOUNT_OLD')!).refresh_token).toBe('web-rt-1')
+    expect(data.has('QWENWORK_ACCOUNT_NEW'), '不应在新占位 ref 上另存一份').toBe(false)
+  })
+
   it('11. importDesktopLogin 在 ok:false 时抛可读中文错误；成功时返回凭据', async () => {
     const { ctx } = makeCtx()
     const failImporter = vi.fn(async () => ({ ok: false as const, reason: '桌面凭据为占位 token，请先在桌面端完成登录' }))

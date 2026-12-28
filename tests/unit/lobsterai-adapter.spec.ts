@@ -1351,9 +1351,17 @@ describe('LobsteraiAdapter 孤儿工具调用清理', () => {
       ],
     } as never), adapter)
     const body = JSON.parse(String(calls[0]!.init?.body)) as { messages: Array<Record<string, unknown>> }
+    /**
+     * ⚠️ 2026-12-28（GitHub #335）**语义收紧**：孤儿批次被剔除后，这条 assistant
+     * 既无正文也无 tool_calls —— 旧实现仍会把它发成 `{role:'assistant', content:''}`，
+     * 而严格上游（实测 `kimi-k3.2-flash`）对空 content 回 `400 存在空白消息`，
+     * 且坏历史每轮重放 ⇒ 会话报废。现在**整条不发**。
+     *
+     * ⇒ 断言从「must be defined 且无 tool_calls」改为「must be undefined」，
+     * 这是修复本身要求的形态，不是放弃守卫。
+     */
     const assistant = body.messages.find((m) => m.role === 'assistant')
-    expect(assistant).toBeDefined()
-    expect(assistant).not.toHaveProperty('tool_calls')
+    expect(assistant, '孤儿批次整条不得发出（空 content 会被严格上游 400）').toBeUndefined()
   })
 
   it('配对的 tool_call 与 tool 结果都保留', async () => {

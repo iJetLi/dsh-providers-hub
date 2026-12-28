@@ -489,12 +489,52 @@ export function serializeMessages(
       // 都一样）——2026-10-12 用户报 `step-5-preview` / `space-bunny` 同错即此。
       // 与之相对，`reasoning_content` 与 `tool_calls.arguments` 实测**不拦**，
       // 故下面两条**刻意不**改写（改了既换不来放行，又破坏回读证据）。
-      const text = rewriteTencentContentFingerprints(contentToText(content), provider)
+      /**
+       * ⚠️ **`content` 也可能直接是字符串**（`Array.isArray` 为 false 时上面的块
+       * 提取得到空列表）——旧实现因此**把这类 assistant 的正文整段丢掉**，
+       * 发出去的 `content` 是空串：既丢了模型自己说过的话，又正好是严格上游
+       * （`kimi-k3.2-flash`）判 `400 存在空白消息` 的形态（GitHub #335）。
+       * 现在直接取字符串作为正文（风控指纹改写照旧作用在正文上）。
+       */
+      const text = rewriteTencentContentFingerprints(
+        typeof message.content === 'string' ? message.content : contentToText(content),
+        provider,
+      )
       // 挂起的工具结果图片必须在 assistant 之前发出（对齐官方适配器）：
       // 否则它们会漂到这条 assistant 之后，与产生它的 tool_call 脱节。
       // ⚠️ 延后正文一并带上（它已无处可去），否则会被下一条 user 消息吞掉。
       flushToolImages(pendingOwnParts)
       pendingOwnParts = undefined
+      /**
+       * ⚠️⚠️ 正文与 `tool_calls` **都为空** ⇒ **整条不发**（GitHub #335）。
+       *
+       * 用户在某轮只流出 reasoning 时点「停止」，历史里会留一条
+       * `content=[{type:'reasoning'}]` 的半截 assistant 消息（无正文、无工具调用）。
+       * 旧序列化把它发成 `{role:'assistant', content:''}`；严格上游
+       * （实测 `kimi-k3.2-flash`，buddy 与 workbuddy 两个入口都复现）回
+       * `400 INVALID_REQUEST: 存在空白消息`，而这份脏历史**每轮原样重放**
+       * ⇒ 整个会话从此报废（换任何严格上游都会复发）。
+       *
+       * 丢掉它是安全的：`reasoning` 不会被上游当作上下文回灌，这条消息对
+       * 协议层**没有任何信息量**；而塞占位符（`' '`）等于往历史里注入假正文，
+       * 污染后续推理 —— 与本仓「不得伪造」的红线冲突。
+       *
+       * ⚠️ 有 `tool_calls` 但正文为空的那条**必须保留**（下面 `content: null`），
+       * 那是 OpenAI 规范里 tool_calls 的正常形态，删掉会破坏配对。
+       */
+      /**
+       * ⚠️ 唯一的例外是「`content` 是非空**字符串**」的 assistant：本层的块提取只认
+       * 数组（`Array.isArray` 为 false ⇒ 块列表为空 ⇒ text 为空），这类消息**不能**
+       * 按「空正文」丢掉 —— 实测会让 trae 的「历史轮图片不重传」用例变红
+       * （当前轮判定依赖 assistant 在历史里的位置）。字符串 content 的空串问题是
+       * 另一条线，不在本次修复里扩大改动面。
+       */
+      /**
+       * ⚠️ 用 `trim()` 判空：`content: '   '` 这类「只有空白」的正文同样会被严格上游
+       * 判成空消息 ⇒ 也要整条不发。字符串正文已在上面提进 `text`，故不再需要
+       * 「字符串豁免」那条特例。
+       */
+      if (text.trim().length === 0 && toolCalls.length === 0) continue
       wire.push({
         role: 'assistant',
         // 正文为空且有工具调用时 content 必须为 null（对齐 openai_chat.rs）。
@@ -878,7 +918,7 @@ function isContentRejection(body: string): boolean {
  * `200→400→200` 来回可切足以排除「**账号封禁**」，但**排除不了**
  * 「**同一账号 + 同一个 Conv 头值重复使用**时被拒」这类**状态粘性** ——
  * 实测每轮的 `200→400→200` 里，三枚头都是**新值**，从未复用过同一个值。
- * #234 仅在 CodeBuddy Flash 主对话复用会话头。请求和消息头仍逐次刷新，换号时会话头也变。
+ * #234 仅在 CodeBuddy Flash 主对话复用会话头（2026-12-28 起也包括 WorkBuddy 的 hy4.1-flash）。请求和消息头仍逐次刷新，换号时会话头也变。
  * 同一会话头能否连续使用由 buddy-flash-conversation.e2e.spec.ts 验证。有限样本不能
  * 推广到所有账号，仍按逐请求失败处理，避免一次请求失败导致整个账号冷却。
  *

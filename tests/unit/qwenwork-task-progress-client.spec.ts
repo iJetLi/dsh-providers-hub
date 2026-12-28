@@ -73,11 +73,16 @@ describe('qwenworkProgressNote 行为级', () => {
     ).toBe('千问今日任务 1/3（还有任务需在官方客户端完成）')
   })
 
-  it('任务满额且无 actionRequired 时只显示进度', () => {
+  /**
+   * ⚠️ 口径修订（2026-12-28 双审 P2）：**服务端确认满额必须显式标出**，即使 doneToday=3。
+   * 原实现只在 doneToday===0 时说「服务端确认」，导致「满额 + 进度 1/2/3」把权威信号吞掉，
+   * 且与 `jet-hub` 明细（只读 doneToday）自相矛盾。
+   */
+  it('服务端确认满额时即使有进度也必须标出「服务端确认满额」', () => {
     const note = loadQwenworkProgressNote()
     expect(
       note([{ outcome: { kind: 'claimed', taskProgress: { doneToday: 3, quotaFull: true, serverQuotaFull: true } } }]),
-    ).toBe('千问今日任务 3/3')
+    ).toBe('千问今日任务 3/3（服务端确认满额）')
   })
 
   it('doneToday 为字符串等非数值时忽略该条，全非法返回空串', () => {
@@ -105,7 +110,8 @@ describe('qwenworkProgressNote 行为级', () => {
     ).toBe('千问今日任务 3/3')
     expect(
       note([{ outcome: { taskProgress: { doneToday: 3, quotaFull: true, serverQuotaFull: true } } }]),
-    ).toBe('千问今日任务 3/3')
+      '带服务端确认时必须标出',
+    ).toBe('千问今日任务 3/3（服务端确认满额）')
   })
 
   it('Spec-2: A doneToday:2 actionRequired:true + B doneToday:5 serverQuotaFull:true 不被低进度掩盖', () => {
@@ -116,7 +122,7 @@ describe('qwenworkProgressNote 行为级', () => {
     ])
     expect(text).toContain('5/3')
     expect(text).not.toContain('2/3')
-    expect(text).toBe('千问今日任务 5/3（还有任务需在官方客户端完成）')
+    expect(text).toBe('千问今日任务 5/3（服务端确认满额）（还有任务需在官方客户端完成）')
   })
 
   it('预检 doneToday:0 + serverQuotaFull:true 返回服务端确认满额文案，且带 actionRequired 后缀', () => {
@@ -157,7 +163,7 @@ describe('qwenworkProgressNote 行为级', () => {
       .toBe('千问今日任务已满额（服务端确认）')
     // 2) {doneToday:3, serverQuotaFull:true}
     expect(note([{ kind: 'already-claimed', outcome: { kind: 'already-claimed', taskProgress: { doneToday: 3, quotaFull: true, serverQuotaFull: true } } }]))
-      .toBe('千问今日任务 3/3')
+      .toBe('千问今日任务 3/3（服务端确认满额）')
     // 3) {doneToday:4, quotaFull:true, serverQuotaFull:false}
     expect(note([{ kind: 'inactive', outcome: { kind: 'inactive', taskProgress: { doneToday: 4, quotaFull: true, serverQuotaFull: false } } }]))
       .toBe('千问今日任务 4/3')
@@ -168,7 +174,7 @@ describe('qwenworkProgressNote 行为级', () => {
     expect(note([
       { kind: 'inactive', outcome: { kind: 'inactive', actionRequired: true, taskProgress: { doneToday: 2, quotaFull: false } } },
       { kind: 'already-claimed', outcome: { kind: 'already-claimed', taskProgress: { doneToday: 5, quotaFull: true, serverQuotaFull: true } } },
-    ])).toBe('千问今日任务 5/3（还有任务需在官方客户端完成）')
+    ])).toBe('千问今日任务 5/3（服务端确认满额）（还有任务需在官方客户端完成）')
     // 补充：浮点向下取整与 taskProgress 内 actionRequired 兼容 OR
     expect(note([{ kind: 'inactive', outcome: { kind: 'inactive', taskProgress: { doneToday: 3.9, quotaFull: true, serverQuotaFull: false } } }]))
       .toBe('千问今日任务 3/3')
@@ -222,14 +228,24 @@ describe('qwenworkProgressNote 行为级', () => {
     const body = sliceClaimCredits(hubSrc)
     expect(body).toContain('outcome.taskProgress.doneToday')
     expect(body).not.toContain('Math.min(3, Math.max(0, Math.trunc(outcome.taskProgress.doneToday)))')
-    const m = body.match(/const shownDone = [^\n]+\n\s*details\.push\([^\n]+今日任务[^\n]+\)/)
-    expect(m, 'should find shownDone detail push').not.toBeNull()
-    const runOne = (val: unknown) => {
-      const snippet = 'const details = [];\nconst outcome = { taskProgress: { doneToday: ' + String(val) + ' } };\nconst item = { nickname: "A", accountId: "a" };\nif (Number.isFinite(outcome.taskProgress.doneToday)) {\n' + m![0] + '\n}\nreturn details[0];'
+    const m = body.match(
+      /const shownDone = [^\n]+\n[\s\S]*?const serverFull = [^\n]+\n[\s\S]*?const action = [^\n]+\n\s*details\.push\(`[^`]+今日任务[^`]+`\)/,
+    )
+    expect(m, 'should find shownDone detail push（含 serverFull / action 两行）').not.toBeNull()
+    /**
+     * ⚠️ 2026-12-28 双审 P2：明细现在必须**同时**读 `serverQuotaFull`（服务端确认满额）
+     * 与 `actionRequired`，否则「服务端确认满额 + doneToday=0」时摘要说满额、明细说 0/3。
+     */
+    expect(m![0], '明细必须读 serverQuotaFull').toContain('serverQuotaFull')
+    const runOne = (val: unknown, serverFull?: boolean) => {
+      const snippet = 'const details = [];\nconst outcome = { taskProgress: { doneToday: ' + String(val)
+        + (serverFull === true ? ', serverQuotaFull: true' : '') + ' } };\nconst item = { nickname: "A", accountId: "a" };\n'
+        + 'if (Number.isFinite(outcome.taskProgress.doneToday)) {\n' + m![0] + '\n}\nreturn details[0];'
       return new Function(snippet)()
     }
     expect(runOne(4)).toBe('A：今日任务 4/3')
     expect(runOne(-2)).toBe('A：今日任务 0/3')
+    expect(runOne(0, true), '服务端确认满额必须在明细里显式标出').toBe('A：今日任务 0/3（服务端确认满额）')
   })
 
   it('onClaimAll 通过 nonProgressInactiveCount 扣除带有效 taskProgress 的 inactive', () => {

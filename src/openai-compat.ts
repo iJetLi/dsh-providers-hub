@@ -312,11 +312,39 @@ export function serializeMessages(
           typeof block === 'object' && block !== null && (block as { type?: unknown }).type === 'reasoning')
         .map((block) => String(block.text))
         .join('')
-      const text = contentToText(content)
+      // ⚠️ `content` 可能是字符串（`Array.isArray` 为 false）⇒ 旧实现会把正文整段丢掉、
+      //    只发出空串（既是丢内容，又撞严格上游的「空消息」校验，GitHub #335）。
+      const text = typeof message.content === 'string' ? message.content : contentToText(content)
       // 挂起的工具结果图片必须在 assistant 之前发出，否则会漂到这条
       // assistant 之后，与产生它们的工具调用脱节。延后正文一并带上。
       flushToolImages(pendingOwnParts)
       pendingOwnParts = undefined
+      /**
+       * ⚠️⚠️ 正文与 `tool_calls` **都为空** ⇒ **整条不发**（GitHub #335）。
+       *
+       * 用户在某轮只流出 reasoning 时点「停止」，历史里会留一条
+       * `content=[{type:'reasoning'}]` 的半截 assistant 消息（无正文、无工具调用）。
+       * 旧序列化把它发成 `{role:'assistant', content:''}`；严格上游
+       * （实测 `kimi-k3.2-flash`，buddy 与 workbuddy 两个入口都复现）回
+       * `400 INVALID_REQUEST: 存在空白消息`，而这份脏历史**每轮原样重放**
+       * ⇒ 整个会话从此报废（换任何严格上游都会复发）。
+       *
+       * 丢掉它是安全的：`reasoning` 不会被上游当作上下文回灌，这条消息对
+       * 协议层**没有任何信息量**；而塞占位符（`' '`）等于往历史里注入假正文，
+       * 污染后续推理 —— 与本仓「不得伪造」的红线冲突。
+       *
+       * ⚠️ 有 `tool_calls` 但正文为空的那条**必须保留**（下面 `content: null`），
+       * 那是 OpenAI 规范里 tool_calls 的正常形态，删掉会破坏配对。
+       */
+      /**
+       * ⚠️ 唯一的例外是「`content` 是非空**字符串**」的 assistant：本层的块提取只认
+       * 数组（`Array.isArray` 为 false ⇒ 块列表为空 ⇒ text 为空），这类消息**不能**
+       * 按「空正文」丢掉 —— 实测会让 trae 的「历史轮图片不重传」用例变红
+       * （当前轮判定依赖 assistant 在历史里的位置）。字符串 content 的空串问题是
+       * 另一条线，不在本次修复里扩大改动面。
+       */
+      // ⚠️ `trim()` 判空：只有空白的正文同样会被严格上游判成空消息。
+      if (text.trim().length === 0 && toolCalls.length === 0) continue
       wire.push({
         role: 'assistant',
         // 正文为空且有工具调用时 content 必须为 null（OpenAI 规范）。

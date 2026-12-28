@@ -1383,6 +1383,55 @@ describe('审查补守卫：图片当前轮 / 缓存 uid 隔离 / 上传失败�
     expect(prompt1).toContain(HISTORICAL_IMAGE_PLACEHOLDER)
   })
 
+  /**
+   * ⚠️⚠️ GitHub #335 连带回归（**对抗审计抓到的最小复现**）：
+   *
+   * 序列化层现在会把「只有 reasoning 的半截 assistant」整条丢掉（上游对空 `content`
+   * 回 400）。于是「上一轮只流 reasoning 就被停止 → 用户再发一句纯文本/新图」在
+   * wire 上变成**两条相邻 user**。`flattenMessagesWithImages` 原先只按 assistant
+   * 找轮次边界，就会一路回溯穿过两条 user，把**上一轮的历史图片**当成本轮图：
+   * 实测 `uploadUrlCalls` 从 0 变 1、prompt 里历史图从 `[历史图片]` 变成 `[Image #1]`
+   * （重复上传 + 把旧图当新图）。
+   *
+   * 修法：`flattenMessagesWithImages` 里「相邻 user ⇒ 前一条属于已结束的上一轮」。
+   */
+  it('E2 端到端：上一轮只有 reasoning 被打断 ⇒ 历史图不得被当成本轮图重传', async () => {
+    const oldImg = pngData('history-image-after-aborted-reasoning')
+    const curImg = pngData('current-turn-image-after-aborted-reasoning')
+    const responses = [
+      ...uploadOk('store_e2_cur', 'res_e2_cur'),
+      agentSse(textReplyEvents('看到当前图')),
+    ]
+    const { adapter, fetcher } = makeHarness({
+      responses,
+      readImage: async (ref: any) => {
+        if (ref === 'att_e2_old') return { data: oldImg.bytes, mediaType: 'image/png' }
+        return { data: curImg.bytes, mediaType: 'image/png' }
+      },
+      remoteModels: [{ id: 'deepseek-v4.1-flash-1214', name: 'DS', function: 'chat_v3', multimodal: true }] as any,
+    })
+    await adapter.listModels('trae')
+    await drain(adapter, {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '历史图' }, { type: 'image', attachment: { attachmentId: 'att_e2_old' } }] },
+        // 这一轮只流出 reasoning 就被用户停止 —— 序列化后**整条消失**。
+        { role: 'assistant', content: [{ type: 'reasoning', text: '我在想这张图…' }] },
+        { role: 'user', content: [{ type: 'text', text: '看这张' }, { type: 'image', attachment: { attachmentId: 'att_e2_cur' } }] },
+      ],
+    } as any)
+
+    const genUrls = fetcher.mock.calls.map(c => String(c[0])).filter(u => u.includes('get_resource_upload_url'))
+    expect(genUrls.length, '只应上传**当前轮**那张图（历史图被丢 assistant 后不得复活）').toBe(1)
+    const chatCalls = fetcher.mock.calls.filter(c => String(c[0]).endsWith(V3_PATH))
+    expect(chatCalls.length).toBe(1)
+    const b1 = decodeLastAgentRequest(chatCalls[0]![1] as RequestInit).body
+    expect(b1.user_input.messages.filter((m: any) => m.type === 'image').map((m: any) => m.image_id))
+      .toEqual(['res_e2_cur'])
+    const prompt1 = JSON.parse(String(b1.user_input.query))[0].data.content
+    expect(prompt1, '历史图必须是占位符').toContain(HISTORICAL_IMAGE_PLACEHOLDER)
+    expect(prompt1, '当前图才编号').toContain('[Image #1]')
+  })
+
   it('X5 缓存命中不再发上传请求；M14 缓存 key 按 uid 隔离（同图换账号不串用 image_id）', async () => {
     const tag = String(Date.now()) + Math.random()
     const img = pngData('cache-shared-image-payload-' + tag)

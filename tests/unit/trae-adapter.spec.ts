@@ -2098,8 +2098,14 @@ describe('TRAE 适配器 · 消息序列化（真实缺陷回归）', () => {
     } as unknown as GenerateOptions)
 
     const body = sentBody(fetcher)
+    /**
+     * ⚠️ 2026-12-28（GitHub #335）**语义收紧**：孤儿 tool_call 被剔除后，这条
+     * assistant 既无正文也无 tool_calls —— 旧实现仍发成 `content:''`，严格上游
+     * （实测 `kimi-k3.2-flash`）回 `400 存在空白消息` 且坏历史每轮重放 ⇒ 会话报废。
+     * 现在**整条不发**。
+     */
     const assistant = body.messages.find((m: any) => m.role === 'assistant')
-    expect(assistant.tool_calls).toBeUndefined()
+    expect(assistant, '孤儿批次整条不得发出（空 content 会被严格上游 400）').toBeUndefined()
   })
 
   it('纯 tool_calls 的 assistant 且无正文时 content 为 null', async () => {

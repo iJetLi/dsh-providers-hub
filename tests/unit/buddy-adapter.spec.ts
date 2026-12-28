@@ -2970,9 +2970,13 @@ describe('BuddyAdapter message serialization', () => {
 
     const payload = JSON.parse(body!) as { messages: Array<Record<string, any>> }
     const assistant = payload.messages.find((m) => m.role === 'assistant')
-    expect(assistant).toBeDefined()
-    // 孤儿 tool_calls 必须被剥离，否则后端永久 400、会话报废。
-    expect(assistant!.tool_calls).toBeUndefined()
+    /**
+     * ⚠️ 2026-12-28（GitHub #335）**语义收紧**：孤儿 tool_calls 剥离后这条
+     * assistant 已无任何内容 —— 旧实现仍发 `content:''`，严格上游（实测
+     * `kimi-k3.2-flash`）回 `400 存在空白消息`，且坏历史每轮重放 ⇒ 会话报废。
+     * 现在整条不发。
+     */
+    expect(assistant, '孤儿批次整条不得发出（空 content 会被严格上游 400）').toBeUndefined()
   })
 
   // 回归：只有部分工具调用拿到结果时同样不合法——后端要求 tool_calls 中
@@ -2999,8 +3003,12 @@ describe('BuddyAdapter message serialization', () => {
     } as never)
 
     const payload = JSON.parse(body!) as { messages: Array<Record<string, any>> }
+    /**
+     * ⚠️ 2026-12-28（GitHub #335）：整批 tool_calls 被剔除后这条 assistant 没有
+     * 任何内容 ⇒ 整条不发（旧实现会发 `content:''`，严格上游 400）。
+     */
     const assistant = payload.messages.find((m) => m.role === 'assistant')
-    expect(assistant!.tool_calls).toBeUndefined()
+    expect(assistant, '整批被剔除后不得留下空 assistant').toBeUndefined()
   })
 
   // 回归：孤儿的 role:'tool' 消息（没有对应的前置 tool_call）同样会被后端
