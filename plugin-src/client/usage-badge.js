@@ -1487,6 +1487,9 @@ function UsageBadgeActive(props) {
           const result = await claimCredits(id);
           const summary = result?.summary || {};
           const bits = [];
+          const pNote = (id === 'qwenwork' || id === 'qwenworkintl')
+            ? qwenworkProgressNote(result?.results)
+            : '';
           if (summary.claimed > 0) {
             // ★ 按单位分别累加（2026-10-04，真实缺陷）：`summary.totalCredit` 是
             //   **跨单位求和**，会把 ZCode 的 1 亿 token 与积分加成一个数并标成
@@ -1507,7 +1510,10 @@ function UsageBadgeActive(props) {
             }
           }
           if (summary.alreadyClaimed > 0) bits.push(`${summary.alreadyClaimed} 个今日已领`);
-          if (summary.inactive > 0) bits.push(`${summary.inactive} 个暂无活动`);
+          if (summary.inactive > 0) {
+            const inactiveCount = nonProgressInactiveCount(result?.results, summary.inactive);
+            if (inactiveCount > 0) bits.push(`${inactiveCount} 个暂无活动`);
+          }
           if (summary.failed > 0) {
             failed += summary.failed;
             const reason = (result?.results || [])
@@ -1515,6 +1521,7 @@ function UsageBadgeActive(props) {
               .find((message) => typeof message === 'string' && message.length > 0);
             bits.push(`${summary.failed} 个失败${reason ? `（${reason}）` : ''}`);
           }
+          if (pNote) bits.push(pNote);
           parts.push(`${providerLabel(id)} ${bits.length > 0 ? bits.join('，') : '无账号'}`);
           for (const item of result?.results || []) {
             const outcome = item?.outcome || {};
@@ -3796,6 +3803,56 @@ function splitLine(balance, windowDays, provider, imminentDays) {
 }
 
 /**
+ * 千问今日任务进度摘要：只读后端显式字段 taskProgress / actionRequired。
+ * 入参为 RpcCreditsClaimAccountResult[]；旧宿主或非千问结果无有效字段时返回 ''。
+ * 纯函数（不引用外部变量），导出供单测直接抽取验证。
+ * 只读 taskProgress.doneToday、taskProgress.serverQuotaFull 与 actionRequired，不用 quotaFull 驱动文案后缀：
+ * - 有效条目为 taskProgress.doneToday 为有限 number 的条目；无有效条目返回 ''。
+ * - maxDone 取所有有效条目 Math.max(0, Math.trunc(doneToday)) 的最大值（下限夹到 0）。
+ * - anyServerFull 为任一有效条目 serverQuotaFull === true；anyAction 为任一条目 actionRequired === true。
+ * - anyServerFull 且 maxDone >= 1 → 「千问今日任务 X/3」；anyServerFull 且 maxDone === 0 → 「千问今日任务已满额（服务端确认）」。
+ * - 非 anyServerFull → 恒为「千问今日任务 X/3」（哪怕 X >= 3 也不加本地已达上限后缀）。
+ * - anyAction 为 true 时统一追加「（还有任务需在官方客户端完成）」，否则无后缀。
+ */
+export function qwenworkProgressNote(results) {
+  if (!Array.isArray(results)) return '';
+  let maxDone = 0;
+  let hasEntry = false;
+  let anyServerFull = false;
+  let anyAction = false;
+  for (const item of results) {
+    const outcome = item?.outcome ?? item;
+    const progress = outcome?.taskProgress ?? item?.taskProgress;
+    if (!progress || typeof progress.doneToday !== 'number' || !Number.isFinite(progress.doneToday)) continue;
+    hasEntry = true;
+    const entryDone = Math.max(0, Math.trunc(progress.doneToday));
+    if (entryDone > maxDone) maxDone = entryDone;
+    if (progress.serverQuotaFull === true) anyServerFull = true;
+    if (outcome?.actionRequired === true || item?.actionRequired === true || progress.actionRequired === true) anyAction = true;
+  }
+  if (!hasEntry) return '';
+  const text = anyServerFull && maxDone === 0
+    ? '千问今日任务已满额（服务端确认）'
+    : '千问今日任务 ' + maxDone + '/3';
+  return anyAction ? text + '（还有任务需在官方客户端完成）' : text;
+}
+
+/**
+ * 从 inactive 总数中只扣除带有效 taskProgress（doneToday 为有限数值）的条数。
+ * 纯函数（不引用外部变量），供 summarizeClaim 与 onClaimAll 共用。
+ */
+export function nonProgressInactiveCount(results, inactiveTotal) {
+  const list = Array.isArray(results) ? results : [];
+  let k = 0;
+  for (const row of list) {
+    if (row?.outcome?.kind !== 'inactive') continue;
+    const done = row?.outcome?.taskProgress?.doneToday;
+    if (typeof done === 'number' && Number.isFinite(done)) k += 1;
+  }
+  return Math.max(0, Math.trunc(inactiveTotal || 0) - k);
+}
+
+/**
  * 单渠道签到结果 → `{ tone, text, notes }`。
  *
  * 宿主返回的是 `{ results, summary }`（逐账号四态 `ClaimOutcome` + 汇总），
@@ -3821,8 +3878,11 @@ function summarizeClaim(result) {
       ? `${summary.claimed} 个账号领取成功`
       : `${summary.claimed} 个账号领取成功，共 ${amount}`);
   }
+  const note = qwenworkProgressNote(result?.results);
   if (summary.alreadyClaimed > 0) parts.push(`${summary.alreadyClaimed} 个今天已领`);
-  if (summary.inactive > 0) parts.push(`${summary.inactive} 个活动未开启`);
+  // 只扣除带有效 taskProgress 的 inactive，普通 inactive 计数不能被整段抹掉。
+  const inactiveCount = nonProgressInactiveCount(result?.results, summary.inactive);
+  if (summary.inactive > 0 && inactiveCount > 0) parts.push(`${inactiveCount} 个活动未开启`);
   if (summary.failed > 0) {
     const reason = (result.results || []).find((row) => row?.outcome?.kind === 'failed')?.outcome?.message;
     parts.push(`${summary.failed} 个失败${reason ? `：${reason}` : ''}`);
@@ -3832,6 +3892,7 @@ function summarizeClaim(result) {
     .filter((outcome) => outcome?.actionRequired === true && typeof outcome.message === 'string' && outcome.message.length > 0)
     .map((outcome) => outcome.message)
     .filter((message, index, all) => all.indexOf(message) === index);
+  if (note) parts.push(note);
   return {
     tone: summary.failed > 0 || notes.length > 0 ? 'warn' : 'ok',
     text: parts.length === 0 ? '签到完成（无可领取的账号）' : parts.join('；'),

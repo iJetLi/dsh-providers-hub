@@ -6202,9 +6202,11 @@ function ProviderPanel({
     //   `summary.totalCredit` 把不同 provider 的额度**直接相加** —— 而 ZCode 的
     //   单位是 token、其余是积分，1 亿 token 与 100 积分加成一个数字只会误导。
     //   真实额度在下方逐账号明细里（已按单位渲染）。
+    const progressInactiveCount = (results || []).filter((item) => item?.outcome?.kind === 'inactive' && typeof item?.outcome?.taskProgress?.doneToday === 'number' && Number.isFinite(item?.outcome?.taskProgress?.doneToday)).length;
     if (summary.claimed > 0) parts.push(`${summary.claimed} 个账号领取成功`);
       if (summary.alreadyClaimed > 0) parts.push(`${summary.alreadyClaimed} 个今日已领取`);
-      if (summary.inactive > 0) parts.push(`${summary.inactive} 个活动未开启`);
+      const inactiveCount = Math.max(0, Math.trunc(summary.inactive || 0) - progressInactiveCount);
+      if (summary.inactive > 0 && inactiveCount > 0) parts.push(`${inactiveCount} 个活动未开启`);
       if (summary.failed > 0) parts.push(`${summary.failed} 个失败`);
       if (!mounted.current) return;
       // 逐账号列出**具体原因**（昵称 + outcome.message）。
@@ -6251,6 +6253,10 @@ function ProviderPanel({
           details.push(`${item.nickname || item.accountId}：${outcome.message || '不在活动范围'}`);
         } else if (outcome.kind === 'failed') {
           details.push(`${item.nickname || item.accountId}：失败 — ${outcome.message || '未知原因'}`);
+        }
+        if (outcome.taskProgress && typeof outcome.taskProgress.doneToday === 'number' && Number.isFinite(outcome.taskProgress.doneToday)) {
+          const shownDone = Math.max(0, Math.trunc(outcome.taskProgress.doneToday));
+          details.push(`${item.nickname || item.accountId}：今日任务 ${shownDone}/3${outcome.actionRequired === true ? '（需去官方客户端完成）' : ''}`);
         }
       }
       // 成长中心任务明细（仅 supportsGrowthTasks 时后端才返回 growth）。
