@@ -2356,3 +2356,44 @@ e2e 规格（`buddy-fingerprint-roles.e2e.spec.ts` / `buddy-first-message-role.e
   —— 该渠道**关不掉**思考：不下发时服务端 `reasoning_tokens` **8/8 无一次为 0**（中位 172）。
 - 它真正的可用性风险是同源的 `MAX_TOKENS_FLOOR`（小预算被思考烧光）。
 - 错误码两套：OfficeAce `ModelArts.81001`，workbuddy `11150`。
+
+## ⚠️⚠️ 纯 reasoning 的半截 assistant 不得发成 `content: ''`（GitHub #335，2026-12-28）
+
+**报障**：用户在某一轮只流出思考内容时点「停止」⇒ 历史里留一条
+`content=[{type:'reasoning'}]` 的 assistant 半截消息（无正文、无 tool_calls）。
+之后切到 `kimi-k3.2-flash`（buddy 与 workbuddy 两个入口都试过）**每轮**都回
+`400 INVALID_REQUEST: 存在空白消息 / a message has empty content`，而同一份脏历史在
+`deepseek-v4.1-flash` 与 ollama 上正常 ⇒ 是**序列化形态**撞上了严格上游的空内容校验，
+不是账号/额度/上游故障。这份脏历史**每轮原样重放**，会话从此报废。
+
+**修法**：正文与 `tool_calls` 都为空 ⇒ **整条不发**。丢它是安全的 —— `reasoning`
+不会被上游当作上下文回灌，这条消息对协议层没有任何信息量；而塞占位符（`' '`）
+等于往历史里注入假正文，污染后续推理，与本仓「不得伪造」的红线冲突。
+
+**两处必须注意**：
+
+1. **同一行判据在仓库里有 4 处逐字相同**：`buddy-adapter.ts` /
+   `lobsterai-adapter.ts` / `openai-compat.ts`（qoder / qodercn 等复用）/
+   `trae-adapter.ts`。只修一家 = 换一家渠道继续复发。守卫见
+   `tests/unit/reasoning-only-assistant-drop.spec.ts`（四家逐个断言）。
+2. **`content` 是字符串的 assistant 不得被牵连**：本层块提取只认数组
+   （`Array.isArray` 为 false ⇒ 块列表为空 ⇒ `text` 为空），若判据写成
+   「text 为空且无 tool_calls 就丢」，这类消息会被静默删除，而 trae 的「当前轮」
+   判定依赖 assistant 在历史里的**位置** ⇒ 历史轮图片被重复上传
+   （`trae-agent-task.spec.ts` 的 E 端到端用例当场变红，实测踩到）。
+   故成立条件是 `!rawIsNonEmptyString && text.length === 0 && toolCalls.length === 0`。
+
+**有 `tool_calls` 但正文为空的那条必须保留**（`content: null`）—— 那是 OpenAI 规范里
+tool_calls 的正常形态，删掉会破坏 assistant/tool 配对。
+
+**变异验证**（三条各自独立变红）：
+
+| 变异 | 结果 |
+|---|---|
+| 任一家把跳过去掉 | **1 failed**（该家自己的用例，逐家覆盖已被证明） |
+| 去掉「字符串 content」豁免 | **1 failed**（字符串 content 那条） |
+| 判据放宽成「有 tool_calls 也跳过」 | **1 failed**（纯 tool_calls content=null 那条） |
+
+**未验证**：上游那一步（`content: ''` 是否 400、改 `null` 是否能过）**没有独立复现** ——
+最小头集直连 `copilot.tencent.com/v2/chat/completions` 被 openresty 回
+`401 Authorization Required`（真实请求还带准入类头），故该因果采信报障者真机日志。
