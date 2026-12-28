@@ -7,27 +7,38 @@
  * - 每日任务积分需用户在千问办公官方客户端内真实完成对话后由上游结算；`claim()` 在仍有可执行任务时返回
  *   `actionRequired: true` 提示用户前往官方客户端完成，插件不自动领取。
  * - 今日已完成数按「任务绑定会话的 created_at >= 本地今日零点」精确统计，跨零点历史 COMPLETED 不占用今日额度。
- * - 满额只认服务端显式业务信号或今日完成数达到每日上限；`STARTED` 绝不作为满额依据。
+ * - coversToday（是否覆盖今日、可驱动自动签到水位线）只认服务端显式满额信号；上游每日任务上限可能随活动调整，
+ *   本地计数达到参考上限只驱动展示字段 quotaFull 与进度文案，避免硬编码 3 个导致误判今日已全部完成。`STARTED` 绝不作为满额依据。
  */
 
 import { getChannelFetcher } from './channel-http-client.js'
 import { qwenworkGatewayHeaders } from './qwenwork.js'
-import type { ClaimOutcome } from './credits.js'
+import type { ClaimOutcome, TaskProgressInfo } from './credits.js'
 
 /** 千问办公任务中心进度选项。 */
 export interface QwenworkTaskCheckinOptions {
   readonly now?: () => number
 }
 
+/**
+ * 千问办公今日任务进度展示信息：
+ * - doneToday：按 countTodayCompleted 精确统计的今日完成数（服务端满额分支也用该口径，不再混入昨日 COMPLETED）。
+ * - quotaFull：展示用满额（本地今日完成数达到参考上限 3 或服务端显式满额时为 true）。
+ * - serverQuotaFull：仅服务端显式满额信号为 true。
+ * - actionRequired 只在 outcome 顶层表达「还需前往官方客户端完成」，不在 taskProgress 内。
+ */
+export type QwenworkTaskProgress = TaskProgressInfo
+
 /** 只读预检结果：status() 绝不发任何 POST。 */
 export interface QwenworkTodayProgress {
   /** 当前列表中已确认「今日完成」的 EXECUTION 任务数（按绑定会话 created_at 本地零点判定）。 */
   readonly doneToday: number
-  /** 服务端显式满额信号，或今日已完成数保守达到每日上限。 */
+  /** 展示用满额：服务端显式满额信号，或本地今日已完成数达到参考每日上限。 */
   readonly quotaFull: boolean
-  /** 仅当 quotaFull 为 true 时为 true（今日已满额）。 */
+  /** 仅服务端显式满额信号为 true；本地计数达到参考上限不置 true，避免上游配额变化误判。 */
   readonly coversToday: boolean
   readonly active: true
+  readonly taskProgress: QwenworkTaskProgress
   /** 今日完成数精确统计时的降级诊断（详情/会话查询失败、非 2xx、解析失败等），不参与 coversToday 判定。 */
   readonly diagnostics?: readonly string[]
 }
@@ -38,7 +49,6 @@ export interface QwenworkTaskCheckin {
 }
 
 const DAILY_QUOTA = 3
-const QUOTA_FULL_MESSAGE = '今日 3 个任务奖励已全部领取（今日任务额度已满）'
 const LIST_URL_PATH = '/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true'
 const PRECHECK_TIMEOUT_MS = 15_000
 
@@ -270,21 +280,27 @@ export function createQwenworkTaskCheckin(
     }
     const listBody: unknown = await listRes.json().catch(() => undefined)
     const taskRecords = extractTaskRecords(listBody)
-    const completedInList = taskRecords.filter((t) => t.task_type === 'EXECUTION' && isExecCompleted(t)).length
+    const { doneToday, diagnostics } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
 
     if (isQuotaFullSignal(listBody)) {
-      return { active: true, doneToday: completedInList, quotaFull: true, coversToday: true }
+      return {
+        active: true,
+        doneToday,
+        quotaFull: true,
+        coversToday: true,
+        taskProgress: { doneToday, quotaFull: true, serverQuotaFull: true },
+        ...(diagnostics.length > 0 ? { diagnostics } : {}),
+      }
     }
-    const { doneToday, diagnostics } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
-    // 满额判据用精确「今日完成数」doneToday >= 3，而不是列表里 completedInList >= 3 && executable.length === 0：
-    // 列表中的历史 COMPLETED 任务会跨零点残留，按字面条件会把昨天的完成误报成今日已满。
-    // doneToday 判定失败时保守不计入，绝不误报今日已满。
+    // quotaFull 供展示使用精确「今日完成数」doneToday >= DAILY_QUOTA 兜底；
+    // coversToday 仅由上方服务端显式满额信号给出，避免上游活动配额变化时本地参考上限误判今日已处理。
     const quotaFull = doneToday >= DAILY_QUOTA
     return {
       active: true,
       doneToday,
       quotaFull,
-      coversToday: quotaFull,
+      coversToday: false,
+      taskProgress: { doneToday, quotaFull, serverQuotaFull: false },
       ...(diagnostics.length > 0 ? { diagnostics } : {}),
     }
   }
@@ -320,19 +336,38 @@ export function createQwenworkTaskCheckin(
     const executable = taskRecords.filter(isBrowserExecutableExec)
 
     if (isQuotaFullSignal(listBody)) {
-      return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE, coversToday: true }
+      const { doneToday } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
+      return {
+        kind: 'already-claimed',
+        message: '今日任务奖励额度已满（服务端已确认满额）',
+        coversToday: true,
+        taskProgress: { doneToday, quotaFull: true, serverQuotaFull: true },
+      }
     }
     const { doneToday } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
-    if (doneToday >= DAILY_QUOTA) {
-      return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE, coversToday: true }
+    const quotaFull = doneToday >= DAILY_QUOTA
+    if (executable.length > 0) {
+      return {
+        kind: 'inactive',
+        message: `今日已完成 ${doneToday} 个任务（每日上限参考 ${DAILY_QUOTA} 个）；千问办公任务中心的任务需要在官方客户端内真实完成对话后才会结算积分，请前往官方客户端完成今日任务（插件不再自动领取）`,
+        actionRequired: true,
+        coversToday: false,
+        taskProgress: { doneToday, quotaFull, serverQuotaFull: false },
+      }
     }
-    if (executable.length === 0) {
-      return { kind: 'inactive', message: '当前暂无需要前往官方客户端完成的任务' }
+    if (doneToday >= DAILY_QUOTA) {
+      return {
+        kind: 'inactive',
+        message: `本地今日已完成任务数已达 ${DAILY_QUOTA} 个，但未收到服务端满额确认信号，未收到确认前不记为今日已全部完成`,
+        coversToday: false,
+        taskProgress: { doneToday, quotaFull: true, serverQuotaFull: false },
+      }
     }
     return {
       kind: 'inactive',
-      message: '千问办公任务中心的任务需要在官方客户端内真实完成对话后才会结算积分，请前往千问办公客户端完成今日任务（插件不再自动领取）',
-      actionRequired: true,
+      message: '当前暂无需要前往官方客户端完成的任务',
+      coversToday: false,
+      taskProgress: { doneToday, quotaFull: false, serverQuotaFull: false },
     }
   }
 

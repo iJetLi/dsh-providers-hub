@@ -1457,7 +1457,12 @@ export async function collectClaimResults<TCredential = BuddyCredential, TProduc
           if (status !== null && !status.active) {
             outcome = { kind: 'inactive', message: '签到活动未开启' }
           } else if (status !== null && status.todayCheckedIn) {
-            outcome = { kind: 'already-claimed', message: '今天已签到' }
+            outcome = {
+              kind: 'already-claimed',
+              message: '今天已签到',
+              ...(status.actionRequired === true ? { actionRequired: true } : {}),
+              ...(status.taskProgress ? { taskProgress: status.taskProgress } : {}),
+            }
           } else {
             // 状态查询失败（status 为 null）时仍然尝试领取：
             // 无法确认不代表不能领，交给领取接口以响应体 code 定夺。

@@ -196,24 +196,48 @@ describe('createQwenworkTaskCheckin', () => {
     expect(h.posts()).toHaveLength(0)
   })
 
-  it('10) 列表 doneToday >= 3 → already-claimed + coversToday:true，零 POST', async () => {
+  it('10) doneToday >= 3 但服务端无显式满额信号、且无可执行任务 → 普通 inactive、coversToday:false、不驱动 already-claimed', async () => {
     const h = makeHarness({
       tasks: [
         makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
         makeExecTask('d2', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
         makeExecTask('d3', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
-        makeExecTask('t4'),
       ],
+      detailMap: {
+        d1: { session_id: 'sess-d1', completed_at: new Date(1_700_000_000_000).toISOString() },
+        d2: { session_id: 'sess-d2', completed_at: new Date(1_700_000_000_000).toISOString() },
+        d3: { session_id: 'sess-d3', completed_at: new Date(1_700_000_000_000).toISOString() },
+      },
     })
     const res = await h.checkin.claim(credential)
-    expect(res).toEqual({ kind: 'already-claimed', message: '今日 3 个任务奖励已全部领取（今日任务额度已满）', coversToday: true })
+    expect(res.kind).toBe('inactive')
+    expect(res.coversToday).toBe(false)
+    expect((res as { actionRequired?: boolean }).actionRequired).toBeFalsy()
+    const tp = res.taskProgress
+    expect(tp?.doneToday).toBe(3)
+    expect(tp?.quotaFull).toBe(true)
+    expect(tp?.serverQuotaFull).not.toBe(true)
+    expect('actionRequired' in (tp ?? {})).toBe(false)
+    expect(res.actionRequired).toBeFalsy()
+    expect((res as { message?: string }).message).toContain('未收到服务端满额确认信号')
     expect(h.posts()).toHaveLength(0)
   })
 
   it('11) 服务端显式 daily_limit_reached:true → already-claimed，零 POST', async () => {
-    const h = makeHarness({ listBody: { daily_limit_reached: true, tasks: [makeExecTask('t1')] } })
+    const h = makeHarness({
+      listBody: {
+        daily_limit_reached: true,
+        tasks: [
+          makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false }),
+          makeExecTask('t1'),
+        ],
+      },
+    })
     const res = await h.checkin.claim(credential)
     expect(res.kind).toBe('already-claimed')
+    expect(res.coversToday).toBe(true)
+    expect((res as { message?: string }).message).toBe('今日任务奖励额度已满（服务端已确认满额）')
+    expect(res.taskProgress).toEqual({ doneToday: 1, quotaFull: true, serverQuotaFull: true })
     expect(h.posts()).toHaveLength(0)
   })
 
@@ -263,7 +287,7 @@ describe('createQwenworkTaskCheckin', () => {
     expect(h.posts()).toHaveLength(0)
   })
 
-  it('15) status() 绝不发出任何 POST 请求，并按 quotaFull 准确给出 coversToday', async () => {
+  it('15) status() 绝不发出任何 POST 请求，coversToday 仅认服务端显式满额信号', async () => {
     const calls: Array<{ url: string; method: string }> = []
     let listBody: unknown = { tasks: [makeExecTask('done1', { latest_execution_status: 'COMPLETED', can_execute: false }), makeExecTask('t1')] }
     const spy = vi.fn(async (input: unknown, init?: RequestInit) => {
@@ -289,6 +313,7 @@ describe('createQwenworkTaskCheckin', () => {
     listBody = { daily_limit_reached: true, tasks: [makeExecTask('t1')] }
     const s2 = await checkin.status(credential)
     expect(s2.coversToday).toBe(true)
+    expect(s2.quotaFull).toBe(true)
 
     listBody = {
       tasks: [
@@ -300,8 +325,10 @@ describe('createQwenworkTaskCheckin', () => {
     }
     const s3 = await checkin.status(credential)
     expect(s3.quotaFull).toBe(true)
-    expect(s3.coversToday).toBe(true)
+    expect(s3.coversToday).toBe(false)
     expect(s3.doneToday).toBe(4)
+    expect(s3.taskProgress).toEqual({ doneToday: 4, quotaFull: true, serverQuotaFull: false })
+    expect(s2.taskProgress).toEqual({ doneToday: 0, quotaFull: true, serverQuotaFull: true })
 
     await expect(checkin.status({})).rejects.toThrow()
   })
@@ -369,7 +396,7 @@ describe('createQwenworkTaskCheckin', () => {
     expect(st.diagnostics?.length ?? 0).toBeGreaterThan(0)
   })
 
-  it('20) 固定种子属性测试（mulberry32，2000 轮）：claim 恒零 POST，coversToday:true 仅当今日完成满 3 或服务端满额信号', async () => {
+  it('20) 固定种子属性测试（mulberry32，2000 轮）：claim 恒零 POST，coversToday:true 仅当服务端显式满额信号', async () => {
     function mulberry32(seed: number): () => number {
       let a = seed >>> 0
       return () => {
@@ -428,9 +455,7 @@ describe('createQwenworkTaskCheckin', () => {
       const checkin = createQwenworkTaskCheckin(product, spy as unknown as typeof fetch, { now: () => nowMs })
       const res = await checkin.claim(credential)
       const coversTrue = res.kind === 'already-claimed' ? (res.coversToday ?? true) : res.coversToday === true
-      if (coversTrue) {
-        expect(todayCompletedExpected >= 3 || limitSignal, 'T-P1 failed at iter ' + iter).toBe(true)
-      }
+      expect(coversTrue, 'T-P1 failed at iter ' + iter).toBe(limitSignal)
       expect(res.kind === 'claimed').toBe(false)
       const posts = spy.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'POST').length
       expect(posts).toBe(0)
@@ -461,5 +486,76 @@ describe('createQwenworkTaskCheckin', () => {
   it('22) gatewayBaseUrl 缺失时直接抛错，绝不回退写死的默认地址', () => {
     const prod = { id: 'qwenwork', origin: 'https://qwenwork.cn' } as unknown as Parameters<typeof createQwenworkTaskCheckin>[0]
     expect(() => createQwenworkTaskCheckin(prod)).toThrow(/gatewayBaseUrl/)
+  })
+
+  it('23) doneToday >= 3 且仍有可执行任务 → 不返回 already-claimed，返回 inactive + actionRequired:true 并带 taskProgress', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('d2', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('d3', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('t4'),
+      ],
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('inactive')
+    expect((res as { actionRequired?: boolean }).actionRequired).toBe(true)
+    expect(res.coversToday).toBe(false)
+    expect(res.taskProgress).toEqual({ doneToday: 3, quotaFull: true, serverQuotaFull: false })
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('24) 服务端显式满额分支 taskProgress.serverQuotaFull === true，本地计数满额不带 serverQuotaFull:true', async () => {
+    const srv = makeHarness({ listBody: { daily_limit_reached: true, tasks: [makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false })] } })
+    const claimRes = await srv.checkin.claim(credential)
+    expect(claimRes.taskProgress?.quotaFull).toBe(true)
+    expect(claimRes.taskProgress?.serverQuotaFull).toBe(true)
+    const st = await srv.checkin.status(credential)
+    expect(st.taskProgress?.serverQuotaFull).toBe(true)
+
+    const local = makeHarness({
+      tasks: [
+        makeExecTask('l1', { latest_execution_status: 'COMPLETED', can_execute: false }),
+        makeExecTask('l2', { latest_execution_status: 'COMPLETED', can_execute: false }),
+        makeExecTask('l3', { latest_execution_status: 'COMPLETED', can_execute: false }),
+      ],
+    })
+    const localClaim = await local.checkin.claim(credential)
+    expect(localClaim.taskProgress?.quotaFull).toBe(true)
+    expect(localClaim.taskProgress?.serverQuotaFull).not.toBe(true)
+    expect((localClaim as { message?: string }).message).toContain('已达 3 个')
+  })
+
+  it('26) 服务端满额分支 status/claim 的 doneToday 用 countTodayCompleted 精确今日数（5 昨日 + 1 今日 → 1，而非 6）', async () => {
+    const nowMs = new Date(2026, 11, 28, 12, 0, 0).getTime()
+    const todayIso = new Date(nowMs - 3600_000).toISOString()
+    const yesterdayIso = new Date(nowMs - 86_400_000).toISOString()
+    const tasks = [
+      ...['y1', 'y2', 'y3', 'y4', 'y5'].map((id) =>
+        makeExecTask(id, { status: 'COMPLETED', latest_execution_status: 'COMPLETED', can_execute: false, completed_at: yesterdayIso }),
+      ),
+      makeExecTask('today1', { status: 'COMPLETED', latest_execution_status: 'COMPLETED', can_execute: false, completed_at: todayIso }),
+    ]
+    const detailMap: Record<string, unknown> = {}
+    for (const id of ['y1', 'y2', 'y3', 'y4', 'y5']) {
+      detailMap[id] = { task_id: id, status: 'COMPLETED', latest_execution_status: 'COMPLETED', completed_at: yesterdayIso, session_id: 'sess-' + id }
+    }
+    detailMap.today1 = { task_id: 'today1', status: 'COMPLETED', latest_execution_status: 'COMPLETED', completed_at: todayIso, session_id: 'sess-today1' }
+    const h = makeHarness({
+      listBody: { daily_limit_reached: true, tasks },
+      detailMap,
+      sessionCreatedAt: yesterdayIso,
+      optionsOverride: { now: () => nowMs },
+    })
+    const st = await h.checkin.status(credential)
+    expect(st.coversToday).toBe(true)
+    expect(st.quotaFull).toBe(true)
+    expect(st.doneToday).toBe(1)
+    expect(st.taskProgress).toEqual({ doneToday: 1, quotaFull: true, serverQuotaFull: true })
+
+    const cl = await h.checkin.claim(credential)
+    expect(cl.kind).toBe('already-claimed')
+    expect(cl.coversToday).toBe(true)
+    expect(cl.taskProgress).toEqual({ doneToday: 1, quotaFull: true, serverQuotaFull: true })
   })
 })
