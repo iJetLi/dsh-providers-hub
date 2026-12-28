@@ -111,6 +111,17 @@ const ALREADY_CLAIMED_TEXT: readonly RegExp[] = [
   /^already (checked in|claimed)( today)?[.!]?$/i,
 ]
 
+/** 任务型渠道的今日任务进度信息。 */
+export interface TaskProgressInfo {
+  readonly doneToday: number
+  /** 本地进度口径达参考上限（或服务端显式满额）时为 true。 */
+  readonly quotaFull: boolean
+  /**
+   * 服务端显式满额信号为 true；仅本地计数达参考上限时 quotaFull 为 true 而 serverQuotaFull 不为 true。
+   */
+  readonly serverQuotaFull?: boolean
+}
+
 /** 签到活动状态（字段名已转为 camelCase）。 */
 export interface CheckinStatus {
   /** 活动是否进行中。false 时不应尝试领取 */
@@ -141,6 +152,10 @@ export interface CheckinStatus {
    * 与 {@link ClaimOutcome} 的同名字段同义 —— 见那里的详细说明。
    */
   actionRequired?: boolean
+  /**
+   * 今日任务进度（供千问办公等任务型渠道透传；普通签到渠道不填）。
+   */
+  taskProgress?: TaskProgressInfo
 }
 
 /**
@@ -194,6 +209,14 @@ export interface ClaimOutcomeCommon {
    * 已处理（见上方缺陷说明）。
    */
   coversToday?: boolean
+  /**
+   * 需要用户先去别处操作（如前往官方客户端完成任务）的显式语义；判据见下方 ClaimOutcome 类型定义处的说明。
+   */
+  actionRequired?: boolean
+  /**
+   * 今日任务进度（供任务型渠道透传给前端展示；普通签到渠道不填）。
+   */
+  taskProgress?: TaskProgressInfo
 }
 
 export type ClaimOutcome =
@@ -219,7 +242,7 @@ export type ClaimOutcome =
       unit?: 'token' | 'credit'
     })
   | (ClaimOutcomeCommon & { kind: 'already-claimed'; message: string })
-  | (ClaimOutcomeCommon & { kind: 'inactive'; message: string; actionRequired?: boolean })
+  | (ClaimOutcomeCommon & { kind: 'inactive'; message: string })
   | (ClaimOutcomeCommon & { kind: 'failed'; code: number; message: string })
 
 /**

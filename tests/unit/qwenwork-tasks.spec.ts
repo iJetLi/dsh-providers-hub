@@ -196,39 +196,7 @@ describe('createQwenworkTaskCheckin', () => {
     expect(h.posts()).toHaveLength(0)
   })
 
-  /**
-   * ⚠️⚠️ 双审 P2（2026-12-28）：`DAILY_QUOTA=3` 只是**启发式提示值**，上游并不下发每日上限。
-   * 「今天已满」必须 `doneToday >= 3` **且**确实没有可执行任务 —— 否则上游客量调到 5 /
-   * 当天多发任务时，做到 3 个就报「已满」，剩余任务当天永远不再提示。
-   */
-  it('10a) doneToday >= 3 且**无可执行任务** → already-claimed + coversToday:true，零 POST', async () => {
-    const h = makeHarness({
-      tasks: [
-        makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
-        makeExecTask('d2', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
-        makeExecTask('d3', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
-      ],
-    })
-    const res = await h.checkin.claim(credential)
-    expect(res).toEqual({ kind: 'already-claimed', message: '今日任务奖励已全部领取（今日任务额度已满）', coversToday: true })
-    expect(h.posts()).toHaveLength(0)
-  })
-
-  it('10b) doneToday >= 3 **但仍有可执行任务** → 不得报「已满」，必须 inactive + actionRequired', async () => {
-    const h = makeHarness({
-      tasks: [
-        makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
-        makeExecTask('d2', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
-        makeExecTask('d3', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
-        makeExecTask('t4'),
-      ],
-    })
-    const res = await h.checkin.claim(credential)
-    expect(res.kind, '上游客量可能是 5：不许把「还有任务」说成「已领满」').toBe('inactive')
-    expect((res as { actionRequired?: boolean }).actionRequired).toBe(true)
-    expect(h.posts()).toHaveLength(0)
-  })
-
+  /** ⚠️ 保留 master（rc.37）里那条「HTTP 200 + 业务错误信封」守卫 —— PR #336 未覆盖这一格。 */
   it('10c) HTTP 200 + 业务错误信封 ⇒ failed（不得吞成「无任务」）', async () => {
     const h = makeHarness({ listBody: { code: 500, message: '系统繁忙', data: null } })
     const res = await h.checkin.claim(credential)
@@ -238,10 +206,110 @@ describe('createQwenworkTaskCheckin', () => {
     expect(h.posts()).toHaveLength(0)
   })
 
-  it('11) 服务端显式 daily_limit_reached:true → already-claimed，零 POST', async () => {
-    const h = makeHarness({ listBody: { daily_limit_reached: true, tasks: [makeExecTask('t1')] } })
+  /**
+   * ⚠️⚠️ **口径修订（2026-12-28 双审后）**：原 PR #336 要求「只认服务端信号，本地达成也不算」，
+   * 但两份审计实测：那三个满额键在**唯一真机 fixture** 里一个都不存在 ⇒ `coversToday` 永远 false
+   * ⇒ 自动签到 26.5 小时 64 轮 / 512 次 GET 空转、跨日不停。
+   * ⇒ 改为**混合口径**：服务端信号 ||（`doneToday >= 3` **且**无可执行任务）。
+   * 本用例就是「本地兜底生效」那一格。
+   */
+  it('10) doneToday >= 3 且无可执行任务、无服务端信号 → 本地兜底判今日完结（already-claimed + coversToday:true）', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('d2', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('d3', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+      ],
+      detailMap: {
+        d1: { session_id: 'sess-d1', completed_at: new Date(1_700_000_000_000).toISOString() },
+        d2: { session_id: 'sess-d2', completed_at: new Date(1_700_000_000_000).toISOString() },
+        d3: { session_id: 'sess-d3', completed_at: new Date(1_700_000_000_000).toISOString() },
+      },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind, '本地兜底：达参考上限且无可执行任务 ⇒ 记今日完结').toBe('already-claimed')
+    expect(res.coversToday).toBe(true)
+    const tp = res.taskProgress
+    expect(tp?.doneToday).toBe(3)
+    expect(tp?.quotaFull).toBe(true)
+    expect(tp?.serverQuotaFull, '本地兜底不得冒充服务端确认').not.toBe(true)
+    expect((res as { message?: string }).message).toContain('未收到服务端满额确认')
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  /**
+   * ⚠️⚠️ 双审「测试盲区」（2026-12-28）：原 PR 的 `data` 嵌套满额与 `code` 字符串满额
+   * **完全无用例** —— 删掉实现仍 446 全绿。这两格补上。
+   */
+  it.each([
+    ['顶层字段', { daily_limit_reached: true }],
+    ['data 一层嵌套', { data: { daily_limit_reached: true } }],
+    ['业务码 DAILY_LIMIT_REACHED', { code: 'DAILY_LIMIT_REACHED' }],
+    ['data.error_code TASK_DAILY_LIMIT', { data: { error_code: 'TASK_DAILY_LIMIT' } }],
+  ])('10d) 满额信号形状：%s → coversToday:true、claim already-claimed', async (_name, extra) => {
+    const h = makeHarness({ listBody: { ...(extra as Record<string, unknown>), tasks: [makeExecTask('t1')] } })
+    const st = await h.checkin.status(credential)
+    expect(st.coversToday, '满额信号必须被识别').toBe(true)
     const res = await h.checkin.claim(credential)
     expect(res.kind).toBe('already-claimed')
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  /**
+   * ⚠️ 反例（双审 P3）：泛化的 `QUOTA_EXCEEDED` / `quota_exceeded` 已从判据里移除 ——
+   * 网关的「请求配额用尽」也用这个词，误命中会把「今天还有任务」判成已满。
+   */
+  it.each([
+    ['顶层 code QUOTA_EXCEEDED', { code: 'QUOTA_EXCEEDED' }],
+    ['顶层 quota_exceeded:true', { quota_exceeded: true }],
+    ['字符串 true（非布尔）', { daily_limit_reached: 'true' }],
+    ['深层 data.data 嵌套', { data: { data: { daily_limit_reached: true } } }],
+  ])('10e) 不该算满额：%s', async (_name, extra) => {
+    const h = makeHarness({ listBody: { ...(extra as Record<string, unknown>), tasks: [makeExecTask('t1')] } })
+    const st = await h.checkin.status(credential)
+    expect(st.coversToday, '过宽的判据会误推进水位线').toBe(false)
+  })
+
+  /**
+   * ⚠️ 双审 P2：时间字段容错 —— 数字毫秒 / 数字秒 / 数字字符串 / detail.created_at 兜底。
+   * 旧实现只认 ISO 字符串，其余静默回退到会话 `created_at`，会少算今日或多算昨日。
+   */
+  it('10f) doneToday 接受数字时间戳与 detail.created_at 兜底', async () => {
+    const nowMs = 1_700_000_000_000
+    const todayIso = new Date(nowMs).toISOString()
+    const msToday = nowMs - 60_000
+    const secYesterday = Math.floor((nowMs - 86_400_000) / 1000)
+    const cases: Array<[string, Record<string, unknown>, number]> = [
+      ['completed_at 数字毫秒（今日）', { completed_at: msToday }, 1],
+      ['completed_at 数字秒（昨天）', { completed_at: secYesterday }, 0],
+      ['completed_at 数字字符串（今日毫秒）', { completed_at: String(msToday) }, 1],
+      ['无 completed_at，detail.created_at 今日', { created_at: todayIso }, 1],
+    ]
+    for (const [name, detail, expected] of cases) {
+      const h = makeHarness({
+        tasks: [makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } })],
+        detailMap: { d1: { session_id: 'sess-d1', ...detail } },
+      })
+      const st = await h.checkin.status(credential)
+      expect(st.doneToday, name).toBe(expected)
+    }
+  })
+
+  it('11) 服务端显式 daily_limit_reached:true → already-claimed，零 POST', async () => {
+    const h = makeHarness({
+      listBody: {
+        daily_limit_reached: true,
+        tasks: [
+          makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false }),
+          makeExecTask('t1'),
+        ],
+      },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('already-claimed')
+    expect(res.coversToday).toBe(true)
+    expect((res as { message?: string }).message).toBe('今日任务奖励额度已满（服务端已确认满额）')
+    expect(res.taskProgress).toEqual({ doneToday: 1, quotaFull: true, serverQuotaFull: true })
     expect(h.posts()).toHaveLength(0)
   })
 
@@ -291,7 +359,7 @@ describe('createQwenworkTaskCheckin', () => {
     expect(h.posts()).toHaveLength(0)
   })
 
-  it('15) status() 绝不发出任何 POST 请求，并按 quotaFull 准确给出 coversToday', async () => {
+  it('15) status() 绝不发出任何 POST；coversToday = 服务端信号 ||（达阈值且无可执行任务）', async () => {
     const calls: Array<{ url: string; method: string }> = []
     let listBody: unknown = { tasks: [makeExecTask('done1', { latest_execution_status: 'COMPLETED', can_execute: false }), makeExecTask('t1')] }
     const spy = vi.fn(async (input: unknown, init?: RequestInit) => {
@@ -317,6 +385,7 @@ describe('createQwenworkTaskCheckin', () => {
     listBody = { daily_limit_reached: true, tasks: [makeExecTask('t1')] }
     const s2 = await checkin.status(credential)
     expect(s2.coversToday).toBe(true)
+    expect(s2.quotaFull).toBe(true)
 
     listBody = {
       tasks: [
@@ -328,8 +397,11 @@ describe('createQwenworkTaskCheckin', () => {
     }
     const s3 = await checkin.status(credential)
     expect(s3.quotaFull).toBe(true)
+    // ⚠️ 口径修订（2026-12-28 双审后）：达参考上限**且无可执行任务** ⇒ 本地兜底也判今日完结
     expect(s3.coversToday).toBe(true)
     expect(s3.doneToday).toBe(4)
+    expect(s3.taskProgress).toEqual({ doneToday: 4, quotaFull: true, serverQuotaFull: false })
+    expect(s2.taskProgress).toEqual({ doneToday: 0, quotaFull: true, serverQuotaFull: true })
 
     await expect(checkin.status({})).rejects.toThrow()
   })
@@ -397,7 +469,7 @@ describe('createQwenworkTaskCheckin', () => {
     expect(st.diagnostics?.length ?? 0).toBeGreaterThan(0)
   })
 
-  it('20) 固定种子属性测试（mulberry32，2000 轮）：claim 恒零 POST，coversToday:true 仅当今日完成满 3 或服务端满额信号', async () => {
+  it('20) 固定种子属性测试（mulberry32，2000 轮）：claim 恒零 POST，coversToday = 服务端信号 ||（达阈值且无可执行任务）', async () => {
     function mulberry32(seed: number): () => number {
       let a = seed >>> 0
       return () => {
@@ -456,9 +528,14 @@ describe('createQwenworkTaskCheckin', () => {
       const checkin = createQwenworkTaskCheckin(product, spy as unknown as typeof fetch, { now: () => nowMs })
       const res = await checkin.claim(credential)
       const coversTrue = res.kind === 'already-claimed' ? (res.coversToday ?? true) : res.coversToday === true
-      if (coversTrue) {
-        expect(todayCompletedExpected >= 3 || limitSignal, 'T-P1 failed at iter ' + iter).toBe(true)
-      }
+      /**
+       * ⚠️ 口径修订（双审后）：`coversToday = 服务端信号 ||（todayCompleted >= 3 且**无可执行任务**）`。
+       * 不能只认服务端信号 —— 那三个键真机 fixture 里不存在 ⇒ 自动签到会无限空转
+       * （实测 26.5h / 64 轮 / 512 次 GET）。也不能只认本地计数（会随配额漂移）。
+       */
+      const noExecutable = tasks.filter((t) => t.can_execute === true).length === 0
+      const expected = limitSignal || (todayCompletedExpected >= 3 && noExecutable)
+      expect(coversTrue, 'T-P1 failed at iter ' + iter).toBe(expected)
       expect(res.kind === 'claimed').toBe(false)
       const posts = spy.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'POST').length
       expect(posts).toBe(0)
@@ -489,5 +566,76 @@ describe('createQwenworkTaskCheckin', () => {
   it('22) gatewayBaseUrl 缺失时直接抛错，绝不回退写死的默认地址', () => {
     const prod = { id: 'qwenwork', origin: 'https://qwenwork.cn' } as unknown as Parameters<typeof createQwenworkTaskCheckin>[0]
     expect(() => createQwenworkTaskCheckin(prod)).toThrow(/gatewayBaseUrl/)
+  })
+
+  it('23) doneToday >= 3 且仍有可执行任务 → 不返回 already-claimed，返回 inactive + actionRequired:true 并带 taskProgress', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('d2', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('d3', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('t4'),
+      ],
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('inactive')
+    expect((res as { actionRequired?: boolean }).actionRequired).toBe(true)
+    expect(res.coversToday).toBe(false)
+    expect(res.taskProgress).toEqual({ doneToday: 3, quotaFull: true, serverQuotaFull: false })
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('24) 服务端显式满额分支 taskProgress.serverQuotaFull === true，本地计数满额不带 serverQuotaFull:true', async () => {
+    const srv = makeHarness({ listBody: { daily_limit_reached: true, tasks: [makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false })] } })
+    const claimRes = await srv.checkin.claim(credential)
+    expect(claimRes.taskProgress?.quotaFull).toBe(true)
+    expect(claimRes.taskProgress?.serverQuotaFull).toBe(true)
+    const st = await srv.checkin.status(credential)
+    expect(st.taskProgress?.serverQuotaFull).toBe(true)
+
+    const local = makeHarness({
+      tasks: [
+        makeExecTask('l1', { latest_execution_status: 'COMPLETED', can_execute: false }),
+        makeExecTask('l2', { latest_execution_status: 'COMPLETED', can_execute: false }),
+        makeExecTask('l3', { latest_execution_status: 'COMPLETED', can_execute: false }),
+      ],
+    })
+    const localClaim = await local.checkin.claim(credential)
+    expect(localClaim.taskProgress?.quotaFull).toBe(true)
+    expect(localClaim.taskProgress?.serverQuotaFull).not.toBe(true)
+    expect((localClaim as { message?: string }).message).toContain('无可执行任务')
+  })
+
+  it('26) 服务端满额分支 status/claim 的 doneToday 用 countTodayCompleted 精确今日数（5 昨日 + 1 今日 → 1，而非 6）', async () => {
+    const nowMs = new Date(2026, 11, 28, 12, 0, 0).getTime()
+    const todayIso = new Date(nowMs - 3600_000).toISOString()
+    const yesterdayIso = new Date(nowMs - 86_400_000).toISOString()
+    const tasks = [
+      ...['y1', 'y2', 'y3', 'y4', 'y5'].map((id) =>
+        makeExecTask(id, { status: 'COMPLETED', latest_execution_status: 'COMPLETED', can_execute: false, completed_at: yesterdayIso }),
+      ),
+      makeExecTask('today1', { status: 'COMPLETED', latest_execution_status: 'COMPLETED', can_execute: false, completed_at: todayIso }),
+    ]
+    const detailMap: Record<string, unknown> = {}
+    for (const id of ['y1', 'y2', 'y3', 'y4', 'y5']) {
+      detailMap[id] = { task_id: id, status: 'COMPLETED', latest_execution_status: 'COMPLETED', completed_at: yesterdayIso, session_id: 'sess-' + id }
+    }
+    detailMap.today1 = { task_id: 'today1', status: 'COMPLETED', latest_execution_status: 'COMPLETED', completed_at: todayIso, session_id: 'sess-today1' }
+    const h = makeHarness({
+      listBody: { daily_limit_reached: true, tasks },
+      detailMap,
+      sessionCreatedAt: yesterdayIso,
+      optionsOverride: { now: () => nowMs },
+    })
+    const st = await h.checkin.status(credential)
+    expect(st.coversToday).toBe(true)
+    expect(st.quotaFull).toBe(true)
+    expect(st.doneToday).toBe(1)
+    expect(st.taskProgress).toEqual({ doneToday: 1, quotaFull: true, serverQuotaFull: true })
+
+    const cl = await h.checkin.claim(credential)
+    expect(cl.kind).toBe('already-claimed')
+    expect(cl.coversToday).toBe(true)
+    expect(cl.taskProgress).toEqual({ doneToday: 1, quotaFull: true, serverQuotaFull: true })
   })
 })

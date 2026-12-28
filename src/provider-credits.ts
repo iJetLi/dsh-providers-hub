@@ -1505,6 +1505,7 @@ export function createProviderCredits(
             activityName: '千问办公每日任务',
             themeName: '',
             endTime: '',
+            ...(prog.taskProgress ? { taskProgress: prog.taskProgress } : {}),
           }
         } catch {
           // 预检是只读增强，失败必须返回 null 让骨架继续走 claim 兜底；
@@ -1547,6 +1548,7 @@ export function createProviderCredits(
             activityName: '千问办公每日任务',
             themeName: '',
             endTime: '',
+            ...(prog.taskProgress ? { taskProgress: prog.taskProgress } : {}),
           }
         } catch {
           // 预检失败返回 null（绝不抛出），让骨架继续走 claim 兜底。

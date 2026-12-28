@@ -24,7 +24,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AccountPool } from '../../src/account-pool.js'
-import { JET_HUB_API_PATH, registerJetHubRpc } from '../../src/jet-hub-rpc.js'
+import { collectClaimResults, JET_HUB_API_PATH, registerJetHubRpc } from '../../src/jet-hub-rpc.js'
 import { apply } from '../../src/index.js'
 import { PROVIDER_REGISTRY, descriptorOf } from '../../src/provider-registry.js'
 import { clearProviderRuntimes, registerProviderRuntime, runtimeOf } from '../../src/provider-runtime.js'
@@ -1293,5 +1293,132 @@ describe('★ 千问双站 precheckStatus 为 true 时具备 fetchStatus', () =>
     } finally {
       vi.stubGlobal('fetch', saved)
     }
+  })
+
+  it('千问双站 fetchStatus 在服务端显式满额信号时 todayCheckedIn=true 且带 taskProgress', async () => {
+    applyOnce()
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ daily_limit_reached: true, tasks: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }))
+    for (const id of ['qwenwork', 'qwenworkintl']) {
+      const credits = runtimeOf(id)?.credits
+      const result = await credits!.fetchStatus!({ access_token: 't-' + id }, { accountId: id } as never)
+      expect(result, id + ' fetchStatus 不应为 null').not.toBeNull()
+      expect(result!.todayCheckedIn, id).toBe(true)
+      expect(result!.taskProgress?.quotaFull, id).toBe(true)
+      expect(result!.taskProgress?.doneToday, id).toBe(0)
+    }
+  })
+
+  /**
+   * ⚠️ 口径修订（2026-12-28 双审后）：`todayCheckedIn` 跟随 `coversToday` 的**混合口径** ——
+   * 服务端信号 ||（本地今日完成 >= 3 **且无可执行任务**）。原 PR 只认服务端信号，
+   * 而真机 fixture 里没有任何满额字段 ⇒ 水位线永不推进、自动签到无限空转
+   * （实测 26.5h / 64 轮 / 512 次 GET）。本用例给的是「3 个已完成、无可执行任务」，
+   * 因此现在**应拦截**（todayCheckedIn=true），不再每次都白跑 claim()。
+   */
+  it('千问双站 fetchStatus 在本地完成 3 个且无可执行任务、无显式信号时 todayCheckedIn=true（本地兜底拦截）', async () => {
+    applyOnce()
+    const nowIso = new Date().toISOString()
+    const tasks = ['t1', 't2', 't3'].map((taskId) => ({
+      task_id: taskId,
+      task_type: 'EXECUTION',
+      status: 'COMPLETED',
+      latest_execution_status: 'COMPLETED',
+      completion_rewards: { points: 10 },
+    }))
+    vi.stubGlobal('fetch', async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input)
+      const json = (body: unknown) => new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+      if (url.includes('/task-center/tasks')) return json({ tasks })
+      if (url.includes('/api/marketing/tasks/')) return json({ completed_at: nowIso, session_id: url.split('/').pop() })
+      if (url.includes('/api/chat-sessions/')) return json({ created_at: nowIso })
+      throw new Error('未预期的请求：' + url)
+    })
+    for (const id of ['qwenwork', 'qwenworkintl']) {
+      const credits = runtimeOf(id)?.credits
+      const result = await credits!.fetchStatus!({ access_token: 't-' + id }, { accountId: id } as never)
+      expect(result, id + ' fetchStatus 不应为 null').not.toBeNull()
+      expect(result!.todayCheckedIn, id + ' 本地兜底：达阈值且无可执行任务 ⇒ 应拦截（避免每轮白跑 claim）').toBe(true)
+      expect(result!.taskProgress?.doneToday, id).toBe(3)
+    }
+  })
+
+  it('collectClaimResults 在预检 todayCheckedIn=true 时透传 taskProgress', async () => {
+    const claim = vi.fn(async () => ({ kind: 'claimed' as const, credit: 100, streakDays: 1, isStreakDay: false }))
+    const res = await collectClaimResults(
+      [{
+        id: 'qw-1',
+        provider: 'qwenwork',
+        nickname: '千问测试号',
+        enabled: true,
+        credentialRef: 'QWENWORK_ACCOUNT_AAAA1111',
+        createdAt: 1,
+        refreshable: true,
+      }],
+      { id: 'qwenwork' },
+      {
+        resolve: async () => ({ value: JSON.stringify({ access_token: 't' }) }),
+        fetchStatus: async () => ({
+          active: true,
+          todayCheckedIn: true,
+          streakDays: 0,
+          dailyCredit: 0,
+          todayCredit: 0,
+          isStreakDay: false,
+          totalCredits: 0,
+          checkinDates: [],
+          activityName: '',
+          themeName: '',
+          endTime: '',
+          taskProgress: { doneToday: 0, quotaFull: true },
+        }),
+        claim,
+      },
+    )
+    const outcome = res.results[0]?.outcome
+    expect(outcome?.kind).toBe('already-claimed')
+    expect(outcome?.taskProgress?.quotaFull).toBe(true)
+    expect(claim).not.toHaveBeenCalled()
+  })
+
+  it('collectClaimResults 透传 status.actionRequired 到 outcome.actionRequired', async () => {
+    const claim = vi.fn()
+    const res = await collectClaimResults(
+      [{
+        id: 'acct-qw-action',
+        nickname: 'qw-action',
+        credentialRef: 'QWENWORK_ACCOUNT_AAAA1111',
+        createdAt: 1,
+        refreshable: true,
+      }],
+      { id: 'qwenwork' },
+      {
+        resolve: async () => ({ value: JSON.stringify({ access_token: 't' }) }),
+        fetchStatus: async () => ({
+          active: true,
+          todayCheckedIn: true,
+          streakDays: 0,
+          dailyCredit: 0,
+          todayCredit: 0,
+          isStreakDay: false,
+          totalCredits: 0,
+          checkinDates: [],
+          activityName: '',
+          themeName: '',
+          endTime: '',
+          actionRequired: true,
+          taskProgress: { doneToday: 2, quotaFull: false },
+        }),
+        claim,
+      },
+    )
+    const outcome = res.results[0]?.outcome
+    expect(outcome?.kind).toBe('already-claimed')
+    expect(outcome?.actionRequired).toBe(true)
   })
 })
