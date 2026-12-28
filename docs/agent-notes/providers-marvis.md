@@ -651,8 +651,7 @@ adapter 写成了门控、而下游 builder 对 `undefined` 返 `[]` 且**键无
 行为上仍是「无条件带」。**改一个 provider 的 tools 口径，必须同时看
 adapter 与 builder 两处。**
 
-**⚠️ 关键：那三家的「恒带」理由是错的。** `src/modelscope-messages.ts:113-114` 与
-`src/qiniu-messages.ts:107-108` 逐字写着：
+**历史背景**：`src/modelscope-messages.ts` 与 `src/qiniu-messages.ts` 曾有以下说明。
 
 > `tools` **恒带**（哪怕是空数组）：带工具的请求必须让上游看到 `tools`
 > 字段的存在，这是 `invalid_parameter_error` 那条事故的修法的一半。
@@ -672,10 +671,10 @@ upstream: modelscope  status: 400
 两种说法都指向同一个结论（该改成门控），但归因必须写准，否则下一个人会
 拿「modelscope 这么写的」当理由再改回去。
 
-**⚠️ 未修已登记**：`modelscope` / `opencode` / `qiniu` 三家**仍是无条件带**
-（本次用户只要求为 marvis 单独开一个 PR）。它们是否有同样的臆造症状
-**未经真机验证** —— 尤其 `modelscope` 的 qoder 事故记录里提到「省略 tools 会让
-模型 XML 泄露」，方向看着相反，**在真机复测前不要跟着改**。
+**魔搭后续实测**：两个 XiYanSQL-QwenCoder-32B 版本和 Xing4.0-29B-Intent
+在普通文本请求带 `tools: []` 时返回 HTTP 400，省略该字段后均返回 200。
+`buildModelscopePayload` 现仅在有工具时发送包装好的定义。该结论只适用于魔搭，
+`opencode` 和 `qiniu` 仍需分别验证。
 
 **修法**：`buildMarvisPayload` 改成非空才带
 
