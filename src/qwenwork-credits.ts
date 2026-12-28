@@ -238,8 +238,17 @@ interface WalletScanResult {
 }
 
 /**
- * 扫描逐钱包明细：分离未过期活跃包（active: true）与已过期正余额钱包（仅累计 expiredSum，
- * 不放进返回 packages）。已过期正余额金额在分页截断时也能用于回退扣减，避免过期额度复活。
+ * 扫描逐钱包明细：分离**未过期活跃包**（`active: true`）与**已过期正余额钱包**。
+ *
+ * ⚠️ 已过期钱包的行为在两条路径上**不同**（双审 P2 指出注释原先与实现不符，2026-12-28 更正）：
+ * - `detailTrusted === true` 的**直接路径**：过期包会以 `active:false` 的形式留在返回的
+ *   `packages` 里（界面要能看到「已过期」），可用额度只累加 active；
+ * - `detailTrusted === false` 的**回退路径**：只把 `expiredSum` 作为扣减项，
+ *   不进 packages。
+ *
+ * ⚠️ 已知保守偏差（未改，留待真机定口径）：回退路径固定 `usableTotal = tierTotal - expiredSum`，
+ * 而 `directHit` 同时接受「三档已扣过期」与「三档含过期」两种上游口径 ⇒ 若三档本身已扣过，
+ * 回退会**重复扣减**（低估可用额度）。方向是保守（不会把过期算成可用），故先登记不修。
  */
 function scanWallets(data: Record<string, unknown>, now: number): WalletScanResult | null {
   const dailyRaw = asRecord(data.daily_credits)?.total_balance

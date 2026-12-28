@@ -86,8 +86,9 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
   /**
    * ⚠️ **声明序 = 注册表的登记顺序**（PR #276 起不再决定设置页左栏顺序）。
    *
-   * 左侧 rail 现在由 `buildRailSections` 按显示名排序（见 PR #276），**不再**消费
-   * `PROVIDER_REGISTRY` 的声明序，也不消费弹窗的 `providerOrder`；声明序只作为
+   * 左侧 rail 由 `buildRailSections` 排序：**`providerOrder` 非空时按它、空时按显示名 A–Z**
+   * （2026-12-28 起侧栏也消费 `providerOrder`，见 Gitee #IL6FBH），**不**消费
+   * `PROVIDER_REGISTRY` 的声明序；声明序只作为
    * 注册表的登记顺序（弹窗兜底顺序）保留。下面几条仍守相对位置约定（新增
    * provider 插在 aggregate 之前等），但**不要**再把它们读成「左栏渲染序」。
    *
@@ -96,7 +97,7 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
    *
    * 需求：ModelScope 的设置标签应排在**聚合之上**。
    */
-  it('★ modelscope 的声明序在 aggregate 之前（注册表登记顺序约定；左栏已按名称排序）', () => {
+  it('★ modelscope 的声明序在 aggregate 之前（注册表登记顺序约定；左栏不消费声明序）', () => {
     const ids = PROVIDER_REGISTRY.map((d) => d.id)
     const im = ids.indexOf('modelscope')
     const ia = ids.indexOf('aggregate')
@@ -143,9 +144,9 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
     expect(ids.indexOf('magicrew') - im, 'Marvis 必须紧邻 magicrew 之前').toBe(1)
   })
 
-  it('★ 真实排出的左栏顺序按显示名排序，与注册表声明序无关（复刻客户端排序口径，非源码断言）', async () => {
-    // PR #276：左侧 rail 由 buildRailSections → compareRailNames 排序，不再消费
-    // 声明序或 providerOrder（弹窗拖拽只影响弹窗）。真跑客户端的排序纯函数。
+  it('★ 未设置自定义顺序时，左栏按显示名排序（与注册表声明序无关）', async () => {
+    // 2026-12-28（Gitee #IL6FBH）：侧栏在 `providerOrder` 非空时按自定义顺序排；
+    // **本用例只覆盖「未设置」这条**（order 缺省 ⇒ compareRailNames）。真跑纯函数。
     const { buildRailSections } = await import('../../plugin-src/client/provider-toggle.js')
     const view = buildRailSections(PROVIDER_REGISTRY, {})
     expect(view.pinned.map((p: { id: string }) => p.id)).toEqual(['aggregate'])

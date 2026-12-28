@@ -59,7 +59,7 @@ import {
  * 腾讯/Qoder 的活动窗口）同值。两处不一致会让「价格」与「徽标」差 8 小时说话。
  */
 const TRAE_PROMOTION_TIME_ZONE = 'Asia/Shanghai'
-import { classifyTraeError, classifyTraeStreamCode, isRotatableTraeStreamCode, isTraeEndpointRejection, recordsTraeRateLimit, shouldRotateTraeAccount } from './trae-errors.js'
+import { classifyTraeError, classifyTraeStreamCode, isRotatableTraeStreamCode, isTraeContextSizeRejection, isTraeEndpointRejection, recordsTraeRateLimit, shouldRotateTraeAccount } from './trae-errors.js'
 import { traeCooldownFor } from './trae-cooldown-table.js'
 import type { TraeModelAccess } from './trae-model-access.js'
 import { normalizeHarnessMessages } from './message-shape.js'
@@ -994,13 +994,20 @@ export function estimateTraeMessageTokens(openaiBody: { messages?: unknown }): n
   /**
    * ⚠️⚠️ **必须按 CJK 加权**（2026-12-27，与 `token-estimate.ts` 同一口径）。
    *
-   * 原来是纯 `chars / 4`：**中文**被低估 2–4 倍 ⇒ 12 万中文字（≈真实 12 万 token、
-   * 早已越过闸门）估成 3 万，低于阈值 ⇒ 上游 `[U001]` 被归成 `INVALID_REQUEST`
-   * （终态、不压缩），而正确处置是 `CONTEXT_WINDOW_EXCEEDED`（宿主压一次再试）。
-   * 上面 400/480/512KB 的标定是 **ASCII**；对中文，闸门本应更早触发。
+   * 原来是纯 `chars / 4`：**中文**被低估 2–4 倍 ⇒ 12 万中文字估成 3 万，低于阈值 ⇒
+   * 上游 `[U001]` 被归成 `INVALID_REQUEST`（终态、不压缩），而正确处置是
+   * `CONTEXT_WINDOW_EXCEEDED`（宿主压一次再试）。上面 400/480/512KB 的标定是 **ASCII**。
    *
-   * 口径：CJK 1 token/字、其余 4 字符/token —— ASCII 下**逐字节等价**于原来的
-   * `chars / 4`（480KB ⇒ 120000），不改变已标定的英文行为。
+   * 口径：CJK 1 token/字、其余 4 字符/token。
+   *
+   * ⚠️ **两处措辞别写过头**（2026-12-28 双审 a1029pos）：
+   * 1. 「12 万中文字 ≈ 真实 12 万 token」**没有仓内证据**：`token-estimate.ts` 自己记着
+   *    DeepSeek 官方约 **0.6 token/中文字**，这里的 1 token/字是**故意取高的保守上限**；
+   *    真实 token 数可能更低，中文 `[U001]` 的上游阈值也**未实测**。所以只能说
+   *    「按保守口径估算已 ≥110k」。
+   * 2. ASCII 下**不是逐字节等价**：对**单个字符串**等价（480KB ⇒ 120000），但本函数
+   *    逐串 `Math.ceil` 再求和，多消息/多字符串会略高（实测 100 条 `'hi'`：旧 150 → 新 200）。
+   *    方向是**保守**（只会多拦，不会漏过），所以行为可接受，但描述必须准确。
    */
   const tokensOf = (value: unknown): number => {
     if (typeof value === 'string') return tokensOfText(value)
@@ -1969,8 +1976,11 @@ export class TraeAdapter extends LlmAdapter {
         if (!continueAfterRetry) {
           // GitHub #303：输入明显超过实测窗口 ⇒ 归「上下文超限」（宿主会压缩重试），
           // 而不是终态的 INVALID_REQUEST。
+          //
+          // ⚠️ 只有 `[U001]` 才走这条（2026-12-28 双审回归修法）：`[U002]` 是账号×端点
+          // 准入，与规模无关；长中文会话撞上它时若改判超窗，宿主播会做无谓压缩、且原因变假。
           const estimated = estimateTraeMessageTokens(openaiBody)
-          if (estimated >= TRAE_LIKELY_CONTEXT_LIMIT_TOKENS) {
+          if (isTraeContextSizeRejection(preRefreshText) && estimated >= TRAE_LIKELY_CONTEXT_LIMIT_TOKENS) {
             throw traeContextOverflowError(options.model, preRefreshText, estimated)
           }
         }
@@ -2070,7 +2080,8 @@ export class TraeAdapter extends LlmAdapter {
             continue
           }
           const estimated = estimateTraeMessageTokens(openaiBody)
-          if (estimated >= TRAE_LIKELY_CONTEXT_LIMIT_TOKENS) {
+          // ⚠️ 同上一处：只有 `[U001]` 才是规模相关（`[U002]` 是准入）。
+          if (isTraeContextSizeRejection(text) && estimated >= TRAE_LIKELY_CONTEXT_LIMIT_TOKENS) {
             throw traeContextOverflowError(options.model, text, estimated)
           }
           throw traeAccessRejectedError(

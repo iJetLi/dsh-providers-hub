@@ -1973,7 +1973,7 @@ x-alicdn-da-ups-status / server-timing / server
 > `CONTEXT_WINDOW_EXCEEDED`（实测留 15% 余量）。宿主的溢出压缩只认这个码
 >（`dsh-compaction-basic` 的 request-error listener 按码分流）⇒ 压缩重试能自救；
 > 判成 `INVALID_REQUEST` 是**终态**，用户只能手动开新会话。
-> 估算口径 `chars / 4`，**messages + tools 都算**（工具表本身十几 k，漏算会漏判）。
+> 估算口径（**2026-12-28 已改**）：`CJK 1 token/字 + 其余 4 字符/token`，**只算 messages**（不含 tools）；阈值 110k。本文旧口径 `chars / 4` 与「messages + tools 都算」**均已作废**（工具表本身十几 k，漏算会漏判）。
 > 三条铁律不变：仍不刷新 token、不换号、不写冷却。
 >
 > ⚠️ **仍未做**：把「声明的 `contextWindow`」降到 128k 附近（现在是 Max 模式的 1M）。

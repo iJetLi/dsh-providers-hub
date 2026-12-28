@@ -37,8 +37,18 @@ export interface QwenworkTaskCheckin {
   status(credential: unknown, call?: { readonly accountId?: string }): Promise<QwenworkTodayProgress>
 }
 
+/**
+ * 每日任务额度的**启发式提示值**（不是权威判据）。
+ *
+ * ⚠️⚠️ 双审实测（2026-12-28）：上游**没有任何字段**给出每日上限，
+ * `QUOTA_FLAG_KEYS` / `QUOTA_CODE_VALUES` 在真机 fixture 里**都不存在**（是我们的猜测）。
+ * 所以「今天已满」**不能只靠 `doneToday >= 3`** 下结论：
+ * 上游若把上限调到 5（或当天多发任务），做到 3 个就报「已领满」会让
+ * **剩余可执行任务当天永远不再提示**（`collectClaimResults` 的 `fetchStatus` 预检短路）。
+ * ⇒ 现在的判据是 `doneToday >= DAILY_QUOTA && 无可执行任务`（见 `claim`/`status`）。
+ */
 const DAILY_QUOTA = 3
-const QUOTA_FULL_MESSAGE = '今日 3 个任务奖励已全部领取（今日任务额度已满）'
+const QUOTA_FULL_MESSAGE = '今日任务奖励已全部领取（今日任务额度已满）'
 const LIST_URL_PATH = '/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true'
 const PRECHECK_TIMEOUT_MS = 15_000
 
@@ -97,6 +107,38 @@ function isRewardSettled(task: Record<string, unknown>): boolean {
 }
 
 /** 仅服务端显式满额业务信号（布尔字段或额度码）才算满额；绝不把 STARTED 喂进来。 */
+/**
+ * 读取**HTTP 200 + 业务错误信封**里的错误（双审 P2，2026-12-28）。
+ *
+ * 真实风险：上游/网关常常回 `200 {code:500,message:"系统繁忙",data:null}`。
+ * 旧实现只判 HTTP 状态，于是 `extractTaskRecords()` 得到空数组 ⇒ 被当成
+ * 「当前暂无需要完成的任务」⇒ **真故障被静默吞掉**（用户与日志都看不到）。
+ *
+ * 判据（只在**顶层**取，避免把任务记录里的业务字段当错误）：
+ * - `code` / `error_code` 为数字且不在成功集合（0 / 200）；
+ * - 或 `success === false`。
+ */
+function readBusinessError(body: unknown): { code: number; message: string } | undefined {
+  if (!isCheckinRecord(body)) return undefined
+  const messageOf = (record: Record<string, unknown>): string => {
+    for (const key of ['message', 'msg', 'error_msg'] as const) {
+      const value = record[key]
+      if (typeof value === 'string' && value.trim() !== '') return value.trim()
+    }
+    return ''
+  }
+  if (body.success === false) {
+    return { code: -1, message: messageOf(body) || '上游返回 success=false' }
+  }
+  for (const key of ['code', 'error_code'] as const) {
+    const value = body[key]
+    if (typeof value === 'number' && value !== 0 && value !== 200) {
+      return { code: value, message: messageOf(body) || `code ${value}` }
+    }
+  }
+  return undefined
+}
+
 function isQuotaFullSignal(body: unknown): boolean {
   if (!isCheckinRecord(body)) return false
   const targets: Record<string, unknown>[] = [body]
@@ -269,6 +311,10 @@ export function createQwenworkTaskCheckin(
       throw new Error(`千问任务状态查询失败：列表请求失败（HTTP ${listRes.status}）`)
     }
     const listBody: unknown = await listRes.json().catch(() => undefined)
+    const bodyError = readBusinessError(listBody)
+    if (bodyError !== undefined) {
+      throw new Error(`千问任务状态查询失败：上游返回业务错误（code ${bodyError.code}${bodyError.message ? '：' + bodyError.message : ''}）`)
+    }
     const taskRecords = extractTaskRecords(listBody)
     const completedInList = taskRecords.filter((t) => t.task_type === 'EXECUTION' && isExecCompleted(t)).length
 
@@ -276,10 +322,14 @@ export function createQwenworkTaskCheckin(
       return { active: true, doneToday: completedInList, quotaFull: true, coversToday: true }
     }
     const { doneToday, diagnostics } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
-    // 满额判据用精确「今日完成数」doneToday >= 3，而不是列表里 completedInList >= 3 && executable.length === 0：
+    // 满额判据用精确「今日完成数」doneToday，而不是列表里 completedInList：
     // 列表中的历史 COMPLETED 任务会跨零点残留，按字面条件会把昨天的完成误报成今日已满。
     // doneToday 判定失败时保守不计入，绝不误报今日已满。
-    const quotaFull = doneToday >= DAILY_QUOTA
+    //
+    // ⚠️ 还必须**同时**「没有可执行任务」共现（双审 P2）：`DAILY_QUOTA` 只是启发式提示值，
+    // 上游客量变化时单看计数会把「还有任务可做」误报成「今天已满」，导致当天不再提示。
+    const executableNow = taskRecords.filter(isBrowserExecutableExec)
+    const quotaFull = doneToday >= DAILY_QUOTA && executableNow.length === 0
     return {
       active: true,
       doneToday,
@@ -310,12 +360,20 @@ export function createQwenworkTaskCheckin(
       if (!listRes.ok) {
         return { kind: 'failed', code: listRes.status, message: `千问任务领取失败：列表请求失败（HTTP ${listRes.status}）` }
       }
-      listBody = await listRes.json()
+      listBody = await listRes.json().catch(() => undefined)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       return { kind: 'failed', code: -1, message: '千问任务领取失败：' + msg }
     }
 
+    const bodyError = readBusinessError(listBody)
+    if (bodyError !== undefined) {
+      return {
+        kind: 'failed',
+        code: bodyError.code,
+        message: `千问任务领取失败：上游返回业务错误（code ${bodyError.code}${bodyError.message ? '：' + bodyError.message : ''}）`,
+      }
+    }
     const taskRecords = extractTaskRecords(listBody)
     const executable = taskRecords.filter(isBrowserExecutableExec)
 
@@ -323,7 +381,8 @@ export function createQwenworkTaskCheckin(
       return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE, coversToday: true }
     }
     const { doneToday } = await countTodayCompleted(taskRecords, doFetch, authHeaders)
-    if (doneToday >= DAILY_QUOTA) {
+    // ⚠️ 与 `status` 同口径：计数达阈值**且**确实没有可执行任务，才判「今天已领满」。
+    if (doneToday >= DAILY_QUOTA && executable.length === 0) {
       return { kind: 'already-claimed', message: QUOTA_FULL_MESSAGE, coversToday: true }
     }
     if (executable.length === 0) {

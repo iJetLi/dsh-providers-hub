@@ -259,7 +259,7 @@ dsh plugin --profile <name> add "https://gitee.com/iJetLi/deepseek-harness-codea
 
 - AgnesCode 的 `subscription_required` 运行期记忆记在当前目录缓存里（`cached.restrictions`）；目录 TTL 到期重拉后会丢失这条记忆，需要等上游再次 403 才重新记录。它只影响提示与选号，不影响鉴权，也不写临时限流。
 
-**侧栏排序**　「聚合」固定置顶，「已打开」和「已关闭」组内始终按名称 A–Z 排列；
+**侧栏排序**　「聚合」固定置顶，「已打开」和「已关闭」组内**按自定义顺序**（`providerOrder`，在「供应商开关」弹窗里拖拽）排列；**从未拖过时**按名称 A–Z；
 加载态（`provider.status` 尚未到达）是**已排序的平铺**列表，不分组。
 首键：中文按拼音首字母（内置首读音表 `plugin-src/client/rail-pinyin-table.js`，**不拿
 `Intl.Collator` 当边界**——ICU 对同音字还有次级顺序，用单个边界字会把 他/她/它 归到 s、
@@ -276,7 +276,7 @@ dsh plugin --profile <name> add "https://gitee.com/iJetLi/deepseek-harness-codea
 （mozillazg/pinyin-data）的**第一条读音**归组（长→z、弹→d 等），不按上下文选读音；
 表外字符（扩展 B 及以后等罕见字）回退到首字本身归组，均为已知限制。
 打开面板时默认选中第一个已打开的普通渠道。「供应商开关」弹窗的拖动只调整弹窗内的顺序
-（旧的 `providerOrder` 只影响弹窗，侧栏不读）。侧栏排序不影响选号或聚合轮换。
+（`providerOrder` 自 2026-12-28 起**同时决定侧栏顺序**；早前版本只影响弹窗）。侧栏排序不影响选号或聚合轮换。
 
 ### 2.2 「面板入口」：两个入口二选一
 
@@ -1456,7 +1456,7 @@ lobsterai（模型目录每行 `limitedFree` 四件套的**绝对时刻**窗口�
 |---|---|---|
 | 账号池 | `$DSH_HOME/jet-hub/state.json` | 账号、有效期、限流标记、模型黑名单、provider 顺序 |
 | 网关开关 | 同上，`gatewayEnabled` | 缺省启用 |
-| 「供应商开关」弹窗显示顺序 | 同上，`providerOrder` | 拖动行调整，仅影响弹窗，侧栏始终按名称 A–Z 排列 |
+| 供应商顺序（弹窗 + 侧栏） | `providerOrder` | 在「供应商开关」弹窗拖动行；弹窗与侧栏共用这份顺序，未拖过则按名称 A–Z |
 | 永久积分锁定 | `$DSH_HOME/jet-hub/*.json`（独立文档）| **不与账号池同放** —— 避免多 profile 互相覆盖 |
 | Token 账本 | `~/.dsh/jet-hub/token-ledger.json` | 历史日聚合 |
 

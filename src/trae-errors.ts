@@ -87,6 +87,26 @@ const QUOTA_EXCEEDED_MARKERS: readonly string[] = ['4008', '"code":4008', 'quota
  * - 流内 `event:error` 的 `exceeded the rate limit` 文案是另一种形态（#291），
  *   维持既有 `soft-rate` + 60s 短冷却不变（IL25VS 结论不适用于本形态）。
  */
+/**
+ * `access_rejected` 里**只有 `[U001]` 与输入规模相关**（GitHub #303 / #329 实测）。
+ *
+ * ⚠️⚠️ 这条判据是 2026-12-28 对抗审计（a1029adv）抓到的**回归**修法：
+ * 原来的闸门用 `isTraeEndpointRejection()` 不分 U 码 —— 于是**长中文会话**遇到
+ * `403 access_rejected [U002]`（账号×端点准入，与请求规模无关，#329 实测最小 body、
+ * 0 工具、4 账号×4 模型全 403）时会被估算 ≥110k 的闸门改判成
+ * `CONTEXT_WINDOW_EXCEEDED` ⇒ 宿主播**无谓的压缩重试**，报错原因也变成假的「超窗」。
+ *
+ * 判据：正文（小写）含 `access_rejected`，且含 `[u001]`，且**不含** `[u002]`。
+ * 认不出 U 码时（上游改文案）**不**升级为超窗 —— 宁可回到原来的 INVALID_REQUEST，
+ * 也不要把「准入拒绝」谎报成「你上下文太长了」。
+ */
+export function isTraeContextSizeRejection(body: string): boolean {
+  const lower = body.toLowerCase()
+  if (!lower.includes('access_rejected')) return false
+  if (lower.includes('[u002]')) return false
+  return lower.includes('[u001]')
+}
+
 export function isTraeEndpointRejection(status: number, body: string): boolean {
   if (status !== 403) return false
   let parsed: unknown

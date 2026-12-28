@@ -13267,8 +13267,9 @@ function registerJetHubEndpoints(
         // 与 provider.status 同级的轻量读取：池内进程内存副本，无任何 IO。
         const value: RpcGetProviderOrderResponse = {
           order: pool.providerOrder(),
-          // 与顺序一起回传（兼容字段）：旧客户端一次往返即可决定 rail 已关闭组怎么排；
-          // 当前客户端侧栏按显示名排序、不消费它（PR #276），仅弹窗用 order。
+          // 与顺序一起回传（兼容字段）：旧客户端一次往返即可决定 rail 已关闭组怎么排。
+          // ⚠️ 自 2026-12-28（Gitee #IL6FBH）起**侧栏也消费 `order`**（`buildRailSections`），
+          //    本字段只对旧客户端有意义。
           closedFollowsOrder: pool.closedProviderFollowsOrder(),
         }
         return { ok: true, value }

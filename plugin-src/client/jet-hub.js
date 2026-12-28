@@ -10448,7 +10448,7 @@ function providerRowSummary(row) {
  *   ⚠️ 2026-10-06 曾规定「关闭组恒按声明顺序沉底」，该口径已于 2026-10-26
  *   （`47f2dfc7`）被「已关闭的供应商也应该支持调整顺序」覆盖 —— 弹窗两组都按
  *   `order` 排，`order` 为空时才回落到声明顺序；
- *   弹窗拖动只改变弹窗内的顺序。侧栏始终按显示名排列。
+ *   弹窗拖动同时决定侧栏顺序（`buildRailSections` 消费 `providerOrder`；未拖过则按显示名）。
  * - ESC 与点遮罩关闭。
  *
  * ⚠️ 行容器是 `<label>` 且**内部只能有这 1 个 checkbox** —— 与 `ModelToggle` 同一条
@@ -10616,7 +10616,7 @@ function ProviderSwitchPanel({ providers, statuses, statusFailed, busyIds, onTog
     : React.createElement('p', { className: 'dim-jh-modalHint' },
         '关闭一个供应商 = 关闭它的全部模型（从对话框的模型选择里移除）并停用它的全部账号；'
         + '打开则恢复。关闭前会再确认一次。没有可关闭模型的供应商会被禁用（服务端也会拒绝）。'
-        + '拖动可调整此弹窗内的顺序。侧栏始终按名称 A–Z 排列。'),
+        + '拖动可调整此弹窗内的顺序；侧栏与弹窗共用这份顺序（未拖过则按名称 A–Z）。'),
   // ⚠️ 供应商相关的提示必须在**这里**（弹窗内）显示，不能只挂在页面层：
   // 拖拽与开关切换都发生在弹窗打开期间，而弹窗遮罩是 fixed + z-index 3000，
   // 页面层的 notice 会被它整个盖住 —— 用户只会看到「操作没生效，却什么提示都没有」。
@@ -13658,6 +13658,18 @@ export function JetHubPage({ rpcCall }) {
     if (reorderLockRef.current) return;
     reorderLockRef.current = true;
     setProviderReordering(true);
+    /**
+     * ⚠️⚠️ **拖拽排序也算「用户接管了选择」**（对抗审计 a3234adv 抓到的真回归，2026-12-28）。
+     *
+     * `railSections` 的依赖里有 `providerOrder` ⇒ 顺序一变就生成新的 `railSections` ⇒
+     * 自动选中 effect（只在 `providerTouchedRef.current === false` 时执行）会重新跑
+     * `setSelected(railSections.open[0] ?? channels[0])`。而 `providerTouchedRef` 原先**只**
+     * 在点击左栏（`selectProvider`）时置位 ⇒ **本次会话还没点过左栏的用户，拖一次顺序，
+     * 右面板就被切到新的第一个渠道**（实测：selected 从 zcode 跳到 codearts）。
+     *
+     * 置位后：拖拽只改顺序，不改当前选中的 provider（与「点过左栏」的行为一致）。
+     */
+    providerTouchedRef.current = true;
     // ⚠️ **只清排序自己的旧提示**（inModal 那条），不能无条件清空：
     // 用户「切换某供应商（成功提示）→ 立刻拖一次」时，前一条 ok 提示不该被吞掉
     // （`toggleProvider` 写的 notice 没有 inModal 标记，见 ProviderSwitchPanel）。
@@ -14390,7 +14402,7 @@ export function JetHubPage({ rpcCall }) {
    * 行上**没有开关**（已搬到页头的 `ProviderSwitchPanel`），故这里不再关心
    * 禁用态：那套判据（`models.total === 0` ⇒ 禁用并给出原因）现在只在弹窗里用。
    *
-   * 侧栏各组按名称排序，供应商开关弹窗的自定义顺序独立保存。
+   * 侧栏各组按「自定义顺序（providerOrder，未设置时按名称）」排序，与供应商开关弹窗共用。
    */
   /**
    * 侧边栏底部操作行的图标（14×14 内联 SVG）。

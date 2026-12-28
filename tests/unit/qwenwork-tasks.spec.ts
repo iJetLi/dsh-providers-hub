@@ -196,7 +196,25 @@ describe('createQwenworkTaskCheckin', () => {
     expect(h.posts()).toHaveLength(0)
   })
 
-  it('10) 列表 doneToday >= 3 → already-claimed + coversToday:true，零 POST', async () => {
+  /**
+   * ⚠️⚠️ 双审 P2（2026-12-28）：`DAILY_QUOTA=3` 只是**启发式提示值**，上游并不下发每日上限。
+   * 「今天已满」必须 `doneToday >= 3` **且**确实没有可执行任务 —— 否则上游客量调到 5 /
+   * 当天多发任务时，做到 3 个就报「已满」，剩余任务当天永远不再提示。
+   */
+  it('10a) doneToday >= 3 且**无可执行任务** → already-claimed + coversToday:true，零 POST', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('d2', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('d3', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+      ],
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res).toEqual({ kind: 'already-claimed', message: '今日任务奖励已全部领取（今日任务额度已满）', coversToday: true })
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('10b) doneToday >= 3 **但仍有可执行任务** → 不得报「已满」，必须 inactive + actionRequired', async () => {
     const h = makeHarness({
       tasks: [
         makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
@@ -206,7 +224,17 @@ describe('createQwenworkTaskCheckin', () => {
       ],
     })
     const res = await h.checkin.claim(credential)
-    expect(res).toEqual({ kind: 'already-claimed', message: '今日 3 个任务奖励已全部领取（今日任务额度已满）', coversToday: true })
+    expect(res.kind, '上游客量可能是 5：不许把「还有任务」说成「已领满」').toBe('inactive')
+    expect((res as { actionRequired?: boolean }).actionRequired).toBe(true)
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('10c) HTTP 200 + 业务错误信封 ⇒ failed（不得吞成「无任务」）', async () => {
+    const h = makeHarness({ listBody: { code: 500, message: '系统繁忙', data: null } })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind, '真故障必须暴露，不能被当成「暂无任务」').toBe('failed')
+    expect((res as { code?: number }).code).toBe(500)
+    expect(String((res as { message?: string }).message)).toContain('系统繁忙')
     expect(h.posts()).toHaveLength(0)
   })
 

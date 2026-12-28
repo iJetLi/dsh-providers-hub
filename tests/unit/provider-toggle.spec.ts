@@ -182,10 +182,8 @@ describe('buildRailSections 的自定义顺序（Gitee IL6FBH）', () => {
   it('★★ order 里缺失的 id 排在最后，且保持原相对次序（新渠道不得冲到最前）', () => {
     const providers = mk('a', 'b', 'c', 'newone')
     const view = buildRailSections(providers, null, ['c', 'a'])
-    const ids = view.channels.map((p) => p.id)
-    expect(ids[0]).toBe('c')
-    expect(ids[1]).toBe('a')
-    expect(ids.slice(2).sort(), '未登记的必须沉底').toEqual(['b', 'newone'].sort())
+    // ⚠️ 整数组断言（原先用 `slice(2).sort()` 只验集合、不验相对次序 —— 弱断言）
+    expect(view.channels.map((p) => p.id), '未登记项必须沉底且保持原相对次序').toEqual(['c', 'a', 'b', 'newone'])
   })
 
   it('★★ 分组（open/closed）继承自定义顺序', () => {
@@ -195,10 +193,20 @@ describe('buildRailSections 的自定义顺序（Gitee IL6FBH）', () => {
     expect(view.open.map((p) => p.id)).toEqual(['z', 'y', 'x'])
   })
 
-  it('★ order 中重复 id 只认第一次出现（脏值不放大）', () => {
+  it('★ order 中重复 id 只认第一次出现（用能区分首/末次胜出的输入）', () => {
+    // ⚠️ 原输入 `['b','b','a']` 下「取首次」与「取末次」结果都是 `b,a`，测不出差异。
+    //    这里用 `['a','b','a']`：取首次 ⇒ `a,b`；若实现成「后写覆盖」⇒ `b,a`。
     const providers = mk('a', 'b')
-    const view = buildRailSections(providers, null, ['b', 'b', 'a'])
-    expect(view.channels.map((p) => p.id)).toEqual(['b', 'a'])
+    const view = buildRailSections(providers, null, ['a', 'b', 'a'])
+    expect(view.channels.map((p) => p.id), '重复 id 不得把后来者提到前面').toEqual(['a', 'b'])
+  })
+
+  it('★★ order 全是已删除的 id ⇒ 回落 A–Z（不得卡在声明序）', () => {
+    // ⚠️ 双审 a3234pos 边角：`sanitizeProviderOrder` 刻意不校验合法性 ⇒ 脏 order 真实存在。
+    //    旧实现所有项 rank 并列 ⇒ 靠稳定排序保住**声明序**，与「order 为空按名称」不一致。
+    const providers = mk('zcode', 'buddy', 'alpha')
+    const view = buildRailSections(providers, null, ['ghost', 'gone'])
+    expect(view.channels.map((p) => p.id), '一个都没命中 ⇒ 与 order 为空同口径').toEqual(['alpha', 'buddy', 'zcode'])
   })
 })
 
@@ -1939,12 +1947,23 @@ describe('供应商弹窗的自定义排序（2026-10-06 拖拽需求）', () =>
     })
   })
 
-  describe('侧栏只按显示名排序', () => {
-    it('已打开和已关闭组直接使用侧栏分组结果，弹窗拖动不影响侧栏', () => {
+  /**
+   * ⚠️⚠️ **语义反转（2026-12-28，Gitee #IL6FBH）**：本节原名叫「侧栏只按显示名排序」，
+   * 并断言 `renderRail` **不得**出现 `providerOrder`。现在侧栏**消费** `providerOrder`
+   * （非空时按它排、空才 A–Z），所以旧断言必须反转 —— 留着一条「仍为绿」的旧语义用例
+   * 比删掉它更糟：后来者会以为侧栏不读顺序。
+   *
+   * 顺序来源已上移到 `railSections` 的 `useMemo`，所以这里断言的是**依赖数组**，
+   * 而不是 `renderRail` 闭包里的字面量。
+   */
+  describe('侧栏顺序：providerOrder 非空时按它排，空则按显示名', () => {
+    it('railSections 消费 providerOrder（依赖数组含它），renderRail 仍只用分组结果', () => {
       const rail = source.slice(source.indexOf('const renderRail = () =>'), source.indexOf('const providerSummary = providerToggleSummary'))
       expect(rail).toContain("sections.open, 'open')")
       expect(rail).toContain("sections.closed, 'closed')")
-      expect(rail).not.toContain('providerOrder')
+      // 顺序必须在 useMemo 里消费（否则拖完不刷新）
+      expect(source).toContain('buildRailSections(PROVIDERS, providerStatuses, providerOrder)')
+      expect(source).toMatch(/\[providerStatuses, providerOrder\]/)
       expect(source).not.toContain('provider.setAlphabeticalOrder')
     })
 

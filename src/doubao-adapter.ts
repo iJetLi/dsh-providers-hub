@@ -14,8 +14,15 @@
  * - **对话**：POST /chat/completion，响应不是标准 SSE，
  *   是三行帧 `id:` / `event:` / `data:` + 空行；正文在 STREAM_CHUNK 的
  *   `patch_op[].patch_value` 及通知里，另有 `CHUNK_DELTA`；`10040` 下面的 `10000` 是思考文本。
- * - **路由**：`mode_id=1` + `agent_mode=2` = 普通对话；
- *   `mode_id=3` + `agent_mode=1` = 工作任务（会员付费额度）。
+ * - **路由**（2026-12-28 用户拍板后的口径）：
+ *   - 工作模式：`mode_id='3'` / `agent_mode=1` / `conversation_mode=2` / `ext.agent_mode='1'`
+ *     —— **只有真的出现在工作菜单里的模型**（`remote.modeId === '3'`）才走；
+ *   - 对话模式：`mode_id='1'` / `agent_mode=2` / `conversation_mode=1`
+ *     —— **只在对话菜单里存在的模型**与**目录外自定义 id（合成条目）**走这条，避免误烧会员额度。
+ *
+ *   ⚠️ 上一版（`v0.3.0-rc.30`）曾把**所有**请求统一成工作模式，导致自定义 id 与仅对话菜单模型
+ *   也消耗会员付费额度；用户明确**不接受**，故按「目录里的工作模式模型才走工作模式」收敛。
+ *   #331 的原始缺陷（同模型双菜单、`default_mode` 不唯一时一律 chat 优先）仍然被修掉。
  *
  * ## 图片输入
  *
@@ -165,9 +172,9 @@ export function estimateDoubaoBodyTokens(body: string): number {
 }
 
 export const DOUBAO_FALLBACK_MODELS: readonly DoubaoRemoteModel[] = [
-  { key: '0', name: '豆包 快速', modeId: '3', itemId: 0, tags: [] },
+  { key: '0', name: '豆包 快速', modeId: '1', itemId: 0, tags: [] },
 
-  { key: '3', name: '豆包 专家', modeId: '3', itemId: 3, tags: [] },
+  { key: '3', name: '豆包 专家', modeId: '1', itemId: 3, tags: [] },
   { key: '9', name: '豆包 2.1 Auto', modeId: '3', tags: ['小额免费'] },
   { key: 'seed-lite-7b', name: '豆包 2.1 Lite', modeId: '3', tags: ['限时优惠 0.01x'] },
   { key: '5', name: '豆包 2.1 Pro', modeId: '3', tags: ['0.65x'] },
@@ -357,17 +364,18 @@ export function doubaoStreamErrorOf(data: string): { code: number; message: stri
 function resolveRemoteModel(model: string, catalog: readonly DoubaoRemoteModel[]): DoubaoRemoteModel {
   const found = catalog.find((m) => m.key === model)
   if (found !== undefined) return found
-  // 目录外的 id 保守按「对话模式」处理（不发工作任务请求，避免误烧会员额度）。
+  // ⚠️ 历史：这里曾写「目录外的 id 保守按对话模式处理（避免误烧会员额度）」。
+  //    自 2026-12-27（#331）起路由统一为工作模式 ⇒ 该「保守」已不存在，
+  //    自定义 id 同样走工作模式（= 会员付费额度）。如需恢复保守语义，
+  //    必须连同文档与用例一起改，别只改这一行。
   //
   // ⚠️⚠️ **必须带 `synthesized: true`**（GitHub #206）：它让 `resolvedModel` 知道
   // 「这条是合成的、我们并不知道它的真实窗口」⇒ 不给窗口兜底。
   // 删掉这个标记 = 给未知 id 编造 `contextWindow: 128000`，`model-catalog-parity`
   // 会**确定性地红**（不是 flaky，实测连续 3 次复现）。
   //
-  // ⚠️ 2026-12-27（GitHub #331）：模式号改为**工作模式** `'3'`，与目录/兜底表/请求体
-  // 三处同源。此前这里是 `'1'`（对话模式），于是「目录外 id」既不上报档位、
-  // 又用对话模式路由，与其余模型的行为分叉。
-  return { key: model, name: model, modeId: '3', tags: [], synthesized: true }
+  // ⚠️⚠️ 用户拍板（2026-12-28）：**目录外自定义 id 一律走对话模式**，绝不烧会员付费额度。
+  return { key: model, name: model, modeId: '1', tags: [], synthesized: true }
 }
 
 interface DoubaoChatSession {
@@ -493,26 +501,30 @@ export function buildDoubaoChatBody(
   }
   const prompt = parts.join('\n').trim()
   /**
-   * ⚠️⚠️ **路由参数统一为工作模式**（GitHub #331，2026-12-27）：
-   * `mode_id='3'` / `agent_mode=1` / `conversation_mode=2` / `ext.agent_mode='1'`。
+   * ⚠️⚠️ **按目录/兜底给出的模式选路由**（2026-12-28 用户拍板，修订 #331 首版）：
    *
-   * 旧实现按 `remote.modeId` 二分（`'1'` = 对话 + `agent_mode=2` / `conversation_mode=1`）。
-   * 报障者实测：同一模型既在对话菜单又在工作菜单时，目录推导会偏向对话模式，
-   * 于是**同一条渠道请求落在两套额度上**（对话额度 / 工作模式额度）。
-   * 现在目录（`doubao-upstream.ts`）、兜底表、合成条目、请求体**四处同源**。
+   * - `remote.modeId === '3'`（**目录里确实有工作菜单行**）⇒ 工作模式
+   *   `mode_id='3'` / `agent_mode=1` / `conversation_mode=2` / `ext.agent_mode='1'`；
+   * - 否则（只在对话菜单的模型、**目录外合成条目**、兜底表里 `'0'`/`'3'`）⇒ 对话模式
+   *   `mode_id='1'` / `agent_mode=2` / `conversation_mode=1`。
    *
-   * ⚠️ `need_deep_think` / `use_deep_think` 的取值规则**逐字保留**（`0/3/5/9` 与 `10001`
-   * 三档），只改路由三件套 —— 思考档位是另一套语义，不要顺手改。
+   * 为什么不是「一律工作模式」：工作模式消耗**会员付费额度**。`v0.3.0-rc.30` 曾把
+   * 所有请求统一成工作模式（含自定义 id），用户明确**不接受** —— 自定义 id 与仅对话菜单的
+   * 模型必须留在对话模式。`#331` 的原始缺陷（同模型双菜单时「一律 chat 优先」）仍被修掉：
+   * 现在「工作菜单里有它 ⇒ 走工作模式」。
+   *
+   * ⚠️ `need_deep_think` / `use_deep_think` 的兜底规则保持统一（`0/3/5/9` 取自身、其余
+   * `10001`）—— 它是另一套语义，随模式切换**不**改。
    */
-  const modeId = '3'
-  const agentMode = 1
-  const conversationMode = 2
+  const isTask = remote.modeId === '3'
+  const modeId = isTask ? '3' : '1'
+  const agentMode = isTask ? 1 : 2
+  const conversationMode = isTask ? 2 : 1
   const localMessageId = 'msg_' + randomUUID()
   const uniqueKey = 'uk_' + randomUUID()
   let reasoningEffort = '4'
-  // ⚠️ `0 / 3 / 5 / 9` 取自身，其余一律 `10001`（旧规则**逐字保留**，勿改）。
-  //    对话模式那条「显式档位 ⇒ itemId=3」的特例随模式统一而消失 ——
-  //    它本来是给 `agent_mode=2` 的对话路由用的，现在没有对话路由了。
+  // ⚠️ `0 / 3 / 5 / 9` 取自身，其余一律 `10001`（统一规则，两种模式共用）。
+  //    兜底表已给 `'0'`/`'3'` 显式 `itemId`，所以对话模式下它们仍是 `0`/`3`。
   const fallbackItemId = ['0', '3', '5', '9'].includes(remote.key) ? Number(remote.key) : 10001
   const needDeepThink = remote.itemId ?? fallbackItemId
   if (options.reasoningEffort !== undefined) {
