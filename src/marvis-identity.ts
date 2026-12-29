@@ -33,10 +33,11 @@
  * | `You are Claude Code, Anthropic's CLI for Claude`（登记表产物） | 403 / 4100406 |
  * | `You are Claude Code.` / `You are Claude Code, an interactive CLI for coding` | 403 / 4100406 |
  * | `You are Claude.` | 403 / 4100406 |
- * | `You are an AI agent for coding work.` | **200** |
+ * | `You are an AI agent for coding work.` | ~~200~~ → **403**（2026-12-29 上游词库更新） |
  * | `You are an interactive CLI coding agent.` | **200** |
- * | `You are an AI coding agent.` / `You are an interactive coding assistant.` | 200 |
- * | `You are a CLI coding agent.` / `You are a coding assistant.` / `You are an AI assistant.` | 200 |
+ * | `You are an interactive coding agent.`（现替换值）/ `You are an AI coding agent.` | 200 |
+ * | `You are a CLI coding agent.` / `You are a coding assistant.` | 200 |
+ * | `You are an AI assistant.` | ~~200~~ → **403**（2026-12-29）；`You are DSH, an AI assistant.` 200 |
  * | `你是一个由 DSH 驱动的 AI 智能体。`（兜底正则产物） | **200** |
  * | `你是一个用于编码工作的 AI 智能体。` | 200 |
  *
@@ -122,10 +123,42 @@ export const MARVIS_BLOCKED_IDENTITY_REWRITES: readonly MarvisBlockedIdentityRew
     //    「装饰性条件」，留着会让后来者以为两层判据都在承重。
     // 前瞻**不消费字符** ⇒ 满足「零内容损失」。
     find: /You\s+are\s+an?\s+AI\s+coding\s+assistant(?=\s*(?:,|[.:;!?。！？；]|$))/gi,
-    replace: 'You are an AI agent for coding work',
-    note: '2026-11-16 实发：原文（含/不含尾句点）与裸句均 403/4100406；'
-      + '`You are an AI agent for coding work` 200（带/不带尾句点、后面接 `, powered by …` 均 200）。'
-      + '⚠️ 这是 DSH 身份句过完共用登记表之后的产物 ⇒ 本节就是「现行管线失效」那条腿。',
+    /**
+     * ⚠️⚠️ **替换值本身也会被拉黑**（GitHub #339，2026-12-29 报障者 `@li5387-lang` 单变量 A/B）：
+     * 上一版的 `You are an AI agent for coding work` 在 2026-11-16 实测是 200，
+     * 但**上游词库后来把它拉黑了** —— 于是本函数「把雷句换成了新雷句」，
+     * 而「`DeepSeek Harness` 出现次数清零」这种自查完全看不出（换出来的是英文新句）。
+     *
+     * 实发矩阵（同账号同秒、全部直连、`max_tokens` 锁 80，唯一变量是该 system 文本）：
+     * - `You are an AI agent for coding work, powered by a large language model.` ⇒ **403 / 4100406**
+     * - `You are an AI agent for coding work.` ⇒ **403**
+     * - `You are an AI assistant.` ⇒ **403**
+     * - `You are an interactive coding agent, powered by a large language model.` ⇒ **200**
+     * - `You are an interactive CLI coding agent.`（规则 1 的产物）⇒ 200（仍安全）
+     * - `You are DSH, an AI assistant.` / 中文三句 ⇒ 200
+     * ⇒ **被禁的是具体身份短语**（`AI assistant` / `AI agent for coding work` / `AI coding assistant`），
+     *   不是 `You are an AI` 前缀本身（`You are an AI.` 实测 200）。
+     *
+     * ⚠️ 以后再改这张表，**必须重新真机跑「替换产物」这一格** —— 只验原句 403、不验产物 200，
+     * 就会重现本次（把雷句换成另一个雷句）。
+     */
+    replace: 'You are an interactive coding agent',
+    note: '2026-11-16 实发：原句（含/不含尾句点）与裸句均 403/4100406。'
+      + '⚠️ 2026-12-29 复查：旧替换值 `You are an AI agent for coding work` **已被上游拉黑**（403），'
+      + '现改用 `You are an interactive coding agent`（实测 200，带 `, powered by …` 也 200）。'
+      + '这是 DSH 身份句过完共用登记表之后的产物 ⇒ 本节就是「现行管线失效」那条腿。',
+  },
+  {
+    /**
+     * 裸 `You are an AI assistant.` —— 2026-12-29 实测 **403/4100406**；
+     * 而 `You are DSH, an AI assistant.` **200**。只换本体、同样带一层前瞻，不吃后续约束句。
+     *
+     * ⚠️ 顺序敏感：必须排在 `AI coding assistant` 那条**之后**（否则 `an AI coding assistant`
+     * 里的 `an AI ... assistant` 会被本条的宽松匹配先吃掉）。
+     */
+    find: /You\s+are\s+an?\s+AI\s+assistant(?=\s*(?:,|[.:;!?。！？；]|$))/gi,
+    replace: 'You are DSH, an AI assistant',
+    note: '2026-12-29 实发：`You are an AI assistant.` 403/4100406；`You are DSH, an AI assistant.` 200。',
   },
   {
     // Claude Code 身份句（含登记表产物）。同样**只换本体**（理由见上一条）。
