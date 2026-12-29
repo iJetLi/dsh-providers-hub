@@ -4340,9 +4340,9 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
         className: 'dim-jh-input dim-jh-ledgerSearch', type: 'search', value: entryQuery,
         // ⚠️ 文案要如实说「两个都能筛」：只说「筛选模型」时用户不会去试账号名
         // （用户 2026-11-12 要求把这里做成「模型或帐号」）。
-        placeholder: '筛选模型 / 帐号',
-        'aria-label': '按模型或账号筛选请求',
-        title: '匹配模型名（含 provider 前缀）、账号显示名与账号 id；不区分大小写',
+        placeholder: '筛选模型 / 帐号 / 渠道',
+        'aria-label': '按模型、账号或渠道显示名筛选请求',
+        title: '匹配模型名（含 provider 前缀）、账号显示名与账号 id、渠道显示名（如 CodeBuddy / 国际版）；不区分大小写',
         onChange: (event) => setEntryQuery(event.target.value),
       }),
       React.createElement('select', {
