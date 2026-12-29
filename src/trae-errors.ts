@@ -88,23 +88,24 @@ const QUOTA_EXCEEDED_MARKERS: readonly string[] = ['4008', '"code":4008', 'quota
  *   维持既有 `soft-rate` + 60s 短冷却不变（IL25VS 结论不适用于本形态）。
  */
 /**
- * `access_rejected` 里**只有 `[U001]` 与输入规模相关**（GitHub #303 / #329 实测）。
+ * `access_rejected` 是否**可能**由「输入规模」引起（用于决定要不要报 `CONTEXT_WINDOW_EXCEEDED`）。
  *
- * ⚠️⚠️ 这条判据是 2026-12-28 对抗审计（a1029adv）抓到的**回归**修法：
- * 原来的闸门用 `isTraeEndpointRejection()` 不分 U 码 —— 于是**长中文会话**遇到
- * `403 access_rejected [U002]`（账号×端点准入，与请求规模无关，#329 实测最小 body、
- * 0 工具、4 账号×4 模型全 403）时会被估算 ≥110k 的闸门改判成
- * `CONTEXT_WINDOW_EXCEEDED` ⇒ 宿主播**无谓的压缩重试**，报错原因也变成假的「超窗」。
+ * ⚠️⚠️ 判据被两次实测推翻过，现在是**不做 U 码区分**：
  *
- * 判据：正文（小写）含 `access_rejected`，且含 `[u001]`，且**不含** `[u002]`。
- * 认不出 U 码时（上游改文案）**不**升级为超窗 —— 宁可回到原来的 INVALID_REQUEST，
- * 也不要把「准入拒绝」谎报成「你上下文太长了」。
+ * 1. 2026-12-28（本仓双审 a1029adv）：`[U002]` 曾被认为「纯粹是账号×端点准入、与规模无关」，
+ *    于是把 `[U002]` 一律排除在超窗之外 —— 结果**长中文会话**再撞 `[U002]` 时不再触发宿主压缩。
+ * 2. 2026-12-29（GitHub #329，报障者 `@li5387-lang` 二分实测）：`[U002]` **自带一道规模闸门** ——
+ *    `available_tool_list` 已补到 16 项时，prompt 文本 **515,473 字节 → 200**、
+ *    **515,481 字节 → 403 `[U002]`**（≈128k token；与我们 `estimateTraeMessageTokens`
+ *    上方记的 480KB→200 / 512KB→403 完全吻合）。同一形态在别的模型上回 `[U001]`。
+ *
+ * ⇒ 结论：**U001 / U002 / 无 U 码 都可能是规模问题**，U 码不能用来区分「准入」与「超窗」。
+ * 因此这里只认「是不是 `access_rejected`」，由**调用点**再用 `estimateTraeMessageTokens()`
+ * 是否达阈值来决定要不要升级成 `CONTEXT_WINDOW_EXCEEDED`（小 prompt 的准入拒绝仍归
+ * `INVALID_REQUEST`，不会被误报成超窗）。
  */
 export function isTraeContextSizeRejection(body: string): boolean {
-  const lower = body.toLowerCase()
-  if (!lower.includes('access_rejected')) return false
-  if (lower.includes('[u002]')) return false
-  return lower.includes('[u001]')
+  return body.toLowerCase().includes('access_rejected')
 }
 
 export function isTraeEndpointRejection(status: number, body: string): boolean {

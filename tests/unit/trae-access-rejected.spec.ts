@@ -123,7 +123,14 @@ describe('GitHub #303：超长输入 + access_rejected ⇒ 归上下文超限（
    * ≥110k 改判 `CONTEXT_WINDOW_EXCEEDED` ⇒ 宿主播**无谓的溢出压缩并重试**，
    * 用户看到的原因也变成假的「上下文太长」。
    */
-  it('★★ 中文超长 + 403 access_rejected [U002] ⇒ 仍是 INVALID_REQUEST（不得谎报超窗）', async () => {
+  /**
+   * ⚠️️ **本条口径被 2026-12-29 的实测推翻，已反转**（GitHub #329，报障者 `@li5387-lang`）：
+   * `[U002]` 里**也有一道规模闸门** —— `available_tool_list` 补到 16 项后，prompt
+   * 515,473 字节 → 200、515,481 字节 → 403 `[U002]`（≈128k token）。
+   * 所以「U002 只可能是准入」是错的：**中文超长的 U002 必须仍归超窗**，否则宿主播不来压缩。
+   * 反向约束见下一条（小 prompt 的 U002 必须仍是 INVALID_REQUEST）。
+   */
+  it('★★ 中文超长 + 403 access_rejected [U002] ⇒ CONTEXT_WINDOW_EXCEEDED（U002 也有规模闸门）', async () => {
     const h = makeHarness({
       responses: [() => jsonResponse('{"code":4011,"message":"access_rejected [U002]"}', 403)],
     })
@@ -134,10 +141,10 @@ describe('GitHub #303：超长输入 + access_rejected ⇒ 归上下文超限（
       .then(() => undefined)
       .catch((e: unknown) => e as { code?: string })
     expect(error, '必须抛错').toBeDefined()
-    expect(error!.code, '[U002] 是准入，不是规模').toBe('INVALID_REQUEST')
+    expect(error!.code, '[U002] 也能由规模闸门给出（约 128k token）').toBe('CONTEXT_WINDOW_EXCEEDED')
   })
 
-  it('★ 认不出 U 码的 access_rejected（上游改文案）也不得升级成超窗', async () => {
+  it('★ 不带 U 码的 access_rejected + 超长 ⇒ 同样按规模处理（不看 U 码）', async () => {
     const h = makeHarness({
       responses: [() => jsonResponse('{"code":4011,"message":"access_rejected"}', 403)],
     })
@@ -147,7 +154,7 @@ describe('GitHub #303：超长输入 + access_rejected ⇒ 归上下文超限（
     } as unknown as GenerateOptions)
       .then(() => undefined)
       .catch((e: unknown) => e as { code?: string })
-    expect(error!.code).toBe('INVALID_REQUEST')
+    expect(error!.code, '不上 U 码也必须按规模处理').toBe('CONTEXT_WINDOW_EXCEEDED')
   })
 
   it('★ 对照：中文未达阈值时 403 access_rejected 仍归 INVALID_REQUEST（不得误拦）', async () => {
@@ -162,6 +169,25 @@ describe('GitHub #303：超长输入 + access_rejected ⇒ 归上下文超限（
       .catch((e: unknown) => e as { code?: string, message?: string })
     expect(error, '必须抛错').toBeDefined()
     expect(error!.code).not.toBe('CONTEXT_WINDOW_EXCEEDED')
+  })
+
+  /**
+   * ⚠️ 反向约束：**小 prompt 的 `[U002]` 不得被误报成超窗**。
+   * `[U002]` 的两道闸门里，工具槽位那道（`available_tool_list` < 10）与规模无关；
+   * 若把小 prompt 也判成 `CONTEXT_WINDOW_EXCEEDED`，宿主会去做无谓压缩并重试。
+   */
+  it('★ 小 prompt + 403 access_rejected [U002] ⇒ 仍 INVALID_REQUEST（不得因 U002 就谎报超窗）', async () => {
+    const h = makeHarness({
+      responses: [() => jsonResponse('{"code":4011,"message":"access_rejected [U002]"}', 403)],
+    })
+    const error = await drain(h.adapter, {
+      model: 'deepseek-v4.1-flash-1214',
+      messages: [{ role: 'user', content: '你好' }],
+    } as unknown as GenerateOptions)
+      .then(() => undefined)
+      .catch((e: unknown) => e as { code?: string })
+    expect(error, '必须抛错').toBeDefined()
+    expect(error!.code, '短请求的准入拒绝不是超窗').toBe('INVALID_REQUEST')
   })
 
   it('★★ 闸门只看 messages：tools 再大也不算（2026-12-27 三次对照修正）', () => {
@@ -502,7 +528,8 @@ describe('TraeAdapter.stream 端点级拒绝快速失败（issue #292）', () =>
        */
       expect(message).not.toContain('请升级到包含此修复的插件版本')
       expect(message).toContain('准入拒绝')
-      expect(message).toContain('不必先去改工具数或上下文')
+      expect(message, '新文案必须点出真正的两道闸门').toContain('available_tool_list')
+      expect(message).toContain('128k token')
       expect(message, '不得再断言「形状校验」是成因').not.toContain('请求形状校验')
       expect(message).toContain('插件版本')
       /**
@@ -736,11 +763,18 @@ describe('access_rejected 文案：给出真正有效的动作与对账头（Git
     // ⚠️ 允许**陈述**「只换出口/换 IP 结果一致」这条事实，但**不许**把它当建议
     expect(message, '不得再把「换出口」当建议（已被实测推翻）').not.toContain('先隔一段时间或换出口')
     expect(message).not.toContain('先换出口')
-    expect(message).toContain('只换出口/换 IP 结果一致')
-    expect(message).toContain('换一个 trae 账号')
-    expect(message).toContain('等上游恢复')
-    // 「鉴权之后」这条判据要能读懂：无效凭证回 401
-    expect(message).toContain('401/1001')
+    expect(message, '换号已被实测证明无效').toContain('换账号通常也没有用')
+    /**
+     * ⚠️⚠️ **2026-12-29 口径更新（GitHub #329 报障者单变量实测）**：
+     * 旧文案把「换一个 trae 账号 / 等上游恢复」当**建议**，而实测证明真正的闸门是
+     * ① `available_tool_list` ≥10 项、② prompt < 约 128k token —— 两条都可自查/可动作。
+     * 所以旧建议必须**从文案里删掉**，改为这两条真动作 + 索要对账头。
+     */
+    expect(message, '旧建议「换账号」必须移除').not.toContain('换一个 trae 账号')
+    expect(message, '旧建议「等上游恢复」必须移除').not.toContain('等上游恢复')
+    expect(message, '必须给出闸门①（工具槽位）').toContain('available_tool_list')
+    expect(message, '必须给出闸门②（128k token）').toContain('128k token')
+    expect(message, '必须索要对账头').toContain('x-tt-logid')
   })
 })
 
