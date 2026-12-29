@@ -100,7 +100,7 @@ export const AUTO_CONTEXT_OVERFLOW_TTL_MS = 10 * 60_000
 
 export const AUTO_CONTEXT_WINDOW_TTL_MS = AUTO_CHOICE_TTL_MS
 
-const AUTO_CONTEXT_MODELS_PER_PROVIDER_CAP = 12
+const AUTO_RESOLVE_CONCURRENCY = 8
 
 function isPositiveWindow(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
@@ -123,8 +123,41 @@ function isAutoAbortError(error: unknown, signal?: AbortSignal): boolean {
   return /aborted request|HTTP_?499/i.test(message)
 }
 
-function isAutoVisibleChunk(chunk: StreamChunk): boolean {
-  return chunk.type !== 'block-start' && chunk.type !== 'usage'
+function isMeaningfulVisibleChunk(chunk: StreamChunk): boolean {
+  if (chunk.type === 'block-start' || chunk.type === 'usage' || chunk.type === 'finish') return false
+  if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') {
+    return typeof chunk.text === 'string' && chunk.text.length > 0
+  }
+  if (chunk.type === 'tool-call-delta') return true
+  if (chunk.type === 'block-end') {
+    const block = chunk.block as { type?: unknown; text?: unknown } | undefined
+    if (block === undefined || block === null) return false
+    if (block.type === 'text' || block.type === 'reasoning') {
+      return typeof block.text === 'string' && block.text.length > 0
+    }
+    return true
+  }
+  return true
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const results = new Array<R>(items.length)
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const index = cursor
+      cursor += 1
+      if (index >= items.length) return
+      results[index] = await fn(items[index]!)
+    }
+  })
+  await Promise.all(workers)
+  return results
 }
 
 /**
@@ -248,7 +281,18 @@ export class AutoAdapter extends LlmAdapter {
    */
   private zeroOutputCooldowns: ZeroOutputCooldownMap = new Map()
   private readonly contextOverflowByCandidate = new Map<string, { tokens: number; at: number }>()
-  private maxContextWindowCache: { window: number; at: number } | undefined
+  private readonly knownExpiryByProvider = new Map<string, { expiry: number; at: number }>()
+  private readonly modelCapabilityCache = new Map<string, {
+    at: number
+    efforts: readonly string[]
+    contextWindow?: number
+    imageCapable: boolean
+  }>()
+  private readonly modelCapabilityInFlight = new Map<string, Promise<{
+    efforts: readonly string[]
+    contextWindow?: number
+    imageCapable: boolean
+  }>>()
 
   constructor(private readonly ctx: Context, private readonly options: AutoAdapterOptions) {
     super()
@@ -457,13 +501,22 @@ export class AutoAdapter extends LlmAdapter {
     const resolved = this.cachedChoiceFresh()
     const maxWindow = await this.maxAvailableContextWindow()
     if (resolved?.info !== undefined) {
-      const resolvedWindow = maxPositiveWindow(resolved.info.context?.contextWindow, maxWindow)
+      const now = this.now()
+      const cachedWin = this.isProviderKnownUnusable(resolved.choice.provider, now)
+        ? undefined
+        : this.effectiveCandidateWindow(
+            resolved.choice.provider,
+            resolved.choice.model,
+            resolved.info.context?.contextWindow,
+            now,
+          )
+      const resolvedWindow = maxPositiveWindow(cachedWin, maxWindow) ?? AUTO_FALLBACK_CONTEXT_WINDOW
       return {
         ...resolved.info,
         provider: AUTO_PROVIDER,
         id: AUTO_MODEL,
         inputModalities: ['text', 'image'],
-        ...(resolvedWindow === undefined ? {} : { context: { contextWindow: resolvedWindow } }),
+        context: { contextWindow: resolvedWindow },
       }
     }
     return {
@@ -499,17 +552,15 @@ export class AutoAdapter extends LlmAdapter {
       )
     }
 
+    const now = this.now()
     const maxWindow = maxPositiveWindow(
-      info?.context?.contextWindow,
-      ...rankedTargets.map((target) => target.contextWindow),
+      ...rankedTargets.map((target) => this.effectiveCandidateWindow(target.provider, target.model, target.contextWindow, now)),
     )
-    if (maxWindow !== undefined) {
-      const ttl = this.options.ttlMs ?? AUTO_CONTEXT_WINDOW_TTL_MS
-      if (ttl > 0) this.maxContextWindowCache = { window: maxWindow, at: this.now() }
-    }
 
     const baseModelInfo = info === undefined ? await this.resolveModel() : info
-    const effectiveWindow = maxPositiveWindow(maxWindow, baseModelInfo.context?.contextWindow) ?? AUTO_FALLBACK_CONTEXT_WINDOW
+    const effectiveWindow = maxWindow
+      ?? this.effectiveCandidateWindow(choice.provider, choice.model, baseModelInfo.context?.contextWindow, now)
+      ?? AUTO_FALLBACK_CONTEXT_WINDOW
 
     return {
       model: {
@@ -556,6 +607,80 @@ export class AutoAdapter extends LlmAdapter {
     }
   }
 
+  private rememberProviderExpiry(provider: string, expiry: number): void {
+    this.knownExpiryByProvider.set(provider, { expiry, at: this.now() })
+  }
+
+  private isProviderKnownUnusable(provider: string, now: number): boolean {
+    const remembered = this.knownExpiryByProvider.get(provider)
+    if (remembered === undefined) return false
+    const ttl = this.options.ttlMs ?? AUTO_CONTEXT_WINDOW_TTL_MS
+    if (ttl > 0 && now - remembered.at >= ttl) {
+      this.knownExpiryByProvider.delete(provider)
+      return false
+    }
+    return remembered.expiry === UNUSABLE
+  }
+
+  private async resolveModelCapability(
+    provider: string,
+    model: string,
+    catalogModel: CatalogCandidateModel | undefined,
+    signal?: AbortSignal,
+  ): Promise<{ efforts: readonly string[]; contextWindow?: number; imageCapable: boolean }> {
+    const now = this.now()
+    const ttl = this.options.ttlMs ?? AUTO_CONTEXT_WINDOW_TTL_MS
+    const key = zeroOutputKey(provider, model)
+    if (ttl > 0) {
+      const cached = this.modelCapabilityCache.get(key)
+      if (cached !== undefined && now - cached.at < ttl) {
+        return {
+          efforts: cached.efforts,
+          ...(cached.contextWindow === undefined ? {} : { contextWindow: cached.contextWindow }),
+          imageCapable: cached.imageCapable,
+        }
+      }
+    }
+    const existing = this.modelCapabilityInFlight.get(key)
+    if (existing !== undefined) return await existing
+    const task = (async () => {
+      try {
+        const info = await this.ctx.llm.resolveModelInfo(provider, model, signal)
+        const efforts = (info.reasoning?.efforts ?? [])
+          .map((effort) => String(effort.id))
+          .filter((id) => id.length > 0)
+        const contextWindow = isPositiveWindow(info.context?.contextWindow)
+          ? info.context.contextWindow
+          : catalogModel?.contextWindow
+        const imageCapable = info.inputModalities !== undefined
+          ? info.inputModalities.includes('image')
+          : catalogModel?.imageCapable === true
+        const result = {
+          efforts,
+          ...(contextWindow === undefined ? {} : { contextWindow }),
+          imageCapable,
+        }
+        if (ttl > 0) {
+          this.modelCapabilityCache.set(key, { at: this.now(), ...result })
+        }
+        return result
+      } catch (error) {
+        if (isAutoAbortError(error, signal)) throw error
+        return {
+          efforts: [] as readonly string[],
+          ...(catalogModel?.contextWindow === undefined ? {} : { contextWindow: catalogModel.contextWindow }),
+          imageCapable: catalogModel?.imageCapable === true,
+        }
+      }
+    })()
+    this.modelCapabilityInFlight.set(key, task)
+    try {
+      return await task
+    } finally {
+      if (this.modelCapabilityInFlight.get(key) === task) this.modelCapabilityInFlight.delete(key)
+    }
+  }
+
   private async buildRankedTargets(
     mainTarget: DispatchTarget,
     signal?: AbortSignal,
@@ -576,6 +701,7 @@ export class AutoAdapter extends LlmAdapter {
           expiry = UNUSABLE
         }
       }
+      this.rememberProviderExpiry(provider, expiry)
       if (expiry === UNUSABLE && provider !== mainTarget.provider) continue
       providerExpiries.push({ provider, expiry: expiry === UNUSABLE ? NEVER : expiry, order: index })
     }
@@ -617,23 +743,25 @@ export class AutoAdapter extends LlmAdapter {
         if (target.imageCapable === true) hasImageInProvider = true
       }
 
-      const extras = models.slice(1, AUTO_CONTEXT_MODELS_PER_PROVIDER_CAP)
-      for (const candidate of extras) {
+      const extras = models.slice(1).filter((candidate) => {
         const key = zeroOutputKey(provider, candidate.id)
-        if (seen.has(key)) continue
-        if (isTargetCoolingDown(this.zeroOutputCooldowns, provider, candidate.id, now)) continue
-        const candidateNeedImage = !hasImageInProvider && candidate.imageCapable
-        const maybeLarger = candidate.contextWindow === undefined
-          || widestInProvider === undefined
-          || candidate.contextWindow > widestInProvider
-        if (!candidateNeedImage && !maybeLarger) continue
-        if (!await this.hasUsableAccountFor(provider, candidate.id, signal)) continue
-        const target = await this.resolveDispatchTarget(
+        if (seen.has(key)) return false
+        if (isTargetCoolingDown(this.zeroOutputCooldowns, provider, candidate.id, now)) return false
+        return true
+      })
+
+      const resolvedExtras = await mapWithConcurrency(extras, AUTO_RESOLVE_CONCURRENCY, async (candidate) => {
+        if (!await this.hasUsableAccountFor(provider, candidate.id, signal)) return undefined
+        return await this.resolveDispatchTarget(
           { provider, model: candidate.id },
           usableExpiry,
           candidate,
           signal,
         )
+      })
+
+      for (const target of resolvedExtras) {
+        if (target === undefined) continue
         const strictlyLarger = isPositiveWindow(target.contextWindow)
           && (widestInProvider === undefined || target.contextWindow > widestInProvider)
         if (strictlyLarger || (!hasImageInProvider && target.imageCapable === true)) {
@@ -654,33 +782,13 @@ export class AutoAdapter extends LlmAdapter {
     signal?: AbortSignal,
   ): Promise<DispatchTarget> {
     const withExpiry = usableExpiry === undefined ? {} : { expiryAt: usableExpiry }
-    try {
-      const info = await this.ctx.llm.resolveModelInfo(choice.provider, choice.model, signal)
-      const efforts = (info.reasoning?.efforts ?? [])
-        .map((effort) => String(effort.id))
-        .filter((id) => id.length > 0)
-      const contextWindow = isPositiveWindow(info.context?.contextWindow)
-        ? info.context.contextWindow
-        : catalogModel?.contextWindow
-      const imageCapable = info.inputModalities !== undefined
-        ? info.inputModalities.includes('image')
-        : catalogModel?.imageCapable === true
-      return {
-        ...choice,
-        efforts,
-        ...withExpiry,
-        ...(contextWindow === undefined ? {} : { contextWindow }),
-        imageCapable,
-      }
-    } catch (error) {
-      if (isAutoAbortError(error, signal)) throw error
-      return {
-        ...choice,
-        efforts: [],
-        ...withExpiry,
-        ...(catalogModel?.contextWindow === undefined ? {} : { contextWindow: catalogModel.contextWindow }),
-        imageCapable: catalogModel?.imageCapable === true,
-      }
+    const cap = await this.resolveModelCapability(choice.provider, choice.model, catalogModel, signal)
+    return {
+      ...choice,
+      efforts: cap.efforts,
+      ...withExpiry,
+      ...(cap.contextWindow === undefined ? {} : { contextWindow: cap.contextWindow }),
+      imageCapable: cap.imageCapable,
     }
   }
 
@@ -693,6 +801,7 @@ export class AutoAdapter extends LlmAdapter {
       if (isAutoAbortError(error, signal)) throw error
       expiryAt = undefined
     }
+    if (expiryAt !== undefined) this.rememberProviderExpiry(choice.provider, expiryAt)
     const usableExpiry = typeof expiryAt === 'number' && Number.isFinite(expiryAt) && expiryAt !== UNUSABLE
       ? expiryAt
       : undefined
@@ -712,34 +821,65 @@ export class AutoAdapter extends LlmAdapter {
     this.contextOverflowByCandidate.set(key, { tokens, at: now })
   }
 
-  private exceedsCandidateWindow(target: DispatchTarget, estimatedTokens: number, now: number): boolean {
-    if (estimatedTokens <= 0) return false
-    if (isPositiveWindow(target.contextWindow) && estimatedTokens > target.contextWindow) return true
-    const key = zeroOutputKey(target.provider, target.model)
+  private runtimeOverflowTokens(provider: string, model: string, now: number): number | undefined {
+    const key = zeroOutputKey(provider, model)
     const overflow = this.contextOverflowByCandidate.get(key)
-    if (overflow !== undefined) {
-      if (now - overflow.at < AUTO_CONTEXT_OVERFLOW_TTL_MS) {
-        if (estimatedTokens >= overflow.tokens) return true
-      } else {
-        this.contextOverflowByCandidate.delete(key)
-      }
+    if (overflow === undefined) return undefined
+    if (now - overflow.at < AUTO_CONTEXT_OVERFLOW_TTL_MS) return overflow.tokens
+    this.contextOverflowByCandidate.delete(key)
+    return undefined
+  }
+
+  private effectiveCandidateWindow(
+    provider: string,
+    model: string,
+    declaredWindow: number | undefined,
+    now: number,
+  ): number | undefined {
+    const overflowTokens = this.runtimeOverflowTokens(provider, model, now)
+    const learnedCap = overflowTokens !== undefined ? Math.max(1, overflowTokens - 1) : undefined
+    if (isPositiveWindow(declaredWindow) && learnedCap !== undefined) {
+      return Math.min(declaredWindow, learnedCap)
     }
-    return false
+    if (isPositiveWindow(declaredWindow)) return declaredWindow
+    return learnedCap
+  }
+
+  private exceedsStaticWindow(target: DispatchTarget, estimatedTokens: number): boolean {
+    if (estimatedTokens <= 0) return false
+    return isPositiveWindow(target.contextWindow) && estimatedTokens > target.contextWindow
+  }
+
+  private exceedsRuntimeOverflow(target: DispatchTarget, estimatedTokens: number, now: number): boolean {
+    if (estimatedTokens <= 0) return false
+    const overflowTokens = this.runtimeOverflowTokens(target.provider, target.model, now)
+    return overflowTokens !== undefined && estimatedTokens >= overflowTokens
   }
 
   private filterByContextWindow(
     targets: readonly DispatchTarget[],
     estimatedTokens: number,
   ): readonly DispatchTarget[] {
-    if (estimatedTokens <= 0 || targets.length <= 1) return targets
+    if (estimatedTokens <= 0 || targets.length === 0) return targets
     const now = this.now()
-    const fitting = targets.filter((target) => !this.exceedsCandidateWindow(target, estimatedTokens, now))
+    const fitting: DispatchTarget[] = []
+    const staticOverflow: DispatchTarget[] = []
+    const runtimeOverflow: DispatchTarget[] = []
+    for (const target of targets) {
+      if (this.exceedsRuntimeOverflow(target, estimatedTokens, now)) {
+        runtimeOverflow.push(target)
+      } else if (this.exceedsStaticWindow(target, estimatedTokens)) {
+        staticOverflow.push(target)
+      } else {
+        fitting.push(target)
+      }
+    }
     if (fitting.length === 0) {
       this.ctx.logger?.warn?.(
         `[jet-hub-auto] 长上下文请求（约 ${Math.round(estimatedTokens / 1000)}k token）：`
-        + `全部 ${targets.length} 个候选的上下文窗口都偏小，仍按原顺序尝试（可能被上游拒绝）`,
+        + `全部 ${targets.length} 个候选的上下文窗口都偏小，仍按优先级尝试（可能被上游拒绝）`,
       )
-      return targets
+      return [...staticOverflow, ...runtimeOverflow]
     }
     if (fitting.length === targets.length) return targets
     this.ctx.logger?.warn?.(
@@ -747,7 +887,32 @@ export class AutoAdapter extends LlmAdapter {
       + `${targets.length - fitting.length} 个上下文窗口不足的候选，`
       + `改用 ${fitting.length} 个匹配候选（首个为 ${fitting[0]!.provider}（${fitting[0]!.model}））`,
     )
-    return fitting
+    return [...fitting, ...staticOverflow, ...runtimeOverflow]
+  }
+
+  private nextOverflowFallbackTargets(
+    remaining: readonly DispatchTarget[],
+    exclude: ReadonlySet<string>,
+    estimatedTokens: number,
+  ): readonly DispatchTarget[] {
+    const now = this.now()
+    const available = remaining.filter(
+      (candidate) => !exclude.has(zeroOutputKey(candidate.provider, candidate.model))
+        && !isTargetCoolingDown(this.zeroOutputCooldowns, candidate.provider, candidate.model, now),
+    )
+    const fitting: DispatchTarget[] = []
+    const staticOverflow: DispatchTarget[] = []
+    const runtimeOverflow: DispatchTarget[] = []
+    for (const candidate of available) {
+      if (this.exceedsRuntimeOverflow(candidate, estimatedTokens, now)) {
+        runtimeOverflow.push(candidate)
+      } else if (this.exceedsStaticWindow(candidate, estimatedTokens)) {
+        staticOverflow.push(candidate)
+      } else {
+        fitting.push(candidate)
+      }
+    }
+    return [...fitting, ...staticOverflow, ...runtimeOverflow]
   }
 
   private async *dispatch(
@@ -773,19 +938,44 @@ export class AutoAdapter extends LlmAdapter {
     const forwarded = this.withTranslatedEffort(target, base, requested)
     let probe = emptyZeroOutputProbe()
     let hasVisibleOutput = false
-    let pendingUsage: Extract<StreamChunk, { type: 'usage' }> | undefined
+    const pendingHeadChunks: StreamChunk[] = []
     try {
       for await (const chunk of this.ctx.llm.stream(forwarded)) {
         probe = noteChunk(probe, chunk)
-        if (chunk.type === 'usage') {
-          pendingUsage = chunk
-          continue
+        if (chunk.type === 'finish' && chunk.reason.kind === 'error') {
+          const failureCode = chunk.reason.failure?.code
+          if (failureCode === 'CONTEXT_WINDOW_EXCEEDED' && estimatedTokens > 0) {
+            this.rememberContextOverflow(target.provider, target.model, estimatedTokens)
+            if (!hasVisibleOutput) {
+              const nextRemaining = this.nextOverflowFallbackTargets(remaining, nextExclude, estimatedTokens)
+              if (nextRemaining.length > 0) {
+                const next = nextRemaining[0]!
+                this.ctx.logger?.warn?.(
+                  `[jet-hub-auto] ${target.provider}（${target.model}）触发上下文窗口超限（约 ${Math.round(estimatedTokens / 1000)}k token），`
+                  + `已避让并改道到 ${next.provider}（${next.model}）重发`,
+                )
+                yield* this.dispatch(
+                  next,
+                  options,
+                  viaImageFallback,
+                  estimatedTokens,
+                  requireImage,
+                  nextRemaining.slice(1),
+                  nextExclude,
+                )
+                return
+              }
+            }
+          }
+          for (const head of pendingHeadChunks) yield head
+          pendingHeadChunks.length = 0
+          yield chunk
+          return
         }
         if (chunk.type === 'finish' && isZeroOutputWallHit(probe)) {
           this.zeroOutputCooldowns = noteZeroOutputHit(
             this.zeroOutputCooldowns, target.provider, target.model, this.now(),
           )
-          this.maxContextWindowCache = undefined
           const now = this.now()
           const nextRemaining = remaining.filter(
             (candidate) => !nextExclude.has(zeroOutputKey(candidate.provider, candidate.model))
@@ -793,7 +983,7 @@ export class AutoAdapter extends LlmAdapter {
           )
           const fallbackTarget = nextRemaining.length > 0
             ? nextRemaining[0]
-            : await this.replaceAfterZeroOutput(target, options, nextExclude, requireImage, estimatedTokens)
+            : await this.replaceAfterZeroOutput(target, options, nextExclude, requireImage)
           if (fallbackTarget !== undefined) {
             this.ctx.logger?.warn?.(
               `[jet-hub-auto] ${target.provider}（${target.model}）收下请求却零输出`
@@ -817,45 +1007,48 @@ export class AutoAdapter extends LlmAdapter {
             + `但池内已无其他候选可改道；如实上报该失败`,
           )
         }
-        if (isAutoVisibleChunk(chunk)) hasVisibleOutput = true
-        if (chunk.type === 'finish' && pendingUsage !== undefined) {
-          yield pendingUsage
-          pendingUsage = undefined
+        if (!hasVisibleOutput) {
+          if (isMeaningfulVisibleChunk(chunk)) {
+            hasVisibleOutput = true
+            for (const head of pendingHeadChunks) yield head
+            pendingHeadChunks.length = 0
+            yield chunk
+          } else if (chunk.type === 'finish') {
+            for (const head of pendingHeadChunks) yield head
+            pendingHeadChunks.length = 0
+            yield chunk
+          } else {
+            pendingHeadChunks.push(chunk)
+          }
+          continue
         }
         yield chunk
       }
-      if (pendingUsage !== undefined) yield pendingUsage
+      for (const head of pendingHeadChunks) yield head
     } catch (error) {
-      if (!hasVisibleOutput
-        && error instanceof LlmError
+      if (error instanceof LlmError
         && error.code === 'CONTEXT_WINDOW_EXCEEDED'
         && estimatedTokens > 0) {
         this.rememberContextOverflow(target.provider, target.model, estimatedTokens)
-        const now = this.now()
-        const nonCooling = remaining.filter(
-          (candidate) => !nextExclude.has(zeroOutputKey(candidate.provider, candidate.model))
-            && !isTargetCoolingDown(this.zeroOutputCooldowns, candidate.provider, candidate.model, now),
-        )
-        const fittingNext = nonCooling.filter(
-          (candidate) => !this.exceedsCandidateWindow(candidate, estimatedTokens, now),
-        )
-        const nextRemaining = fittingNext.length > 0 ? fittingNext : nonCooling
-        if (nextRemaining.length > 0) {
-          const next = nextRemaining[0]!
-          this.ctx.logger?.warn?.(
-            `[jet-hub-auto] ${target.provider}（${target.model}）触发上下文窗口超限（约 ${Math.round(estimatedTokens / 1000)}k token），`
-            + `已避让并改道到 ${next.provider}（${next.model}）重发`,
-          )
-          yield* this.dispatch(
-            next,
-            options,
-            viaImageFallback,
-            estimatedTokens,
-            requireImage,
-            nextRemaining.slice(1),
-            nextExclude,
-          )
-          return
+        if (!hasVisibleOutput) {
+          const nextRemaining = this.nextOverflowFallbackTargets(remaining, nextExclude, estimatedTokens)
+          if (nextRemaining.length > 0) {
+            const next = nextRemaining[0]!
+            this.ctx.logger?.warn?.(
+              `[jet-hub-auto] ${target.provider}（${target.model}）触发上下文窗口超限（约 ${Math.round(estimatedTokens / 1000)}k token），`
+              + `已避让并改道到 ${next.provider}（${next.model}）重发`,
+            )
+            yield* this.dispatch(
+              next,
+              options,
+              viaImageFallback,
+              estimatedTokens,
+              requireImage,
+              nextRemaining.slice(1),
+              nextExclude,
+            )
+            return
+          }
         }
       }
       throw error
@@ -867,7 +1060,6 @@ export class AutoAdapter extends LlmAdapter {
     options: GenerateOptions,
     exclude: ReadonlySet<string>,
     requireImage = false,
-    estimatedTokens = 0,
   ): Promise<DispatchTarget | undefined> {
     const nextExclude = new Set(exclude)
     nextExclude.add(zeroOutputKey(current.provider, current.model))
@@ -880,47 +1072,35 @@ export class AutoAdapter extends LlmAdapter {
     if (picked.provider === current.provider && picked.model === current.model) return undefined
     const candidate = await this.dispatchTargetOf(picked, options.signal)
     if (requireImage && candidate.imageCapable !== true) return undefined
-    if (estimatedTokens > 0 && this.exceedsCandidateWindow(candidate, estimatedTokens, this.now())) return undefined
     return candidate
   }
 
   private async maxAvailableContextWindow(signal?: AbortSignal): Promise<number | undefined> {
     const now = this.now()
-    const ttl = this.options.ttlMs ?? AUTO_CONTEXT_WINDOW_TTL_MS
-    if (this.maxContextWindowCache !== undefined && ttl > 0 && now - this.maxContextWindowCache.at < ttl) {
-      return this.maxContextWindowCache.window
-    }
     const pool = this.options.accountPool as unknown as {
       listAccountsByProvider?: (provider: string) => ReadonlyArray<{ enabled?: boolean }>
     }
     const perProvider = await Promise.all(AUTO_PROVIDERS.map(async (provider) => {
+      if (this.isProviderKnownUnusable(provider, now)) return undefined
       if (typeof pool.listAccountsByProvider === 'function') {
         const accounts = pool.listAccountsByProvider(provider)
         if (!accounts.some((entry) => entry.enabled !== false)) return undefined
       }
       const models = await this.candidateModelsOf(provider)
-      const active = models
-        .filter((model) => !isTargetCoolingDown(this.zeroOutputCooldowns, provider, model.id, now))
-        .slice(0, AUTO_CONTEXT_MODELS_PER_PROVIDER_CAP)
+      const active = models.filter(
+        (model) => !isTargetCoolingDown(this.zeroOutputCooldowns, provider, model.id, now),
+      )
       if (active.length === 0) return undefined
-      const windows = await Promise.all(active.map(async (model) => {
+      const windows = await mapWithConcurrency(active, AUTO_RESOLVE_CONCURRENCY, async (model) => {
         if (!await this.hasUsableAccountFor(provider, model.id, signal)) return undefined
-        if (isPositiveWindow(model.contextWindow)) return model.contextWindow
-        try {
-          const info = await this.ctx.llm.resolveModelInfo(provider, model.id, signal)
-          return isPositiveWindow(info.context?.contextWindow) ? info.context.contextWindow : undefined
-        } catch (error) {
-          if (isAutoAbortError(error, signal)) throw error
-          return undefined
-        }
-      }))
+        const declared = isPositiveWindow(model.contextWindow)
+          ? model.contextWindow
+          : (await this.resolveModelCapability(provider, model.id, model, signal)).contextWindow
+        return this.effectiveCandidateWindow(provider, model.id, declared, now)
+      })
       return maxPositiveWindow(...windows)
     }))
-    const widest = maxPositiveWindow(...perProvider)
-    if (widest !== undefined && ttl > 0) {
-      this.maxContextWindowCache = { window: widest, at: now }
-    }
-    return widest
+    return maxPositiveWindow(...perProvider)
   }
 
   /**
@@ -1119,6 +1299,7 @@ export class AutoAdapter extends LlmAdapter {
     const entries: Array<readonly [string, number]> = []
     for (const provider of AUTO_PROVIDERS) {
       let expiry = await this.expiryOf(provider, signal)
+      this.rememberProviderExpiry(provider, expiry)
       if (expiry !== UNUSABLE && modelOf !== undefined) {
         // 目录空/全关 ⇒ 退出候选（不可调用），与「不可用」同等对待。
         const model = await modelOf(provider)

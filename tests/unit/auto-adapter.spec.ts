@@ -27,6 +27,9 @@ import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { BlockAssembler, LlmAdapter, LlmRuntime, ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import {
   AUTO_CHOICE_TTL_MS,
   AUTO_CONTEXT_OVERFLOW_TTL_MS,
@@ -1648,5 +1651,394 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
       for await (const _ of call.stream({ messages: [userMessage('x'.repeat(200_000))] } as never)) {}
     }).rejects.toThrow('midstream overflow')
     expect(sent).toEqual(['buddy/b-1m'])
+  })
+
+  it('B1+M1: 真实 LlmRuntime 将 CONTEXT_WINDOW_EXCEEDED 转为 finish/error 帧且带前置 block-start 时能干净改道不毒化 BlockAssembler', async () => {
+    const cordis = new Context()
+    const runtime = new LlmRuntime(cordis)
+    const sent: string[] = []
+    let now = AUTO_NOW
+
+    class BuddyStubAdapter extends LlmAdapter {
+      providerInfo(): LlmProviderInfo { return { id: 'buddy', name: 'Buddy' } }
+      async listModels(): Promise<readonly LlmModelInfo[]> {
+        return [{ provider: 'buddy', id: 'b-1m', name: 'B1M · x0.1', inputModalities: ['text'] }]
+      }
+      async resolveModel(): Promise<LlmResolvedModelInfo> {
+        return {
+          provider: 'buddy',
+          id: 'b-1m',
+          name: 'B1M',
+          inputModalities: ['text'],
+          context: { contextWindow: 1_000_000 },
+        }
+      }
+      async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
+        sent.push('buddy/b-1m')
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: '' }
+        throw new LlmError('prompt exceeds real limit', 'CONTEXT_WINDOW_EXCEEDED')
+      }
+    }
+
+    class CodeartsStubAdapter extends LlmAdapter {
+      providerInfo(): LlmProviderInfo { return { id: 'codearts', name: 'CodeArts' } }
+      async listModels(): Promise<readonly LlmModelInfo[]> {
+        return [{ provider: 'codearts', id: 'c-1m', name: 'C1M · x0.2', inputModalities: ['text'] }]
+      }
+      async resolveModel(): Promise<LlmResolvedModelInfo> {
+        return {
+          provider: 'codearts',
+          id: 'c-1m',
+          name: 'C1M',
+          inputModalities: ['text'],
+          context: { contextWindow: 1_000_000 },
+        }
+      }
+      async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
+        sent.push('codearts/c-1m')
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: ToolCallId('call_1'), name: 'read_file', argumentsDelta: '{"path":"a.ts"}' }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      }
+    }
+
+    runtime.registerAdapter(['buddy'], new BuddyStubAdapter())
+    runtime.registerAdapter(['codearts'], new CodeartsStubAdapter())
+
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async (provider: string) => (
+        provider === 'buddy' || provider === 'codearts'
+          ? { entry: { id: `${provider}-a1` }, credential: { token: 't' } }
+          : null
+      ),
+    }
+    const autoAdapter = new AutoAdapter({ llm: runtime, logger: { warn: () => {}, error: () => {} } } as never, {
+      accountPool: pool as never,
+      now: () => now,
+      ttlMs: 0,
+    })
+    autoAdapter.expiryOf = async (provider: string) => (
+      provider === 'buddy' ? 100 : provider === 'codearts' ? 200 : -1
+    )
+    runtime.registerAdapter([AUTO_PROVIDER], autoAdapter)
+
+    const longText = 'x'.repeat(525_000)
+    const assembler = new BlockAssembler()
+    const chunks1: StreamChunk[] = []
+    for await (const chunk of runtime.stream({
+      provider: AUTO_PROVIDER,
+      model: AUTO_MODEL,
+      messages: [userMessage(longText)],
+    } as never)) {
+      chunks1.push(chunk)
+      assembler.push(chunk)
+    }
+
+    expect(sent).toEqual(['buddy/b-1m', 'codearts/c-1m'])
+    const blocks = assembler.blocks()
+    expect(blocks).toHaveLength(1)
+    expect(blocks[0]?.type).toBe('tool-call')
+    expect(chunks1.some((c) => c.type === 'finish' && c.reason.kind === 'tool-calls')).toBe(true)
+
+    sent.length = 0
+    for await (const _ of runtime.stream({
+      provider: AUTO_PROVIDER,
+      model: AUTO_MODEL,
+      messages: [userMessage(longText)],
+    } as never)) {}
+    expect(sent).toEqual(['codearts/c-1m'])
+
+    now = AUTO_NOW + AUTO_CONTEXT_OVERFLOW_TTL_MS + 1
+    sent.length = 0
+    for await (const _ of runtime.stream({
+      provider: AUTO_PROVIDER,
+      model: AUTO_MODEL,
+      messages: [userMessage(longText)],
+    } as never)) {}
+    expect(sent).toEqual(['buddy/b-1m', 'codearts/c-1m'])
+  })
+
+  it('H1+H3: 声明1M但150k溢出的A失败时立即回退到声明128k的B，后续直接命中B且不再谎报1M', async () => {
+    const { adapter, sent } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'a-1m', name: 'A · x0.1' }],
+        codearts: [{ id: 'b-128k', name: 'B · x0.2' }],
+      },
+      windows: {
+        'buddy/a-1m': 1_000_000,
+        'codearts/b-128k': 128_000,
+      },
+      expiries: { buddy: 100, codearts: 200 },
+      stream: (o) => {
+        if (o.provider === 'buddy') {
+          return (async function* () {
+            yield { type: 'block-start', index: 0, blockType: 'text' }
+            yield {
+              type: 'finish',
+              reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit 140k' } },
+            }
+          })()
+        }
+        return (async function* () {
+          yield { type: 'text-delta', text: 'b-answered' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    })
+
+    const prompt150k = 'x'.repeat(525_000)
+
+    const call1 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const out1: string[] = []
+    for await (const chunk of call1.stream({ messages: [userMessage(prompt150k)] } as never)) {
+      if (chunk.type === 'text-delta') out1.push(chunk.text)
+    }
+    expect(sent).toEqual(['buddy/a-1m', 'codearts/b-128k'])
+    expect(out1).toEqual(['b-answered'])
+
+    const afterLearn = await adapter.resolveModel()
+    expect(afterLearn.context?.contextWindow).toBeLessThan(1_000_000)
+
+    sent.length = 0
+    const call2 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(call2.model.context?.contextWindow).toBeLessThan(1_000_000)
+    for await (const _ of call2.stream({ messages: [userMessage(prompt150k)] } as never)) {}
+    expect(sent).toEqual(['codearts/b-128k'])
+
+    sent.length = 0
+    const call3 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of call3.stream({ messages: [userMessage(prompt150k)] } as never)) {}
+    expect(sent).toEqual(['codearts/b-128k'])
+  })
+
+  it('H2: 零输出墙兜底不被窗口过滤掐断，小窗口候选仍能救场', async () => {
+    const { adapter, sent } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'a-1m', name: 'A · x0.1' }],
+        codearts: [{ id: 'b-128k', name: 'B · x0.2' }],
+      },
+      windows: {
+        'buddy/a-1m': 1_000_000,
+        'codearts/b-128k': 128_000,
+      },
+      expiries: { buddy: 100, codearts: 200 },
+      stream: (o) => {
+        if (o.provider === 'buddy') {
+          return (async function* () {
+            yield { type: 'usage' }
+            yield { type: 'finish', reason: { kind: 'max-tokens' } }
+          })()
+        }
+        return (async function* () {
+          yield { type: 'text-delta', text: 'rescued' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    })
+
+    const call = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const texts: string[] = []
+    for await (const chunk of call.stream({ messages: [userMessage('x'.repeat(525_000))] } as never)) {
+      if (chunk.type === 'text-delta') texts.push(chunk.text)
+    }
+    expect(sent).toEqual(['buddy/a-1m', 'codearts/b-128k'])
+    expect(texts).toEqual(['rescued'])
+  })
+
+  it('H3: expiryOf 为 UNUSABLE 的渠道在 prepareCall 后不再计入 resolveModel 上报窗口', async () => {
+    const { adapter } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'b-128k', name: 'B · x0.1' }],
+        zcode: [{ id: 'z-1m', name: 'Z · x0.1' }],
+      },
+      windows: {
+        'buddy/b-128k': 128_000,
+        'zcode/z-1m': 1_000_000,
+      },
+      expiries: { buddy: 100, zcode: -1 },
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+
+    const prepared = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(prepared.model.context?.contextWindow).toBe(128_000)
+
+    const resolved = await adapter.resolveModel()
+    expect(resolved.context?.contextWindow).toBe(128_000)
+  })
+
+  it('M1: 空 text-delta 与空 block-end 不阻断改道，但非空可见输出后 finish/error 不改道', async () => {
+    const { adapter: a1, sent: sent1 } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'b-1m', name: 'B · x0.1' }],
+        codearts: [{ id: 'c-1m', name: 'C · x0.2' }],
+      },
+      windows: { 'buddy/b-1m': 1_000_000, 'codearts/c-1m': 1_000_000 },
+      expiries: { buddy: 100, codearts: 200 },
+      stream: (o) => {
+        if (o.provider === 'buddy') {
+          return (async function* () {
+            yield { type: 'block-start', index: 0, blockType: 'text' }
+            yield { type: 'text-delta', text: '' }
+            yield { type: 'block-end', block: { type: 'text', text: '' } } as never
+            yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'too long' } } } as never
+          })()
+        }
+        return (async function* () {
+          yield { type: 'text-delta', text: 'clean-b' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    })
+    const c1 = await a1.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const out1: string[] = []
+    for await (const chunk of c1.stream({ messages: [userMessage('x'.repeat(200_000))] } as never)) {
+      if (chunk.type === 'text-delta') out1.push(chunk.text)
+    }
+    expect(sent1).toEqual(['buddy/b-1m', 'codearts/c-1m'])
+    expect(out1).toEqual(['clean-b'])
+
+    const { adapter: a2, sent: sent2 } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'b-1m', name: 'B · x0.1' }],
+        codearts: [{ id: 'c-1m', name: 'C · x0.2' }],
+      },
+      windows: { 'buddy/b-1m': 1_000_000, 'codearts/c-1m': 1_000_000 },
+      expiries: { buddy: 100, codearts: 200 },
+      stream: (o) => {
+        if (o.provider === 'buddy') {
+          return (async function* () {
+            yield { type: 'text-delta', text: 'already-started' }
+            yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'midstream' } } } as never
+          })()
+        }
+        return (async function* () {
+          yield { type: 'text-delta', text: 'should-not-run' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    })
+    const c2 = await a2.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const chunks2: Array<{ type: string }> = []
+    for await (const chunk of c2.stream({ messages: [userMessage('x'.repeat(200_000))] } as never)) {
+      chunks2.push(chunk)
+    }
+    expect(sent2).toEqual(['buddy/b-1m'])
+    expect(chunks2.some((c) => c.type === 'finish')).toBe(true)
+  })
+
+  it('M2: TTL 内 resolveModel 与 prepareCall 复用 modelCapabilityCache 不重复放大 resolveModelInfo', async () => {
+    let resolveCalls = 0
+    const ctx = {
+      logger: { warn: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (
+          provider === 'buddy'
+            ? [{ id: 'm1', name: 'M1 · x0.1' }, { id: 'm2', name: 'M2 · x0.2' }]
+            : provider === 'codearts'
+              ? [{ id: 'c1', name: 'C1 · x0.1' }]
+              : []
+        ),
+        resolveModelInfo: async (provider: string, id: string) => {
+          resolveCalls += 1
+          return {
+            provider,
+            id,
+            context: { contextWindow: id === 'm2' ? 1_000_000 : 200_000 },
+          }
+        },
+        stream: () => (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })(),
+      },
+    }
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async () => ({ entry: { id: 'a1' }, credential: { token: 't' } }),
+    }
+    const adapter = new AutoAdapter(ctx as never, {
+      accountPool: pool as never,
+      now: () => AUTO_NOW,
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+    adapter.expiryOf = async (provider: string) => (provider === 'buddy' ? 100 : provider === 'codearts' ? 200 : -1)
+
+    const r1 = await adapter.resolveModel()
+    expect(r1.context?.contextWindow).toBe(1_000_000)
+    expect(resolveCalls).toBe(3)
+
+    await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    await adapter.resolveModel()
+    expect(resolveCalls).toBe(4)
+  })
+
+  it('P1: warm 缓存 info 无 context 且全池无窗口声明时仍回落 AUTO_FALLBACK_CONTEXT_WINDOW', async () => {
+    const { adapter } = makeContextWorld({
+      catalogs: { buddy: [{ id: 'no-win', name: 'NoWin · x0.1' }] },
+      expiries: { buddy: 100 },
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+    await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const warm = await adapter.resolveModel()
+    expect(warm.context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
+  })
+
+  it('P2: 单渠道超过 12 个模型且 1M 宽窗口排在第 15 位时不被截断，resolveModel 与路由均可见', async () => {
+    const buddyModels = Array.from({ length: 14 }, (_, i) => ({
+      id: `small-${i + 1}`,
+      name: `Small ${i + 1} · x0.${String(i + 1).padStart(2, '0')}`,
+    }))
+    buddyModels.push({ id: 'wide-1m-15th', name: 'Wide15 · x0.99' })
+    const windows: Record<string, number> = {}
+    for (let i = 1; i <= 14; i += 1) windows[`buddy/small-${i}`] = 100_000
+    windows['buddy/wide-1m-15th'] = 1_000_000
+
+    const { adapter, sent } = makeContextWorld({
+      catalogs: { buddy: buddyModels },
+      windows,
+      expiries: { buddy: 100 },
+    })
+
+    const info = await adapter.resolveModel()
+    expect(info.context?.contextWindow).toBe(1_000_000)
+
+    const call = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of call.stream({ messages: [userMessage('x'.repeat(1_050_000))] } as never)) {}
+    expect(sent).toEqual(['buddy/wide-1m-15th'])
+  })
+
+  it('P3: 单候选窗口偏小时 fail-open 仍输出 warn 日志', async () => {
+    const { adapter, sent, warns } = makeContextWorld({
+      catalogs: { buddy: [{ id: 'only-128k', name: 'Only · x0.1' }] },
+      windows: { 'buddy/only-128k': 128_000 },
+      expiries: { buddy: 100 },
+    })
+
+    const call = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of call.stream({ messages: [userMessage('x'.repeat(600_000))] } as never)) {}
+    expect(sent).toEqual(['buddy/only-128k'])
+    expect(warns.some((w) => w.includes('全部 1 个候选的上下文窗口都偏小'))).toBe(true)
+  })
+
+  it('P4: 60s TTL 内池中新增更大窗口候选时 resolveModel 立即反映不滞后', async () => {
+    const catalogs: Record<string, Array<{ id: string; name: string }>> = {
+      buddy: [{ id: 'b-128k', name: 'B · x0.1' }],
+    }
+    const windows: Record<string, number> = {
+      'buddy/b-128k': 128_000,
+      'codearts/c-1m': 1_000_000,
+    }
+    const { adapter } = makeContextWorld({
+      catalogs,
+      windows,
+      expiries: { buddy: 100, codearts: 200 },
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+
+    const before = await adapter.resolveModel()
+    expect(before.context?.contextWindow).toBe(128_000)
+
+    catalogs.codearts = [{ id: 'c-1m', name: 'C · x0.1' }]
+    const after = await adapter.resolveModel()
+    expect(after.context?.contextWindow).toBe(1_000_000)
   })
 })
