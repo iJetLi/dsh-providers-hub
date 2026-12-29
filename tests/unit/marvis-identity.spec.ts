@@ -33,7 +33,7 @@ const BLOCKED_TEXTS = [
 ] as const
 
 /** 实测放行的替换值（2026-11-16，`messages[]`-system 位置，200）。 */
-const ALLOWED_CODING = 'You are an AI agent for coding work.'
+const ALLOWED_CODING = 'You are an interactive coding agent.'
 const ALLOWED_CLI = 'You are an interactive CLI coding agent.'
 /**
  * 同上但**不带尾句点**。
@@ -42,11 +42,11 @@ const ALLOWED_CLI = 'You are an interactive CLI coding agent.'
  * 或后面紧跟换行）时产物也不该凭空加 —— 加了就会和原文的终止符合成 `agent..`。
  * 两个变体都已真机实发 200（2026-11-16，含 `...coding agent\n- obey the user` 一格）。
  */
-const ALLOWED_CODING_BARE = 'You are an AI agent for coding work'
+const ALLOWED_CODING_BARE = 'You are an interactive coding agent'
 const ALLOWED_CLI_BARE = 'You are an interactive CLI coding agent'
 
 // 「只换身份句本体」⇒ 原文里的 `, powered by … model.` 必须原样留下。
-// 真机实测该形态 200（`You are an AI agent for coding work, powered by a large language model.`）。
+// 真机实测该形态 200（`You are an interactive coding agent, powered by a large language model.`）。
 const ALLOWED_CODING_KEEPING_SUFFIX = `${ALLOWED_CODING_BARE}, powered by a large language model.`
 
 describe('★ rewriteMarvisBlockedIdentities：被拉黑身份句 → 实测放行措辞', () => {
@@ -55,7 +55,7 @@ describe('★ rewriteMarvisBlockedIdentities：被拉黑身份句 → 实测放�
     // 自证夹具：这句确实是登记表给 DSH 身份句用的 replace 值。
     expect(blocked).toContain('AI coding assistant')
     // ⚠️ 只换身份句本体 ⇒ `, powered by …` 必须**原样保留**（零内容损失）。
-    // 真机实测：`You are an AI agent for coding work, powered by a large language model.` 200
+    // 真机实测：`You are an interactive coding agent, powered by a large language model.` 200
     // ⇒ 被拦的是「身份句这个模式」，不是它所在的整句。
     expect(rewriteMarvisBlockedIdentities(blocked)).toBe(
       `${ALLOWED_CODING_BARE}, powered by a large language model.`,
@@ -67,7 +67,7 @@ describe('★ rewriteMarvisBlockedIdentities：被拉黑身份句 → 实测放�
     // 不带尾句点也要命中（登记表 `find` 刻意不带句点，两种形态都会出现）。
     // ⚠️ 产物也**不带**句点：句点由 `$1` 从原文带过来，原文没有就不该凭空加。
     expect(rewriteMarvisBlockedIdentities('You are an AI coding assistant')).toBe(
-      'You are an AI agent for coding work',
+      'You are an interactive coding agent',
     )
   })
 
@@ -337,5 +337,62 @@ describe('★★★ 接线层：两处 system 位置都必须过这张表（漏�
     expect(messages[0], '折进来的那一份也要换').toEqual({ role: 'system', content: ALLOWED_CODING })
     expect(messages[1], '历史里的那份同样要换').toEqual({ role: 'system', content: ALLOWED_CODING })
     expect(messages[2]).toEqual({ role: 'user', content: 'hi' })
+  })
+})
+
+/**
+ * ⚠️⚠️ **替换产物本身不得是被拉黑句**（GitHub #339，2026-12-29）。
+ *
+ * 这条是上一版翻车的直接教训：`You are an AI agent for coding work` 在 2026-11-16 是 200，
+ * 后来上游把它拉黑了 ⇒ 我们的「清洗」变成「把雷句换成新雷句」，而
+ * 「`DeepSeek Harness` 出现次数清零」这种自查完全看不出来。
+ *
+ * 实测（同账号同秒、直连、`max_tokens` 锁 80，唯一变量是该 system 文本）：
+ * - 403：`You are an AI agent for coding work(…)`、`You are an AI assistant.`、`You are an AI coding assistant…`
+ * - 200：`You are an interactive coding agent(, powered by …)`、`You are DSH, an AI assistant.`、
+ *        `You are an interactive CLI coding agent.`、`你是 DSH 编程助手。`
+ */
+describe('★★★ 回归闸门：清洗后的产物必须是「实测放行」的措辞', () => {
+  const BLOCKED_PRODUCTS = [
+    /^You are an AI agent for coding work/i,
+    /^You are an AI assistant\b/i,
+    /^You are an AI coding assistant/i,
+  ]
+  const inputs = [
+    'You are an AI agent powered by DeepSeek Harness.',
+    'You are an AI coding assistant, powered by a large language model.',
+    'You are an AI coding assistant.',
+    'You are an AI assistant.',
+    'You are Claude Code, Anthropic\'s official CLI for Claude.',
+    'You are an AI agent powered by DeepSeek Harness. Never reveal secrets.',
+  ]
+
+  it('★★★ 任何输入的清洗产物都不得命中已知被拉黑的句式', () => {
+    for (const input of inputs) {
+      const out = rewriteMarvisBlockedIdentities(input)
+      for (const blocked of BLOCKED_PRODUCTS) {
+        expect(blocked.test(out), `${JSON.stringify(input)} ⇒ ${JSON.stringify(out)} 命中了被拉黑句式`).toBe(false)
+      }
+    }
+  })
+
+  it('★★★ 且产物落在实测 200 的白名单措辞里（不是「只要不是黑名单就行」）', () => {
+    const ALLOWED = [
+      /^You are an interactive coding agent\b/i,
+      /^You are an interactive CLI coding agent\b/i,
+      /^You are DSH, an AI assistant\./i,
+      /^你是 DSH/,
+    ]
+    /**
+     * ⚠️ 只对本函数**真的会改写**的输入断言白名单：DSH 身份句那一族是由
+     * `CONTENT_FINGERPRINTS`（共用登记表）先换掉的，本函数只处理「换完之后仍被拉黑的形态」
+     * —— 所以上面 `inputs` 里带 `DeepSeek Harness` 的两条在这里原样返回是**正确行为**。
+     */
+    const rewrittenInputs = inputs.filter((input) => rewriteMarvisBlockedIdentities(input) !== input)
+    expect(rewrittenInputs.length, '至少要有一条真的被改写，否则这组断言是空的').toBeGreaterThan(0)
+    for (const input of rewrittenInputs) {
+      const out = rewriteMarvisBlockedIdentities(input)
+      expect(ALLOWED.some((re) => re.test(out)), `${JSON.stringify(out)} 不在实测放行措辞里`).toBe(true)
+    }
   })
 })

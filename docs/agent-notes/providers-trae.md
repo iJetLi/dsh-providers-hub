@@ -2056,3 +2056,27 @@ x-alicdn-da-ups-status / server-timing / server
 - **流内与断流错误边界**：预缓冲阶段收到带结构化数字 code（如 4011/1005/4008）的错误 → 透传为 SOLO `event: error` 走既有换号冷却；未产出任何可见内容的空回答/提前断流（无 code）→ 返回空 SSE 流交给 `consumeSse` 抛 `upstream returned no events`，复用 `stream()` 的同账号一次空响应重试；无 code 的非空错误 → 抛 `SERVER`；已产出后无 code 中断抛 `SERVER` 绝不重放。全程**绝不伪造 4011 写冷却**。
 - 工具结果回传末尾必须拼 `TOOL_RESULT_FOLLOWUP_NOTE`（在 `toolNote` 之后，同步 `query`/`user_input.query`/`user_input.messages`/`render_context.variables` 四处），否则模型易同参重复调工具。
 
+
+## ⚠️⚠️ `[U002]` 的两道闸门（GitHub #329，2026-12-29 报障者单变量实测）
+
+本节是 `[U002]` 的**最终判据**，此前「solo_agent 路径级准入 / 换账号 / 等上游恢复」的结论**全部作废**。
+
+同一秒、同账号、同身份头（含 `X-Helios` / `X-Medusa`）、除被测字段外**逐字段相同**的 A/B：
+
+| 闸门 | 触发条件 | 放行条件 |
+|---|---|---|
+| ① **工具槽位门** | `available_tool_list` 长度 **0~9**（哪怕 prompt 只有 `'ping'`） | **≥10 项**（实测补到 16 稳定 200 出字） |
+| ② **消息规模门** | 工具槽位已满足，但 prompt 文本 **≈≥515KB / 约 128k token** | 截断到临界值以下 → 200 |
+
+- 闸门② 的精确临界（`kimi-k3.2-flash`，Max 模式）：**515,473 字节 → 200**、**515,481 字节 → 403 `[U002]`**；
+  按条数：尾部 320 条 → 200、全量 437 条 → 403。与 `estimateTraeMessageTokens` 上方记的
+  `480KB→200 / 512KB→403` 完全吻合 —— **该端点对 messages 的实际上限约 128k token，不是声明的 1M**
+  （硬写 `prompt_max_tokens: 936000` / `context_window_size: 1000000` 也照旧在 ~128k 处被拒）。
+- 闸门② 在别的模型上回 `[U001]` ⇒ **U 码不能用来区分「准入」与「超窗」**：
+  `isTraeContextSizeRejection()` 因此只认 `access_rejected`，由调用点用估算值决定是否升级成
+  `CONTEXT_WINDOW_EXCEEDED`；小 prompt 的准入拒绝仍是 `INVALID_REQUEST`。
+- 闸门① 的独立交叉参考：`dingminhua/dsh-connect-trae` v4.20.2、
+  `NextAgentX/qoder-trae-workbuddy-switch` PR #379（同一「16 槽位」方案）。
+- 本仓实现：`availableToolListForUpstream()`（真实 `client_<name>` 优先、不足补 `__trae_client_tool_slot_N`），
+  解析侧**丢弃**占位名防幽灵工具调用；守卫 `tests/unit/trae-available-tool-slots.spec.ts`。
+- ⚠️ 不要再把「换账号 / 换 IP / 等上游恢复」写进错误文案 —— 已被两道闸门的实测推翻。

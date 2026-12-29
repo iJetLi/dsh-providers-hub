@@ -21,12 +21,18 @@ import {
   historyHeatmapCells,
   historyTitle,
   HISTORY_RANGES,
+  isVirtualLedgerProvider,
   ledgerSubtitle,
   ledgerEntryModelText,
+  ledgerProviderLabel,
   rangeDaysOf,
   tokenSummaryText,
   todayDayKey,
+  VIRTUAL_LEDGER_PROVIDERS,
+  virtualLedgerProviderNote,
 } from '../../plugin-src/client/token-ledger-panel.js'
+import { VIRTUAL_LEDGER_PROVIDERS as SERVER_VIRTUAL_LEDGER_PROVIDERS } from '../../src/token-ledger.js'
+import { PROVIDER_REGISTRY } from '../../src/provider-registry.js'
 
 /** 源码契约测试用：定位仓库根下的 src/ 与 plugin-src/。 */
 const here = dirname(fileURLToPath(import.meta.url))
@@ -1105,5 +1111,70 @@ describe('视觉统一：Token 用量弹窗与设置弹窗同一设计语言', (
     const doneAt = modal.indexOf("'完成'")
     expect(doneAt).toBeGreaterThan(-1)
     expect(modal.slice(Math.max(0, doneAt - 160), doneAt)).not.toContain("'data-kind': 'primary'")
+  })
+})
+
+describe('ledgerProviderLabel · 供应商显示名', () => {
+  const resolveFromRegistry = (id: string): string =>
+    PROVIDER_REGISTRY.find((p) => p.id === id)?.label ?? id
+
+  it('★ 常规渠道复用 providerLabel 口径，buddy / workbuddy / aggregate 对齐设置页', () => {
+    expect(ledgerProviderLabel('buddy', resolveFromRegistry)).toBe('CodeBuddy (腾讯)')
+    expect(ledgerProviderLabel('workbuddy', resolveFromRegistry)).toBe('WorkBuddy (国际版)')
+    expect(ledgerProviderLabel('aggregate', resolveFromRegistry)).toBe('聚合 (跨渠道)')
+    expect(ledgerProviderLabel('qodercn', resolveFromRegistry)).toBe('Qoder')
+    expect(ledgerProviderLabel('codearts', resolveFromRegistry)).toBe('CodeArts (华为云)')
+  })
+
+  it('★ jet-hub-auto 走自动路由专用文案，未知 id 原样回落', () => {
+    expect(ledgerProviderLabel('jet-hub-auto', resolveFromRegistry)).toBe('Jet Hub 自动（临期优先）')
+    expect(ledgerProviderLabel('unknown-provider', resolveFromRegistry)).toBe('unknown-provider')
+    expect(ledgerProviderLabel('buddy')).toBe('buddy')
+    expect(ledgerProviderLabel('jet-hub-auto')).toBe('Jet Hub 自动（临期优先）')
+  })
+
+  it('★ 空值与非字符串安全处理', () => {
+    expect(ledgerProviderLabel('', resolveFromRegistry)).toBe('')
+    expect(ledgerProviderLabel(undefined as never, resolveFromRegistry)).toBe('')
+    expect(ledgerProviderLabel(null as never, resolveFromRegistry)).toBe('')
+    expect(ledgerProviderLabel(123 as never, resolveFromRegistry)).toBe('')
+    expect(ledgerProviderLabel('buddy', null as never)).toBe('buddy')
+    expect(ledgerProviderLabel('buddy', (() => '') as never)).toBe('buddy')
+    expect(ledgerProviderLabel('buddy', (() => undefined) as never)).toBe('buddy')
+  })
+
+  it('★★ 两处 provider 行都接入 ledgerProviderLabel 并保留 title 原始 id', () => {
+    const pattern = /className: 'dim-jh-ledgerProviderName', title: providerRow\.provider \}, ledgerProviderLabel\(providerRow\.provider, providerLabel\)\)/g
+    expect(client.match(pattern) ?? []).toHaveLength(2)
+    expect(client).not.toMatch(/className: 'dim-jh-ledgerProviderName' \}, providerRow\.provider\)/)
+    expect(client).toMatch(/ledgerProviderLabel,[\s\S]{0,300}from '\.\/token-ledger-panel\.js'/)
+  })
+})
+
+describe('虚拟聚合渠道提示与前后端口径对齐', () => {
+  it('客户端与服务端 VIRTUAL_LEDGER_PROVIDERS 集合逐项一致', () => {
+    expect([...VIRTUAL_LEDGER_PROVIDERS].sort()).toEqual([...SERVER_VIRTUAL_LEDGER_PROVIDERS].sort())
+    expect(isVirtualLedgerProvider('aggregate')).toBe(true)
+    expect(isVirtualLedgerProvider('jet-hub-auto')).toBe(true)
+    expect(isVirtualLedgerProvider('workbuddy')).toBe(false)
+  })
+
+  it('虚拟聚合渠道返回「不计入总计」提示，真实渠道返回 null', () => {
+    const aggNote = virtualLedgerProviderNote('aggregate')
+    expect(aggNote).not.toBeNull()
+    expect(aggNote!.label).toBe('不计入总计')
+    expect(aggNote!.title).toContain('不重复计入')
+
+    const autoNote = virtualLedgerProviderNote('jet-hub-auto')
+    expect(autoNote).not.toBeNull()
+    expect(autoNote!.label).toBe('不计入总计')
+
+    expect(virtualLedgerProviderNote('workbuddy')).toBeNull()
+    expect(virtualLedgerProviderNote('codearts')).toBeNull()
+  })
+
+  it('实时汇总与历史日树两处均接入 virtualLedgerProviderNote 标注', () => {
+    const calls = client.match(/virtualLedgerProviderNote\(providerRow\.provider\)/g) ?? []
+    expect(calls.length).toBe(2)
   })
 })

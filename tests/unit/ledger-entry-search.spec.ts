@@ -506,4 +506,45 @@ describe('最近请求：搜索框能筛模型，也能筛账号', () => {
     const tree = await typeQuery('')
     expect(tableRows(tree).length).toBe(3)
   })
+
+  it('★★★ 输入设置页渠道显示名（CodeBuddy / 国际版）⇒ 能筛出对应 provider 的请求', async () => {
+    const mixed = {
+      ...SNAPSHOT,
+      channels: [],
+      entries: [
+        { ts: 1_794_284_557_896, channel: 'direct', provider: 'buddy', model: 'glm-5.3', accountId: 'buddy-1', usageReported: true, inputTokens: 5, outputTokens: 5 },
+        { ts: 1_794_284_557_897, channel: 'direct', provider: 'workbuddy', model: 'deepseek-v4.1-flash', accountId: 'workbuddy-1', usageReported: true, inputTokens: 5, outputTokens: 5 },
+      ],
+    }
+    const rpc = (endpoint: string) => {
+      if (endpoint === 'usage.tokenLedger') return Promise.resolve({ snapshot: mixed })
+      if (endpoint === 'usage.tokenLedgerHistory') return Promise.resolve(HISTORY)
+      if (endpoint === 'account.list') return Promise.resolve({ accounts: [] })
+      return Promise.resolve(null)
+    }
+    const rowsFor = async (query: string) => {
+      reactStub.__reset()
+      let tree = panel!({ rpcCall: rpc, onClose: () => {} })
+      await flush(4)
+      for (let round = 0; round < 4; round += 1) {
+        const effects = reactStub.__takeEffects()
+        if (effects.length === 0) break
+        reactStub.__rewind()
+        tree = panel!({ rpcCall: rpc, onClose: () => {} })
+        await flush(4)
+      }
+      const onChange = searchInput(tree).props.onChange as (e: { target: { value: string } }) => void
+      onChange({ target: { value: query } })
+      reactStub.__rewind()
+      const after = panel!({ rpcCall: rpc, onClose: () => {} })
+      await flush(2)
+      return tableRows(after)
+    }
+    const codebuddyRows = await rowsFor('CodeBuddy')
+    expect(codebuddyRows.length, '输入渠道显示名 CodeBuddy 搜不到 buddy 的请求').toBe(1)
+    expect(codebuddyRows.join('\n')).toContain('buddy/glm-5.3')
+    const intlRows = await rowsFor('国际版')
+    expect(intlRows.length, '输入渠道显示名 国际版 搜不到 workbuddy 的请求').toBe(1)
+    expect(intlRows.join('\n')).toContain('workbuddy/deepseek-v4.1-flash')
+  })
 })

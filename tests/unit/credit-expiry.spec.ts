@@ -21,6 +21,7 @@ import {
   expirySplitParts,
   findDailyPool,
   formatExpiryHint,
+  cycleRefreshNote,
   formatExpirySplitLine,
   formatMonthDay,
   formatNamedPoolLine,
@@ -1950,3 +1951,45 @@ describe('formatCompactLeft：汉字量词（括号用）', () => {
     }
   });
 });
+
+/**
+ * ⚠️ **月套餐周期刷新日**（GitHub #340）。
+ *
+ * 现象：只在「距到期 N 天（长期）」里显示 `DeductionEndTime`（扣费截止，常在 ~8 年后），
+ * 于是**月套餐本周期什么时候刷新完全看不到**。判定口径**不能改**（`buddy-balance-rank.js`
+ * 2026-09-29 实测：Free Plan 的 `CycleEndTime` 仅 2 天、个人体验版甚至已过期，
+ * 拿它判临期会把「每月刷新」判成「马上作废」）⇒ 只加一段展示文本。
+ */
+describe('cycleRefreshNote（月套餐本周期刷新日）', () => {
+  const NOW_MS = Date.parse('2026-12-29T12:00:00+08:00')
+  const at = (iso) => ({ cycleEndTime: iso })
+
+  it('★★ 有 cycleEndTime ⇒ 给出「本周期至 YYYY-MM-DD（N 天后刷新）」', () => {
+    const note = cycleRefreshNote(at('2027-01-05T00:00:00+08:00'), NOW_MS)
+    expect(note).toBe('本周期至 2027-01-05（7 天后刷新）')
+  })
+
+  it('★ 当天刷新 ⇒ 「今天刷新」（不写 0 天后）', () => {
+    expect(cycleRefreshNote(at(new Date(NOW_MS + 3_600_000).toISOString()), NOW_MS))
+      .toBe('本周期至 2026-12-29（今天刷新）')
+  })
+
+  it('★ 周期已过 ⇒ 空串（不与「已过期」抢话）', () => {
+    expect(cycleRefreshNote(at(new Date(NOW_MS - 86_400_000).toISOString()), NOW_MS)).toBe('')
+  })
+
+  it('★ 没有 cycleEndTime / 空串 ⇒ 空串（旧行为逐字节不变）', () => {
+    expect(cycleRefreshNote({}, NOW_MS)).toBe('')
+    expect(cycleRefreshNote({ cycleEndTime: '   ' }, NOW_MS)).toBe('')
+  })
+
+  it('★ 解析不出时间戳（服务端本地时间串）⇒ 退回前 10 个字符，不抛错', () => {
+    expect(cycleRefreshNote(at('2027-01-05 08:00:00'), NOW_MS)).toContain('本周期至')
+    expect(cycleRefreshNote(at('not-a-date-at-all'), NOW_MS)).toBe('本周期至 not-a-date')
+  })
+
+  it('★★ 接线：账号卡片的套餐行必须真的调用它（否则等于没加）', () => {
+    const src = readFileSync(new URL('../../plugin-src/client/jet-hub.js', import.meta.url), 'utf8')
+    expect(src, 'formatPackageLine 里必须调用 cycleRefreshNote').toMatch(/cycleRefreshNote\(pkg,\s*now\)/)
+  })
+})

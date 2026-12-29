@@ -224,6 +224,15 @@ export interface TokenLedgerSnapshot {
  * - **累计（聚合树 + 全局小计）= 无上限**，进程存活期间一直累加，重启清空；
  * - **明细列表 = 仍保留最近 500 条**（用户明确要求「详情保留 500」）。
  */
+export const VIRTUAL_LEDGER_PROVIDERS: ReadonlySet<string> = new Set([
+  'aggregate',
+  'jet-hub-auto',
+])
+
+export function isVirtualLedgerProvider(provider: string): boolean {
+  return VIRTUAL_LEDGER_PROVIDERS.has(provider)
+}
+
 export const TOKEN_LEDGER_ENTRY_LIMIT = 500
 
 /**
@@ -911,7 +920,9 @@ function addAggregateTotals(
  * ⚠️ 成本：每条请求多一次 `accumulate` 调用（常数开销），换来读取是 O(行数)。
  */
 function accumulateRecord(entry: TokenLedgerEntry): void {
-  accumulate(aggregateTotals, entry)
+  if (!isVirtualLedgerProvider(entry.provider)) {
+    accumulate(aggregateTotals, entry)
+  }
 
   let providers = aggregateTree.get(entry.channel)
   if (providers === undefined) {
@@ -1017,8 +1028,9 @@ export function readTokenLedger(options: { limit?: number } = {}): TokenLedgerSn
           addAggregateTotals(providerTotals, accountTotals)
           return { accountId, models: modelRows, totals: finalizeAverages(accountTotals) }
         }).sort((a, b) => sumTokens(b.totals) - sumTokens(a.totals))
-        // 渠道小计 = 其各 provider 之和
-        addAggregateTotals(channelTotals, providerTotals)
+        if (!isVirtualLedgerProvider(provider)) {
+          addAggregateTotals(channelTotals, providerTotals)
+        }
         return { provider, accounts: accountRows, totals: finalizeAverages(providerTotals) }
       }).sort((a, b) => sumTokens(b.totals) - sumTokens(a.totals))
       return { channel, providers: providerRows, totals: finalizeAverages(channelTotals) }
@@ -1303,7 +1315,9 @@ export function readTokenLedgerHistory(
             addAggregateTotals(providerTotals, accountTotals)
             return { accountId, models: modelRows, totals: finalizeAverages(accountTotals) }
           }).sort((a, b) => sumTokens(b.totals) - sumTokens(a.totals))
-          addAggregateTotals(channelTotals, providerTotals)
+          if (!isVirtualLedgerProvider(provider)) {
+            addAggregateTotals(channelTotals, providerTotals)
+          }
           return { provider, accounts: accountRows, totals: finalizeAverages(providerTotals) }
         }).sort((a, b) => sumTokens(b.totals) - sumTokens(a.totals))
         // 日小计 = 其各渠道之和

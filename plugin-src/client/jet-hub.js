@@ -81,8 +81,7 @@ import {
   daysUntilExpiry,
   formatExpiryHint,
   exclusivePoolRemainingOf,
-  isExclusivePool,
-} from './credit-expiry.js';
+  isExclusivePool, cycleRefreshNote } from './credit-expiry.js';
 import {
   allModelsDisabled,
   disablingLeavesNoEnabledAccount,
@@ -205,11 +204,13 @@ import {
   HISTORY_RANGES,
   ledgerSubtitle,
   ledgerEntryModelText,
+  ledgerProviderLabel,
   rangeDaysOf,
   tokenSummaryText,
   tokenSummaryTooltip,
   todayDayKey,
   totalTokensOf,
+  virtualLedgerProviderNote,
 } from './token-ledger-panel.js';
 // ⚠️ `formatTokenCount` 用 jet-hub.js 自己的本地实现（有界渲染，见其注释）；
 // 面板模块的同名导出只供趋势图 tooltip 等**弹窗内部**使用，不在这里导入 ——
@@ -1457,6 +1458,13 @@ function formatPackageLine(pkg, windowDays, now, imminentDays) {
      * `Math.ceil(left)`、label 为空时同样省略括号），且自动继承那边的修复。
      */
     parts.push(formatExpiryHint(pkg, windowDays, now, imminentDays));
+    /**
+     * ⚠️ **月套餐的周期刷新日必须单独补一句**（GitHub #340）：上面那句的 N 天来自
+     * `DeductionEndTime`（扣费截止，常在 ~8 年后），**不是**月周期结束 ⇒ 不加这句，
+     * 用户完全看不出「本周期什么时候刷新」。判定口径不变（仍按 `DeductionEndTime` 分档）。
+     */
+    const cycle = cycleRefreshNote(pkg, now);
+    if (cycle) parts.push(cycle);
   } else if (pkg.cycleEndTime) parts.push(`本周期至 ${pkg.cycleEndTime}`);
   else if (typeof pkg.expiryNote === 'string' && pkg.expiryNote !== '') parts.push(pkg.expiryNote);
   return parts.join(' · ');
@@ -4223,15 +4231,22 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
           perfCell(channelRow.totals),
           React.createElement('span', { className: 'dim-jh-ledgerCardSum', title: tokenSummaryTooltip(channelRow.totals) },
             tokenSummaryText(channelRow.totals))),
-        channelRow.providers.map((providerRow) => React.createElement('div', {
-          key: providerRow.provider, className: 'dim-jh-ledgerProvider',
-        },
-          React.createElement('div', { className: 'dim-jh-ledgerProviderHead' },
-            React.createElement('span', { className: 'dim-jh-ledgerProviderName' }, providerRow.provider),
-            perfCell(providerRow.totals),
-            React.createElement('span', { className: 'dim-jh-ledgerProviderSum', title: tokenSummaryTooltip(providerRow.totals) },
-              tokenSummaryText(providerRow.totals))),
-          renderProviderBody(providerRow))))));
+        channelRow.providers.map((providerRow) => {
+          const virtualNote = virtualLedgerProviderNote(providerRow.provider);
+          return React.createElement('div', {
+            key: providerRow.provider, className: 'dim-jh-ledgerProvider',
+          },
+            React.createElement('div', { className: 'dim-jh-ledgerProviderHead' },
+              React.createElement('span', { className: 'dim-jh-ledgerProviderName', title: providerRow.provider }, ledgerProviderLabel(providerRow.provider, providerLabel)),
+              virtualNote ? React.createElement('span', {
+                className: 'dim-jh-ledgerPerf',
+                title: virtualNote.title,
+              }, virtualNote.label) : null,
+              perfCell(providerRow.totals),
+              React.createElement('span', { className: 'dim-jh-ledgerProviderSum', title: tokenSummaryTooltip(providerRow.totals) },
+                tokenSummaryText(providerRow.totals))),
+            renderProviderBody(providerRow));
+        }))));
   };
 
   const entries = Array.isArray(snapshot?.entries) ? snapshot.entries : [];
@@ -4270,7 +4285,8 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
         const model = ledgerEntryModelText(entry).toLowerCase();
         const accountId = String(entry.accountId ?? '').toLowerCase();
         const accountName = String(accountLabel(entry.accountId, accountNames)).toLowerCase();
-        if (!model.includes(query) && !accountId.includes(query) && !accountName.includes(query)) return false;
+        const providerName = ledgerProviderLabel(entry.provider, providerLabel).toLowerCase();
+        if (!model.includes(query) && !accountId.includes(query) && !accountName.includes(query) && !providerName.includes(query)) return false;
       }
       return true;
     });
@@ -4324,9 +4340,9 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
         className: 'dim-jh-input dim-jh-ledgerSearch', type: 'search', value: entryQuery,
         // ⚠️ 文案要如实说「两个都能筛」：只说「筛选模型」时用户不会去试账号名
         // （用户 2026-11-12 要求把这里做成「模型或帐号」）。
-        placeholder: '筛选模型 / 帐号',
-        'aria-label': '按模型或账号筛选请求',
-        title: '匹配模型名（含 provider 前缀）、账号显示名与账号 id；不区分大小写',
+        placeholder: '筛选模型 / 帐号 / 渠道',
+        'aria-label': '按模型、账号或渠道显示名筛选请求',
+        title: '匹配模型名（含 provider 前缀）、账号显示名与账号 id、渠道显示名（如 CodeBuddy / 国际版）；不区分大小写',
         onChange: (event) => setEntryQuery(event.target.value),
       }),
       React.createElement('select', {
@@ -4579,26 +4595,24 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
       //    账号行的色块样式，界面上看起来「provider 变成了账号」（用户 2026-11-11 报障）。
       //    实时汇总卡那边一直是对的，只有历史日树写错了 —— 两处各写一份类名正是
       //    这次分叉的来源，改样式时**两边一起核对**。
-      channelRow.providers.map((providerRow) => React.createElement('div', {
-        key: providerRow.provider, className: 'dim-jh-ledgerProvider',
-      },
-        React.createElement('div', { className: 'dim-jh-ledgerProviderHead' },
-          React.createElement('span', { className: 'dim-jh-ledgerProviderName' }, providerRow.provider),
-          perfCell(providerRow.totals),
-          React.createElement('span', { className: 'dim-jh-ledgerProviderSum', title: tokenSummaryTooltip(providerRow.totals) },
-            tokenSummaryText(providerRow.totals))),
-        // ⚠️ 与实时汇总卡**同一条判据**：账号层一律渲染（单账号也分层），0 个账号
-        //    给空数组。历史日树原先还是「>1 才分层」，与改后的实时卡分叉 —— 同一天
-        //    的数据在两处显示不同的层级，用户会以为其中一份算错了。
-        // ⚠️ 也**不再**按账号数缩进/挂 `data-single`：样式统一，层级靠账号行色块表达
-        //    （用户 2026-11-11 决策「单账号与多账号完全一样」）。历史树原先那条
-        //    内联 `padding` 会把同一套色块挤歪，故一并删掉。
-        // ⚠️⚠️ 账号行**必须复用 `renderAccountRow`**，不许在这里再写一份：
-        //    单模型合并（账号 → 模型）的判据只有一处实现才可能两处同时正确。
-        //    历史日树曾经因为「各写一份」漏掉过 `>1 → >0` 与 provider 类名两次修正。
-        (providerRow.accounts ?? []).length > 0
-          ? (providerRow.accounts ?? []).map((accountRow) => renderAccountRow(accountRow, ''))
-          : [])))));
+      channelRow.providers.map((providerRow) => {
+        const virtualNote = virtualLedgerProviderNote(providerRow.provider);
+        return React.createElement('div', {
+          key: providerRow.provider, className: 'dim-jh-ledgerProvider',
+        },
+          React.createElement('div', { className: 'dim-jh-ledgerProviderHead' },
+            React.createElement('span', { className: 'dim-jh-ledgerProviderName', title: providerRow.provider }, ledgerProviderLabel(providerRow.provider, providerLabel)),
+            virtualNote ? React.createElement('span', {
+              className: 'dim-jh-ledgerPerf',
+              title: virtualNote.title,
+            }, virtualNote.label) : null,
+            perfCell(providerRow.totals),
+            React.createElement('span', { className: 'dim-jh-ledgerProviderSum', title: tokenSummaryTooltip(providerRow.totals) },
+              tokenSummaryText(providerRow.totals))),
+          (providerRow.accounts ?? []).length > 0
+            ? (providerRow.accounts ?? []).map((accountRow) => renderAccountRow(accountRow, ''))
+            : []);
+      }))));
 
   /**
    * ── 内嵌外壳（`chrome === 'pane'`）：给「宿主已经是容器」的地方用（右侧栏标签页）──

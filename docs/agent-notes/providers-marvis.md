@@ -1059,3 +1059,28 @@ PR #126 的做法：往 `MarvisAgent\<version>\_internal\sitecustomize.py` 写�
   `flash-official requests:7 / reportedRequests:7 / errors:0`（详见 §9）；
 - 单测：`tests/unit/marvis-uskey.spec.ts`（字节级 golden / TLV 字段 / dev18 / 自定义 base64）、
   `tests/unit/marvis-qimei.spec.ts`（mock fetch 成功解码 / HTTP 错 / 非 JSON / 超时 / 取消 / MAC 随机性）。
+
+## ⚠️⚠️ 替换值本身也会被拉黑（GitHub #339，2026-12-29 定案）
+
+`rewriteMarvisSystemText` 的三段顺序是对的，但**规则 0 的 `replace` 产物在上游词库更新后被拉黑了**
+—— 于是「清洗」把雷句换成了新雷句，而「`DeepSeek Harness` 出现次数清零」这种自查完全看不出。
+
+报障者 `@li5387-lang` 的单变量 A/B（同账号同秒、直连、`max_tokens` 锁 80，唯一变量是该 system 文本）：
+
+| system 文本 | 结果 |
+|---|---|
+| `You are an AI agent for coding work, powered by a large language model.`（旧替换产物） | **403 / 4100406** |
+| `You are an AI agent for coding work.` | **403** |
+| `You are an AI assistant.` | **403** |
+| `You are an interactive coding agent, powered by a large language model.` | **200** |
+| `You are an interactive CLI coding agent.`（规则 1 产物） | 200 |
+| `You are DSH, an AI assistant.` / 中文三句 | 200 |
+
+⇒ 被禁的是**具体身份短语**（`AI assistant` / `AI agent for coding work` / `AI coding assistant`），
+不是 `You are an AI` 前缀（`You are an AI.` 实测 200）。
+
+**已改**：规则 0 的 `replace` → `You are an interactive coding agent`；另新增一条
+`You are an AI assistant` → `You are DSH, an AI assistant`（同样只换本体、带一层前瞻）。
+
+**以后的铁律**：改这张表必须**真机跑「替换产物」那一格**，只验原句 403 不验产物 200，
+就会重现本次。守卫：`tests/unit/marvis-identity.spec.ts` 的「清洗后的产物必须是实测放行的措辞」。

@@ -251,6 +251,42 @@ export function toolsOf(req: AgentTaskRequestShape): {
   }
 }
 
+/**
+ * 上游对 `available_tool_list` 的**准入门槛**（GitHub #329，报障者 `@li5387-lang` 单变量实测）。
+ *
+ * ⚠️⚠️ 这个字段原先**恒为 `[]`**，而 2026-12-27 07:47 起上游把它变成了准入判据的一部分：
+ *
+ * | `available_tool_list` | 结果 |
+ * |---|---|
+ * | `[]`（0~9 项，哪怕 prompt 只有 `'ping'`） | **403 `access_rejected [U002]`** |
+ * | ≥10 项（实测补到 16） | **200 出字** |
+ *
+ * 同一秒、同一账号、同一套身份头、除该字段外**逐字段相同**的 A/B 已由报障者给出
+ * （`x-tt-logid` 成对）；另一份独立实现 `dingminhua/dsh-connect-trae` v4.20.2 与
+ * `NextAgentX/qoder-trae-workbuddy-switch` #379 也是同一结论（≥10 / 16 槽位）。
+ *
+ * 所以：**这里绝不能再发 `[]`**。真实业务工具用 `client_<name>`（与 `mcp_tool_list[*].tools[*].full_label`
+ * 对应），不足 {@link TRAE_AVAILABLE_TOOL_SLOTS} 项时用占位名补齐 —— 模型看到的工具清单
+ * 仍只来自 `mcp_tool_list` / `toolNote`，占位名在解析侧被丢弃（见 `parseTraeStream`）。
+ */
+export const TRAE_AVAILABLE_TOOL_SLOTS = 16
+
+/** 占位槽位前缀（解析侧据此丢弃模型误点的槽位）。 */
+export const TRAE_TOOL_SLOT_PREFIX = '__trae_client_tool_slot_'
+
+/** 构造非空的 `available_tool_list`：真实 `client_*` 优先，个数不足则补占位到 16。 */
+export function availableToolListForUpstream(clientNames: readonly string[] | undefined): string[] {
+  const labels: string[] = []
+  for (const raw of clientNames ?? []) {
+    const name = String(raw ?? '').trim()
+    if (name.length === 0) continue
+    const label = 'client_' + name
+    if (!labels.includes(label)) labels.push(label)
+  }
+  const size = Math.max(TRAE_AVAILABLE_TOOL_SLOTS, labels.length)
+  return Array.from({ length: size }, (_, i) => labels[i] ?? TRAE_TOOL_SLOT_PREFIX + i)
+}
+
 /** 工具调用尾注（放在 prompt 末尾、工具结果回传提示之前，指导模型经 run_mcp 调用业务工具）。 */
 export function toolNote(names: readonly string[] | undefined): string {
   if (!names?.length) return ''
@@ -316,7 +352,9 @@ export function v3Body(
     extra: { auth_token: a.token, user_scope: 'marscode' },
     query,
     user_input: { id: randomBytes(12).toString('hex'), messages: [{ type: 'text', text_content: prompt }], query },
-    history_id_list: [], missing_history: null, available_tool_list: [],
+    history_id_list: [], missing_history: null,
+    // ⚠️ 不能是 `[]`：上游在 2026-12-27 之后把「≥10 项」做成了准入门槛（见 `availableToolListForUpstream`）。
+    available_tool_list: availableToolListForUpstream(tools.names.client),
     mcp_tool_list: tools.list, mcp_tool_name: tools.names,
     render_context: { variables: JSON.stringify(variablesOf(a, model, prompt, flat.system, now)), references: {} },
     request_seq: 1, queue_id: null, custom_agent_list: [], custom_subagent_info: {},
@@ -550,6 +588,8 @@ export async function* v3Parts(
       const id = String(d.toolcall_id ?? d.tool_call_id ?? d.toolCallId ?? d.id ?? '').trim()
       const name = String(d.tool_name ?? d.name ?? '').trim()
       if (!id && !name) continue
+      // 占位槽位只为过准入，模型若误点必须丢弃（不进工具调用、不触发幽灵调用）。
+      if (name.startsWith(TRAE_TOOL_SLOT_PREFIX)) continue
       const key = id || 'name:' + name
       const c = calls.get(key) ?? { id: id || options.callId(), name, pieces: [] as unknown[] }
       calls.set(key, c)
