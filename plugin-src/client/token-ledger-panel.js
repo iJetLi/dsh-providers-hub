@@ -397,6 +397,20 @@ export function hasAnyData(snapshot) {
  * ⚠️ 过滤在**渠道级**进行（provider/模型树保持完整），弹窗的第二层浏览
  * 就是聚合树本身，不需要更细的筛选器。
  */
+export const VIRTUAL_LEDGER_PROVIDERS = new Set(['aggregate', 'jet-hub-auto']);
+
+export function isVirtualLedgerProvider(provider) {
+  return typeof provider === 'string' && VIRTUAL_LEDGER_PROVIDERS.has(provider);
+}
+
+export function virtualLedgerProviderNote(provider) {
+  if (!isVirtualLedgerProvider(provider)) return null;
+  return {
+    label: '不计入总计',
+    title: '虚拟聚合转发渠道：实际用量已计入底层真实渠道，此处仅展示分发统计，不重复计入上级总处理量',
+  };
+}
+
 export function filterChannelsBySelection(channels, selected) {
   if (selected === null) return channels ?? [];
   return (channels ?? []).filter((c) => c?.channel === selected);

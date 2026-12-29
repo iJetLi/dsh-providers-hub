@@ -3,9 +3,11 @@ import {
   MIN_DECODE_MS_FOR_TPS,
   TOKEN_LEDGER_ENTRY_LIMIT,
   TOKEN_LEDGER_LIMIT,
+  VIRTUAL_LEDGER_PROVIDERS,
   attachTokenLedgerStore,
   deleteTokenLedgerDay,
   isValidTokenLedgerDayKey,
+  isVirtualLedgerProvider,
   mergeDayEntry,
   parseDayBucketKey,
   peekLedgerAccount,
@@ -783,5 +785,167 @@ describe('readTokenLedgerHistory（第 4 期 · 历史视图）', () => {
     for (let i = 0; i < 100; i++) recordTokenUsage({ ...OK, provider: 'p1', model: 'm2', outputTokens: 1 })
     expect(countRows()).toBe(2)
     expect(readTokenLedger().totals.requests).toBe(201)
+  })
+})
+
+describe('虚拟聚合渠道不重复计入总处理量与总请求数', () => {
+  it('实时账本：aggregate 与 jet-hub-auto 保留自身行，但不计入渠道小计与全局总计', () => {
+    seed([
+      {
+        channel: 'gateway',
+        provider: 'aggregate',
+        model: 'deepseek-v4-1-flash-1214',
+        usageReported: true,
+        inputTokens: 500_000,
+        outputTokens: 2_780,
+        ttftMs: 11_000,
+        durationMs: 25_000,
+      },
+      {
+        channel: 'gateway',
+        provider: 'workbuddy',
+        accountId: 'acc-wb',
+        model: 'deepseek-v4.1-flash',
+        usageReported: true,
+        inputTokens: 500_000,
+        outputTokens: 2_780,
+        ttftMs: 5_000,
+        durationMs: 20_000,
+      },
+      {
+        channel: 'gateway',
+        provider: 'aggregate',
+        model: 'glm-5v-turbo',
+        usageReported: true,
+        inputTokens: 80_000,
+        outputTokens: 2_890,
+        ttftMs: 3_700,
+        durationMs: 10_000,
+      },
+      {
+        channel: 'gateway',
+        provider: 'buddy',
+        accountId: 'acc-bd',
+        model: 'glm-5v-turbo',
+        usageReported: true,
+        inputTokens: 80_000,
+        outputTokens: 2_890,
+        ttftMs: 3_000,
+        durationMs: 9_000,
+      },
+      {
+        channel: 'direct',
+        provider: 'jet-hub-auto',
+        model: 'auto',
+        usageReported: true,
+        inputTokens: 10_000,
+        outputTokens: 500,
+        ttftMs: 1_200,
+        durationMs: 3_000,
+      },
+      {
+        channel: 'direct',
+        provider: 'codearts',
+        accountId: 'acc-ca',
+        model: 'GLM-5.2',
+        usageReported: true,
+        inputTokens: 10_000,
+        outputTokens: 500,
+        ttftMs: 1_000,
+        durationMs: 2_500,
+      },
+    ])
+
+    const snap = readTokenLedger()
+    expect(isVirtualLedgerProvider('aggregate')).toBe(true)
+    expect(isVirtualLedgerProvider('jet-hub-auto')).toBe(true)
+    expect(isVirtualLedgerProvider('workbuddy')).toBe(false)
+    expect([...VIRTUAL_LEDGER_PROVIDERS].sort()).toEqual(['aggregate', 'jet-hub-auto'])
+
+    const gateway = snap.channels.find((c) => c.channel === 'gateway')
+    expect(gateway).toBeDefined()
+    expect(gateway!.totals.requests).toBe(2)
+    expect(gateway!.totals.totalTokens).toBe(585_670)
+    const aggRow = gateway!.providers.find((p) => p.provider === 'aggregate')
+    expect(aggRow).toBeDefined()
+    expect(aggRow!.totals.requests).toBe(2)
+    expect(aggRow!.totals.totalTokens).toBe(585_670)
+
+    const direct = snap.channels.find((c) => c.channel === 'direct')
+    expect(direct).toBeDefined()
+    expect(direct!.totals.requests).toBe(1)
+    expect(direct!.totals.totalTokens).toBe(10_500)
+    const autoRow = direct!.providers.find((p) => p.provider === 'jet-hub-auto')
+    expect(autoRow).toBeDefined()
+    expect(autoRow!.totals.totalTokens).toBe(10_500)
+
+    expect(snap.totals.requests).toBe(3)
+    expect(snap.totals.totalTokens).toBe(596_170)
+    expect(snap.entries).toHaveLength(6)
+  })
+
+  it('历史日聚合：已落盘的 aggregate 与 jet-hub-auto 桶不重复计入日小计与历史总计', () => {
+    const days: TokenLedgerDayMap = new Map()
+    const ts = Date.now()
+    mergeDayEntry(days, {
+      ts,
+      channel: 'gateway',
+      provider: 'aggregate',
+      model: 'deepseek-v4-1-flash-1214',
+      usageReported: true,
+      inputTokens: 400_000,
+      outputTokens: 2_000,
+      durationMs: 10_000,
+    })
+    mergeDayEntry(days, {
+      ts,
+      channel: 'gateway',
+      provider: 'workbuddy',
+      accountId: 'acc-1',
+      model: 'deepseek-v4.1-flash',
+      usageReported: true,
+      inputTokens: 400_000,
+      outputTokens: 2_000,
+      durationMs: 9_000,
+    })
+    mergeDayEntry(days, {
+      ts,
+      channel: 'direct',
+      provider: 'jet-hub-auto',
+      model: 'auto',
+      usageReported: true,
+      inputTokens: 20_000,
+      outputTokens: 1_000,
+      durationMs: 4_000,
+    })
+    mergeDayEntry(days, {
+      ts,
+      channel: 'direct',
+      provider: 'codearts',
+      accountId: 'acc-2',
+      model: 'GLM-5.2',
+      usageReported: true,
+      inputTokens: 20_000,
+      outputTokens: 1_000,
+      durationMs: 3_500,
+    })
+
+    const hist = readTokenLedgerHistory(days, { sinceDays: 7 })
+    expect(hist.days).toHaveLength(1)
+    const day = hist.days[0]!
+    expect(day.totals.requests).toBe(2)
+    expect(day.totals.totalTokens).toBe(423_000)
+    expect(hist.totals.requests).toBe(2)
+    expect(hist.totals.totalTokens).toBe(423_000)
+
+    const gw = day.channels.find((c) => c.channel === 'gateway')!
+    expect(gw.totals.requests).toBe(1)
+    expect(gw.totals.totalTokens).toBe(402_000)
+    expect(gw.providers.find((p) => p.provider === 'aggregate')?.totals.totalTokens).toBe(402_000)
+
+    const dr = day.channels.find((c) => c.channel === 'direct')!
+    expect(dr.totals.requests).toBe(1)
+    expect(dr.totals.totalTokens).toBe(21_000)
+    expect(dr.providers.find((p) => p.provider === 'jet-hub-auto')?.totals.totalTokens).toBe(21_000)
   })
 })

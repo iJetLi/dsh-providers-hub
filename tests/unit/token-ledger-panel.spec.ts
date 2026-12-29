@@ -21,12 +21,16 @@ import {
   historyHeatmapCells,
   historyTitle,
   HISTORY_RANGES,
+  isVirtualLedgerProvider,
   ledgerSubtitle,
   ledgerEntryModelText,
   rangeDaysOf,
   tokenSummaryText,
   todayDayKey,
+  VIRTUAL_LEDGER_PROVIDERS,
+  virtualLedgerProviderNote,
 } from '../../plugin-src/client/token-ledger-panel.js'
+import { VIRTUAL_LEDGER_PROVIDERS as SERVER_VIRTUAL_LEDGER_PROVIDERS } from '../../src/token-ledger.js'
 
 /** 源码契约测试用：定位仓库根下的 src/ 与 plugin-src/。 */
 const here = dirname(fileURLToPath(import.meta.url))
@@ -1105,5 +1109,33 @@ describe('视觉统一：Token 用量弹窗与设置弹窗同一设计语言', (
     const doneAt = modal.indexOf("'完成'")
     expect(doneAt).toBeGreaterThan(-1)
     expect(modal.slice(Math.max(0, doneAt - 160), doneAt)).not.toContain("'data-kind': 'primary'")
+  })
+})
+
+describe('虚拟聚合渠道提示与前后端口径对齐', () => {
+  it('客户端与服务端 VIRTUAL_LEDGER_PROVIDERS 集合逐项一致', () => {
+    expect([...VIRTUAL_LEDGER_PROVIDERS].sort()).toEqual([...SERVER_VIRTUAL_LEDGER_PROVIDERS].sort())
+    expect(isVirtualLedgerProvider('aggregate')).toBe(true)
+    expect(isVirtualLedgerProvider('jet-hub-auto')).toBe(true)
+    expect(isVirtualLedgerProvider('workbuddy')).toBe(false)
+  })
+
+  it('虚拟聚合渠道返回「不计入总计」提示，真实渠道返回 null', () => {
+    const aggNote = virtualLedgerProviderNote('aggregate')
+    expect(aggNote).not.toBeNull()
+    expect(aggNote!.label).toBe('不计入总计')
+    expect(aggNote!.title).toContain('不重复计入')
+
+    const autoNote = virtualLedgerProviderNote('jet-hub-auto')
+    expect(autoNote).not.toBeNull()
+    expect(autoNote!.label).toBe('不计入总计')
+
+    expect(virtualLedgerProviderNote('workbuddy')).toBeNull()
+    expect(virtualLedgerProviderNote('codearts')).toBeNull()
+  })
+
+  it('实时汇总与历史日树两处均接入 virtualLedgerProviderNote 标注', () => {
+    const calls = client.match(/virtualLedgerProviderNote\(providerRow\.provider\)/g) ?? []
+    expect(calls.length).toBe(2)
   })
 })

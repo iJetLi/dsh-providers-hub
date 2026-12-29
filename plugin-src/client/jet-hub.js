@@ -209,6 +209,7 @@ import {
   tokenSummaryTooltip,
   todayDayKey,
   totalTokensOf,
+  virtualLedgerProviderNote,
 } from './token-ledger-panel.js';
 // ⚠️ `formatTokenCount` 用 jet-hub.js 自己的本地实现（有界渲染，见其注释）；
 // 面板模块的同名导出只供趋势图 tooltip 等**弹窗内部**使用，不在这里导入 ——
@@ -4229,15 +4230,22 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
           perfCell(channelRow.totals),
           React.createElement('span', { className: 'dim-jh-ledgerCardSum', title: tokenSummaryTooltip(channelRow.totals) },
             tokenSummaryText(channelRow.totals))),
-        channelRow.providers.map((providerRow) => React.createElement('div', {
-          key: providerRow.provider, className: 'dim-jh-ledgerProvider',
-        },
-          React.createElement('div', { className: 'dim-jh-ledgerProviderHead' },
-            React.createElement('span', { className: 'dim-jh-ledgerProviderName' }, providerRow.provider),
-            perfCell(providerRow.totals),
-            React.createElement('span', { className: 'dim-jh-ledgerProviderSum', title: tokenSummaryTooltip(providerRow.totals) },
-              tokenSummaryText(providerRow.totals))),
-          renderProviderBody(providerRow))))));
+        channelRow.providers.map((providerRow) => {
+          const virtualNote = virtualLedgerProviderNote(providerRow.provider);
+          return React.createElement('div', {
+            key: providerRow.provider, className: 'dim-jh-ledgerProvider',
+          },
+            React.createElement('div', { className: 'dim-jh-ledgerProviderHead' },
+              React.createElement('span', { className: 'dim-jh-ledgerProviderName' }, providerRow.provider),
+              virtualNote ? React.createElement('span', {
+                className: 'dim-jh-ledgerPerf',
+                title: virtualNote.title,
+              }, virtualNote.label) : null,
+              perfCell(providerRow.totals),
+              React.createElement('span', { className: 'dim-jh-ledgerProviderSum', title: tokenSummaryTooltip(providerRow.totals) },
+                tokenSummaryText(providerRow.totals))),
+            renderProviderBody(providerRow));
+        }))));
   };
 
   const entries = Array.isArray(snapshot?.entries) ? snapshot.entries : [];
@@ -4585,26 +4593,24 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
       //    账号行的色块样式，界面上看起来「provider 变成了账号」（用户 2026-11-11 报障）。
       //    实时汇总卡那边一直是对的，只有历史日树写错了 —— 两处各写一份类名正是
       //    这次分叉的来源，改样式时**两边一起核对**。
-      channelRow.providers.map((providerRow) => React.createElement('div', {
-        key: providerRow.provider, className: 'dim-jh-ledgerProvider',
-      },
-        React.createElement('div', { className: 'dim-jh-ledgerProviderHead' },
-          React.createElement('span', { className: 'dim-jh-ledgerProviderName' }, providerRow.provider),
-          perfCell(providerRow.totals),
-          React.createElement('span', { className: 'dim-jh-ledgerProviderSum', title: tokenSummaryTooltip(providerRow.totals) },
-            tokenSummaryText(providerRow.totals))),
-        // ⚠️ 与实时汇总卡**同一条判据**：账号层一律渲染（单账号也分层），0 个账号
-        //    给空数组。历史日树原先还是「>1 才分层」，与改后的实时卡分叉 —— 同一天
-        //    的数据在两处显示不同的层级，用户会以为其中一份算错了。
-        // ⚠️ 也**不再**按账号数缩进/挂 `data-single`：样式统一，层级靠账号行色块表达
-        //    （用户 2026-11-11 决策「单账号与多账号完全一样」）。历史树原先那条
-        //    内联 `padding` 会把同一套色块挤歪，故一并删掉。
-        // ⚠️⚠️ 账号行**必须复用 `renderAccountRow`**，不许在这里再写一份：
-        //    单模型合并（账号 → 模型）的判据只有一处实现才可能两处同时正确。
-        //    历史日树曾经因为「各写一份」漏掉过 `>1 → >0` 与 provider 类名两次修正。
-        (providerRow.accounts ?? []).length > 0
-          ? (providerRow.accounts ?? []).map((accountRow) => renderAccountRow(accountRow, ''))
-          : [])))));
+      channelRow.providers.map((providerRow) => {
+        const virtualNote = virtualLedgerProviderNote(providerRow.provider);
+        return React.createElement('div', {
+          key: providerRow.provider, className: 'dim-jh-ledgerProvider',
+        },
+          React.createElement('div', { className: 'dim-jh-ledgerProviderHead' },
+            React.createElement('span', { className: 'dim-jh-ledgerProviderName' }, providerRow.provider),
+            virtualNote ? React.createElement('span', {
+              className: 'dim-jh-ledgerPerf',
+              title: virtualNote.title,
+            }, virtualNote.label) : null,
+            perfCell(providerRow.totals),
+            React.createElement('span', { className: 'dim-jh-ledgerProviderSum', title: tokenSummaryTooltip(providerRow.totals) },
+              tokenSummaryText(providerRow.totals))),
+          (providerRow.accounts ?? []).length > 0
+            ? (providerRow.accounts ?? []).map((accountRow) => renderAccountRow(accountRow, ''))
+            : []);
+      }))));
 
   /**
    * ── 内嵌外壳（`chrome === 'pane'`）：给「宿主已经是容器」的地方用（右侧栏标签页）──
