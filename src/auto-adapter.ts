@@ -100,7 +100,15 @@ export const AUTO_CONTEXT_OVERFLOW_TTL_MS = 10 * 60_000
 
 export const AUTO_CONTEXT_WINDOW_TTL_MS = 30_000
 
+export const AUTO_OVERFLOW_SAFE_RATIO = 0.5
+
 const AUTO_RESOLVE_CONCURRENCY = 8
+
+interface ReportedWindowSummary {
+  readonly cleanWidest: number | undefined
+  readonly learnedFallback: number | undefined
+  readonly window: number | undefined
+}
 
 function isPositiveWindow(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
@@ -112,6 +120,27 @@ function maxPositiveWindow(...values: ReadonlyArray<number | undefined>): number
     if (isPositiveWindow(value) && (widest === undefined || value > widest)) widest = value
   }
   return widest
+}
+
+function minPositiveWindow(...values: ReadonlyArray<number | undefined>): number | undefined {
+  let narrowest: number | undefined
+  for (const value of values) {
+    if (isPositiveWindow(value) && (narrowest === undefined || value < narrowest)) narrowest = value
+  }
+  return narrowest
+}
+
+function mergeWindowSummaries(
+  a: ReportedWindowSummary,
+  b: ReportedWindowSummary,
+): ReportedWindowSummary {
+  const cleanWidest = maxPositiveWindow(a.cleanWidest, b.cleanWidest)
+  const learnedFallback = minPositiveWindow(a.learnedFallback, b.learnedFallback)
+  return {
+    cleanWidest,
+    learnedFallback,
+    window: cleanWidest ?? learnedFallback,
+  }
 }
 
 function isAutoAbortError(error: unknown, signal?: AbortSignal): boolean {
@@ -282,11 +311,26 @@ export class AutoAdapter extends LlmAdapter {
   private zeroOutputCooldowns: ZeroOutputCooldownMap = new Map()
   private readonly contextOverflowByCandidate = new Map<string, { tokens: number; at: number }>()
   private readonly knownExpiryByProvider = new Map<string, { expiry: number; at: number }>()
-  private maxWindowCache: {
-    window: number | undefined
-    hasClean: boolean
+  private readonly lastEnabledAccountsByProvider = new Map<string, string>()
+  private cacheEpoch = 0
+  private readonly eventDisposers: Array<() => void> = []
+  private probedCandidatesCache: ReadonlyArray<{
+    provider: string
+    model: string
+    contextWindow?: number
+  }> | undefined
+  private rankedTargetsCache: {
     at: number
+    epoch: number
+    mainKey: string
     signature: string
+    targets: readonly DispatchTarget[]
+  } | undefined
+  private rankedTargetsInFlight: {
+    epoch: number
+    mainKey: string
+    signature: string
+    promise: Promise<readonly DispatchTarget[]>
   } | undefined
   private readonly modelCapabilityCache = new Map<string, {
     at: number
@@ -305,11 +349,34 @@ export class AutoAdapter extends LlmAdapter {
     const emitter = ctx as unknown as { on?: (event: string, listener: () => void) => unknown }
     if (typeof emitter.on === 'function') {
       const invalidate = (): void => {
-        this.maxWindowCache = undefined
-        this.modelCapabilityCache.clear()
+        this.invalidateAllCaches()
       }
-      emitter.on('llm/adapters-updated', invalidate)
-      emitter.on('llm/models-updated', invalidate)
+      const stopAdapters = emitter.on('llm/adapters-updated', invalidate)
+      if (typeof stopAdapters === 'function') this.eventDisposers.push(stopAdapters as () => void)
+      const stopModels = emitter.on('llm/models-updated', invalidate)
+      if (typeof stopModels === 'function') this.eventDisposers.push(stopModels as () => void)
+    }
+  }
+
+  dispose(): void {
+    while (this.eventDisposers.length > 0) {
+      const stop = this.eventDisposers.pop()
+      try { stop?.() } catch {}
+    }
+  }
+
+  private invalidateAllCaches(): void {
+    this.cacheEpoch += 1
+    this.cached = undefined
+    this.cachedInfo = undefined
+    this.knownExpiryByProvider.clear()
+    this.probedCandidatesCache = undefined
+    this.rankedTargetsCache = undefined
+    this.rankedTargetsInFlight = undefined
+    this.modelCapabilityCache.clear()
+    this.modelCapabilityInFlight.clear()
+    if (this.options.expiryProbe === undefined) {
+      this.expiryProbeInstance = undefined
     }
   }
 
@@ -513,10 +580,11 @@ export class AutoAdapter extends LlmAdapter {
    * `TS2554: Expected 0 arguments, but got 3`。
    */
   async resolveModel(): Promise<LlmResolvedModelInfo> {
+    const now = this.now()
+    this.syncEnabledAccountsState()
     const resolved = this.cachedChoiceFresh()
-    const poolWindow = await this.maxAvailableContextWindow()
+    const poolSummary = this.snapshotReportedWindow(now)
     if (resolved?.info !== undefined) {
-      const now = this.now()
       const cachedCandidate = this.isProviderKnownUnusable(resolved.choice.provider, now)
         ? []
         : [{
@@ -527,20 +595,13 @@ export class AutoAdapter extends LlmAdapter {
               : {}),
           }]
       const cachedSummary = this.aggregateReportedWindow(cachedCandidate, now)
-      const resolvedWindow = (
-        poolWindow.hasClean || cachedSummary.hasClean
-          ? maxPositiveWindow(
-              poolWindow.hasClean ? poolWindow.window : undefined,
-              cachedSummary.hasClean ? cachedSummary.window : undefined,
-            )
-          : maxPositiveWindow(poolWindow.window, cachedSummary.window)
-      ) ?? AUTO_FALLBACK_CONTEXT_WINDOW
+      const merged = mergeWindowSummaries(poolSummary, cachedSummary)
       return {
         ...resolved.info,
         provider: AUTO_PROVIDER,
         id: AUTO_MODEL,
         inputModalities: ['text', 'image'],
-        context: { contextWindow: resolvedWindow },
+        context: { contextWindow: merged.window ?? AUTO_FALLBACK_CONTEXT_WINDOW },
       }
     }
     return {
@@ -549,7 +610,7 @@ export class AutoAdapter extends LlmAdapter {
       name: AUTO_MODEL_INFO.name,
       ...(AUTO_MODEL_INFO.description === undefined ? {} : { description: AUTO_MODEL_INFO.description }),
       inputModalities: ['text', 'image'],
-      context: { contextWindow: poolWindow.window ?? AUTO_FALLBACK_CONTEXT_WINDOW },
+      context: { contextWindow: poolSummary.window ?? AUTO_FALLBACK_CONTEXT_WINDOW },
     }
   }
 
@@ -558,6 +619,7 @@ export class AutoAdapter extends LlmAdapter {
     _model: string,
     signal?: AbortSignal,
   ): Promise<{ model: LlmResolvedModelInfo; stream: (options: GenerateOptions) => AsyncIterable<StreamChunk> }> {
+    this.syncEnabledAccountsState()
     const resolved = await this.ensureChoice(signal)
     if (resolved === undefined) {
       throw new LlmError(
@@ -578,15 +640,6 @@ export class AutoAdapter extends LlmAdapter {
 
     const now = this.now()
     const rankedSummary = this.aggregateReportedWindow(rankedTargets, now)
-    if (this.contextWindowTtlMs() > 0) {
-      this.maxWindowCache = {
-        window: rankedSummary.window,
-        hasClean: rankedSummary.hasClean,
-        at: now,
-        signature: this.poolWindowSignature(now),
-      }
-    }
-
     const baseModelInfo = info === undefined ? await this.resolveModel() : info
     const baseSummary = this.aggregateReportedWindow([{
       provider: choice.provider,
@@ -595,14 +648,8 @@ export class AutoAdapter extends LlmAdapter {
         ? { contextWindow: baseModelInfo.context.contextWindow }
         : {}),
     }], now)
-    const effectiveWindow = (
-      rankedSummary.hasClean || baseSummary.hasClean
-        ? maxPositiveWindow(
-            rankedSummary.hasClean ? rankedSummary.window : undefined,
-            baseSummary.hasClean ? baseSummary.window : undefined,
-          )
-        : maxPositiveWindow(rankedSummary.window, baseSummary.window)
-    ) ?? AUTO_FALLBACK_CONTEXT_WINDOW
+    const merged = mergeWindowSummaries(rankedSummary, baseSummary)
+    const effectiveWindow = merged.window ?? AUTO_FALLBACK_CONTEXT_WINDOW
 
     return {
       model: {
@@ -649,6 +696,38 @@ export class AutoAdapter extends LlmAdapter {
     }
   }
 
+  private providerHasEnabledAccount(provider: string): boolean {
+    const pool = this.options.accountPool as unknown as {
+      listAccountsByProvider?: (provider: string) => ReadonlyArray<{ enabled?: boolean }>
+    }
+    if (typeof pool.listAccountsByProvider !== 'function') return true
+    const accounts = pool.listAccountsByProvider(provider)
+    return accounts.some((entry) => entry.enabled !== false)
+  }
+
+  private syncEnabledAccountsState(): void {
+    const pool = this.options.accountPool as unknown as {
+      listAccountsByProvider?: (provider: string) => ReadonlyArray<{ id?: string; enabled?: boolean }>
+    }
+    if (typeof pool.listAccountsByProvider !== 'function') return
+    let changed = false
+    for (const provider of AUTO_PROVIDERS) {
+      const enabledKey = pool.listAccountsByProvider(provider)
+        .map((entry, idx) => (entry.enabled === false ? '' : (entry.id ?? String(idx))))
+        .filter((item) => item.length > 0)
+        .join(',')
+      const prev = this.lastEnabledAccountsByProvider.get(provider)
+      if (prev !== undefined && prev !== enabledKey) {
+        this.knownExpiryByProvider.delete(provider)
+        changed = true
+      }
+      this.lastEnabledAccountsByProvider.set(provider, enabledKey)
+    }
+    if (changed && this.options.expiryProbe === undefined) {
+      this.expiryProbeInstance = undefined
+    }
+  }
+
   private rememberProviderExpiry(provider: string, expiry: number): void {
     this.knownExpiryByProvider.set(provider, { expiry, at: this.now() })
   }
@@ -656,7 +735,7 @@ export class AutoAdapter extends LlmAdapter {
   private isProviderKnownUnusable(provider: string, now: number): boolean {
     const remembered = this.knownExpiryByProvider.get(provider)
     if (remembered === undefined) return false
-    const ttl = this.options.ttlMs ?? AUTO_CONTEXT_WINDOW_TTL_MS
+    const ttl = this.options.ttlMs ?? AUTO_CHOICE_TTL_MS
     if (ttl > 0 && now - remembered.at >= ttl) {
       this.knownExpiryByProvider.delete(provider)
       return false
@@ -671,7 +750,8 @@ export class AutoAdapter extends LlmAdapter {
     signal?: AbortSignal,
   ): Promise<{ efforts: readonly string[]; contextWindow?: number; imageCapable: boolean }> {
     const now = this.now()
-    const ttl = this.contextWindowTtlMs()
+    const ttl = this.options.ttlMs ?? AUTO_CHOICE_TTL_MS
+    const epoch = this.cacheEpoch
     const key = zeroOutputKey(provider, model)
     if (ttl > 0) {
       const cached = this.modelCapabilityCache.get(key)
@@ -702,7 +782,7 @@ export class AutoAdapter extends LlmAdapter {
           ...(contextWindow === undefined ? {} : { contextWindow }),
           imageCapable,
         }
-        if (ttl > 0) {
+        if (ttl > 0 && this.cacheEpoch === epoch) {
           this.modelCapabilityCache.set(key, { at: this.now(), ...result })
         }
         return result
@@ -728,6 +808,44 @@ export class AutoAdapter extends LlmAdapter {
     signal?: AbortSignal,
   ): Promise<readonly DispatchTarget[]> {
     const now = this.now()
+    const epoch = this.cacheEpoch
+    const mainKey = zeroOutputKey(mainTarget.provider, mainTarget.model)
+    const signature = this.poolWindowSignature(now)
+    const ttl = this.options.ttlMs ?? AUTO_CHOICE_TTL_MS
+    if (ttl > 0
+      && this.rankedTargetsCache !== undefined
+      && this.rankedTargetsCache.epoch === epoch
+      && this.rankedTargetsCache.mainKey === mainKey
+      && this.rankedTargetsCache.signature === signature
+      && now - this.rankedTargetsCache.at < ttl) {
+      return this.rankedTargetsCache.targets
+    }
+    const existing = this.rankedTargetsInFlight
+    if (signal === undefined
+      && existing !== undefined
+      && existing.epoch === epoch
+      && existing.mainKey === mainKey
+      && existing.signature === signature) {
+      return await existing.promise
+    }
+    const promise = this.computeRankedTargets(mainTarget, epoch, mainKey, signal)
+    if (signal !== undefined) return await promise
+    const holder = { epoch, mainKey, signature, promise }
+    this.rankedTargetsInFlight = holder
+    try {
+      return await promise
+    } finally {
+      if (this.rankedTargetsInFlight === holder) this.rankedTargetsInFlight = undefined
+    }
+  }
+
+  private async computeRankedTargets(
+    mainTarget: DispatchTarget,
+    epoch: number,
+    mainKey: string,
+    signal?: AbortSignal,
+  ): Promise<readonly DispatchTarget[]> {
+    const now = this.now()
     const providerExpiries: Array<{ provider: string; expiry: number; order: number }> = []
     for (let index = 0; index < AUTO_PROVIDERS.length; index += 1) {
       const provider = AUTO_PROVIDERS[index]!
@@ -743,64 +861,46 @@ export class AutoAdapter extends LlmAdapter {
           expiry = UNUSABLE
         }
       }
-      this.rememberProviderExpiry(provider, expiry)
+      if (this.cacheEpoch === epoch) this.rememberProviderExpiry(provider, expiry)
       if (expiry === UNUSABLE && provider !== mainTarget.provider) continue
       providerExpiries.push({ provider, expiry: expiry === UNUSABLE ? NEVER : expiry, order: index })
     }
     providerExpiries.sort((a, b) => (a.expiry !== b.expiry ? a.expiry - b.expiry : a.order - b.order))
 
-    const out: DispatchTarget[] = []
-    const seen = new Set<string>()
-    const addTarget = (target: DispatchTarget): void => {
-      const key = zeroOutputKey(target.provider, target.model)
-      if (seen.has(key)) return
-      seen.add(key)
-      out.push(target)
+    const catalogPerProvider = await mapWithConcurrency(
+      providerExpiries,
+      AUTO_RESOLVE_CONCURRENCY,
+      async ({ provider, expiry }) => ({
+        provider,
+        usableExpiry: Number.isFinite(expiry) && expiry !== UNUSABLE ? expiry : undefined,
+        models: await this.candidateModelsOf(provider),
+      }),
+    )
+
+    const seenKeys = new Set<string>([mainKey])
+    const candidateTasks: Array<{
+      provider: string
+      usableExpiry: number | undefined
+      candidate: CatalogCandidateModel
+    }> = []
+    for (const entry of catalogPerProvider) {
+      for (const candidate of entry.models) {
+        const key = zeroOutputKey(entry.provider, candidate.id)
+        if (seenKeys.has(key)) continue
+        if (isTargetCoolingDown(this.zeroOutputCooldowns, entry.provider, candidate.id, now)) continue
+        seenKeys.add(key)
+        candidateTasks.push({
+          provider: entry.provider,
+          usableExpiry: entry.usableExpiry,
+          candidate,
+        })
+      }
     }
 
-    const mainKey = zeroOutputKey(mainTarget.provider, mainTarget.model)
-    addTarget(mainTarget)
-
-    for (const { provider, expiry } of providerExpiries) {
-      const usableExpiry = Number.isFinite(expiry) && expiry !== UNUSABLE ? expiry : undefined
-      const models = await this.candidateModelsOf(provider)
-      if (models.length === 0) continue
-
-      const primary = models[0]!
-      const primaryKey = zeroOutputKey(provider, primary.id)
-      const mainIsClean = provider === mainTarget.provider
-        && this.runtimeOverflowTokens(mainTarget.provider, mainTarget.model, now) === undefined
-      let widestInProvider = provider === mainTarget.provider ? mainTarget.contextWindow : undefined
-      let widestCleanInProvider = mainIsClean ? mainTarget.contextWindow : undefined
-      let hasCleanInProvider = mainIsClean
-      let hasImageInProvider = provider === mainTarget.provider && mainTarget.imageCapable === true
-
-      if (primaryKey !== mainKey
-        && !isTargetCoolingDown(this.zeroOutputCooldowns, provider, primary.id, now)
-        && await this.hasUsableAccountFor(provider, primary.id, signal)) {
-        const target = await this.resolveDispatchTarget(
-          { provider, model: primary.id },
-          usableExpiry,
-          primary,
-          signal,
-        )
-        addTarget(target)
-        widestInProvider = maxPositiveWindow(widestInProvider, target.contextWindow)
-        if (this.runtimeOverflowTokens(target.provider, target.model, now) === undefined) {
-          hasCleanInProvider = true
-          widestCleanInProvider = maxPositiveWindow(widestCleanInProvider, target.contextWindow)
-        }
-        if (target.imageCapable === true) hasImageInProvider = true
-      }
-
-      const extras = models.slice(1).filter((candidate) => {
-        const key = zeroOutputKey(provider, candidate.id)
-        if (seen.has(key)) return false
-        if (isTargetCoolingDown(this.zeroOutputCooldowns, provider, candidate.id, now)) return false
-        return true
-      })
-
-      const resolvedExtras = await mapWithConcurrency(extras, AUTO_RESOLVE_CONCURRENCY, async (candidate) => {
+    const resolvedCandidates = await mapWithConcurrency(
+      candidateTasks,
+      AUTO_RESOLVE_CONCURRENCY,
+      async ({ provider, usableExpiry, candidate }) => {
         if (!await this.hasUsableAccountFor(provider, candidate.id, signal)) return undefined
         return await this.resolveDispatchTarget(
           { provider, model: candidate.id },
@@ -808,26 +908,29 @@ export class AutoAdapter extends LlmAdapter {
           candidate,
           signal,
         )
-      })
+      },
+    )
 
-      for (const target of resolvedExtras) {
-        if (target === undefined) continue
-        const targetIsClean = this.runtimeOverflowTokens(target.provider, target.model, now) === undefined
-        const strictlyLarger = isPositiveWindow(target.contextWindow)
-          && (widestInProvider === undefined || target.contextWindow > widestInProvider)
-        const strictlyLargerClean = targetIsClean && (
-          !hasCleanInProvider
-          || (isPositiveWindow(target.contextWindow)
-            && (widestCleanInProvider === undefined || target.contextWindow > widestCleanInProvider))
-        )
-        if (strictlyLarger || strictlyLargerClean || (!hasImageInProvider && target.imageCapable === true)) {
-          addTarget(target)
-          widestInProvider = maxPositiveWindow(widestInProvider, target.contextWindow)
-          if (targetIsClean) {
-            hasCleanInProvider = true
-            widestCleanInProvider = maxPositiveWindow(widestCleanInProvider, target.contextWindow)
-          }
-          if (target.imageCapable === true) hasImageInProvider = true
+    const out: DispatchTarget[] = [mainTarget]
+    for (const target of resolvedCandidates) {
+      if (target !== undefined) out.push(target)
+    }
+
+    if (this.cacheEpoch === epoch) {
+      const doneAt = this.now()
+      this.probedCandidatesCache = out.map((target) => ({
+        provider: target.provider,
+        model: target.model,
+        ...(isPositiveWindow(target.contextWindow) ? { contextWindow: target.contextWindow } : {}),
+      }))
+      const ttl = this.options.ttlMs ?? AUTO_CHOICE_TTL_MS
+      if (ttl > 0) {
+        this.rankedTargetsCache = {
+          at: doneAt,
+          epoch,
+          mainKey,
+          signature: this.poolWindowSignature(doneAt),
+          targets: out,
         }
       }
     }
@@ -853,6 +956,7 @@ export class AutoAdapter extends LlmAdapter {
   }
 
   private async dispatchTargetOf(choice: AutoChoice, signal?: AbortSignal): Promise<DispatchTarget> {
+    const epoch = this.cacheEpoch
     let expiryAt: number | undefined
     try {
       expiryAt = await this.expiryOf(choice.provider, signal)
@@ -861,7 +965,7 @@ export class AutoAdapter extends LlmAdapter {
       if (isAutoAbortError(error, signal)) throw error
       expiryAt = undefined
     }
-    if (expiryAt !== undefined) this.rememberProviderExpiry(choice.provider, expiryAt)
+    if (expiryAt !== undefined && this.cacheEpoch === epoch) this.rememberProviderExpiry(choice.provider, expiryAt)
     const usableExpiry = typeof expiryAt === 'number' && Number.isFinite(expiryAt) && expiryAt !== UNUSABLE
       ? expiryAt
       : undefined
@@ -890,31 +994,45 @@ export class AutoAdapter extends LlmAdapter {
     return undefined
   }
 
-  private contextWindowTtlMs(): number {
-    if (this.options.ttlMs === 0) return 0
-    return this.options.ttlMs === undefined
-      ? AUTO_CONTEXT_WINDOW_TTL_MS
-      : Math.min(this.options.ttlMs, AUTO_CONTEXT_WINDOW_TTL_MS)
-  }
-
   private poolWindowSignature(now: number): string {
     const pool = this.options.accountPool as unknown as {
-      listAccountsByProvider?: (provider: string) => ReadonlyArray<{ id?: string; enabled?: boolean }>
+      listAccountsByProvider?: (provider: string) => ReadonlyArray<{
+        id?: string
+        enabled?: boolean
+        modelRateLimits?: Record<string, { until?: number; blockedUntil?: number } | number>
+      }>
       disabledModelsFor?: (provider: string) => ReadonlySet<string>
     }
     const parts: string[] = []
     for (const provider of AUTO_PROVIDERS) {
       const unusable = this.isProviderKnownUnusable(provider, now) ? '1' : '0'
-      const accounts = typeof pool.listAccountsByProvider === 'function'
-        ? pool.listAccountsByProvider(provider)
-            .map((entry, idx) => (entry.enabled === false ? '' : (entry.id ?? String(idx))))
-            .filter((item) => item.length > 0)
-            .join(',')
-        : '*'
+      let accounts = '*'
+      let rateLimits = ''
+      if (typeof pool.listAccountsByProvider === 'function') {
+        const list = pool.listAccountsByProvider(provider)
+        accounts = list
+          .map((entry, idx) => (entry.enabled === false ? '' : (entry.id ?? String(idx))))
+          .filter((item) => item.length > 0)
+          .join(',')
+        const activeLimits: string[] = []
+        for (let idx = 0; idx < list.length; idx += 1) {
+          const entry = list[idx]!
+          if (entry.enabled === false || entry.modelRateLimits === undefined) continue
+          const accountKey = entry.id ?? String(idx)
+          for (const [modelId, raw] of Object.entries(entry.modelRateLimits)) {
+            const until = typeof raw === 'number' ? raw : (raw?.until ?? raw?.blockedUntil ?? 0)
+            if (typeof until === 'number' && until > now) {
+              activeLimits.push(`${accountKey}/${modelId}`)
+            }
+          }
+        }
+        activeLimits.sort()
+        rateLimits = activeLimits.join(',')
+      }
       const disabled = typeof pool.disabledModelsFor === 'function'
         ? Array.from(pool.disabledModelsFor(provider)).sort().join(',')
         : ''
-      parts.push(`${provider}:${unusable}:${accounts}:${disabled}`)
+      parts.push(`${provider}:${unusable}:${accounts}:${disabled}:${rateLimits}`)
     }
     const cooldowns: string[] = []
     for (const [key, until] of this.zeroOutputCooldowns.entries()) {
@@ -929,33 +1047,48 @@ export class AutoAdapter extends LlmAdapter {
     return `${parts.join('|')}#${cooldowns.join(',')}#${overflows.join(',')}`
   }
 
+  private snapshotReportedWindow(now: number): ReportedWindowSummary {
+    const snapshot = this.probedCandidatesCache
+    if (snapshot === undefined) {
+      return { cleanWidest: undefined, learnedFallback: undefined, window: undefined }
+    }
+    const filtered = snapshot.filter((candidate) => (
+      this.providerHasEnabledAccount(candidate.provider)
+      && !this.isProviderKnownUnusable(candidate.provider, now)
+      && !this.options.accountPool.disabledModelsFor(candidate.provider).has(candidate.model)
+      && !isTargetCoolingDown(this.zeroOutputCooldowns, candidate.provider, candidate.model, now)
+    ))
+    return this.aggregateReportedWindow(filtered, now)
+  }
+
   private aggregateReportedWindow(
     candidates: ReadonlyArray<{ provider: string; model: string; contextWindow?: number }>,
     now: number,
-  ): { window: number | undefined; hasClean: boolean } {
+  ): ReportedWindowSummary {
     let cleanWidest: number | undefined
-    let learnedFallbackWidest: number | undefined
-    let hasClean = false
+    let learnedFallback: number | undefined
     for (const candidate of candidates) {
       const overflowTokens = this.runtimeOverflowTokens(candidate.provider, candidate.model, now)
       if (overflowTokens === undefined) {
-        hasClean = true
         if (isPositiveWindow(candidate.contextWindow)
           && (cleanWidest === undefined || candidate.contextWindow > cleanWidest)) {
           cleanWidest = candidate.contextWindow
         }
       } else {
-        const learnedCap = Math.max(1, overflowTokens - 1)
+        const safeCap = Math.max(1, Math.floor(overflowTokens * AUTO_OVERFLOW_SAFE_RATIO))
         const capped = isPositiveWindow(candidate.contextWindow)
-          ? Math.min(candidate.contextWindow, learnedCap)
-          : learnedCap
-        if (learnedFallbackWidest === undefined || capped > learnedFallbackWidest) {
-          learnedFallbackWidest = capped
+          ? Math.min(candidate.contextWindow, safeCap)
+          : safeCap
+        if (learnedFallback === undefined || capped < learnedFallback) {
+          learnedFallback = capped
         }
       }
     }
-    if (hasClean) return { window: cleanWidest, hasClean: true }
-    return { window: learnedFallbackWidest, hasClean: false }
+    return {
+      cleanWidest,
+      learnedFallback,
+      window: cleanWidest ?? learnedFallback,
+    }
   }
 
   private exceedsStaticWindow(target: DispatchTarget, estimatedTokens: number): boolean {
@@ -1190,76 +1323,6 @@ export class AutoAdapter extends LlmAdapter {
     return candidate
   }
 
-  private async maxAvailableContextWindow(
-    signal?: AbortSignal,
-  ): Promise<{ window: number | undefined; hasClean: boolean }> {
-    const now = this.now()
-    const ttl = this.contextWindowTtlMs()
-    const signature = this.poolWindowSignature(now)
-    if (ttl > 0
-      && this.maxWindowCache !== undefined
-      && now - this.maxWindowCache.at < ttl
-      && this.maxWindowCache.signature === signature) {
-      return { window: this.maxWindowCache.window, hasClean: this.maxWindowCache.hasClean }
-    }
-    const pool = this.options.accountPool as unknown as {
-      listAccountsByProvider?: (provider: string) => ReadonlyArray<{ enabled?: boolean }>
-    }
-    const enabledProviders = AUTO_PROVIDERS.filter((provider) => {
-      if (this.isProviderKnownUnusable(provider, now)) return false
-      if (typeof pool.listAccountsByProvider === 'function') {
-        const accounts = pool.listAccountsByProvider(provider)
-        if (!accounts.some((entry) => entry.enabled !== false)) return false
-      }
-      return true
-    })
-    const providerModels = await mapWithConcurrency(
-      enabledProviders,
-      AUTO_RESOLVE_CONCURRENCY,
-      async (provider) => ({
-        provider,
-        models: (await this.candidateModelsOf(provider)).filter(
-          (model) => !isTargetCoolingDown(this.zeroOutputCooldowns, provider, model.id, now),
-        ),
-      }),
-    )
-    const tasks: Array<{ provider: string; model: CatalogCandidateModel }> = []
-    for (const entry of providerModels) {
-      for (const model of entry.models) {
-        tasks.push({ provider: entry.provider, model })
-      }
-    }
-    const resolvedCandidates = await mapWithConcurrency(
-      tasks,
-      AUTO_RESOLVE_CONCURRENCY,
-      async ({ provider, model }) => {
-        if (!await this.hasUsableAccountFor(provider, model.id, signal)) return undefined
-        const declared = isPositiveWindow(model.contextWindow)
-          ? model.contextWindow
-          : (await this.resolveModelCapability(provider, model.id, model, signal)).contextWindow
-        return {
-          provider,
-          model: model.id,
-          ...(isPositiveWindow(declared) ? { contextWindow: declared } : {}),
-        }
-      },
-    )
-    const validCandidates = resolvedCandidates.filter(
-      (entry): entry is { provider: string; model: string; contextWindow?: number } => entry !== undefined,
-    )
-    const afterNow = this.now()
-    const summary = this.aggregateReportedWindow(validCandidates, afterNow)
-    if (ttl > 0) {
-      this.maxWindowCache = {
-        window: summary.window,
-        hasClean: summary.hasClean,
-        at: afterNow,
-        signature: this.poolWindowSignature(afterNow),
-      }
-    }
-    return summary
-  }
-
   /**
    * 按目标档位表翻译 `reasoningEffort`，返回可交给 `ctx.llm.stream` 的选项。
    *
@@ -1340,6 +1403,8 @@ export class AutoAdapter extends LlmAdapter {
     const cached = this.cached
     if (cached === undefined) return undefined
     const now = this.options.now?.() ?? Date.now()
+    if (!this.providerHasEnabledAccount(cached.choice.provider)) return undefined
+    if (this.options.accountPool.disabledModelsFor(cached.choice.provider).has(cached.choice.model)) return undefined
     if (isTargetCoolingDown(
       this.zeroOutputCooldowns, cached.choice.provider, cached.choice.model, now,
     )) return undefined
@@ -1383,19 +1448,25 @@ export class AutoAdapter extends LlmAdapter {
      * ⚠️ 判据复用 `isTargetCoolingDown`（**唯一权威**在 `zero-output-guard.ts`），
      *    不在这里另写一份时刻比较。
      */
+    const epoch = this.cacheEpoch
     const cachedChoice = this.cached
     const cachedCooling = cachedChoice !== undefined
       && isTargetCoolingDown(
         this.zeroOutputCooldowns, cachedChoice.choice.provider, cachedChoice.choice.model, now,
       )
-    if (cachedChoice !== undefined && !cachedCooling
+    const cachedEnabled = cachedChoice !== undefined
+      && this.providerHasEnabledAccount(cachedChoice.choice.provider)
+      && !this.options.accountPool.disabledModelsFor(cachedChoice.choice.provider).has(cachedChoice.choice.model)
+    if (cachedChoice !== undefined && cachedEnabled && !cachedCooling
       && now - cachedChoice.at < (this.options.ttlMs ?? AUTO_CHOICE_TTL_MS)) {
       return { choice: cachedChoice.choice, info: this.cachedInfo }
     }
     const picked = await this.selectProvider(signal, choice => this.firstModelOf(choice))
     if (picked?.model === undefined) {
-      this.cached = undefined
-      this.cachedInfo = undefined
+      if (this.cacheEpoch === epoch) {
+        this.cached = undefined
+        this.cachedInfo = undefined
+      }
       return undefined
     }
     const choice: AutoChoice = { provider: picked.provider, model: picked.model }
@@ -1406,8 +1477,10 @@ export class AutoAdapter extends LlmAdapter {
     } catch {
       info = undefined
     }
-    this.cached = { at: now, choice }
-    this.cachedInfo = info
+    if (this.cacheEpoch === epoch) {
+      this.cached = { at: now, choice }
+      this.cachedInfo = info
+    }
     return { choice, info }
   }
 
@@ -1453,10 +1526,11 @@ export class AutoAdapter extends LlmAdapter {
     exclude?: ReadonlySet<string>,
   ): Promise<AutoChoice | undefined> {
     const now = this.options.now?.() ?? Date.now()
+    const epoch = this.cacheEpoch
     const entries: Array<readonly [string, number]> = []
     for (const provider of AUTO_PROVIDERS) {
       let expiry = await this.expiryOf(provider, signal)
-      this.rememberProviderExpiry(provider, expiry)
+      if (this.cacheEpoch === epoch) this.rememberProviderExpiry(provider, expiry)
       if (expiry !== UNUSABLE && modelOf !== undefined) {
         // 目录空/全关 ⇒ 退出候选（不可调用），与「不可用」同等对待。
         const model = await modelOf(provider)
