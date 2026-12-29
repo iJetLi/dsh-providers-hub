@@ -81,8 +81,7 @@ import {
   daysUntilExpiry,
   formatExpiryHint,
   exclusivePoolRemainingOf,
-  isExclusivePool,
-} from './credit-expiry.js';
+  isExclusivePool, cycleRefreshNote } from './credit-expiry.js';
 import {
   allModelsDisabled,
   disablingLeavesNoEnabledAccount,
@@ -1457,6 +1456,13 @@ function formatPackageLine(pkg, windowDays, now, imminentDays) {
      * `Math.ceil(left)`、label 为空时同样省略括号），且自动继承那边的修复。
      */
     parts.push(formatExpiryHint(pkg, windowDays, now, imminentDays));
+    /**
+     * ⚠️ **月套餐的周期刷新日必须单独补一句**（GitHub #340）：上面那句的 N 天来自
+     * `DeductionEndTime`（扣费截止，常在 ~8 年后），**不是**月周期结束 ⇒ 不加这句，
+     * 用户完全看不出「本周期什么时候刷新」。判定口径不变（仍按 `DeductionEndTime` 分档）。
+     */
+    const cycle = cycleRefreshNote(pkg, now);
+    if (cycle) parts.push(cycle);
   } else if (pkg.cycleEndTime) parts.push(`本周期至 ${pkg.cycleEndTime}`);
   else if (typeof pkg.expiryNote === 'string' && pkg.expiryNote !== '') parts.push(pkg.expiryNote);
   return parts.join(' · ');

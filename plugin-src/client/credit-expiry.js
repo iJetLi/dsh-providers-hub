@@ -477,6 +477,44 @@ export function formatExpiryHint(pkg, windowDays, now, imminentDays) {
 }
 
 /**
+ * 月套餐的**周期刷新日**那一小段（GitHub #340）。
+ *
+ * ## 为什么需要它
+ *
+ * `formatPackageLine` 只显示「距到期 N 天（长期）」，而那个 N 是 **`DeductionEndTime`**
+ * （扣费截止，实测 `Free Plan` / `个人体验版` 都在 ~8 年后）—— 于是**月套餐本周期什么时候刷新
+ * 在界面上完全看不到**（`CycleEndTime` 那一支被 `daysLeft !== null` 短路）。
+ *
+ * ## 为什么不改判定口径
+ *
+ * 分档/临期**必须**继续用 `DeductionEndTime`：`buddy-balance-rank.js` 记着 2026-09-29 实测 ——
+ * `WorkBuddy「Free Plan」` 的 `DeductionEndTime` 距今约 3008 天而 `CycleEndTime` 仅 2 天、
+ * `CodeBuddy「个人体验版」` 的 `CycleEndTime` **甚至已过期**。拿 `CycleEndTime` 判临期会把
+ * 「每月刷新」的套餐判成「马上作废」。所以这里**只加一段展示文本**，不碰任何判据。
+ *
+ * 口径：`本周期至 YYYY-MM-DD（N 天后刷新）`；周期已过则返回 `''`（不展示，避免与「已过期」冲突）；
+ * 时间戳解析不出来时退回原串的前 10 个字符（服务端给的是它自己的本地时间串）。
+ */
+export function cycleRefreshNote(pkg, now) {
+  const raw = typeof pkg?.cycleEndTime === 'string' ? pkg.cycleEndTime.trim() : '';
+  if (raw === '') return '';
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) return `本周期至 ${raw.slice(0, 10)}`;
+  const left = ms - now;
+  if (left < 0) return '';
+  const days = Math.ceil(left / 86_400_000);
+  const ymd = (d) => {
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  };
+  const date = ymd(new Date(ms));
+  // ⚠️ 「今天刷新」按**本地日历日**判，不按 `ceil` 小时数：临界在 1 小时内时
+  //    `ceil(left / 24h)` 会给 1，写成「1 天后刷新」会让人以为明天才刷新。
+  const today = ymd(new Date(now));
+  return `本周期至 ${date}（${date === today ? '今天刷新' : `${days} 天后刷新`}）`;
+}
+
+/**
  * 账号卡片上那行「永久 Y · 到期未知 W · 长期 Z · 临期 X」的文案；无有效分类时返回 null。
  *
  * ⚠️ **顺序固定：永久 → 到期未知 → 长期 → 临期 → 已过期**：
