@@ -501,7 +501,12 @@ export function registerAdapterIdempotent(
     }
   }
   try {
-    return llm.registerAdapter(providers, withContextSettings(llm, target))
+    try {
+      target = withContextSettings(llm, target)
+    } catch (error) {
+      warn?.('[llm-register] 跳过上下文设置包装：' + String(error))
+    }
+    return llm.registerAdapter(providers, target)
   } catch (error) {
     if (!isDuplicateRegistrationError(error)) throw error
     warn?.(

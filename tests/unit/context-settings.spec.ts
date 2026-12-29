@@ -2,11 +2,42 @@ import { describe, expect, it } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
-import { ContextSettings, installContextSettings, settingsFor, validateBudget, withContextSettings } from '../../src/context-settings.js'
+import { Context, Service } from '@deepseek-ai/cordis'
+import { ContextSettings, installContextSettings, shareContextSettings, settingsFor, validateBudget, withContextSettings } from '../../src/context-settings.js'
 
 const b = { provider:'test', model:'flash', window:512000, percent:95, output:16384, retain:65536 }
 describe('按路由设置上下文预算', () => {
+  it('插件作用域无需 root，连接子作用域共享设置，服务不可读时保留适配器', async () => {
+    const host = new Context()
+    class Runtime extends Service {
+      constructor() { super(host, 'llm' as never) }
+    }
+    new Runtime()
+    host.provide('connection' as never, {} as never)
+    const original = {}
+    let registered = false
+    let shared = false
+    const dir = mkdtempSync(join(tmpdir(),'scope-test-'))
+    const prev = process.env.DSH_JET_HUB_STATE_DIR
+    try {
+      process.env.DSH_JET_HUB_STATE_DIR = dir
+      await host.plugin({ inject:['llm'], apply(ctx: Context) {
+        installContextSettings(ctx)
+        registered = !!settingsFor(ctx) && withContextSettings(ctx.llm, original) !== original
+        ctx.inject(['connection'] as never, (child: Context) => {
+          shareContextSettings(ctx,child)
+          shared = settingsFor(child) === settingsFor(ctx)
+        })
+      }})
+      expect(registered).toBe(true)
+      expect(shared).toBe(true)
+      expect(withContextSettings({get ctx(){throw Error('denied')}},original)).toBe(original)
+    } finally {
+      if(prev===undefined)delete process.env.DSH_JET_HUB_STATE_DIR
+      else process.env.DSH_JET_HUB_STATE_DIR=prev
+      rmSync(dir,{recursive:true,force:true})
+    }
+  })
   it('拒绝错误阈值、无余量、过量保留和非整数', () => {
     for (const p of [{percent:100},{percent:-1},{output:25600},{retain:486400},{window:0.1}]) {
       expect(() => validateBudget({...b,...p})).toThrow()

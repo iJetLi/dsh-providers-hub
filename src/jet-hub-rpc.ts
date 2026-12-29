@@ -1,4 +1,4 @@
-import { settingsFor, type Budget } from './context-settings.js'
+import { settingsFor, shareContextSettings, type Budget } from './context-settings.js'
 /**
  * Jet Hub 多账号管理的 RPC 端点注册。
  *
@@ -2549,6 +2549,7 @@ export function registerJetHubRpc(
   modelAdapters?: Readonly<Record<string, ModelCatalogSource>>,
 ): void {
   ctx.inject(['connection'], (connectionCtx) => {
+    shareContextSettings(ctx, connectionCtx as Context)
     registerJetHubEndpoints(connectionCtx as Context, pool, auths, modelAdapters)
   })
 }

@@ -39,7 +39,7 @@ export function mergePolicies(base: Config, rules: Budget[]): Config {
 }
 
 const owners = new WeakMap<object, ContextSettings>()
-type Service = { ctx?: { root?: object } }
+type Service = { ctx?: object }
 export class ContextSettings {
   rules: Budget[] = []
   status = '等待会话启动后检测压缩后端'
@@ -110,13 +110,12 @@ export class ContextSettings {
 
 export function installContextSettings(ctx: Context) {
   const home = resolveJetHubHome(ctx)
-  if (!home || !ctx.root) return
+  if (!home) return
   const settings = new ContextSettings(join(home, 'jet-hub', 'model-context.json'))
-  const root = ctx.root
-  owners.set(root, settings)
+  owners.set(ctx, settings)
   ctx.effect(() => () => {
     settings.dispose()
-    if (owners.get(root) === settings) owners.delete(root)
+    if (owners.get(ctx) === settings) owners.delete(ctx)
   })
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'running') return
@@ -130,12 +129,19 @@ export function installContextSettings(ctx: Context) {
   })
 }
 
-export function settingsFor(ctx: Context) { return owners.get(ctx.root) }
+export function shareContextSettings(parent: Context, child: Context) {
+  const store = owners.get(parent)
+  if (store) owners.set(child, store)
+}
+
+export function settingsFor(ctx: Context) { return owners.get(ctx) }
 
 // 与思考档位包装一致，覆盖宿主的元数据读取和实际调用两条路径。
 export function withContextSettings<T extends object>(llm: object, adapter: T): T {
-  const root = (llm as Service).ctx?.root
-  const store = root && owners.get(root)
+  // Cordis 跟踪服务的 ctx 指向使用它的插件作用域。无法取得时只跳过预算包装。
+  let owner: object | undefined
+  try { owner = (llm as Service).ctx } catch { return adapter }
+  const store = owner && owners.get(owner)
   if (!store) return adapter
   const methods = new Map<PropertyKey, unknown>()
   return new Proxy(adapter, {
