@@ -1820,7 +1820,7 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     expect(sent).toEqual(['codearts/b-128k'])
   })
 
-  it('H-NEW+B2+B7+M9+P8: 全候选均溢出时按真实溢出比例上报安全窗口并自适应约束 defaultMaxTokens', async () => {
+  it('声明窗口聚合口径：存在 clean 候选时跳过已溢出虚报候选；全溢出回落保守窗口且绝不篡改 defaultMaxTokens', async () => {
     const prompt150k = 'x'.repeat(525_000)
 
     const { adapter: allOverflow } = makeContextWorld({
@@ -1847,56 +1847,35 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     })
 
     const first = await allOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(first.model.context?.contextWindow).toBe(1_000_000)
+    expect(first.model.defaultMaxTokens).toBe(64_000)
     for await (const _ of first.stream({ messages: [userMessage(prompt150k)] } as never)) {}
 
     const resolved = await allOverflow.resolveModel()
     const prepared = (await allOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model
-    expect(resolved.context?.contextWindow).toBe(85_313)
-    expect(prepared.context?.contextWindow).toBe(85_313)
-    expect(resolved.defaultMaxTokens).toBe(7_293)
-    expect(prepared.defaultMaxTokens).toBe(7_293)
-    expect(85_313 - 7_293).toBe(78_020)
-    expect(Math.floor(0.16 * (85_313 - 7_293))).toBeLessThan((85_313 - 7_293) - 65_536)
+    expect(resolved.context?.contextWindow).toBe(200_000)
+    expect(prepared.context?.contextWindow).toBe(200_000)
+    expect(resolved.defaultMaxTokens).toBe(64_000)
+    expect(prepared.defaultMaxTokens).toBe(64_000)
 
-    const { adapter: hugeOverflow } = makeContextWorld({
-      catalogs: { buddy: [{ id: 'a-1m', name: 'A · x0.1' }] },
-      windows: { 'buddy/a-1m': 1_000_000 },
-      maxTokens: { 'buddy/a-1m': 64_000 },
-      expiries: { buddy: 100 },
+    const { adapter: pureNarrow } = makeContextWorld({
+      catalogs: { codearts: [{ id: 'b-128k', name: 'B · x0.1' }] },
+      windows: { 'codearts/b-128k': 128_000 },
+      maxTokens: { 'codearts/b-128k': 32_000 },
+      expiries: { codearts: 100 },
       ttlMs: AUTO_CHOICE_TTL_MS,
       stream: () => (async function* () {
         yield {
           type: 'finish',
-          reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit 100k' } },
+          reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit' } },
         }
       })(),
     })
-    const h1 = await hugeOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    for await (const _ of h1.stream({ messages: [userMessage('x'.repeat(3_150_000))] } as never)) {}
-    const hugeResolved = await hugeOverflow.resolveModel()
-    const hugePrepared = (await hugeOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model
-    expect(hugeResolved.context?.contextWindow).toBe(96_000)
-    expect(hugePrepared.context?.contextWindow).toBe(96_000)
-    expect(hugeResolved.defaultMaxTokens).toBe(17_980)
-    expect(hugePrepared.defaultMaxTokens).toBe(17_980)
-    expect(96_000 - 17_980).toBe(78_020)
-
-    const { adapter: tinyOverflow } = makeContextWorld({
-      catalogs: { buddy: [{ id: 'a-1m', name: 'A · x0.1' }] },
-      windows: { 'buddy/a-1m': 1_000_000 },
-      expiries: { buddy: 100 },
-      ttlMs: AUTO_CHOICE_TTL_MS,
-      stream: () => (async function* () {
-        yield {
-          type: 'finish',
-          reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'unexpected tiny overflow' } },
-        }
-      })(),
-    })
-    const t1 = await tinyOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    for await (const _ of t1.stream({ messages: [userMessage('x'.repeat(3_500))] } as never)) {}
-    expect((await tinyOverflow.resolveModel()).context?.contextWindow).toBe(570)
-    expect((await tinyOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(570)
+    const narrowFirst = await pureNarrow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of narrowFirst.stream({ messages: [userMessage(prompt150k)] } as never)) {}
+    expect((await pureNarrow.resolveModel()).context?.contextWindow).toBe(128_000)
+    expect((await pureNarrow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(128_000)
+    expect((await pureNarrow.resolveModel()).defaultMaxTokens).toBe(32_000)
 
     const { adapter: undeclaredClean } = makeContextWorld({
       catalogs: {
@@ -1926,8 +1905,8 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
 
     const p8First = await undeclaredClean.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
     for await (const _ of p8First.stream({ messages: [userMessage(prompt150k)] } as never)) {}
-    expect((await undeclaredClean.resolveModel()).context?.contextWindow).toBe(85_313)
-    expect((await undeclaredClean.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(85_313)
+    expect((await undeclaredClean.resolveModel()).context?.contextWindow).toBe(200_000)
+    expect((await undeclaredClean.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(200_000)
 
     const { adapter: sameProvider } = makeContextWorld({
       catalogs: {
@@ -1939,6 +1918,10 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
       windows: {
         'buddy/a-1m': 1_000_000,
         'buddy/b-128k': 128_000,
+      },
+      maxTokens: {
+        'buddy/a-1m': 64_000,
+        'buddy/b-128k': 32_000,
       },
       expiries: { buddy: 100 },
       ttlMs: AUTO_CHOICE_TTL_MS,
@@ -1962,80 +1945,9 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     for await (const _ of sp1.stream({ messages: [userMessage(prompt150k)] } as never)) {}
     expect((await sameProvider.resolveModel()).context?.contextWindow).toBe(128_000)
     expect((await sameProvider.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(128_000)
-  })
+    expect((await sameProvider.resolveModel()).defaultMaxTokens).toBe(64_000)
 
-  it('真 32k 收敛：声明 1M 连续两次溢出后上报 65_001 再到 26_001 且 defaultMaxTokens 为 undefined', async () => {
-    const { adapter } = makeContextWorld({
-      catalogs: { buddy: [{ id: 'a-1m', name: 'A · x0.1' }] },
-      windows: { 'buddy/a-1m': 1_000_000 },
-      maxTokens: { 'buddy/a-1m': 64_000 },
-      expiries: { buddy: 100 },
-      ttlMs: AUTO_CHOICE_TTL_MS,
-      stream: () => (async function* () {
-        yield {
-          type: 'finish',
-          reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit' } },
-        }
-      })(),
-    })
-
-    const first = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    for await (const _ of first.stream({ messages: [userMessage('x'.repeat(400_000))] } as never)) {}
-    const afterFirst = await adapter.resolveModel()
-    expect(afterFirst.context?.contextWindow).toBe(65_001)
-    expect(afterFirst.defaultMaxTokens).toBeUndefined()
-    const preparedFirst = (await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model
-    expect(preparedFirst.context?.contextWindow).toBe(65_001)
-    expect(preparedFirst.defaultMaxTokens).toBeUndefined()
-
-    const second = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    for await (const _ of second.stream({ messages: [userMessage('x'.repeat(160_000))] } as never)) {}
-    expect((await adapter.resolveModel()).context?.contextWindow).toBe(26_001)
-    expect((await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(26_001)
-  })
-
-  it('混合窄池全溢不被窄模型拖垮，纯窄模型全溢锁死 declared，clean 优先于 learnedFallback', async () => {
-    const { adapter: mixedNarrow } = makeContextWorld({
-      catalogs: {
-        buddy: [{ id: 'a-1m', name: 'A · x0.1' }],
-        marvis: [{ id: 'm-32k', name: 'M · x0.2' }],
-      },
-      windows: {
-        'buddy/a-1m': 1_000_000,
-        'marvis/m-32k': 32_000,
-      },
-      expiries: { buddy: 100, marvis: 200 },
-      ttlMs: AUTO_CHOICE_TTL_MS,
-      stream: () => (async function* () {
-        yield {
-          type: 'finish',
-          reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit' } },
-        }
-      })(),
-    })
-    const mixedCall = await mixedNarrow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    for await (const _ of mixedCall.stream({ messages: [userMessage('x'.repeat(525_000))] } as never)) {}
-    expect((await mixedNarrow.resolveModel()).context?.contextWindow).toBe(85_313)
-    expect((await mixedNarrow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(85_313)
-
-    const { adapter: pureNarrow } = makeContextWorld({
-      catalogs: { marvis: [{ id: 'm-32k', name: 'M · x0.1' }] },
-      windows: { 'marvis/m-32k': 32_000 },
-      expiries: { marvis: 100 },
-      ttlMs: AUTO_CHOICE_TTL_MS,
-      stream: () => (async function* () {
-        yield {
-          type: 'finish',
-          reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit' } },
-        }
-      })(),
-    })
-    const narrowCall = await pureNarrow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    for await (const _ of narrowCall.stream({ messages: [userMessage('x'.repeat(350_000))] } as never)) {}
-    expect((await pureNarrow.resolveModel()).context?.contextWindow).toBe(32_000)
-    expect((await pureNarrow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(32_000)
-
-    const { adapter: cleanWins } = makeContextWorld({
+    const { adapter: cleanNarrow } = makeContextWorld({
       catalogs: {
         buddy: [{ id: 'a-1m', name: 'A · x0.1' }],
         codearts: [{ id: 'b-64k', name: 'B · x0.2' }],
@@ -2061,60 +1973,10 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
         })()
       },
     })
-    const cleanCall = await cleanWins.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    for await (const _ of cleanCall.stream({ messages: [userMessage('x'.repeat(525_000))] } as never)) {}
-    expect((await cleanWins.resolveModel()).context?.contextWindow).toBe(64_000)
-    expect((await cleanWins.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(64_000)
-  })
-
-  it('withSafeCompactionBudget: 未溢出保留原 defaultMaxTokens，窄安全余量时收窄或移除', async () => {
-    const { adapter: normal } = makeContextWorld({
-      catalogs: { buddy: [{ id: 'a-1m', name: 'A · x0.1' }] },
-      windows: { 'buddy/a-1m': 1_000_000 },
-      maxTokens: { 'buddy/a-1m': 64_000 },
-      expiries: { buddy: 100 },
-      ttlMs: AUTO_CHOICE_TTL_MS,
-    })
-    const normalPrepared = (await normal.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model
-    expect(normalPrepared.context?.contextWindow).toBe(1_000_000)
-    expect(normalPrepared.defaultMaxTokens).toBe(64_000)
-    expect((await normal.resolveModel()).defaultMaxTokens).toBe(64_000)
-
-    const { adapter: keepEightK } = makeContextWorld({
-      catalogs: { buddy: [{ id: 'a-1m', name: 'A · x0.1' }] },
-      windows: { 'buddy/a-1m': 1_000_000 },
-      maxTokens: { 'buddy/a-1m': 8_192 },
-      expiries: { buddy: 100 },
-      ttlMs: AUTO_CHOICE_TTL_MS,
-      stream: () => (async function* () {
-        yield {
-          type: 'finish',
-          reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit' } },
-        }
-      })(),
-    })
-    const keepCall = await keepEightK.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    for await (const _ of keepCall.stream({ messages: [userMessage('x'.repeat(3_150_000))] } as never)) {}
-    expect((await keepEightK.resolveModel()).defaultMaxTokens).toBe(8_192)
-    expect((await keepEightK.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.defaultMaxTokens).toBe(8_192)
-
-    const { adapter: narrowToSafe } = makeContextWorld({
-      catalogs: { buddy: [{ id: 'a-1m', name: 'A · x0.1' }] },
-      windows: { 'buddy/a-1m': 1_000_000 },
-      maxTokens: { 'buddy/a-1m': 24_000 },
-      expiries: { buddy: 100 },
-      ttlMs: AUTO_CHOICE_TTL_MS,
-      stream: () => (async function* () {
-        yield {
-          type: 'finish',
-          reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit' } },
-        }
-      })(),
-    })
-    const narrowCall = await narrowToSafe.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    for await (const _ of narrowCall.stream({ messages: [userMessage('x'.repeat(3_150_000))] } as never)) {}
-    expect((await narrowToSafe.resolveModel()).defaultMaxTokens).toBe(17_980)
-    expect((await narrowToSafe.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.defaultMaxTokens).toBe(17_980)
+    const cleanCall = await cleanNarrow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of cleanCall.stream({ messages: [userMessage(prompt150k)] } as never)) {}
+    expect((await cleanNarrow.resolveModel()).context?.contextWindow).toBe(64_000)
+    expect((await cleanNarrow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(64_000)
   })
 
   it('B3+P4: 同渠道全溢出后较窄候选不被剪枝，后续中等长上下文从虚报大窗口 m0 顺位改道到真实可用 m1', async () => {
@@ -2870,6 +2732,56 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     expect(maxInFlight).toBeLessThanOrEqual(8)
     expect(maxInFlight).toBeGreaterThan(1)
     expect(totalResolved).toBeLessThanOrEqual(26)
+  })
+
+  it('raceWithSignal 在飞取消锁定：ensureChoice 完成后候选 resolveModelInfo 挂起期间 abort 立即以 AbortError 结束，且不传染并发调用 B', async () => {
+    let codeartsStarted = false
+    const ctx = {
+      logger: { warn: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (
+          provider === 'buddy'
+            ? [{ id: 'b-128k', name: 'B · x0.1' }]
+            : provider === 'codearts'
+              ? [{ id: 'c-1m', name: 'C · x0.2' }]
+              : []
+        ),
+        resolveModelInfo: async (provider: string, id: string) => {
+          if (provider === 'codearts') {
+            codeartsStarted = true
+            await new Promise((resolve) => setTimeout(resolve, 150))
+            return { provider, id, context: { contextWindow: 1_000_000 } }
+          }
+          return { provider, id, context: { contextWindow: 128_000 } }
+        },
+        stream: () => (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })(),
+      },
+    }
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async (provider: string) => ({ entry: { id: `${provider}-a1` }, credential: { token: 't' } }),
+    }
+    const adapter = new AutoAdapter(ctx as never, {
+      accountPool: pool as never,
+      now: () => AUTO_NOW,
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+    adapter.expiryOf = async (provider: string) => (
+      provider === 'buddy' ? 100 : provider === 'codearts' ? 200 : -1
+    )
+
+    const ctrlA = new AbortController()
+    const startedAt = Date.now()
+    const pA = adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL, ctrlA.signal)
+    const pB = adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    setTimeout(() => ctrlA.abort(), 20)
+    await expect(pA).rejects.toMatchObject({ name: 'AbortError' })
+    const abortElapsed = Date.now() - startedAt
+    expect(codeartsStarted).toBe(true)
+    expect(abortElapsed).toBeLessThan(120)
+
+    const resB = await pB
+    expect(resB.model.context?.contextWindow).toBe(1_000_000)
   })
 
   it('stream() 派发前 liveTargets 过滤：prepareCall 后停用 buddy 则绝不派发已停用 provider', async () => {

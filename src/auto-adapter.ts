@@ -100,17 +100,12 @@ export const AUTO_CONTEXT_OVERFLOW_TTL_MS = 10 * 60_000
 
 export const AUTO_CONTEXT_WINDOW_TTL_MS = AUTO_CHOICE_TTL_MS
 
-export const AUTO_MIN_COMPACTION_SAFE_WINDOW = 78_020
-
-export const AUTO_OVERFLOW_SAFE_WINDOW = 96_000
-
-export const AUTO_OVERFLOW_SAFE_RATIO = 0.65
-
 const AUTO_RESOLVE_CONCURRENCY = 8
 
 interface ReportedWindowSummary {
   readonly cleanWidest: number | undefined
-  readonly learnedFallback: number | undefined
+  readonly declaredWidest: number | undefined
+  readonly hasOverflow: boolean
   readonly window: number | undefined
 }
 
@@ -148,20 +143,18 @@ function maxPositiveWindow(...values: ReadonlyArray<number | undefined>): number
   return widest
 }
 
-function withSafeCompactionBudget(
-  info: LlmResolvedModelInfo,
-  contextWindow: number,
-): LlmResolvedModelInfo {
-  const copy: LlmResolvedModelInfo = { ...info }
-  const declared = info.defaultMaxTokens
-  if (typeof declared !== 'number' || !Number.isFinite(declared) || declared <= 0) return copy
-  const maxSafeReserve = Math.floor(contextWindow - AUTO_MIN_COMPACTION_SAFE_WINDOW)
-  if (maxSafeReserve <= 0) {
-    delete copy.defaultMaxTokens
-  } else if (declared > maxSafeReserve) {
-    copy.defaultMaxTokens = maxSafeReserve
+function resolveSummaryWindow(
+  cleanWidest: number | undefined,
+  declaredWidest: number | undefined,
+  hasOverflow: boolean,
+): number | undefined {
+  if (cleanWidest !== undefined) return cleanWidest
+  if (hasOverflow) {
+    return declaredWidest !== undefined && declaredWidest < AUTO_FALLBACK_CONTEXT_WINDOW
+      ? declaredWidest
+      : AUTO_FALLBACK_CONTEXT_WINDOW
   }
-  return copy
+  return undefined
 }
 
 function mergeWindowSummaries(
@@ -169,11 +162,13 @@ function mergeWindowSummaries(
   b: ReportedWindowSummary,
 ): ReportedWindowSummary {
   const cleanWidest = maxPositiveWindow(a.cleanWidest, b.cleanWidest)
-  const learnedFallback = maxPositiveWindow(a.learnedFallback, b.learnedFallback)
+  const declaredWidest = maxPositiveWindow(a.declaredWidest, b.declaredWidest)
+  const hasOverflow = a.hasOverflow || b.hasOverflow
   return {
     cleanWidest,
-    learnedFallback,
-    window: cleanWidest ?? learnedFallback,
+    declaredWidest,
+    hasOverflow,
+    window: resolveSummaryWindow(cleanWidest, declaredWidest, hasOverflow),
   }
 }
 
@@ -662,13 +657,13 @@ export class AutoAdapter extends LlmAdapter {
       const cachedSummary = this.aggregateReportedWindow(cachedCandidate, now)
       const merged = mergeWindowSummaries(poolSummary, cachedSummary)
       const effectiveWindow = merged.window ?? AUTO_FALLBACK_CONTEXT_WINDOW
-      return withSafeCompactionBudget({
+      return {
         ...resolved.info,
         provider: AUTO_PROVIDER,
         id: AUTO_MODEL,
         inputModalities: ['text', 'image'],
         context: { contextWindow: effectiveWindow },
-      }, effectiveWindow)
+      }
     }
     return {
       provider: AUTO_PROVIDER,
@@ -722,7 +717,7 @@ export class AutoAdapter extends LlmAdapter {
       const effectiveWindow = merged.window ?? AUTO_FALLBACK_CONTEXT_WINDOW
 
       return {
-        model: withSafeCompactionBudget({
+        model: {
           ...baseModelInfo,
           provider: AUTO_PROVIDER,
           id: AUTO_MODEL,
@@ -730,7 +725,7 @@ export class AutoAdapter extends LlmAdapter {
           description: `自动选择积分最快作废的 provider；本次选中 ${choice.provider}（模型 ${choice.model}）。`,
           inputModalities: ['text', 'image'],
           context: { contextWindow: effectiveWindow },
-        }, effectiveWindow),
+        },
         stream: (options: GenerateOptions) => {
           const estimatedTokens = estimateAggregateInputTokens(options)
           const hasImage = options.messages.some((message) => contentHasImage(message.content))
@@ -1137,14 +1132,14 @@ export class AutoAdapter extends LlmAdapter {
   private snapshotReportedWindow(now: number): ReportedWindowSummary {
     const snapshot = this.probedCandidatesCache
     if (snapshot === undefined) {
-      return { cleanWidest: undefined, learnedFallback: undefined, window: undefined }
+      return { cleanWidest: undefined, declaredWidest: undefined, hasOverflow: false, window: undefined }
     }
     const ttl = this.options.ttlMs !== undefined && this.options.ttlMs > 0
       ? this.options.ttlMs
       : AUTO_CONTEXT_WINDOW_TTL_MS
     if (snapshot.epoch !== this.cacheEpoch || now - snapshot.at >= ttl) {
       this.probedCandidatesCache = undefined
-      return { cleanWidest: undefined, learnedFallback: undefined, window: undefined }
+      return { cleanWidest: undefined, declaredWidest: undefined, hasOverflow: false, window: undefined }
     }
     const filtered = snapshot.candidates.filter((candidate) => (
       this.providerModelAvailableSync(candidate.provider, candidate.model, now)
@@ -1160,26 +1155,22 @@ export class AutoAdapter extends LlmAdapter {
     now: number,
   ): ReportedWindowSummary {
     let cleanWidest: number | undefined
-    let learnedFallback: number | undefined
+    let declaredWidest: number | undefined
+    let hasOverflow = false
     for (const candidate of candidates) {
+      declaredWidest = maxPositiveWindow(declaredWidest, candidate.contextWindow)
       const overflowTokens = this.runtimeOverflowTokens(candidate.provider, candidate.model, now)
       if (overflowTokens === undefined) {
         cleanWidest = maxPositiveWindow(cleanWidest, candidate.contextWindow)
       } else {
-        const scaled = Math.max(1, Math.floor(overflowTokens * AUTO_OVERFLOW_SAFE_RATIO))
-        const safeCap = Math.min(AUTO_OVERFLOW_SAFE_WINDOW, scaled)
-        const capped = isPositiveWindow(candidate.contextWindow)
-          ? Math.min(candidate.contextWindow, safeCap)
-          : safeCap
-        if (learnedFallback === undefined || capped > learnedFallback) {
-          learnedFallback = capped
-        }
+        hasOverflow = true
       }
     }
     return {
       cleanWidest,
-      learnedFallback,
-      window: cleanWidest ?? learnedFallback,
+      declaredWidest,
+      hasOverflow,
+      window: resolveSummaryWindow(cleanWidest, declaredWidest, hasOverflow),
     }
   }
 
