@@ -36,13 +36,11 @@ import {
   AUTO_CONTEXT_WINDOW_TTL_MS,
   AUTO_FALLBACK_CONTEXT_WINDOW,
   AUTO_MODEL,
-  AUTO_OVERFLOW_SAFE_RATIO,
   AUTO_PROVIDER,
   AutoAdapter,
   pickSoonestProvider,
   priceFactorFromName,
 } from '../../src/auto-adapter.js'
-import { estimateAggregateInputTokens } from '../../src/aggregate-core.js'
 import { LlmError } from '../../src/llm-error-compat.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -1353,8 +1351,9 @@ describe('auto：目录加载不得被选型阻塞', () => {
     expect(stale.name, '★★ 缓存过期后不得透出缓存目标名（TTL 腿的判别指纹）').not.toBe('real-m1')
     expect(
       stale.context?.contextWindow,
-      '缓存过期后仍应动态反映池内可用候选的最大窗口',
-    ).toBe(REAL_INFO_CONTEXT_WINDOW)
+      '缓存过期后窗口快照也应过期回落保守兜底窗口，不得永久滞留旧值',
+    ).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
+    expect(stale.context?.contextWindow).not.toBe(REAL_INFO_CONTEXT_WINDOW)
     expect(stale.provider).toBe(AUTO_PROVIDER)
     expect(stale.id).toBe(AUTO_MODEL)
     expect(stale.inputModalities).toEqual(expect.arrayContaining(['text', 'image']))
@@ -1818,11 +1817,8 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     expect(sent).toEqual(['codearts/b-128k'])
   })
 
-  it('B2+M9+P8: 全候选均溢出时精确上报保守安全上界且 clean 无声明窗口不丢弃 learnedFallback', async () => {
+  it('H-NEW+B2+B7+M9+P8: 全候选均溢出时上报字面量合法安全上界（>=78020 且 <=100000），900k 一次收敛且极小溢出不跌破 78020', async () => {
     const prompt150k = 'x'.repeat(525_000)
-    const exactEst = estimateAggregateInputTokens({ messages: [userMessage(prompt150k)] } as never)
-    const exactSafeCap = Math.max(1, Math.floor(exactEst * AUTO_OVERFLOW_SAFE_RATIO))
-    expect(exactSafeCap).toBeLessThanOrEqual(100_000)
 
     const { adapter: allOverflow } = makeContextWorld({
       catalogs: {
@@ -1846,8 +1842,49 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     const first = await allOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
     for await (const _ of first.stream({ messages: [userMessage(prompt150k)] } as never)) {}
 
-    expect((await allOverflow.resolveModel()).context?.contextWindow).toBe(exactSafeCap)
-    expect((await allOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(exactSafeCap)
+    const resolved150k = (await allOverflow.resolveModel()).context?.contextWindow
+    const prepared150k = (await allOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow
+    expect(resolved150k).toBe(85_313)
+    expect(prepared150k).toBe(85_313)
+    expect(resolved150k!).toBeGreaterThanOrEqual(78_020)
+    expect(resolved150k!).toBeLessThanOrEqual(100_000)
+    expect(0.16 * resolved150k!).toBeLessThan(resolved150k! - 65_536)
+
+    const { adapter: hugeOverflow } = makeContextWorld({
+      catalogs: { buddy: [{ id: 'a-1m', name: 'A · x0.1' }] },
+      windows: { 'buddy/a-1m': 1_000_000 },
+      expiries: { buddy: 100 },
+      ttlMs: AUTO_CHOICE_TTL_MS,
+      stream: () => (async function* () {
+        yield {
+          type: 'finish',
+          reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit 100k' } },
+        }
+      })(),
+    })
+    const h1 = await hugeOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of h1.stream({ messages: [userMessage('x'.repeat(3_150_000))] } as never)) {}
+    expect((await hugeOverflow.resolveModel()).context?.contextWindow).toBe(96_000)
+    expect((await hugeOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(96_000)
+
+    const { adapter: tinyOverflow } = makeContextWorld({
+      catalogs: { buddy: [{ id: 'a-1m', name: 'A · x0.1' }] },
+      windows: { 'buddy/a-1m': 1_000_000 },
+      expiries: { buddy: 100 },
+      ttlMs: AUTO_CHOICE_TTL_MS,
+      stream: () => (async function* () {
+        yield {
+          type: 'finish',
+          reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'unexpected tiny overflow' } },
+        }
+      })(),
+    })
+    const t1 = await tinyOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of t1.stream({ messages: [userMessage('x'.repeat(3_500))] } as never)) {}
+    const tinyWin = (await tinyOverflow.resolveModel()).context?.contextWindow
+    expect(tinyWin).toBe(78_020)
+    expect(0.16 * tinyWin!).toBeLessThan(tinyWin! - 65_536)
+    expect((await tinyOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(78_020)
 
     const { adapter: undeclaredClean } = makeContextWorld({
       catalogs: {
@@ -1877,8 +1914,8 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
 
     const p8First = await undeclaredClean.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
     for await (const _ of p8First.stream({ messages: [userMessage(prompt150k)] } as never)) {}
-    expect((await undeclaredClean.resolveModel()).context?.contextWindow).toBe(exactSafeCap)
-    expect((await undeclaredClean.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(exactSafeCap)
+    expect((await undeclaredClean.resolveModel()).context?.contextWindow).toBe(85_313)
+    expect((await undeclaredClean.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(85_313)
 
     const { adapter: sameProvider } = makeContextWorld({
       catalogs: {
@@ -2042,7 +2079,7 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     const prepared = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
     expect(prepared.model.context?.contextWindow).toBe(128_000)
 
-    now = AUTO_NOW + AUTO_CONTEXT_WINDOW_TTL_MS + 5_000
+    now = AUTO_NOW + 35_000
     expect((await adapter.resolveModel()).context?.contextWindow).toBe(128_000)
     expect((await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(128_000)
   })
@@ -2203,13 +2240,14 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     expect(warns.some((w) => w.includes('全部 1 个候选的上下文窗口都偏小'))).toBe(true)
   })
 
-  it('B1: 冷启动 resolveModel 零探测，prepareCall 后 30 轮每 31s 间隔调用与热 prepareCall 零额外探测', async () => {
+  it('B1+B6: 冷启动零探测，TTL 内 30 次连调与热 prepareCall 零额外探测，超过 60s TTL 快照过期回落保守窗口不再永久报旧 1M', async () => {
     const providers = ['codearts', 'loomy', 'zcode', 'buddy', 'workbuddy', 'marvis'] as const
     let now = AUTO_NOW
     let listCalls = 0
     let resolveCalls = 0
     let accountCalls = 0
     let expiryCalls = 0
+    let marvisWideWindow = 1_000_000
     const ctx = {
       logger: { warn: () => {}, error: () => {} },
       llm: {
@@ -2225,7 +2263,7 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
           return {
             provider,
             id,
-            context: { contextWindow: provider === 'marvis' && id === 'marvis-m12' ? 1_000_000 : 128_000 },
+            context: { contextWindow: provider === 'marvis' && id === 'marvis-m12' ? marvisWideWindow : 128_000 },
           }
         },
         stream: () => (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })(),
@@ -2269,13 +2307,237 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     expect(accountCalls).toBe(accountAfterWarm)
 
     for (let i = 0; i < 30; i += 1) {
-      now += 31_000
+      now += 1_000
       const info = await adapter.resolveModel()
       expect(info.context?.contextWindow).toBe(1_000_000)
     }
     expect(listCalls).toBe(listAfterWarm + 1)
     expect(resolveCalls).toBe(resolveAfterWarm)
     expect(accountCalls).toBe(accountAfterWarm)
+
+    marvisWideWindow = 256_000
+    now = AUTO_NOW + AUTO_CONTEXT_WINDOW_TTL_MS + 1
+    const afterTtl = await adapter.resolveModel()
+    expect(afterTtl.context?.contextWindow).toBe(200_000)
+    expect(listCalls).toBe(listAfterWarm + 1)
+    expect(resolveCalls).toBe(resolveAfterWarm)
+    expect(accountCalls).toBe(accountAfterWarm)
+
+    const p3 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p3.model.context?.contextWindow).toBe(256_000)
+    expect((await adapter.resolveModel()).context?.contextWindow).toBe(256_000)
+  })
+
+  it('P2残余: 主候选写入 modelRateLimits 或 policyBlockedAtMs 后，resolveModel/prepareCall/stream 立即失效重选且不派发受限目标', async () => {
+    const now = AUTO_NOW
+    const sent: string[] = []
+    const buddyAccount: {
+      id: string
+      enabled: boolean
+      policyBlockedAtMs?: number
+      modelRateLimits?: Record<string, number>
+    } = { id: 'buddy-1', enabled: true }
+    const ctx = {
+      logger: { warn: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (
+          provider === 'buddy'
+            ? [{ id: 'b-2m', name: 'B · x0.1' }]
+            : provider === 'codearts'
+              ? [{ id: 'c-256k', name: 'C · x0.2' }]
+              : []
+        ),
+        resolveModelInfo: async (provider: string, id: string) => ({
+          provider,
+          id,
+          context: { contextWindow: provider === 'buddy' ? 2_000_000 : 256_000 },
+        }),
+        stream: (o: { provider: string; model: string }) => {
+          sent.push(`${o.provider}/${o.model}`)
+          return (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })()
+        },
+      },
+    }
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      listAccountsByProvider: (provider: string) => (
+        provider === 'buddy'
+          ? [buddyAccount]
+          : provider === 'codearts'
+            ? [{ id: 'codearts-1', enabled: true }]
+            : []
+      ),
+      getAvailableAccount: async (provider: string, modelId: string) => {
+        if (provider === 'buddy') {
+          if (buddyAccount.policyBlockedAtMs !== undefined) return null
+          if ((buddyAccount.modelRateLimits?.[modelId] ?? 0) > now) return null
+          return { entry: buddyAccount, credential: { token: 't' } }
+        }
+        if (provider === 'codearts') return { entry: { id: 'codearts-1' }, credential: { token: 't' } }
+        return null
+      },
+    }
+    const adapter = new AutoAdapter(ctx as never, {
+      accountPool: pool as never,
+      now: () => now,
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+    adapter.expiryOf = async (provider: string) => (
+      provider === 'buddy' ? 100 : provider === 'codearts' ? 200 : -1
+    )
+
+    const p1 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p1.model.context?.contextWindow).toBe(2_000_000)
+
+    buddyAccount.modelRateLimits = { 'b-2m': now + 60_000 }
+    expect((await adapter.resolveModel()).context?.contextWindow).toBe(256_000)
+    const p2 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p2.model.context?.contextWindow).toBe(256_000)
+    for await (const _ of p2.stream({ messages: [userMessage('hi')] } as never)) {}
+    expect(sent).toEqual(['codearts/c-256k'])
+
+    delete buddyAccount.modelRateLimits
+    const p3 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p3.model.context?.contextWindow).toBe(2_000_000)
+
+    sent.length = 0
+    buddyAccount.policyBlockedAtMs = now
+    expect((await adapter.resolveModel()).context?.contextWindow).toBe(256_000)
+    const p4 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p4.model.context?.contextWindow).toBe(256_000)
+    for await (const _ of p4.stream({ messages: [userMessage('hi')] } as never)) {}
+    expect(sent).toEqual(['codearts/c-256k'])
+  })
+
+  it('B8+B9: in-flight prepareCall 遇停用+事件自动重试返回新窗口且绝不派发已停用 provider；A 取消不误伤未取消的 B', async () => {
+    const sent: string[] = []
+    const listeners = new Map<string, Set<() => void>>()
+    const emit = (event: string): void => {
+      for (const fn of Array.from(listeners.get(event) ?? [])) fn()
+    }
+    const enabledAccounts: Record<string, boolean> = { buddy: true, codearts: true }
+    let releaseHold: (() => void) | undefined
+    let holdBuddyResolve = true
+    const ctx = {
+      logger: { warn: () => {}, error: () => {} },
+      on: (event: string, listener: () => void) => {
+        const set = listeners.get(event) ?? new Set<() => void>()
+        set.add(listener)
+        listeners.set(event, set)
+        return () => { set.delete(listener) }
+      },
+      llm: {
+        listModels: async (provider: string) => (
+          provider === 'buddy'
+            ? [{ id: 'b-1m', name: 'B · x0.1' }]
+            : provider === 'codearts'
+              ? [{ id: 'c-256k', name: 'C · x0.2' }]
+              : []
+        ),
+        resolveModelInfo: async (provider: string, id: string, signal?: AbortSignal) => {
+          if (holdBuddyResolve && provider === 'buddy') {
+            holdBuddyResolve = false
+            await new Promise<void>((resolve, reject) => {
+              releaseHold = resolve
+              signal?.addEventListener('abort', () => {
+                const err = new Error('aborted')
+                err.name = 'AbortError'
+                reject(err)
+              })
+            })
+          }
+          return {
+            provider,
+            id,
+            context: { contextWindow: provider === 'buddy' ? 1_000_000 : 256_000 },
+          }
+        },
+        stream: (o: { provider: string; model: string }) => {
+          sent.push(`${o.provider}/${o.model}`)
+          return (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })()
+        },
+      },
+    }
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      listAccountsByProvider: (provider: string) => (
+        enabledAccounts[provider] === false
+          ? [{ id: `${provider}-1`, enabled: false }]
+          : [{ id: `${provider}-1`, enabled: true }]
+      ),
+      getAvailableAccount: async (provider: string) => (
+        enabledAccounts[provider] === false
+          ? null
+          : { entry: { id: `${provider}-1` }, credential: { token: 't' } }
+      ),
+    }
+    const adapter = new AutoAdapter(ctx as never, {
+      accountPool: pool as never,
+      now: () => AUTO_NOW,
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+    adapter.expiryOf = async (provider: string) => (
+      enabledAccounts[provider] === false
+        ? -1
+        : provider === 'buddy'
+          ? 100
+          : provider === 'codearts'
+            ? 200
+            : -1
+    )
+
+    const inFlightCall = adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    enabledAccounts.buddy = false
+    emit('llm/models-updated')
+    releaseHold?.()
+    const res = await inFlightCall
+    expect(res.model.context?.contextWindow).toBe(256_000)
+    for await (const _ of res.stream({ messages: [userMessage('hi')] } as never)) {}
+    expect(sent).toEqual(['codearts/c-256k'])
+
+    const abortCtrl = new AbortController()
+    let b9Calls = 0
+    const b9Ctx = {
+      logger: { warn: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (
+          provider === 'buddy' ? [{ id: 'b-1m', name: 'B · x0.1' }] : []
+        ),
+        resolveModelInfo: async (provider: string, id: string, signal?: AbortSignal) => {
+          b9Calls += 1
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, 25)
+            signal?.addEventListener('abort', () => {
+              clearTimeout(timer)
+              const err = new Error('caller A aborted')
+              err.name = 'AbortError'
+              reject(err)
+            })
+          })
+          return { provider, id, context: { contextWindow: 512_000 } }
+        },
+        stream: () => (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })(),
+      },
+    }
+    const b9Pool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async () => ({ entry: { id: 'a1' }, credential: { token: 't' } }),
+    }
+    const b9Adapter = new AutoAdapter(b9Ctx as never, {
+      accountPool: b9Pool as never,
+      now: () => AUTO_NOW,
+      ttlMs: 0,
+    })
+    b9Adapter.expiryOf = async (provider: string) => (provider === 'buddy' ? 100 : -1)
+
+    const pA = b9Adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL, abortCtrl.signal)
+    const pB = b9Adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    setTimeout(() => abortCtrl.abort(), 5)
+    await expect(pA).rejects.toMatchObject({ name: 'AbortError' })
+    const resB = await pB
+    expect(resB.model.context?.contextWindow).toBe(512_000)
+    expect(b9Calls).toBeGreaterThanOrEqual(2)
   })
 
   it('B5+P1+P2+P6: 事件失效清 cached/cachedInfo/knownExpiry 防 in-flight 旧值回填，停用账号立即失效不派发，dispose 解绑监听', async () => {

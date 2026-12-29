@@ -54,7 +54,7 @@ import type {
   LlmResolvedModelInfo,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import type { AccountPool } from './account-pool.js'
+import { isPolicyBlockedAccount, type AccountPool } from './account-pool.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
 import { translateReasoningEffort } from './reasoning-ladder.js'
 // ⚠️ 选型口径的**唯一权威**是 `aggregate-core.ts`（哨兵语义 / 排序 / 倍率解析）；
@@ -98,9 +98,13 @@ export const AUTO_FALLBACK_CONTEXT_WINDOW = 200_000
 
 export const AUTO_CONTEXT_OVERFLOW_TTL_MS = 10 * 60_000
 
-export const AUTO_CONTEXT_WINDOW_TTL_MS = 30_000
+export const AUTO_CONTEXT_WINDOW_TTL_MS = AUTO_CHOICE_TTL_MS
 
-export const AUTO_OVERFLOW_SAFE_RATIO = 0.5
+export const AUTO_MIN_COMPACTION_SAFE_WINDOW = 78_020
+
+export const AUTO_OVERFLOW_SAFE_WINDOW = 96_000
+
+export const AUTO_OVERFLOW_SAFE_RATIO = 0.65
 
 const AUTO_RESOLVE_CONCURRENCY = 8
 
@@ -108,6 +112,28 @@ interface ReportedWindowSummary {
   readonly cleanWidest: number | undefined
   readonly learnedFallback: number | undefined
   readonly window: number | undefined
+}
+
+interface PoolAccountLike {
+  readonly id?: string
+  readonly enabled?: boolean
+  readonly policyBlockedAtMs?: number
+  readonly modelRateLimits?: Record<string, { until?: number; blockedUntil?: number } | number>
+}
+
+function isAccountEntryAvailableFor(
+  entry: PoolAccountLike,
+  model: string,
+  now: number,
+): boolean {
+  if (entry.enabled === false) return false
+  if (isPolicyBlockedAccount(entry)) return false
+  const raw = entry.modelRateLimits?.[model]
+  if (raw !== undefined) {
+    const until = typeof raw === 'number' ? raw : (raw?.until ?? raw?.blockedUntil ?? 0)
+    if (typeof until === 'number' && until > now) return false
+  }
+  return true
 }
 
 function isPositiveWindow(value: unknown): value is number {
@@ -139,7 +165,7 @@ function mergeWindowSummaries(
   return {
     cleanWidest,
     learnedFallback,
-    window: cleanWidest ?? learnedFallback,
+    window: maxPositiveWindow(cleanWidest, learnedFallback),
   }
 }
 
@@ -314,11 +340,15 @@ export class AutoAdapter extends LlmAdapter {
   private readonly lastEnabledAccountsByProvider = new Map<string, string>()
   private cacheEpoch = 0
   private readonly eventDisposers: Array<() => void> = []
-  private probedCandidatesCache: ReadonlyArray<{
-    provider: string
-    model: string
-    contextWindow?: number
-  }> | undefined
+  private probedCandidatesCache: {
+    at: number
+    epoch: number
+    candidates: ReadonlyArray<{
+      provider: string
+      model: string
+      contextWindow?: number
+    }>
+  } | undefined
   private rankedTargetsCache: {
     at: number
     epoch: number
@@ -619,90 +649,104 @@ export class AutoAdapter extends LlmAdapter {
     _model: string,
     signal?: AbortSignal,
   ): Promise<{ model: LlmResolvedModelInfo; stream: (options: GenerateOptions) => AsyncIterable<StreamChunk> }> {
-    this.syncEnabledAccountsState()
-    const resolved = await this.ensureChoice(signal)
-    if (resolved === undefined) {
-      throw new LlmError(
-        'jet-hub-auto: 没有任何已登录且可用的 provider 账号。请先在 Jet Hub 面板登录至少一个（codearts / loomy / zcode / CodeBuddy / WorkBuddy）。',
-        'MISSING_CREDENTIAL',
-      )
-    }
-    const { choice, info } = resolved
-    const mainTarget = await this.dispatchTargetOf(choice, signal)
-    const rankedTargets = await this.buildRankedTargets(mainTarget, signal)
-    const mainImageCapable = mainTarget.imageCapable === true || info?.inputModalities?.includes('image') === true
-    if (!mainImageCapable) {
-      this.ctx.logger?.warn?.(
-        `[jet-hub-auto] 临期胜者 ${choice.provider}（${choice.model}）可能不支持图片；`
-        + '带图请求将自动改道到支持图片的 provider',
-      )
-    }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const epoch = this.cacheEpoch
+      this.syncEnabledAccountsState()
+      const resolved = await this.ensureChoice(signal)
+      if (resolved === undefined) {
+        if (this.cacheEpoch !== epoch && attempt === 0) continue
+        throw new LlmError(
+          'jet-hub-auto: 没有任何已登录且可用的 provider 账号。请先在 Jet Hub 面板登录至少一个（codearts / loomy / zcode / CodeBuddy / WorkBuddy）。',
+          'MISSING_CREDENTIAL',
+        )
+      }
+      const { choice, info } = resolved
+      const mainTarget = await this.dispatchTargetOf(choice, signal)
+      const rankedTargets = await this.buildRankedTargets(mainTarget, signal)
+      if (this.cacheEpoch !== epoch && attempt === 0) continue
+      const mainImageCapable = mainTarget.imageCapable === true || info?.inputModalities?.includes('image') === true
+      if (!mainImageCapable) {
+        this.ctx.logger?.warn?.(
+          `[jet-hub-auto] 临期胜者 ${choice.provider}（${choice.model}）可能不支持图片；`
+          + '带图请求将自动改道到支持图片的 provider',
+        )
+      }
 
-    const now = this.now()
-    const rankedSummary = this.aggregateReportedWindow(rankedTargets, now)
-    const baseModelInfo = info === undefined ? await this.resolveModel() : info
-    const baseSummary = this.aggregateReportedWindow([{
-      provider: choice.provider,
-      model: choice.model,
-      ...(isPositiveWindow(baseModelInfo.context?.contextWindow)
-        ? { contextWindow: baseModelInfo.context.contextWindow }
-        : {}),
-    }], now)
-    const merged = mergeWindowSummaries(rankedSummary, baseSummary)
-    const effectiveWindow = merged.window ?? AUTO_FALLBACK_CONTEXT_WINDOW
+      const now = this.now()
+      const rankedSummary = this.aggregateReportedWindow(rankedTargets, now)
+      const baseModelInfo = info === undefined ? await this.resolveModel() : info
+      const baseSummary = this.aggregateReportedWindow([{
+        provider: choice.provider,
+        model: choice.model,
+        ...(isPositiveWindow(baseModelInfo.context?.contextWindow)
+          ? { contextWindow: baseModelInfo.context.contextWindow }
+          : {}),
+      }], now)
+      const merged = mergeWindowSummaries(rankedSummary, baseSummary)
+      const effectiveWindow = merged.window ?? AUTO_FALLBACK_CONTEXT_WINDOW
 
-    return {
-      model: {
-        ...baseModelInfo,
-        provider: AUTO_PROVIDER,
-        id: AUTO_MODEL,
-        name: `Auto（临期优先）· ${choice.provider}`,
-        description: `自动选择积分最快作废的 provider；本次选中 ${choice.provider}（模型 ${choice.model}）。`,
-        inputModalities: ['text', 'image'],
-        context: { contextWindow: effectiveWindow },
-      },
-      stream: (options: GenerateOptions) => {
-        const estimatedTokens = estimateAggregateInputTokens(options)
-        const hasImage = options.messages.some((message) => contentHasImage(message.content))
-        let candidates: readonly DispatchTarget[] = rankedTargets
-        let viaImageFallback = false
-        if (hasImage) {
-          const imageCandidates = rankedTargets.filter((target) => target.imageCapable === true)
-          if (imageCandidates.length === 0) {
+      return {
+        model: {
+          ...baseModelInfo,
+          provider: AUTO_PROVIDER,
+          id: AUTO_MODEL,
+          name: `Auto（临期优先）· ${choice.provider}`,
+          description: `自动选择积分最快作废的 provider；本次选中 ${choice.provider}（模型 ${choice.model}）。`,
+          inputModalities: ['text', 'image'],
+          context: { contextWindow: effectiveWindow },
+        },
+        stream: (options: GenerateOptions) => {
+          const estimatedTokens = estimateAggregateInputTokens(options)
+          const hasImage = options.messages.some((message) => contentHasImage(message.content))
+          const streamNow = this.now()
+          const liveTargets = rankedTargets.filter((target) => (
+            this.providerModelAvailableSync(target.provider, target.model, streamNow)
+            && !this.options.accountPool.disabledModelsFor(target.provider).has(target.model)
+          ))
+          let candidates: readonly DispatchTarget[] = liveTargets
+          let viaImageFallback = false
+          if (hasImage) {
+            const imageCandidates = liveTargets.filter((target) => target.imageCapable === true)
+            if (imageCandidates.length === 0) {
+              throw new LlmError(
+                'jet-hub-auto: 本次请求带图片，但池内所有已登录 provider 都不支持图片输入。'
+                + '请换一个支持图片的模型，或去掉图片后重试。',
+                'INVALID_REQUEST',
+              )
+            }
+            candidates = imageCandidates
+            viaImageFallback = !mainImageCapable
+          }
+          const activeTargets = this.filterByContextWindow(candidates, estimatedTokens)
+          const [firstTarget, ...restTargets] = activeTargets
+          if (firstTarget === undefined) {
             throw new LlmError(
-              'jet-hub-auto: 本次请求带图片，但池内所有已登录 provider 都不支持图片输入。'
-              + '请换一个支持图片的模型，或去掉图片后重试。',
-              'INVALID_REQUEST',
+              'jet-hub-auto: 没有任何可用的候选模型，请检查账号登录状态与模型启用配置。',
+              'MISSING_CREDENTIAL',
             )
           }
-          candidates = imageCandidates
-          viaImageFallback = !mainImageCapable
-        }
-        const activeTargets = this.filterByContextWindow(candidates, estimatedTokens)
-        const [firstTarget, ...restTargets] = activeTargets
-        if (firstTarget === undefined) {
-          throw new LlmError(
-            'jet-hub-auto: 没有任何可用的候选模型，请检查账号登录状态与模型启用配置。',
-            'MISSING_CREDENTIAL',
-          )
-        }
-        if (viaImageFallback) {
-          this.ctx.logger?.warn?.(
-            `[jet-hub-auto] 带图请求：临期胜者 ${choice.provider}（${choice.model}）不支持图片，已改道到 ${firstTarget.provider}（${firstTarget.model}）`,
-          )
-        }
-        return this.dispatch(firstTarget, options, viaImageFallback, estimatedTokens, hasImage, restTargets)
-      },
+          if (viaImageFallback) {
+            this.ctx.logger?.warn?.(
+              `[jet-hub-auto] 带图请求：临期胜者 ${choice.provider}（${choice.model}）不支持图片，已改道到 ${firstTarget.provider}（${firstTarget.model}）`,
+            )
+          }
+          return this.dispatch(firstTarget, options, viaImageFallback, estimatedTokens, hasImage, restTargets)
+        },
+      }
     }
+    throw new LlmError(
+      'jet-hub-auto: 没有任何已登录且可用的 provider 账号。请先在 Jet Hub 面板登录至少一个（codearts / loomy / zcode / CodeBuddy / WorkBuddy）。',
+      'MISSING_CREDENTIAL',
+    )
   }
 
-  private providerHasEnabledAccount(provider: string): boolean {
+  private providerModelAvailableSync(provider: string, model: string, now: number): boolean {
     const pool = this.options.accountPool as unknown as {
-      listAccountsByProvider?: (provider: string) => ReadonlyArray<{ enabled?: boolean }>
+      listAccountsByProvider?: (provider: string) => ReadonlyArray<PoolAccountLike>
     }
     if (typeof pool.listAccountsByProvider !== 'function') return true
     const accounts = pool.listAccountsByProvider(provider)
-    return accounts.some((entry) => entry.enabled !== false)
+    return accounts.some((entry) => isAccountEntryAvailableFor(entry, model, now))
   }
 
   private syncEnabledAccountsState(): void {
@@ -749,6 +793,7 @@ export class AutoAdapter extends LlmAdapter {
     catalogModel: CatalogCandidateModel | undefined,
     signal?: AbortSignal,
   ): Promise<{ efforts: readonly string[]; contextWindow?: number; imageCapable: boolean }> {
+    signal?.throwIfAborted()
     const now = this.now()
     const ttl = this.options.ttlMs ?? AUTO_CHOICE_TTL_MS
     const epoch = this.cacheEpoch
@@ -763,8 +808,10 @@ export class AutoAdapter extends LlmAdapter {
         }
       }
     }
-    const existing = this.modelCapabilityInFlight.get(key)
-    if (existing !== undefined) return await existing
+    if (signal === undefined) {
+      const existing = this.modelCapabilityInFlight.get(key)
+      if (existing !== undefined) return await existing
+    }
     const task = (async () => {
       try {
         const info = await this.ctx.llm.resolveModelInfo(provider, model, signal)
@@ -795,6 +842,7 @@ export class AutoAdapter extends LlmAdapter {
         }
       }
     })()
+    if (signal !== undefined) return await task
     this.modelCapabilityInFlight.set(key, task)
     try {
       return await task
@@ -918,11 +966,15 @@ export class AutoAdapter extends LlmAdapter {
 
     if (this.cacheEpoch === epoch) {
       const doneAt = this.now()
-      this.probedCandidatesCache = out.map((target) => ({
-        provider: target.provider,
-        model: target.model,
-        ...(isPositiveWindow(target.contextWindow) ? { contextWindow: target.contextWindow } : {}),
-      }))
+      this.probedCandidatesCache = {
+        at: doneAt,
+        epoch,
+        candidates: out.map((target) => ({
+          provider: target.provider,
+          model: target.model,
+          ...(isPositiveWindow(target.contextWindow) ? { contextWindow: target.contextWindow } : {}),
+        })),
+      }
       const ttl = this.options.ttlMs ?? AUTO_CHOICE_TTL_MS
       if (ttl > 0) {
         this.rankedTargetsCache = {
@@ -996,11 +1048,7 @@ export class AutoAdapter extends LlmAdapter {
 
   private poolWindowSignature(now: number): string {
     const pool = this.options.accountPool as unknown as {
-      listAccountsByProvider?: (provider: string) => ReadonlyArray<{
-        id?: string
-        enabled?: boolean
-        modelRateLimits?: Record<string, { until?: number; blockedUntil?: number } | number>
-      }>
+      listAccountsByProvider?: (provider: string) => ReadonlyArray<PoolAccountLike>
       disabledModelsFor?: (provider: string) => ReadonlySet<string>
     }
     const parts: string[] = []
@@ -1011,7 +1059,11 @@ export class AutoAdapter extends LlmAdapter {
       if (typeof pool.listAccountsByProvider === 'function') {
         const list = pool.listAccountsByProvider(provider)
         accounts = list
-          .map((entry, idx) => (entry.enabled === false ? '' : (entry.id ?? String(idx))))
+          .map((entry, idx) => {
+            if (entry.enabled === false) return ''
+            const id = entry.id ?? String(idx)
+            return isPolicyBlockedAccount(entry) ? `${id}!B` : id
+          })
           .filter((item) => item.length > 0)
           .join(',')
         const activeLimits: string[] = []
@@ -1052,8 +1104,15 @@ export class AutoAdapter extends LlmAdapter {
     if (snapshot === undefined) {
       return { cleanWidest: undefined, learnedFallback: undefined, window: undefined }
     }
-    const filtered = snapshot.filter((candidate) => (
-      this.providerHasEnabledAccount(candidate.provider)
+    const ttl = this.options.ttlMs !== undefined && this.options.ttlMs > 0
+      ? this.options.ttlMs
+      : AUTO_CONTEXT_WINDOW_TTL_MS
+    if (snapshot.epoch !== this.cacheEpoch || now - snapshot.at >= ttl) {
+      this.probedCandidatesCache = undefined
+      return { cleanWidest: undefined, learnedFallback: undefined, window: undefined }
+    }
+    const filtered = snapshot.candidates.filter((candidate) => (
+      this.providerModelAvailableSync(candidate.provider, candidate.model, now)
       && !this.isProviderKnownUnusable(candidate.provider, now)
       && !this.options.accountPool.disabledModelsFor(candidate.provider).has(candidate.model)
       && !isTargetCoolingDown(this.zeroOutputCooldowns, candidate.provider, candidate.model, now)
@@ -1075,7 +1134,11 @@ export class AutoAdapter extends LlmAdapter {
           cleanWidest = candidate.contextWindow
         }
       } else {
-        const safeCap = Math.max(1, Math.floor(overflowTokens * AUTO_OVERFLOW_SAFE_RATIO))
+        const scaled = Math.floor(overflowTokens * AUTO_OVERFLOW_SAFE_RATIO)
+        const safeCap = Math.max(
+          AUTO_MIN_COMPACTION_SAFE_WINDOW,
+          Math.min(AUTO_OVERFLOW_SAFE_WINDOW, scaled),
+        )
         const capped = isPositiveWindow(candidate.contextWindow)
           ? Math.min(candidate.contextWindow, safeCap)
           : safeCap
@@ -1087,7 +1150,7 @@ export class AutoAdapter extends LlmAdapter {
     return {
       cleanWidest,
       learnedFallback,
-      window: cleanWidest ?? learnedFallback,
+      window: maxPositiveWindow(cleanWidest, learnedFallback),
     }
   }
 
@@ -1403,7 +1466,7 @@ export class AutoAdapter extends LlmAdapter {
     const cached = this.cached
     if (cached === undefined) return undefined
     const now = this.options.now?.() ?? Date.now()
-    if (!this.providerHasEnabledAccount(cached.choice.provider)) return undefined
+    if (!this.providerModelAvailableSync(cached.choice.provider, cached.choice.model, now)) return undefined
     if (this.options.accountPool.disabledModelsFor(cached.choice.provider).has(cached.choice.model)) return undefined
     if (isTargetCoolingDown(
       this.zeroOutputCooldowns, cached.choice.provider, cached.choice.model, now,
@@ -1455,7 +1518,7 @@ export class AutoAdapter extends LlmAdapter {
         this.zeroOutputCooldowns, cachedChoice.choice.provider, cachedChoice.choice.model, now,
       )
     const cachedEnabled = cachedChoice !== undefined
-      && this.providerHasEnabledAccount(cachedChoice.choice.provider)
+      && this.providerModelAvailableSync(cachedChoice.choice.provider, cachedChoice.choice.model, now)
       && !this.options.accountPool.disabledModelsFor(cachedChoice.choice.provider).has(cachedChoice.choice.model)
     if (cachedChoice !== undefined && cachedEnabled && !cachedCooling
       && now - cachedChoice.at < (this.options.ttlMs ?? AUTO_CHOICE_TTL_MS)) {
@@ -1474,7 +1537,8 @@ export class AutoAdapter extends LlmAdapter {
     let info: LlmResolvedModelInfo | undefined
     try {
       info = await this.ctx.llm.resolveModelInfo(choice.provider, choice.model, signal)
-    } catch {
+    } catch (error) {
+      if (isAutoAbortError(error, signal)) throw error
       info = undefined
     }
     if (this.cacheEpoch === epoch) {
