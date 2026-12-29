@@ -4,8 +4,9 @@
  * 判据全部打在**用户可见后果**上（目录里有没有、抛什么码、打了几次请求），
  * 不锁实现细节 —— 与 modelscope 的两份迁移规格同构。
  */
+import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { MarvisAdapter, marvisRetryAfterMs } from '../../src/marvis-adapter.js'
+import { MarvisAdapter, marvisRetryAfterMs, marvisTraceOf } from '../../src/marvis-adapter.js'
 import { MARVIS, MARVIS_FALLBACK_MODELS } from '../../src/marvis-product.js'
 import type { AccountPool } from '../../src/account-pool.js'
 import type { MarvisCredential } from '../../src/marvis.js'
@@ -980,5 +981,36 @@ describe('★★★ 工具键的接线层守卫（IKVL6C：判据必须打在 wi
     const first = (body.tools as unknown[])[0] as { type?: unknown; function?: { name?: unknown } }
     expect(first.type).toBe('function')
     expect(first.function?.name).toBe('read_file')
+  })
+})
+
+/**
+ * ⚠️ **对账头必须进错误文案**（GitHub #339 报障者要求，2026-12-29）。
+ *
+ * 背景：`4100406` 的文案原先只有「HTTP 403」，而报障者的会话日志里
+ * `x-tt-logid` / `x-request-id` / `x-dsa-trace-id` 全空 —— 因为我方**从未把响应头写进 `LlmError`**，
+ * 于是「多次 403 是否同一类风控」无法判断。
+ *
+ * 这里测的是**收集器本身**（纯函数）+ 一条源码接线闸门：走真适配器要绕过 marvis 的
+ * 凭证/uskey 前置链路，容易测成「别处先失败」的假绿（第一版本就踩了）。
+ */
+describe('Marvis 对账头收集器', () => {
+  it('★★ 存在时按序拼出、缺失时返回 undefined（不留空尾巴）', () => {
+    const withHeaders = new Headers({
+      'x-tt-logid': 'LOGID-abc123',
+      'x-request-id': 'REQ-9',
+      'server-timing': 'inner; dur=107',
+    })
+    const text = marvisTraceOf(withHeaders)
+    expect(text).toContain('x-tt-logid=LOGID-abc123')
+    expect(text).toContain('x-request-id=REQ-9')
+    expect(text).toContain('server-timing=inner; dur=107')
+    expect(marvisTraceOf(new Headers()), '一个都没有就返回 undefined').toBeUndefined()
+  })
+
+  it('★★ 接线闸门：非 2xx 的 LlmError 文案里必须拼上它', () => {
+    const src = readFileSync(new URL('../../src/marvis-adapter.ts', import.meta.url), 'utf8')
+    expect(src, '文案必须含「上游对账头」').toContain('上游对账头：')
+    expect(src).toMatch(/marvisTraceOf\(response\.headers\)/)
   })
 })

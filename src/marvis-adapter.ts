@@ -206,6 +206,35 @@ const MARVIS_EFFORT_NAMES: Readonly<Record<string, string>> = {
 }
 
 /** Marvis 适配器。 */
+/**
+ * 从非 2xx 响应头里捞出**能跟上游对账**的那几个（GitHub #339 报障者要求）。
+ *
+ * 背景：该报障者的会话日志里 `x-tt-logid` / `x-request-id` / `x-dsa-trace-id` **全是空的** ——
+ * 因为我们此前只把 `retry-after` 交给分类器，**其余响应头一条都没进 `LlmError`**，
+ * 于是「多次 403 是不是同一类风控」根本无法判断（`4100406` 的文案只有 `HTTP 403`）。
+ *
+ * ⚠️ 缺失是常态（不同 CDN 链路的头集合不同）⇒ **只拼存在的**，一个都没有就返回 undefined，
+ * 不进异常分支、不产生空尾巴。`trae-adapter` 里有一份同形实现（那边还多几个火山系头），
+ * 两处刻意各自维护：两家的头集合本来就不一样，抽公共层反而要加分支。
+ */
+export function marvisTraceOf(headers: Headers): string | undefined {
+  const parts: string[] = []
+  for (const key of [
+    'x-tt-logid',
+    'x-request-id',
+    'x-trace-id',
+    'x-dsa-trace-id',
+    'x-dsa-origin-status',
+    'x-alicdn-da-ups-status',
+    'server-timing',
+    'retry-after',
+  ]) {
+    const value = headers.get(key)
+    if (value !== null && value.length > 0) parts.push(`${key}=${value}`)
+  }
+  return parts.length === 0 ? undefined : parts.join(' ')
+}
+
 export class MarvisAdapter extends LlmAdapter {
   private readonly product: MarvisProduct
   private readonly options: MarvisAdapterOptions
@@ -563,8 +592,12 @@ export class MarvisAdapter extends LlmAdapter {
       // ⚠️ 额度必须用字面量 `'QUOTA_EXCEEDED'`（宿主 `QUOTA_EXCEEDED_CODE`
       //    的字面值是 `'QUOTA'`，客户端会把 message 换成「额度已用尽」）。
       const code = marvisErrorKindCode(info.kind)
+      const trace = marvisTraceOf(response.headers)
       throw new LlmError(
-        `marvis: HTTP ${response.status} — ${text.slice(0, 300)}`,
+        `marvis: HTTP ${response.status} — ${text.slice(0, 300)}`
+          // ⚠️ 对账头必须进文案（GitHub #339）：`4100406` 原先只剩「HTTP 403」，
+          //    报障者与我们都无法判断多次 403 是否同一类风控。
+          + (trace === undefined ? '' : `。上游对账头：${trace}`),
         code,
         {
           status: response.status,
