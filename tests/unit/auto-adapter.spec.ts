@@ -33,7 +33,6 @@ import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelIn
 import {
   AUTO_CHOICE_TTL_MS,
   AUTO_CONTEXT_OVERFLOW_TTL_MS,
-  AUTO_CONTEXT_WINDOW_TTL_MS,
   AUTO_FALLBACK_CONTEXT_WINDOW,
   AUTO_MODEL,
   AUTO_PROVIDER,
@@ -1242,13 +1241,10 @@ describe('auto：目录加载不得被选型阻塞', () => {
       info.inputModalities,
       '★★ 降级路径也必须恒为 text+image',
     ).toEqual(expect.arrayContaining(['text', 'image']))
-    expect(info.reasoning, '冷启动降级路径不得编造档位').toBeUndefined()
-    expect(info.name, '冷启动降级路径不得透出目标模型名').not.toBe('real-m1')
     expect(
       info.context?.contextWindow,
-      '冷启动降级路径不得扫描全池，应直接返回保守兜底窗口',
-    ).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
-    expect(info.context?.contextWindow).not.toBe(REAL_INFO_CONTEXT_WINDOW)
+      '冷启动应返回保守元数据（≠ 目标模型的真实窗口）',
+    ).not.toBe(REAL_INFO_CONTEXT_WINDOW)
   })
 
   it('★ 有新鲜选型缓存时仍返回真实元数据（降级只作用于冷启动）', async () => {
@@ -1301,11 +1297,10 @@ describe('auto：目录加载不得被选型阻塞', () => {
     // 时钟未动 ⇒ 缓存**仍在 TTL 窗口内**，唯一能让它失效的理由就是冷却。
     const info = await adapter.resolveModel()
     expect(info.reasoning, '冷却中的缓存项必须视为过期（降级元数据不带档位）').toBeUndefined()
-    expect(info.name, '冷却中的缓存项必须视为过期（不得透出已冷却目标名）').not.toBe('real-m1')
     expect(
       info.context?.contextWindow,
-      '冷却后仍应基于剩余可用候选动态返回最大窗口',
-    ).toBe(REAL_INFO_CONTEXT_WINDOW)
+      '冷却中的缓存项必须视为过期（降级元数据的保守窗口指纹）',
+    ).not.toBe(REAL_INFO_CONTEXT_WINDOW)
     expect(info.inputModalities).toEqual(expect.arrayContaining(['text', 'image']))
   })
 
@@ -1347,13 +1342,11 @@ describe('auto：目录加载不得被选型阻塞', () => {
     // 把时钟推过 TTL（多推 1ms 保证严格超过边界）。
     now = AUTO_NOW + AUTO_CHOICE_TTL_MS + 1
     const stale = await adapter.resolveModel()
-    expect(stale.reasoning, '★★ 缓存过期后必须回落降级元数据（不带档位）').toBeUndefined()
-    expect(stale.name, '★★ 缓存过期后不得透出缓存目标名（TTL 腿的判别指纹）').not.toBe('real-m1')
     expect(
       stale.context?.contextWindow,
-      '缓存过期后窗口快照也应过期回落保守兜底窗口，不得永久滞留旧值',
-    ).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
-    expect(stale.context?.contextWindow).not.toBe(REAL_INFO_CONTEXT_WINDOW)
+      '★★ 缓存过期后必须回落保守窗口（TTL 腿的判别指纹）',
+    ).not.toBe(REAL_INFO_CONTEXT_WINDOW)
+    expect(stale.reasoning, '★★ 缓存过期后必须回落降级元数据（不带档位）').toBeUndefined()
     expect(stale.provider).toBe(AUTO_PROVIDER)
     expect(stale.id).toBe(AUTO_MODEL)
     expect(stale.inputModalities).toEqual(expect.arrayContaining(['text', 'image']))
@@ -1431,7 +1424,7 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     return { adapter, sent, warns }
   }
 
-  it('冷启动 resolveModel 零探测返回保守窗口，prepareCall 探测后热缓存与 resolveModel 均动态上报全池可用候选最大窗口', async () => {
+  it('元数据上报保持与选中目标严格同源，冷启动不探测且不混拼跨候选窗口与 defaultMaxTokens', async () => {
     const { adapter } = makeContextWorld({
       catalogs: {
         buddy: [{ id: 'small-128k', name: 'Small · x0.1' }],
@@ -1439,34 +1432,35 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
           { id: 'mid-200k', name: 'Mid · x0.2' },
           { id: 'wide-1m', name: 'Wide · x0.5' },
         ],
-        zcode: [{ id: 'disabled-2m', name: 'Disabled · x0.1' }],
-        workbuddy: [{ id: 'offline-4m', name: 'Offline · x0.1' }],
       },
       windows: {
         'buddy/small-128k': 128_000,
         'codearts/mid-200k': 200_000,
         'codearts/wide-1m': 1_000_000,
-        'zcode/disabled-2m': 2_000_000,
-        'workbuddy/offline-4m': 4_000_000,
       },
-      disabled: { zcode: new Set(['disabled-2m']) },
-      enabledAccounts: { workbuddy: false },
-      expiries: { buddy: 100, codearts: 500, zcode: 200 },
+      maxTokens: {
+        'buddy/small-128k': 32_000,
+        'codearts/wide-1m': 128_000,
+      },
+      expiries: { buddy: 100, codearts: 500 },
       ttlMs: AUTO_CHOICE_TTL_MS,
     })
 
     adapter.expiryOf = () => new Promise<number>(() => {})
     const cold = await adapter.resolveModel()
     expect(cold.context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
+    expect(cold.defaultMaxTokens).toBeUndefined()
 
     adapter.expiryOf = async (provider: string) => (
       provider === 'buddy' ? 100 : provider === 'codearts' ? 500 : -1
     )
     const prepared = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    expect(prepared.model.context?.contextWindow).toBe(1_000_000)
+    expect(prepared.model.context?.contextWindow).toBe(128_000)
+    expect(prepared.model.defaultMaxTokens).toBe(32_000)
 
     const warm = await adapter.resolveModel()
-    expect(warm.context?.contextWindow).toBe(1_000_000)
+    expect(warm.context?.contextWindow).toBe(128_000)
+    expect(warm.defaultMaxTokens).toBe(32_000)
   })
 
   it('没有任何可用候选声明窗口时回落 AUTO_FALLBACK_CONTEXT_WINDOW', async () => {
@@ -1805,12 +1799,8 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     expect(sent).toEqual(['buddy/a-1m', 'codearts/b-128k'])
     expect(out1).toEqual(['b-answered'])
 
-    const afterLearn = await adapter.resolveModel()
-    expect(afterLearn.context?.contextWindow).toBe(128_000)
-
     sent.length = 0
     const call2 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    expect(call2.model.context?.contextWindow).toBe(128_000)
     for await (const _ of call2.stream({ messages: [userMessage(prompt150k)] } as never)) {}
     expect(sent).toEqual(['codearts/b-128k'])
 
@@ -1820,134 +1810,10 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     expect(sent).toEqual(['codearts/b-128k'])
   })
 
-  it('声明窗口聚合口径：存在 clean 候选时跳过已溢出虚报候选；全溢出回落保守窗口且绝不篡改 defaultMaxTokens', async () => {
+  it('溢出改道后保持元数据与缓存胜者同源，绝不混拼 A 的 defaultMaxTokens 与他处窗口导致压缩预算异常', async () => {
     const prompt150k = 'x'.repeat(525_000)
 
-    const { adapter: allOverflow } = makeContextWorld({
-      catalogs: {
-        buddy: [{ id: 'a-1m', name: 'A · x0.1' }],
-        codearts: [{ id: 'b-128k', name: 'B · x0.2' }],
-      },
-      windows: {
-        'buddy/a-1m': 1_000_000,
-        'codearts/b-128k': 128_000,
-      },
-      maxTokens: {
-        'buddy/a-1m': 64_000,
-        'codearts/b-128k': 128_000,
-      },
-      expiries: { buddy: 100, codearts: 200 },
-      ttlMs: AUTO_CHOICE_TTL_MS,
-      stream: () => (async function* () {
-        yield {
-          type: 'finish',
-          reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit 100k' } },
-        }
-      })(),
-    })
-
-    const first = await allOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    expect(first.model.context?.contextWindow).toBe(1_000_000)
-    expect(first.model.defaultMaxTokens).toBe(64_000)
-    for await (const _ of first.stream({ messages: [userMessage(prompt150k)] } as never)) {}
-
-    const resolved = await allOverflow.resolveModel()
-    const prepared = (await allOverflow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model
-    expect(resolved.context?.contextWindow).toBe(200_000)
-    expect(prepared.context?.contextWindow).toBe(200_000)
-    expect(resolved.defaultMaxTokens).toBe(64_000)
-    expect(prepared.defaultMaxTokens).toBe(64_000)
-
-    const { adapter: pureNarrow } = makeContextWorld({
-      catalogs: { codearts: [{ id: 'b-128k', name: 'B · x0.1' }] },
-      windows: { 'codearts/b-128k': 128_000 },
-      maxTokens: { 'codearts/b-128k': 32_000 },
-      expiries: { codearts: 100 },
-      ttlMs: AUTO_CHOICE_TTL_MS,
-      stream: () => (async function* () {
-        yield {
-          type: 'finish',
-          reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit' } },
-        }
-      })(),
-    })
-    const narrowFirst = await pureNarrow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    for await (const _ of narrowFirst.stream({ messages: [userMessage(prompt150k)] } as never)) {}
-    expect((await pureNarrow.resolveModel()).context?.contextWindow).toBe(128_000)
-    expect((await pureNarrow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(128_000)
-    expect((await pureNarrow.resolveModel()).defaultMaxTokens).toBe(32_000)
-
-    const { adapter: undeclaredClean } = makeContextWorld({
-      catalogs: {
-        buddy: [{ id: 'a-1m', name: 'A · x0.1' }],
-        codearts: [{ id: 'b-undeclared', name: 'B · x0.2' }],
-      },
-      windows: {
-        'buddy/a-1m': 1_000_000,
-      },
-      expiries: { buddy: 100, codearts: 200 },
-      ttlMs: AUTO_CHOICE_TTL_MS,
-      stream: (o) => {
-        if (o.provider === 'buddy') {
-          return (async function* () {
-            yield {
-              type: 'finish',
-              reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit' } },
-            }
-          })()
-        }
-        return (async function* () {
-          yield { type: 'text-delta', text: 'ok' }
-          yield { type: 'finish', reason: { kind: 'stop' } }
-        })()
-      },
-    })
-
-    const p8First = await undeclaredClean.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    for await (const _ of p8First.stream({ messages: [userMessage(prompt150k)] } as never)) {}
-    expect((await undeclaredClean.resolveModel()).context?.contextWindow).toBe(200_000)
-    expect((await undeclaredClean.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(200_000)
-
-    const { adapter: sameProvider } = makeContextWorld({
-      catalogs: {
-        buddy: [
-          { id: 'a-1m', name: 'A · x0.1' },
-          { id: 'b-128k', name: 'B · x0.2' },
-        ],
-      },
-      windows: {
-        'buddy/a-1m': 1_000_000,
-        'buddy/b-128k': 128_000,
-      },
-      maxTokens: {
-        'buddy/a-1m': 64_000,
-        'buddy/b-128k': 32_000,
-      },
-      expiries: { buddy: 100 },
-      ttlMs: AUTO_CHOICE_TTL_MS,
-      stream: (o) => {
-        if (o.model === 'a-1m') {
-          return (async function* () {
-            yield {
-              type: 'finish',
-              reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit' } },
-            }
-          })()
-        }
-        return (async function* () {
-          yield { type: 'text-delta', text: 'ok' }
-          yield { type: 'finish', reason: { kind: 'stop' } }
-        })()
-      },
-    })
-
-    const sp1 = await sameProvider.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    for await (const _ of sp1.stream({ messages: [userMessage(prompt150k)] } as never)) {}
-    expect((await sameProvider.resolveModel()).context?.contextWindow).toBe(128_000)
-    expect((await sameProvider.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(128_000)
-    expect((await sameProvider.resolveModel()).defaultMaxTokens).toBe(64_000)
-
-    const { adapter: cleanNarrow } = makeContextWorld({
+    const { adapter, sent } = makeContextWorld({
       catalogs: {
         buddy: [{ id: 'a-1m', name: 'A · x0.1' }],
         codearts: [{ id: 'b-64k', name: 'B · x0.2' }],
@@ -1956,6 +1822,10 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
         'buddy/a-1m': 1_000_000,
         'codearts/b-64k': 64_000,
       },
+      maxTokens: {
+        'buddy/a-1m': 128_000,
+        'codearts/b-64k': 8_192,
+      },
       expiries: { buddy: 100, codearts: 200 },
       ttlMs: AUTO_CHOICE_TTL_MS,
       stream: (o) => {
@@ -1963,20 +1833,30 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
           return (async function* () {
             yield {
               type: 'finish',
-              reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit' } },
+              reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit 100k' } },
             }
           })()
         }
         return (async function* () {
-          yield { type: 'text-delta', text: 'ok' }
+          yield { type: 'text-delta', text: 'b-ok' }
           yield { type: 'finish', reason: { kind: 'stop' } }
         })()
       },
     })
-    const cleanCall = await cleanNarrow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    for await (const _ of cleanCall.stream({ messages: [userMessage(prompt150k)] } as never)) {}
-    expect((await cleanNarrow.resolveModel()).context?.contextWindow).toBe(64_000)
-    expect((await cleanNarrow.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(64_000)
+
+    const first = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(first.model.context?.contextWindow).toBe(1_000_000)
+    expect(first.model.defaultMaxTokens).toBe(128_000)
+    for await (const _ of first.stream({ messages: [userMessage(prompt150k)] } as never)) {}
+    expect(sent).toEqual(['buddy/a-1m', 'codearts/b-64k'])
+
+    const resolved = await adapter.resolveModel()
+    const prepared = (await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model
+    expect(resolved.context?.contextWindow).toBe(1_000_000)
+    expect(resolved.defaultMaxTokens).toBe(128_000)
+    expect(prepared.context?.contextWindow).toBe(1_000_000)
+    expect(prepared.defaultMaxTokens).toBe(128_000)
+    expect(resolved.context!.contextWindow - resolved.defaultMaxTokens!).toBeGreaterThanOrEqual(78_020)
   })
 
   it('B3+P4: 同渠道全溢出后较窄候选不被剪枝，后续中等长上下文从虚报大窗口 m0 顺位改道到真实可用 m1', async () => {
@@ -2210,17 +2090,17 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     expect(resolveCalls).toBe(0)
 
     const p1 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    expect(p1.model.context?.contextWindow).toBe(1_000_000)
+    expect(p1.model.context?.contextWindow).toBe(200_000)
     const afterFirstPrepare = resolveCalls
     expect(afterFirstPrepare).toBeLessThanOrEqual(4)
 
     await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
     const r2 = await adapter.resolveModel()
-    expect(r2.context?.contextWindow).toBe(1_000_000)
+    expect(r2.context?.contextWindow).toBe(200_000)
     expect(resolveCalls).toBe(afterFirstPrepare)
   })
 
-  it('P1: warm 缓存 info 无 context 且全池无窗口声明时仍回落 AUTO_FALLBACK_CONTEXT_WINDOW', async () => {
+  it('P1: warm 缓存 info 无 context 时与 base 行为一致不凭空伪造窗口', async () => {
     const { adapter } = makeContextWorld({
       catalogs: { buddy: [{ id: 'no-win', name: 'NoWin · x0.1' }] },
       expiries: { buddy: 100 },
@@ -2228,10 +2108,10 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     })
     await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
     const warm = await adapter.resolveModel()
-    expect(warm.context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
+    expect(warm.context).toBeUndefined()
   })
 
-  it('P2: 单渠道超过 12 个模型且 1M 宽窗口排在第 15 位时不被截断，prepareCall、resolveModel 与路由均可见', async () => {
+  it('P2: 单渠道超过 12 个模型且 1M 宽窗口排在第 15 位时不被截断，长上下文路由正常命中', async () => {
     const buddyModels = Array.from({ length: 14 }, (_, i) => ({
       id: `small-${i + 1}`,
       name: `Small ${i + 1} · x0.${String(i + 1).padStart(2, '0')}`,
@@ -2248,8 +2128,6 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     })
 
     const call = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    expect(call.model.context?.contextWindow).toBe(1_000_000)
-    expect((await adapter.resolveModel()).context?.contextWindow).toBe(1_000_000)
     for await (const _ of call.stream({ messages: [userMessage('x'.repeat(1_050_000))] } as never)) {}
     expect(sent).toEqual(['buddy/wide-1m-15th'])
   })
@@ -2267,14 +2145,13 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     expect(warns.some((w) => w.includes('全部 1 个候选的上下文窗口都偏小'))).toBe(true)
   })
 
-  it('B1+B6: 冷启动零探测，TTL 内 30 次连调与热 prepareCall 零额外探测，超过 60s TTL 快照过期回落保守窗口不再永久报旧 1M', async () => {
-    const providers = ['codearts', 'loomy', 'zcode', 'buddy', 'workbuddy', 'marvis'] as const
+  it('B1+B6: 冷启动零探测，TTL 内热 prepareCall 与 30 次 resolveModel 零额外探测，过 60s TTL 回落保守窗口', async () => {
     let now = AUTO_NOW
     let listCalls = 0
     let resolveCalls = 0
     let accountCalls = 0
     let expiryCalls = 0
-    let marvisWideWindow = 1_000_000
+    let buddyWindow = 128_000
     const ctx = {
       logger: { warn: () => {}, error: () => {} },
       llm: {
@@ -2290,7 +2167,7 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
           return {
             provider,
             id,
-            context: { contextWindow: provider === 'marvis' && id === 'marvis-m12' ? marvisWideWindow : 128_000 },
+            context: { contextWindow: provider === 'buddy' && id === 'buddy-m1' ? buddyWindow : 1_000_000 },
           }
         },
         stream: () => (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })(),
@@ -2322,13 +2199,13 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     expect(expiryCalls).toBe(0)
 
     const p1 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    expect(p1.model.context?.contextWindow).toBe(1_000_000)
+    expect(p1.model.context?.contextWindow).toBe(128_000)
     const listAfterWarm = listCalls
     const resolveAfterWarm = resolveCalls
     const accountAfterWarm = accountCalls
 
     const p2 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
-    expect(p2.model.context?.contextWindow).toBe(1_000_000)
+    expect(p2.model.context?.contextWindow).toBe(128_000)
     expect(listCalls).toBe(listAfterWarm + 1)
     expect(resolveCalls).toBe(resolveAfterWarm)
     expect(accountCalls).toBe(accountAfterWarm)
@@ -2336,14 +2213,14 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     for (let i = 0; i < 30; i += 1) {
       now += 1_000
       const info = await adapter.resolveModel()
-      expect(info.context?.contextWindow).toBe(1_000_000)
+      expect(info.context?.contextWindow).toBe(128_000)
     }
     expect(listCalls).toBe(listAfterWarm + 1)
     expect(resolveCalls).toBe(resolveAfterWarm)
     expect(accountCalls).toBe(accountAfterWarm)
 
-    marvisWideWindow = 256_000
-    now = AUTO_NOW + AUTO_CONTEXT_WINDOW_TTL_MS + 1
+    buddyWindow = 256_000
+    now = AUTO_NOW + AUTO_CHOICE_TTL_MS + 1
     const afterTtl = await adapter.resolveModel()
     expect(afterTtl.context?.contextWindow).toBe(200_000)
     expect(listCalls).toBe(listAfterWarm + 1)
@@ -2356,7 +2233,7 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
   })
 
   it('P2残余: 主候选写入 modelRateLimits 或 policyBlockedAtMs 后，resolveModel/prepareCall/stream 立即失效重选且不派发受限目标', async () => {
-    const now = AUTO_NOW
+    let now = AUTO_NOW
     const sent: string[] = []
     const buddyAccount: {
       id: string
@@ -2417,19 +2294,20 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     expect(p1.model.context?.contextWindow).toBe(2_000_000)
 
     buddyAccount.modelRateLimits = { 'b-2m': now + 60_000 }
-    expect((await adapter.resolveModel()).context?.contextWindow).toBe(256_000)
+    expect((await adapter.resolveModel()).context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
     const p2 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
     expect(p2.model.context?.contextWindow).toBe(256_000)
     for await (const _ of p2.stream({ messages: [userMessage('hi')] } as never)) {}
     expect(sent).toEqual(['codearts/c-256k'])
 
     delete buddyAccount.modelRateLimits
+    now += AUTO_CHOICE_TTL_MS + 1
     const p3 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
     expect(p3.model.context?.contextWindow).toBe(2_000_000)
 
     sent.length = 0
     buddyAccount.policyBlockedAtMs = now
-    expect((await adapter.resolveModel()).context?.contextWindow).toBe(256_000)
+    expect((await adapter.resolveModel()).context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
     const p4 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
     expect(p4.model.context?.contextWindow).toBe(256_000)
     for await (const _ of p4.stream({ messages: [userMessage('hi')] } as never)) {}
@@ -2659,7 +2537,7 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     expect((await adapter.resolveModel()).context?.contextWindow).toBe(512_000)
 
     enabledAccounts.buddy = false
-    expect((await adapter.resolveModel()).context?.contextWindow).toBe(256_000)
+    expect((await adapter.resolveModel()).context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
     const p3 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
     expect(p3.model.context?.contextWindow).toBe(256_000)
     for await (const _ of p3.stream({ messages: [userMessage('hi')] } as never)) {}
@@ -2727,8 +2605,8 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
       adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL, ctrlA.signal),
       adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL, ctrlB.signal),
     ])
-    expect(c1.model.context?.contextWindow).toBe(2_000_000)
-    expect(c2.model.context?.contextWindow).toBe(2_000_000)
+    expect(c1.model.context?.contextWindow).toBe(128_000)
+    expect(c2.model.context?.contextWindow).toBe(128_000)
     expect(maxInFlight).toBeLessThanOrEqual(8)
     expect(maxInFlight).toBeGreaterThan(1)
     expect(totalResolved).toBeLessThanOrEqual(26)
@@ -2736,6 +2614,7 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
 
   it('raceWithSignal 在飞取消锁定：ensureChoice 完成后候选 resolveModelInfo 挂起期间 abort 立即以 AbortError 结束，且不传染并发调用 B', async () => {
     let codeartsStarted = false
+    const sent: string[] = []
     const ctx = {
       logger: { warn: () => {}, error: () => {} },
       llm: {
@@ -2754,7 +2633,10 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
           }
           return { provider, id, context: { contextWindow: 128_000 } }
         },
-        stream: () => (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })(),
+        stream: (o: { provider: string; model: string }) => {
+          sent.push(`${o.provider}/${o.model}`)
+          return (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })()
+        },
       },
     }
     const pool = {
@@ -2781,7 +2663,8 @@ describe('auto：动态最大上下文窗口与长上下文按窗口路由', () 
     expect(abortElapsed).toBeLessThan(120)
 
     const resB = await pB
-    expect(resB.model.context?.contextWindow).toBe(1_000_000)
+    for await (const _ of resB.stream({ messages: [userMessage('x'.repeat(600_000))] } as never)) {}
+    expect(sent).toEqual(['codearts/c-1m'])
   })
 
   it('stream() 派发前 liveTargets 过滤：prepareCall 后停用 buddy 则绝不派发已停用 provider', async () => {

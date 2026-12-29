@@ -98,16 +98,7 @@ export const AUTO_FALLBACK_CONTEXT_WINDOW = 200_000
 
 export const AUTO_CONTEXT_OVERFLOW_TTL_MS = 10 * 60_000
 
-export const AUTO_CONTEXT_WINDOW_TTL_MS = AUTO_CHOICE_TTL_MS
-
 const AUTO_RESOLVE_CONCURRENCY = 8
-
-interface ReportedWindowSummary {
-  readonly cleanWidest: number | undefined
-  readonly declaredWidest: number | undefined
-  readonly hasOverflow: boolean
-  readonly window: number | undefined
-}
 
 interface PoolAccountLike {
   readonly id?: string
@@ -133,43 +124,6 @@ function isAccountEntryAvailableFor(
 
 function isPositiveWindow(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
-}
-
-function maxPositiveWindow(...values: ReadonlyArray<number | undefined>): number | undefined {
-  let widest: number | undefined
-  for (const value of values) {
-    if (isPositiveWindow(value) && (widest === undefined || value > widest)) widest = value
-  }
-  return widest
-}
-
-function resolveSummaryWindow(
-  cleanWidest: number | undefined,
-  declaredWidest: number | undefined,
-  hasOverflow: boolean,
-): number | undefined {
-  if (cleanWidest !== undefined) return cleanWidest
-  if (hasOverflow) {
-    return declaredWidest !== undefined && declaredWidest < AUTO_FALLBACK_CONTEXT_WINDOW
-      ? declaredWidest
-      : AUTO_FALLBACK_CONTEXT_WINDOW
-  }
-  return undefined
-}
-
-function mergeWindowSummaries(
-  a: ReportedWindowSummary,
-  b: ReportedWindowSummary,
-): ReportedWindowSummary {
-  const cleanWidest = maxPositiveWindow(a.cleanWidest, b.cleanWidest)
-  const declaredWidest = maxPositiveWindow(a.declaredWidest, b.declaredWidest)
-  const hasOverflow = a.hasOverflow || b.hasOverflow
-  return {
-    cleanWidest,
-    declaredWidest,
-    hasOverflow,
-    window: resolveSummaryWindow(cleanWidest, declaredWidest, hasOverflow),
-  }
 }
 
 function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -366,19 +320,9 @@ export class AutoAdapter extends LlmAdapter {
    */
   private zeroOutputCooldowns: ZeroOutputCooldownMap = new Map()
   private readonly contextOverflowByCandidate = new Map<string, { tokens: number; at: number }>()
-  private readonly knownExpiryByProvider = new Map<string, { expiry: number; at: number }>()
   private readonly lastEnabledAccountsByProvider = new Map<string, string>()
   private cacheEpoch = 0
   private readonly eventDisposers: Array<() => void> = []
-  private probedCandidatesCache: {
-    at: number
-    epoch: number
-    candidates: ReadonlyArray<{
-      provider: string
-      model: string
-      contextWindow?: number
-    }>
-  } | undefined
   private rankedTargetsCache: {
     at: number
     epoch: number
@@ -429,8 +373,6 @@ export class AutoAdapter extends LlmAdapter {
     this.cacheEpoch += 1
     this.cached = undefined
     this.cachedInfo = undefined
-    this.knownExpiryByProvider.clear()
-    this.probedCandidatesCache = undefined
     this.rankedTargetsCache = undefined
     this.rankedTargetsInFlight = undefined
     this.modelCapabilityCache.clear()
@@ -640,29 +582,14 @@ export class AutoAdapter extends LlmAdapter {
    * `TS2554: Expected 0 arguments, but got 3`。
    */
   async resolveModel(): Promise<LlmResolvedModelInfo> {
-    const now = this.now()
     this.syncEnabledAccountsState()
     const resolved = this.cachedChoiceFresh()
-    const poolSummary = this.snapshotReportedWindow(now)
     if (resolved?.info !== undefined) {
-      const cachedCandidate = this.isProviderKnownUnusable(resolved.choice.provider, now)
-        ? []
-        : [{
-            provider: resolved.choice.provider,
-            model: resolved.choice.model,
-            ...(isPositiveWindow(resolved.info.context?.contextWindow)
-              ? { contextWindow: resolved.info.context.contextWindow }
-              : {}),
-          }]
-      const cachedSummary = this.aggregateReportedWindow(cachedCandidate, now)
-      const merged = mergeWindowSummaries(poolSummary, cachedSummary)
-      const effectiveWindow = merged.window ?? AUTO_FALLBACK_CONTEXT_WINDOW
       return {
         ...resolved.info,
         provider: AUTO_PROVIDER,
         id: AUTO_MODEL,
         inputModalities: ['text', 'image'],
-        context: { contextWindow: effectiveWindow },
       }
     }
     return {
@@ -671,7 +598,7 @@ export class AutoAdapter extends LlmAdapter {
       name: AUTO_MODEL_INFO.name,
       ...(AUTO_MODEL_INFO.description === undefined ? {} : { description: AUTO_MODEL_INFO.description }),
       inputModalities: ['text', 'image'],
-      context: { contextWindow: poolSummary.window ?? AUTO_FALLBACK_CONTEXT_WINDOW },
+      context: { contextWindow: AUTO_FALLBACK_CONTEXT_WINDOW },
     }
   }
 
@@ -703,18 +630,7 @@ export class AutoAdapter extends LlmAdapter {
         )
       }
 
-      const now = this.now()
-      const rankedSummary = this.aggregateReportedWindow(rankedTargets, now)
       const baseModelInfo = info === undefined ? await this.resolveModel() : info
-      const baseSummary = this.aggregateReportedWindow([{
-        provider: choice.provider,
-        model: choice.model,
-        ...(isPositiveWindow(baseModelInfo.context?.contextWindow)
-          ? { contextWindow: baseModelInfo.context.contextWindow }
-          : {}),
-      }], now)
-      const merged = mergeWindowSummaries(rankedSummary, baseSummary)
-      const effectiveWindow = merged.window ?? AUTO_FALLBACK_CONTEXT_WINDOW
 
       return {
         model: {
@@ -724,7 +640,6 @@ export class AutoAdapter extends LlmAdapter {
           name: `Auto（临期优先）· ${choice.provider}`,
           description: `自动选择积分最快作废的 provider；本次选中 ${choice.provider}（模型 ${choice.model}）。`,
           inputModalities: ['text', 'image'],
-          context: { contextWindow: effectiveWindow },
         },
         stream: (options: GenerateOptions) => {
           const estimatedTokens = estimateAggregateInputTokens(options)
@@ -793,7 +708,6 @@ export class AutoAdapter extends LlmAdapter {
         .join(',')
       const prev = this.lastEnabledAccountsByProvider.get(provider)
       if (prev !== undefined && prev !== enabledKey) {
-        this.knownExpiryByProvider.delete(provider)
         changed = true
       }
       this.lastEnabledAccountsByProvider.set(provider, enabledKey)
@@ -801,21 +715,6 @@ export class AutoAdapter extends LlmAdapter {
     if (changed && this.options.expiryProbe === undefined) {
       this.expiryProbeInstance = undefined
     }
-  }
-
-  private rememberProviderExpiry(provider: string, expiry: number): void {
-    this.knownExpiryByProvider.set(provider, { expiry, at: this.now() })
-  }
-
-  private isProviderKnownUnusable(provider: string, now: number): boolean {
-    const remembered = this.knownExpiryByProvider.get(provider)
-    if (remembered === undefined) return false
-    const ttl = this.options.ttlMs ?? AUTO_CHOICE_TTL_MS
-    if (ttl > 0 && now - remembered.at >= ttl) {
-      this.knownExpiryByProvider.delete(provider)
-      return false
-    }
-    return remembered.expiry === UNUSABLE
   }
 
   private async resolveModelCapability(
@@ -940,7 +839,6 @@ export class AutoAdapter extends LlmAdapter {
           expiry = UNUSABLE
         }
       }
-      if (this.cacheEpoch === epoch) this.rememberProviderExpiry(provider, expiry)
       if (expiry === UNUSABLE && provider !== mainTarget.provider) continue
       providerExpiries.push({ provider, expiry: expiry === UNUSABLE ? NEVER : expiry, order: index })
     }
@@ -996,15 +894,6 @@ export class AutoAdapter extends LlmAdapter {
 
     if (this.cacheEpoch === epoch) {
       const doneAt = this.now()
-      this.probedCandidatesCache = {
-        at: doneAt,
-        epoch,
-        candidates: out.map((target) => ({
-          provider: target.provider,
-          model: target.model,
-          ...(isPositiveWindow(target.contextWindow) ? { contextWindow: target.contextWindow } : {}),
-        })),
-      }
       const ttl = this.options.ttlMs ?? AUTO_CHOICE_TTL_MS
       if (ttl > 0) {
         this.rankedTargetsCache = {
@@ -1038,7 +927,6 @@ export class AutoAdapter extends LlmAdapter {
   }
 
   private async dispatchTargetOf(choice: AutoChoice, signal?: AbortSignal): Promise<DispatchTarget> {
-    const epoch = this.cacheEpoch
     let expiryAt: number | undefined
     try {
       expiryAt = await this.expiryOf(choice.provider, signal)
@@ -1047,7 +935,6 @@ export class AutoAdapter extends LlmAdapter {
       if (isAutoAbortError(error, signal)) throw error
       expiryAt = undefined
     }
-    if (expiryAt !== undefined && this.cacheEpoch === epoch) this.rememberProviderExpiry(choice.provider, expiryAt)
     const usableExpiry = typeof expiryAt === 'number' && Number.isFinite(expiryAt) && expiryAt !== UNUSABLE
       ? expiryAt
       : undefined
@@ -1083,7 +970,6 @@ export class AutoAdapter extends LlmAdapter {
     }
     const parts: string[] = []
     for (const provider of AUTO_PROVIDERS) {
-      const unusable = this.isProviderKnownUnusable(provider, now) ? '1' : '0'
       let accounts = '*'
       let rateLimits = ''
       if (typeof pool.listAccountsByProvider === 'function') {
@@ -1114,7 +1000,7 @@ export class AutoAdapter extends LlmAdapter {
       const disabled = typeof pool.disabledModelsFor === 'function'
         ? Array.from(pool.disabledModelsFor(provider)).sort().join(',')
         : ''
-      parts.push(`${provider}:${unusable}:${accounts}:${disabled}:${rateLimits}`)
+      parts.push(`${provider}:${accounts}:${disabled}:${rateLimits}`)
     }
     const cooldowns: string[] = []
     for (const [key, until] of this.zeroOutputCooldowns.entries()) {
@@ -1127,51 +1013,6 @@ export class AutoAdapter extends LlmAdapter {
     }
     overflows.sort()
     return `${parts.join('|')}#${cooldowns.join(',')}#${overflows.join(',')}`
-  }
-
-  private snapshotReportedWindow(now: number): ReportedWindowSummary {
-    const snapshot = this.probedCandidatesCache
-    if (snapshot === undefined) {
-      return { cleanWidest: undefined, declaredWidest: undefined, hasOverflow: false, window: undefined }
-    }
-    const ttl = this.options.ttlMs !== undefined && this.options.ttlMs > 0
-      ? this.options.ttlMs
-      : AUTO_CONTEXT_WINDOW_TTL_MS
-    if (snapshot.epoch !== this.cacheEpoch || now - snapshot.at >= ttl) {
-      this.probedCandidatesCache = undefined
-      return { cleanWidest: undefined, declaredWidest: undefined, hasOverflow: false, window: undefined }
-    }
-    const filtered = snapshot.candidates.filter((candidate) => (
-      this.providerModelAvailableSync(candidate.provider, candidate.model, now)
-      && !this.isProviderKnownUnusable(candidate.provider, now)
-      && !this.options.accountPool.disabledModelsFor(candidate.provider).has(candidate.model)
-      && !isTargetCoolingDown(this.zeroOutputCooldowns, candidate.provider, candidate.model, now)
-    ))
-    return this.aggregateReportedWindow(filtered, now)
-  }
-
-  private aggregateReportedWindow(
-    candidates: ReadonlyArray<{ provider: string; model: string; contextWindow?: number }>,
-    now: number,
-  ): ReportedWindowSummary {
-    let cleanWidest: number | undefined
-    let declaredWidest: number | undefined
-    let hasOverflow = false
-    for (const candidate of candidates) {
-      declaredWidest = maxPositiveWindow(declaredWidest, candidate.contextWindow)
-      const overflowTokens = this.runtimeOverflowTokens(candidate.provider, candidate.model, now)
-      if (overflowTokens === undefined) {
-        cleanWidest = maxPositiveWindow(cleanWidest, candidate.contextWindow)
-      } else {
-        hasOverflow = true
-      }
-    }
-    return {
-      cleanWidest,
-      declaredWidest,
-      hasOverflow,
-      window: resolveSummaryWindow(cleanWidest, declaredWidest, hasOverflow),
-    }
   }
 
   private exceedsStaticWindow(target: DispatchTarget, estimatedTokens: number): boolean {
@@ -1610,11 +1451,9 @@ export class AutoAdapter extends LlmAdapter {
     exclude?: ReadonlySet<string>,
   ): Promise<AutoChoice | undefined> {
     const now = this.options.now?.() ?? Date.now()
-    const epoch = this.cacheEpoch
     const entries: Array<readonly [string, number]> = []
     for (const provider of AUTO_PROVIDERS) {
       let expiry = await this.expiryOf(provider, signal)
-      if (this.cacheEpoch === epoch) this.rememberProviderExpiry(provider, expiry)
       if (expiry !== UNUSABLE && modelOf !== undefined) {
         // 目录空/全关 ⇒ 退出候选（不可调用），与「不可用」同等对待。
         const model = await modelOf(provider)
