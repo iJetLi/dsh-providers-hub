@@ -1,3 +1,4 @@
+import { installContextSettings } from './context-settings.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { guardedLobsteraiFetch } from './lobsterai-safety.js'
 import { LlmError } from './llm-error-compat.js'
@@ -1456,6 +1457,9 @@ export function apply(ctx: Context): void {
   // 本插件自带 Jet Hub 设置页，关闭 0.1.7 起由 Config schema 反渲染的自动表单
   // （老契约没有 configure()，静默跳过）。
   suppressAutoSettingsPage(ctx)
+  try { installContextSettings(ctx) } catch (error) {
+    ctx.logger.warn('[jet-hub] 上下文设置加载失败，继续使用提供商默认值', error)
+  }
 
   // provider 配置命名空间的注册**只在老契约（≤0.1.6）下执行**：
   // 那时 `settings.register` 可用，十二个 namespace 分别对应 codearts 路由、

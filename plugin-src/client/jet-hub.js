@@ -1,3 +1,4 @@
+import { ContextSection } from './context-section.js'
 import * as React from 'react';
 import { AggregateAliases, AliasDialog, useAliasManager } from './aggregate-aliases.js';
 import { aliasSourceBadgeOf, dropNeedsPreview, hasOverrides } from './aggregate-alias-logic.js';
@@ -14706,6 +14707,7 @@ export function JetHubPage({ rpcCall }) {
                   });
                 },
               }, '打开供应商开关'))),
+          React.createElement(ContextSection, { providers: PROVIDERS, rpcCall }),
           // ①b 网络与代理（原顶栏 /settings 页迁移至设置弹窗内）
           React.createElement(NetworkProxySettingsSection, {
             rpcCall,

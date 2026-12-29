@@ -1,3 +1,4 @@
+import { settingsFor, type Budget } from './context-settings.js'
 /**
  * Jet Hub 多账号管理的 RPC 端点注册。
  *
@@ -5668,6 +5669,26 @@ function registerJetHubEndpoints(
     if (method.startsWith('minimaxintl.')) {
       const handled = await handleMinimaxIntlRpc(ctx, pool, method, payload)
       if (handled !== undefined) return handled
+    }
+    if (['context.list', 'context.save', 'context.reset'].includes(method)) {
+      const store = settingsFor(ctx)
+      if (!store) return { ok: false, error: { code: 'bad-request', message: '当前宿主无法读取上下文设置' } }
+      try {
+        if (method !== 'context.list') {
+          const rule = payload as Budget
+          if (method === 'context.save') {
+            if (!modelAdapters || !Object.hasOwn(modelAdapters, rule.provider)) throw Error('未知渠道')
+            const adapter = modelAdapters[rule.provider] as { resolveModel?: (p: string, m: string) => Promise<{context?: {contextWindow?: number}}> }
+            const info = await adapter.resolveModel?.(rule.provider, rule.model)
+            const capacity = info?.context?.contextWindow
+            if (!capacity || rule.window > capacity) throw Error(capacity ? '超出模型窗口 ' + capacity : '该模型没有可核实的窗口容量')
+          }
+          store.save(rule, method === 'context.reset')
+        }
+        return { ok: true, value: { rules: store.rules, status: store.status } }
+      } catch (e) {
+        return { ok: false, error: { code: 'bad-request', message: e instanceof Error ? e.message : '设置失败' } }
+      }
     }
     if (method.startsWith('network.')) {
       const settings = await handleNetworkSettingsRpc(pool, method, payload)

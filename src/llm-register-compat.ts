@@ -1,3 +1,4 @@
+import { withContextSettings } from './context-settings.js'
 /**
  * `ctx.llm` 适配器注册的**重启幂等**包装。
  *
@@ -500,7 +501,7 @@ export function registerAdapterIdempotent(
     }
   }
   try {
-    return llm.registerAdapter(providers, target)
+    return llm.registerAdapter(providers, withContextSettings(llm, target))
   } catch (error) {
     if (!isDuplicateRegistrationError(error)) throw error
     warn?.(
