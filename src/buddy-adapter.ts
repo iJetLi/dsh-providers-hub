@@ -1,3 +1,5 @@
+import { setTimeout as waitForBuddy } from 'node:timers/promises'
+import { fitBuddyBody, BUDDY_BODY_LIMIT, HISTORY_IMAGE, batchToolImages } from './buddy-body.js'
 /**
  * buddy (腾讯 CodeBuddy) LlmAdapter
  *
@@ -2270,6 +2272,10 @@ function userContentParts(
         continue
       }
       hasImage = true
+      if (HISTORY_IMAGE in block) {
+        parts.push({ type: HISTORY_IMAGE })
+        continue
+      }
       const url = block.attachment?.attachmentId === undefined
         ? undefined
         : imageUrls.get(String(block.attachment.attachmentId))
@@ -2330,6 +2336,7 @@ function collectImages(content: readonly unknown[], refs: Map<string, unknown>):
       // ATTACHMENT_NOT_FOUND 让整轮失败；② 字节尚存时也会被原样重传，折叠
       // 等于没生效。DSH 官方适配器同此纪律（先 projectOffloadedImages 再读）。
       if ((block as { offloaded?: unknown }).offloaded === true) continue
+      if (HISTORY_IMAGE in block) continue
       refs.set(block.attachment.attachmentId, block.attachment)
       continue
     }
@@ -3261,8 +3268,10 @@ export class BuddyAdapter extends LlmAdapter {
     // 2. 序列化消息
     // 图片：读原始字节并以内联 data URL 发出——这是 CodeBuddy 唯一接受的
     // 图片形态（{type:'image'} 会被服务端 400 拒绝）。
+    const prepareStart = performance.now()
+    const wireHistory = this.product.id === 'buddy' ? batchToolImages(options.messages) : options.messages
     const imageRefs = new Map<string, unknown>()
-    for (const message of options.messages) {
+    for (const message of wireHistory) {
       if (Array.isArray(message.content)) collectImages(message.content, imageRefs)
     }
     let imageUrls: Map<string, string> | undefined
@@ -3337,7 +3346,7 @@ export class BuddyAdapter extends LlmAdapter {
         imageUrls.set(id, `data:${image.mediaType};base64,${Buffer.from(image.data).toString('base64')}`)
       }
     }
-    const messages = serializeMessages(options.messages, imageUrls, this.product.id)
+    const messages = serializeMessages(wireHistory, imageUrls, this.product.id)
     if (options.system !== undefined && options.system.length > 0) {
       // ⚠️ 这条是 `serializeMessages` 之外的**第四个**产出点：`options.system`
       // 不经过那个函数，漏掉它等于「走 messages 的会话被救了、走 system 的会话照样被拦」。
@@ -3483,10 +3492,41 @@ export class BuddyAdapter extends LlmAdapter {
     }
     const maxTokens = plan.maxTokens
     if (maxTokens !== undefined) bodyObj.max_tokens = maxTokens
-    const body = JSON.stringify(bodyObj)
+    const limited = this.product.id === 'buddy'
+    let body = limited ? fitBuddyBody(bodyObj, messages, BUDDY_BODY_LIMIT) : JSON.stringify(bodyObj)
+    const trace = limited && imageRefs.size > 0
+    if (trace) console.info('[buddy] prepareMs=%d attachmentReads=%d bytes=%d', Math.round(performance.now() - prepareStart), imageRefs.size, Buffer.byteLength(body))
+    let reduced = false
+    const sendBudgeted = async (credential: BuddyCredential): Promise<Response> => {
+      for (;;) {
+        let rejected: Response | undefined
+        try {
+          const sent = performance.now()
+          const result = await this.send(credential, body, options, currentAccountId)
+          if (trace) console.info('[buddy] headerMs=%d status=%d', Math.round(performance.now() - sent), result.status)
+          if (!limited || result.status !== 413 || reduced || result.headers.has('retry-after')) return result
+          rejected = result
+        } catch (err) {
+          if (!limited || options.signal?.aborted || !/NGHTTP2_ENHANCE_YOUR_CALM/.test(errorMessage(err))) throw err
+          if (reduced || Buffer.byteLength(body) < 1024 * 1024) {
+            throw new LlmError(`${this.product.id}: NGHTTP2_ENHANCE_YOUR_CALM，已停止自动重发，请稍后重试。`, 'UPSTREAM', {cause: err as Error})
+          }
+        }
+        const smaller = fitBuddyBody(bodyObj, messages, Math.floor(Buffer.byteLength(body) / 2), true)
+        if (!smaller) {
+          if (rejected) return rejected
+          throw new LlmError(`${this.product.id}: NGHTTP2_ENHANCE_YOUR_CALM，无法继续缩小请求，请稍后重试。`, 'UPSTREAM')
+        }
+        reduced = true
+        body = smaller
+        if (rejected) await rejected.body?.cancel().catch(() => {})
+        else await waitForBuddy(3000, undefined, {signal: options.signal})
+        options.signal?.throwIfAborted()
+      }
+    }
 
     // 4. 发送请求（401/403 时刷新当前账号一次，仍失败则换号重试）
-    let response = await this.send(credential, body, options, currentAccountId)
+    let response = await sendBudgeted(credential)
     if (!response.ok && (response.status === 401 || response.status === 403)) {
       // ⚠️ 腾讯侧的安全策略拦截（`code:11140`）**也回 HTTP 403**。实测确认它是
       // **账号级**拦截（同一请求体在池里 7 个账号上「2 通 4 拦 1 限流」），因此
@@ -3601,7 +3641,7 @@ export class BuddyAdapter extends LlmAdapter {
       }
       if (refreshedCredential !== undefined && refreshedCredential.access_token.length > 0) {
         credential = refreshedCredential
-        response = await this.send(credential, body, options, currentAccountId)
+        response = await sendBudgeted(credential)
         if (response.ok) {
           yield* this.consumeSse(response, options, currentAccountId)
           return
@@ -3638,7 +3678,7 @@ export class BuddyAdapter extends LlmAdapter {
           rotated = true
           credential = next.credential
           currentAccountId = next.entry.id
-          response = await this.send(credential, body, options, currentAccountId)
+          response = await sendBudgeted(credential)
           if (response.ok) {
             yield* this.consumeSse(response, options, currentAccountId)
             return
@@ -3856,7 +3896,7 @@ export class BuddyAdapter extends LlmAdapter {
             triedPolicy.add(next.entry.id)
             credential = next.credential
             currentAccountId = next.entry.id
-            response = await this.send(credential, body, options, currentAccountId)
+            response = await sendBudgeted(credential)
             if (response.ok) {
               yield* this.consumeSse(response, options, currentAccountId)
               return
@@ -4030,7 +4070,7 @@ export class BuddyAdapter extends LlmAdapter {
             + `—— 不换号、不写限流标记：饱和是模型级，池里其它账号会撞同一堵墙`,
           )
           await sleepMs(waitMs)
-          response = await this.send(credential, body, options, currentAccountId)
+          response = await sendBudgeted(credential)
           if (response.ok) {
             yield* this.consumeSse(response, options, currentAccountId)
             return
@@ -4187,7 +4227,7 @@ export class BuddyAdapter extends LlmAdapter {
           tried.add(next.entry.id)
           credential = next.credential
           currentAccountId = next.entry.id
-          response = await this.send(credential, body, options, currentAccountId)
+          response = await sendBudgeted(credential)
           if (response.ok) {
             yield* this.consumeSse(response, options, currentAccountId)
             return
@@ -4600,6 +4640,7 @@ export class BuddyAdapter extends LlmAdapter {
     // 首 token 与 chunk 间超时分阶段使用：第一次读取用 firstTokenTimeout，
     // 收到首 chunk 后切换为 chunkTimeout 并在每次成功读取后重置。没有这层
     // 保护时，半开的 SSE 连接会让 read() 永久挂起，会话卡死在"运行中"。
+    const streamStart = performance.now()
     let firstTokenReceived = false
 
     try {
@@ -4610,7 +4651,10 @@ export class BuddyAdapter extends LlmAdapter {
           const timeoutMs = firstTokenReceived ? resolveChunkTimeoutMs() : resolveFirstTokenTimeoutMs()
           const phase = firstTokenReceived ? 'chunk' : 'first-token'
           result = await readWithIdleTimeout(reader, timeoutMs, 'buddy', options.signal, phase)
-          if (!result.done) firstTokenReceived = true
+          if (!result.done && !firstTokenReceived) {
+            if (this.product.id === 'buddy') console.info('[buddy] firstSseMs=%d', Math.round(performance.now() - streamStart))
+            firstTokenReceived = true
+          }
         } catch (error) {
           if (options.signal?.aborted) throw error
           if (error instanceof LlmError) throw error

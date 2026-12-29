@@ -545,7 +545,11 @@ export function makeReadImageRequest(ctx: Context) {
     } | undefined
     if (attachments?.readImageRequest === undefined) return undefined
     try {
-      const projected = await attachments.readImageRequest(attachment as never, target as never)
+      const projected = await attachments.readImageRequest(attachment as never, {
+        ...target,
+        maxImageBytes: target.maxBytes,
+        imageTargetBytes: Math.max(1, Math.floor(target.maxBytes * 0.85)),
+      } as never)
       const mediaType = projected.mediaType ?? projected.attachment?.mediaType
       if (mediaType === undefined) return undefined
       return { data: projected.data, mediaType }
