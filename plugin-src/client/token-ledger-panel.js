@@ -375,6 +375,16 @@ export function ledgerEntryModelText(entry) {
   return provider + '/' + model;
 }
 
+export function ledgerProviderLabel(provider, resolveLabel) {
+  if (typeof provider !== 'string' || provider.length === 0) return '';
+  if (typeof resolveLabel === 'function') {
+    const resolved = resolveLabel(provider);
+    if (typeof resolved === 'string' && resolved.length > 0 && resolved !== provider) return resolved;
+  }
+  if (provider === 'jet-hub-auto') return 'Jet Hub 自动（临期优先）';
+  return provider;
+}
+
 /**
  * 汇总卡片头：渠道名 + 请求计数。
  *

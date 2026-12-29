@@ -279,6 +279,14 @@ const HISTORY_WITH_ACCOUNTS = {
           totals: { requests: 3, totalTokens: 120 },
           models: [{ model: 'dfmodel', requests: 3, totalTokens: 120 }],
         }],
+      }, {
+        provider: 'buddy',
+        totals: { requests: 1, totalTokens: 10 },
+        accounts: [],
+      }, {
+        provider: 'workbuddy',
+        totals: { requests: 1, totalTokens: 10 },
+        accounts: [],
       }],
     }],
   }],
@@ -332,6 +340,40 @@ describe('★ Token 面板按账号归档 · 接线层行为守卫', () => {
     // 不许多调：同一 provider 只拉一次（否则切窗口/翻页会把凭据重读一遍）。
     expect(providers.filter((p) => p === 'qodercn')).toHaveLength(1)
     expect(providers.filter((p) => p === 'workbuddy')).toHaveLength(1)
+  })
+
+  it('★★★ 实时汇总卡 provider 行显示设置页渠道名，title 保留原始 id', async () => {
+    const snapshot = {
+      channels: [{
+        channel: 'direct',
+        totals: { requests: 3, totalTokens: 30 },
+        providers: [
+          { provider: 'buddy', totals: { requests: 1, totalTokens: 10 }, accounts: [] },
+          { provider: 'workbuddy', totals: { requests: 1, totalTokens: 10 }, accounts: [] },
+          { provider: 'qodercn', totals: { requests: 1, totalTokens: 10 }, accounts: [] },
+        ],
+      }],
+      totals: { requests: 3, totalTokens: 30 },
+      entries: [
+        { ts: 1_794_284_557_890, channel: 'direct', provider: 'buddy', model: 'glm-5.3', accountId: 'buddy-1', usageReported: true, inputTokens: 5, outputTokens: 5 },
+      ],
+    }
+    const rpcCall = async (method: string): Promise<unknown> => {
+      if (method === 'usage.tokenLedger') return { snapshot }
+      if (method === 'usage.tokenLedgerHistory') return { history: [], totals: { requests: 0, totalTokens: 0 } }
+      if (method === 'account.list') return { accounts: [] }
+      return {}
+    }
+    await renderPanel(rpcCall)
+    const names = findAll((node) => node.props?.className === 'dim-jh-ledgerProviderName')
+    const pairs = names.map((node) => [textsIn([node]).join(''), node.props?.title])
+    expect(pairs).toContainEqual(['CodeBuddy (腾讯)', 'buddy'])
+    expect(pairs).toContainEqual(['WorkBuddy (国际版)', 'workbuddy'])
+    expect(pairs).toContainEqual(['Qoder', 'qodercn'])
+    const texts = names.map((node) => textsIn([node]).join(''))
+    expect(texts).not.toContain('buddy')
+    expect(texts).not.toContain('workbuddy')
+    expect(texts).not.toContain('qodercn')
   })
 
   it('★★ 账号层显示**名字**（nickname 优先，其次 accountName），不是裸 id', async () => {
@@ -621,11 +663,15 @@ describe('★ Token 面板按账号归档 · 接线层行为守卫', () => {
       inCard.filter((node) => node.props?.className === 'dim-jh-ledgerProvider').length,
       '历史树里 provider 行必须存在（不许套账号色块 —— 那正是 2026-11-11 用户报障的形态）',
     ).toBeGreaterThan(0)
-    expect(
-      inCard.filter((node) => node.props?.className === 'dim-jh-ledgerProviderName')
-        .map((node) => textsIn([node]).join('')),
-      'provider 名必须是渠道/供应商名，不能是账号名',
-    ).toContain('qodercn')
+    const providerNameNodes = inCard.filter((node) => node.props?.className === 'dim-jh-ledgerProviderName')
+    const providerNameTexts = providerNameNodes.map((node) => textsIn([node]).join(''))
+    const providerNameTitles = providerNameNodes.map((node) => node.props?.title)
+    expect(providerNameTexts, 'provider 名必须是设置页渠道名，不能是账号名或裸 id').toContain('Qoder')
+    expect(providerNameTexts).toContain('CodeBuddy (腾讯)')
+    expect(providerNameTexts).toContain('WorkBuddy (国际版)')
+    expect(providerNameTitles, 'provider 行 title 保留原始 provider id').toContain('qodercn')
+    expect(providerNameTitles).toContain('buddy')
+    expect(providerNameTitles).toContain('workbuddy')
 
     // ⑤ 账号层：**必须真的渲染出来**（死代码 / 提前 return [] 会让这里 0 条）
     expect(

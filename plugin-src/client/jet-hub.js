@@ -204,6 +204,7 @@ import {
   HISTORY_RANGES,
   ledgerSubtitle,
   ledgerEntryModelText,
+  ledgerProviderLabel,
   rangeDaysOf,
   tokenSummaryText,
   tokenSummaryTooltip,
@@ -4236,7 +4237,7 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
             key: providerRow.provider, className: 'dim-jh-ledgerProvider',
           },
             React.createElement('div', { className: 'dim-jh-ledgerProviderHead' },
-              React.createElement('span', { className: 'dim-jh-ledgerProviderName' }, providerRow.provider),
+              React.createElement('span', { className: 'dim-jh-ledgerProviderName', title: providerRow.provider }, ledgerProviderLabel(providerRow.provider, providerLabel)),
               virtualNote ? React.createElement('span', {
                 className: 'dim-jh-ledgerPerf',
                 title: virtualNote.title,
@@ -4284,7 +4285,8 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
         const model = ledgerEntryModelText(entry).toLowerCase();
         const accountId = String(entry.accountId ?? '').toLowerCase();
         const accountName = String(accountLabel(entry.accountId, accountNames)).toLowerCase();
-        if (!model.includes(query) && !accountId.includes(query) && !accountName.includes(query)) return false;
+        const providerName = ledgerProviderLabel(entry.provider, providerLabel).toLowerCase();
+        if (!model.includes(query) && !accountId.includes(query) && !accountName.includes(query) && !providerName.includes(query)) return false;
       }
       return true;
     });
@@ -4599,7 +4601,7 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
           key: providerRow.provider, className: 'dim-jh-ledgerProvider',
         },
           React.createElement('div', { className: 'dim-jh-ledgerProviderHead' },
-            React.createElement('span', { className: 'dim-jh-ledgerProviderName' }, providerRow.provider),
+            React.createElement('span', { className: 'dim-jh-ledgerProviderName', title: providerRow.provider }, ledgerProviderLabel(providerRow.provider, providerLabel)),
             virtualNote ? React.createElement('span', {
               className: 'dim-jh-ledgerPerf',
               title: virtualNote.title,
