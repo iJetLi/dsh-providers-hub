@@ -148,12 +148,20 @@ function maxPositiveWindow(...values: ReadonlyArray<number | undefined>): number
   return widest
 }
 
-function minPositiveWindow(...values: ReadonlyArray<number | undefined>): number | undefined {
-  let narrowest: number | undefined
-  for (const value of values) {
-    if (isPositiveWindow(value) && (narrowest === undefined || value < narrowest)) narrowest = value
+function withSafeCompactionBudget(
+  info: LlmResolvedModelInfo,
+  contextWindow: number,
+): LlmResolvedModelInfo {
+  const copy: LlmResolvedModelInfo = { ...info }
+  const declared = info.defaultMaxTokens
+  if (typeof declared !== 'number' || !Number.isFinite(declared) || declared <= 0) return copy
+  const maxSafeReserve = Math.floor(contextWindow - AUTO_MIN_COMPACTION_SAFE_WINDOW)
+  if (maxSafeReserve <= 0) {
+    delete copy.defaultMaxTokens
+  } else if (declared > maxSafeReserve) {
+    copy.defaultMaxTokens = maxSafeReserve
   }
-  return narrowest
+  return copy
 }
 
 function mergeWindowSummaries(
@@ -161,12 +169,39 @@ function mergeWindowSummaries(
   b: ReportedWindowSummary,
 ): ReportedWindowSummary {
   const cleanWidest = maxPositiveWindow(a.cleanWidest, b.cleanWidest)
-  const learnedFallback = minPositiveWindow(a.learnedFallback, b.learnedFallback)
+  const learnedFallback = maxPositiveWindow(a.learnedFallback, b.learnedFallback)
   return {
     cleanWidest,
     learnedFallback,
-    window: maxPositiveWindow(cleanWidest, learnedFallback),
+    window: cleanWidest ?? learnedFallback,
   }
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise
+  signal.throwIfAborted()
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      if (signal.reason instanceof Error) {
+        reject(signal.reason)
+      } else {
+        const error = new Error('The operation was aborted')
+        error.name = 'AbortError'
+        reject(error)
+      }
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
 }
 
 function isAutoAbortError(error: unknown, signal?: AbortSignal): boolean {
@@ -626,13 +661,14 @@ export class AutoAdapter extends LlmAdapter {
           }]
       const cachedSummary = this.aggregateReportedWindow(cachedCandidate, now)
       const merged = mergeWindowSummaries(poolSummary, cachedSummary)
-      return {
+      const effectiveWindow = merged.window ?? AUTO_FALLBACK_CONTEXT_WINDOW
+      return withSafeCompactionBudget({
         ...resolved.info,
         provider: AUTO_PROVIDER,
         id: AUTO_MODEL,
         inputModalities: ['text', 'image'],
-        context: { contextWindow: merged.window ?? AUTO_FALLBACK_CONTEXT_WINDOW },
-      }
+        context: { contextWindow: effectiveWindow },
+      }, effectiveWindow)
     }
     return {
       provider: AUTO_PROVIDER,
@@ -686,7 +722,7 @@ export class AutoAdapter extends LlmAdapter {
       const effectiveWindow = merged.window ?? AUTO_FALLBACK_CONTEXT_WINDOW
 
       return {
-        model: {
+        model: withSafeCompactionBudget({
           ...baseModelInfo,
           provider: AUTO_PROVIDER,
           id: AUTO_MODEL,
@@ -694,7 +730,7 @@ export class AutoAdapter extends LlmAdapter {
           description: `自动选择积分最快作废的 provider；本次选中 ${choice.provider}（模型 ${choice.model}）。`,
           inputModalities: ['text', 'image'],
           context: { contextWindow: effectiveWindow },
-        },
+        }, effectiveWindow),
         stream: (options: GenerateOptions) => {
           const estimatedTokens = estimateAggregateInputTokens(options)
           const hasImage = options.messages.some((message) => contentHasImage(message.content))
@@ -808,53 +844,57 @@ export class AutoAdapter extends LlmAdapter {
         }
       }
     }
-    if (signal === undefined) {
-      const existing = this.modelCapabilityInFlight.get(key)
-      if (existing !== undefined) return await existing
-    }
+    const existing = this.modelCapabilityInFlight.get(key)
+    if (existing !== undefined) return await raceWithSignal(existing, signal)
+    const holder: { task?: Promise<{
+      efforts: readonly string[]
+      contextWindow?: number
+      imageCapable: boolean
+    }> } = {}
     const task = (async () => {
       try {
-        const info = await this.ctx.llm.resolveModelInfo(provider, model, signal)
-        const efforts = (info.reasoning?.efforts ?? [])
-          .map((effort) => String(effort.id))
-          .filter((id) => id.length > 0)
-        const contextWindow = isPositiveWindow(info.context?.contextWindow)
-          ? info.context.contextWindow
-          : catalogModel?.contextWindow
-        const imageCapable = info.inputModalities !== undefined
-          ? info.inputModalities.includes('image')
-          : catalogModel?.imageCapable === true
-        const result = {
-          efforts,
-          ...(contextWindow === undefined ? {} : { contextWindow }),
-          imageCapable,
+        try {
+          const info = await this.ctx.llm.resolveModelInfo(provider, model)
+          const efforts = (info.reasoning?.efforts ?? [])
+            .map((effort) => String(effort.id))
+            .filter((id) => id.length > 0)
+          const contextWindow = isPositiveWindow(info.context?.contextWindow)
+            ? info.context.contextWindow
+            : catalogModel?.contextWindow
+          const imageCapable = info.inputModalities !== undefined
+            ? info.inputModalities.includes('image')
+            : catalogModel?.imageCapable === true
+          const result = {
+            efforts,
+            ...(contextWindow === undefined ? {} : { contextWindow }),
+            imageCapable,
+          }
+          if (ttl > 0 && this.cacheEpoch === epoch) {
+            this.modelCapabilityCache.set(key, { at: this.now(), ...result })
+          }
+          return result
+        } catch (error) {
+          if (isAutoAbortError(error)) throw error
+          return {
+            efforts: [] as readonly string[],
+            ...(catalogModel?.contextWindow === undefined ? {} : { contextWindow: catalogModel.contextWindow }),
+            imageCapable: catalogModel?.imageCapable === true,
+          }
         }
-        if (ttl > 0 && this.cacheEpoch === epoch) {
-          this.modelCapabilityCache.set(key, { at: this.now(), ...result })
-        }
-        return result
-      } catch (error) {
-        if (isAutoAbortError(error, signal)) throw error
-        return {
-          efforts: [] as readonly string[],
-          ...(catalogModel?.contextWindow === undefined ? {} : { contextWindow: catalogModel.contextWindow }),
-          imageCapable: catalogModel?.imageCapable === true,
-        }
+      } finally {
+        if (this.modelCapabilityInFlight.get(key) === holder.task) this.modelCapabilityInFlight.delete(key)
       }
     })()
-    if (signal !== undefined) return await task
+    holder.task = task
     this.modelCapabilityInFlight.set(key, task)
-    try {
-      return await task
-    } finally {
-      if (this.modelCapabilityInFlight.get(key) === task) this.modelCapabilityInFlight.delete(key)
-    }
+    return await raceWithSignal(task, signal)
   }
 
   private async buildRankedTargets(
     mainTarget: DispatchTarget,
     signal?: AbortSignal,
   ): Promise<readonly DispatchTarget[]> {
+    signal?.throwIfAborted()
     const now = this.now()
     const epoch = this.cacheEpoch
     const mainKey = zeroOutputKey(mainTarget.provider, mainTarget.model)
@@ -869,29 +909,26 @@ export class AutoAdapter extends LlmAdapter {
       return this.rankedTargetsCache.targets
     }
     const existing = this.rankedTargetsInFlight
-    if (signal === undefined
-      && existing !== undefined
+    if (existing !== undefined
       && existing.epoch === epoch
       && existing.mainKey === mainKey
       && existing.signature === signature) {
-      return await existing.promise
+      return await raceWithSignal(existing.promise, signal)
     }
-    const promise = this.computeRankedTargets(mainTarget, epoch, mainKey, signal)
-    if (signal !== undefined) return await promise
+    const promise = this.computeRankedTargets(mainTarget, epoch, mainKey)
     const holder = { epoch, mainKey, signature, promise }
     this.rankedTargetsInFlight = holder
-    try {
-      return await promise
-    } finally {
+    const clear = (): void => {
       if (this.rankedTargetsInFlight === holder) this.rankedTargetsInFlight = undefined
     }
+    void promise.then(clear, clear)
+    return await raceWithSignal(promise, signal)
   }
 
   private async computeRankedTargets(
     mainTarget: DispatchTarget,
     epoch: number,
     mainKey: string,
-    signal?: AbortSignal,
   ): Promise<readonly DispatchTarget[]> {
     const now = this.now()
     const providerExpiries: Array<{ provider: string; expiry: number; order: number }> = []
@@ -902,10 +939,9 @@ export class AutoAdapter extends LlmAdapter {
         expiry = mainTarget.expiryAt
       } else {
         try {
-          expiry = await this.expiryOf(provider, signal)
+          expiry = await this.expiryOf(provider)
         } catch (error) {
-          signal?.throwIfAborted()
-          if (isAutoAbortError(error, signal)) throw error
+          if (isAutoAbortError(error)) throw error
           expiry = UNUSABLE
         }
       }
@@ -949,12 +985,11 @@ export class AutoAdapter extends LlmAdapter {
       candidateTasks,
       AUTO_RESOLVE_CONCURRENCY,
       async ({ provider, usableExpiry, candidate }) => {
-        if (!await this.hasUsableAccountFor(provider, candidate.id, signal)) return undefined
+        if (!await this.hasUsableAccountFor(provider, candidate.id)) return undefined
         return await this.resolveDispatchTarget(
           { provider, model: candidate.id },
           usableExpiry,
           candidate,
-          signal,
         )
       },
     )
@@ -1129,20 +1164,14 @@ export class AutoAdapter extends LlmAdapter {
     for (const candidate of candidates) {
       const overflowTokens = this.runtimeOverflowTokens(candidate.provider, candidate.model, now)
       if (overflowTokens === undefined) {
-        if (isPositiveWindow(candidate.contextWindow)
-          && (cleanWidest === undefined || candidate.contextWindow > cleanWidest)) {
-          cleanWidest = candidate.contextWindow
-        }
+        cleanWidest = maxPositiveWindow(cleanWidest, candidate.contextWindow)
       } else {
-        const scaled = Math.floor(overflowTokens * AUTO_OVERFLOW_SAFE_RATIO)
-        const safeCap = Math.max(
-          AUTO_MIN_COMPACTION_SAFE_WINDOW,
-          Math.min(AUTO_OVERFLOW_SAFE_WINDOW, scaled),
-        )
+        const scaled = Math.max(1, Math.floor(overflowTokens * AUTO_OVERFLOW_SAFE_RATIO))
+        const safeCap = Math.min(AUTO_OVERFLOW_SAFE_WINDOW, scaled)
         const capped = isPositiveWindow(candidate.contextWindow)
           ? Math.min(candidate.contextWindow, safeCap)
           : safeCap
-        if (learnedFallback === undefined || capped < learnedFallback) {
+        if (learnedFallback === undefined || capped > learnedFallback) {
           learnedFallback = capped
         }
       }
@@ -1150,7 +1179,7 @@ export class AutoAdapter extends LlmAdapter {
     return {
       cleanWidest,
       learnedFallback,
-      window: maxPositiveWindow(cleanWidest, learnedFallback),
+      window: cleanWidest ?? learnedFallback,
     }
   }
 
