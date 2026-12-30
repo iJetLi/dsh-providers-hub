@@ -88,3 +88,150 @@ describe('★★★ 出站 tool_calls：首帧字段不得重复下发（#226 / 
     expect(name).toBe('get_track_metadata')
   })
 })
+
+/**
+ * ★★★ **#201 残留边界：首帧 `argumentsDelta: ''` 时首帧字段仍只能发一次**（GitHub #201 后续单变量复现）。
+ *
+ * `a8024b7d` 已修「每帧都带 name」，但 `isFirstFrame = tool.sentArguments.length === 0` 把
+ * 「名字发没发过」和「参数发没发过」混在了一起：首帧参数为空串时首帧已经发出 `name`，
+ * 而 `sentArguments` 仍是 `''`，于是第二帧又被判成首帧，`name` 再发一次（客户端 `name +=` 拼成 `ReadRead`）；
+ * 无参数工具的 `block-end` 补发分支同理（拼成 `list_dirlist_dir`）。
+ *
+ * ## 为什么既有测试没拦住
+ *
+ * - 本文件既有用例的首帧参数都是非空 `'{"'`，绕开了空首帧分支；
+ * - `openai-gateway-stream.spec.ts` 里有「首帧参数为空的无参数工具」用例，但它的累积辅助函数对 `name` 用的是
+ *   **覆盖赋值**（`slot.name = ...`），只对 `args` 做 `+=` ⇒ 名字发两次不会被发现。
+ * ⇒ 本组用例统一用严格的 `name +=` / `arguments +=` 增量拼接，并直接数名字与 id 出现的帧数。
+ */
+describe('★★★ #201 空首帧边界：首帧字段按「是否已发名字」判，不按参数长度判', () => {
+  /** 严格按 OpenAI 客户端的增量语义拼接（`name` / `arguments` 均 `+=`），并统计 `id`/`name` 出现次数。 */
+  function concatStrict(frames: string[]): {
+    id: string; name: string; args: string; frameCount: number; idCount: number; nameCount: number
+  } {
+    let id = ''
+    let name = ''
+    let args = ''
+    let frameCount = 0
+    let idCount = 0
+    let nameCount = 0
+    for (const call of toolCallDeltas(frames.join(''))) {
+      frameCount++
+      if (typeof call.id === 'string') { id = call.id; idCount++ }
+      const fn = call.function as { name?: string; arguments?: string } | undefined
+      if (typeof fn?.name === 'string') { name += fn.name; nameCount++ }
+      if (typeof fn?.arguments === 'string') args += fn.arguments
+    }
+    return { id, name, args, frameCount, idCount, nameCount }
+  }
+
+  function deltaFrame(index: number, args: string, name: string, id = 'call_1'): StreamChunk {
+    // 真实上游后续帧也会重复携带全名（Ziwen98 在 #201 抓到的 deveco SSE 即如此），特意每帧都传 name 加压。
+    return { type: 'tool-call-delta', index, id, name, argumentsDelta: args } as never
+  }
+
+  it('★★★ 首帧 `argumentsDelta: ""`（两帧）：name/id 只出现一次，客户端拼接 args 完整', async () => {
+    const seq: StreamChunk[] = [
+      deltaFrame(0, '', 'Read'),
+      deltaFrame(0, '{"file_path":"a.ts"}', 'Read'),
+    ]
+    const out: string[] = []
+    for await (const f of toOpenAiSse(chunks(seq), 'req', 'deveco/DeepSeek-V4.1-Flash-1017')) out.push(f)
+    const calls = toolCallDeltas(out.join(''))
+    expect(calls.length).toBe(2)
+    expect(calls[0]!.id).toBe('call_1')
+    expect((calls[0]!.function as { name?: string }).name).toBe('Read')
+    expect(calls[1]!.id).toBeUndefined()
+    expect(calls[1]!.type).toBeUndefined()
+    expect((calls[1]!.function as { name?: string }).name).toBeUndefined()
+    expect((calls[1]!.function as { arguments?: string }).arguments).toBe('{"file_path":"a.ts"}')
+
+    const c = concatStrict(out)
+    expect(c.name, '客户端 name += 拼成了 ReadRead').toBe('Read')
+    expect(c.args).toBe('{"file_path":"a.ts"}')
+    expect(c.idCount).toBe(1)
+    expect(c.nameCount).toBe(1)
+    expect(c.id).toBe('call_1')
+  })
+
+  it('★★★ 首帧 `argumentsDelta: ""`（三帧）：name/id 只出现一次，客户端拼接 args 完整', async () => {
+    const seq: StreamChunk[] = [
+      deltaFrame(0, '', 'Read'),
+      deltaFrame(0, '{"file_path": "', 'Read'),
+      deltaFrame(0, 'a.ts"}', 'Read'),
+    ]
+    const out: string[] = []
+    for await (const f of toOpenAiSse(chunks(seq), 'req', 'm')) out.push(f)
+    const c = concatStrict(out)
+    expect(c.name, '三帧场景不得拼出重复工具名').toBe('Read')
+    expect(c.args).toBe('{"file_path": "a.ts"}')
+    expect(JSON.parse(c.args)).toEqual({ file_path: 'a.ts' })
+    expect(c.idCount).toBe(1)
+    expect(c.nameCount).toBe(1)
+  })
+
+  it.each(['{}', ''])('★★★ 首帧空串后接无参数工具 block-end（arguments=%j）：只补参数 {} 不补 name', async (blockArgs) => {
+    const seq: StreamChunk[] = [
+      deltaFrame(0, '', 'list_dir'),
+      { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_1', name: 'list_dir', arguments: blockArgs } } as never,
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ]
+    const out: string[] = []
+    for await (const f of toOpenAiSse(chunks(seq), 'req', 'm')) out.push(f)
+    const calls = toolCallDeltas(out.join(''))
+    expect(calls.length, '无参数工具仍需补发参数帧，让客户端拿到 {}').toBe(2)
+    expect(calls[1]!.id).toBeUndefined()
+    expect(calls[1]!.type).toBeUndefined()
+    expect((calls[1]!.function as { name?: string }).name).toBeUndefined()
+    expect((calls[1]!.function as { arguments?: string }).arguments).toBe('{}')
+
+    const c = concatStrict(out)
+    expect(c.name, '补参数帧不得再带 name（否则 list_dirlist_dir）').toBe('list_dir')
+    expect(c.args, '客户端最终累积的 JSON 必须是合法空对象 {}').toBe('{}')
+    expect(c.nameCount).toBe(1)
+    expect(c.idCount).toBe(1)
+  })
+
+  it('★★★ 首帧空串 → 第二帧也空串 → 第三帧才来参数：只发一次 name，参数不丢不重', async () => {
+    const seq: StreamChunk[] = [
+      deltaFrame(0, '', 'Read'),
+      deltaFrame(0, '', 'Read'),
+      deltaFrame(0, '{"file_path":"a.ts"}', 'Read'),
+    ]
+    const out: string[] = []
+    for await (const f of toOpenAiSse(chunks(seq), 'req', 'm')) out.push(f)
+    const calls = toolCallDeltas(out.join(''))
+    expect(calls.length).toBe(3)
+    for (const later of calls.slice(1)) {
+      expect(later.id).toBeUndefined()
+      expect(later.type).toBeUndefined()
+      expect((later.function as { name?: string }).name).toBeUndefined()
+    }
+    const c = concatStrict(out)
+    expect(c.name).toBe('Read')
+    expect(c.args).toBe('{"file_path":"a.ts"}')
+    expect(c.nameCount).toBe(1)
+    expect(c.idCount).toBe(1)
+  })
+
+  it('★★★ 对照守卫：空名 delta 被抑制未发帧、到 block-end 名字才可用时仍须发完整首帧（带 id/name）', async () => {
+    // 与「首帧已发空参数」不同：这里前期 delta 因 name 为空被全部抑制、客户端一帧都没收到。
+    // nameSent 必须在「真正发出含 name 的帧」时才置 true，不能因为参数被抑制就置位或误吞首帧 id/name。
+    const seq: StreamChunk[] = [
+      deltaFrame(0, '{"file_path":', ''),
+      deltaFrame(0, '"a.ts"}', ''),
+      { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_1', name: 'Read', arguments: '{"file_path":"a.ts"}' } } as never,
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ]
+    const out: string[] = []
+    for await (const f of toOpenAiSse(chunks(seq), 'req', 'm')) out.push(f)
+    const calls = toolCallDeltas(out.join(''))
+    expect(calls.length, '被抑制的空名 delta 不得发帧，block-end 只补一帧完整调用').toBe(1)
+    expect(calls[0]!.id).toBe('call_1')
+    expect((calls[0]!.function as { name?: string }).name).toBe('Read')
+    expect((calls[0]!.function as { arguments?: string }).arguments).toBe('{"file_path":"a.ts"}')
+    const c = concatStrict(out)
+    expect(c.name).toBe('Read')
+    expect(c.args).toBe('{"file_path":"a.ts"}')
+  })
+})

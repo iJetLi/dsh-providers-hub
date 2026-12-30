@@ -54,6 +54,9 @@
     "tests/unit/dsh-version-admission.spec.ts",
     "tests/unit/repo-files.ts",
     "tests/unit/openai-gateway-lifecycle.spec.ts",
+    // ⚠️ 2026-12-30 补（#201 空首帧边界）：本文件断言 SSE 帧的 `delta.tool_calls` 字段有无
+    //    （`id` / `type` / `function.name` 只在首帧出现）与客户端 `+=` 拼接结果，纳入类型检查。
+    "tests/unit/openai-gateway-tool-name-dup.spec.ts",
     // ⚠️ 2026-10-31 审计补：本文件此前**不在任何 tsconfig 的 include 里**，
     // 于是 `typecheck:tests` 对它恒为「0 错」—— 而它恰好是「把日聚合表当账号
     // 负载表传」这种**形状错误**的唯一现场。纳入后立刻暴露 3 处 `TS2345`

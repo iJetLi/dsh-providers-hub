@@ -84,6 +84,16 @@ interface ToolState {
    * **增量拼接**的，补一帧完整值会变成 `{...{...}` 拼接错乱。
    */
   sentArguments: string
+  /**
+   * **含 `function.name` 的首帧是否已经发给客户端**（流式专用）。
+   *
+   * 不能用 `sentArguments.length === 0` 代替：上游先发工具名、参数在后续帧才到
+   * （首帧 `argumentsDelta: ''`）时，首帧已发出 `name`，而 `sentArguments` 仍是 `''`，
+   * 第二帧再按 `sentArguments` 判首帧就会把 `id`/`name` 重发一次，客户端拼成 `ReadRead`（GitHub #201）。
+   *
+   * 只在**真正发出含 `name` 的帧**时置 `true`：被名字闸门抑制的空名 delta 不置位。
+   */
+  nameSent: boolean
 }
 
 interface Accumulated {
@@ -226,6 +236,7 @@ function consumeChunk(state: Accumulated, chunk: StreamChunk): Record<string, un
           id: String(chunk.id),
           arguments: '',
           sentArguments: '',
+          nameSent: false,
           closed: false,
         }
         state.tools.set(chunk.index, tool)
@@ -292,10 +303,12 @@ function consumeChunk(state: Accumulated, chunk: StreamChunk): Record<string, un
        * 后续增量帧只应带 `index` + `function.arguments`（官方 SDK 的
        * `ChoiceDeltaToolCall.id` 本就是 Optional）。
        */
-      const isFirstFrame = tool.sentArguments.length === 0
+      // 名字是否已发与参数是否为空解耦：首帧空参数同样已经把 name 发出去了（GitHub #201）。
+      const isFirstFrame = !tool.nameSent
       // 首帧把**已累积**的参数一次带出（此前一帧都没发过）；之后发增量。
       const payload = isFirstFrame ? tool.arguments : chunk.argumentsDelta
       tool.sentArguments += payload
+      tool.nameSent = true
       return {
         delta: {
           tool_calls: [{
@@ -405,6 +418,8 @@ function consumeChunk(state: Accumulated, chunk: StreamChunk): Record<string, un
           id: String(block.id),
           arguments: block.arguments,
           sentArguments: authoritative,
+          // 下方即发出含 name 的完整首帧（若名字不可用则一帧不发且 closed 阻止后续 delta）。
+          nameSent: true,
           argumentsOverride: block.arguments,
           closed: true,
         }
@@ -484,14 +499,19 @@ function consumeChunk(state: Accumulated, chunk: StreamChunk): Record<string, un
         const authoritative = isTruncatedArguments(block.arguments)
           ? block.arguments
           : normalizeToolArguments(block.arguments)
+        // `sentArguments.length === 0` 只回答「要不要补参数」（issue #134）；
+        // 帧里是否带 `id`/`type`/`function.name` 由 `nameSent` 回答：首帧空串已发过名字时只补参数（GitHub #201）。
+        const isFirstFrame = !tool.nameSent
         tool.sentArguments = authoritative
+        tool.nameSent = true
         return {
           delta: {
             tool_calls: [{
               index: tool.openAiIndex,
-              id: tool.id,
-              type: 'function',
-              function: { name: tool.name, arguments: authoritative },
+              ...isFirstFrame ? { id: tool.id, type: 'function' } : {},
+              function: isFirstFrame
+                ? { name: tool.name, arguments: authoritative }
+                : { arguments: authoritative },
             }],
           },
         }
