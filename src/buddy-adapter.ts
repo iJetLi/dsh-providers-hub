@@ -1,5 +1,5 @@
 import { setTimeout as waitForBuddy } from 'node:timers/promises'
-import { fitBuddyBody, BUDDY_BODY_LIMIT, HISTORY_IMAGE, TOOL_IMAGE, batchToolImages, inspectBuddy413, buddyResetKind, humanInput, uploadBoundary, OPTIONAL_UPLOAD } from './buddy-body.js'
+import { fitBuddyBody, BUDDY_BODY_LIMIT, HISTORY_IMAGE, TOOL_IMAGE, batchToolImages, inspectBuddy413, buddyResetKind, currentTurnIds, protectedUploads, OPTIONAL_UPLOAD } from './buddy-body.js'
 /**
  * buddy (腾讯 CodeBuddy) LlmAdapter
  *
@@ -251,6 +251,8 @@ const EFFORT_NAMES: Readonly<Record<string, string>> = {
 }
 
 export interface BuddyAdapterOptions {
+  /** 用 DSH 请求自身的会话 ID 查询当前会话，缺失时按最近一组上传保护。 */
+  resolveSession?: (sessionId: string) => unknown
   credentialRef: CredentialRef
   /** 前缀缓存会话标识（prompt_cache_key）；未提供时随机生成一个。 */
   sessionId?: string
@@ -391,6 +393,7 @@ export function serializeMessages(
   messages: readonly { role: string; content: unknown }[],
   imageUrls: ReadonlyMap<string, string> | undefined,
   provider: string,
+  turnIds?: ReadonlySet<string>,
 ): Array<Record<string, unknown>> {
   const wire: Array<Record<string, unknown>> = []
   // 工具结果内嵌图片（read_image 等）不能并入 `role:'tool'` 消息：OpenAI 兼容
@@ -462,8 +465,8 @@ export function serializeMessages(
   const normalized = normalizeHarnessMessages(messages)
   const { keepCallIds, keepResultIds } = resolveToolPairing(normalized)
 
-  const boundary = provider === 'buddy' ? uploadBoundary(normalized) : 0
-  for (const [position, message] of normalized.entries()) {
+  const protect = provider === 'buddy' ? protectedUploads(normalized, turnIds) : undefined
+  for (const message of normalized) {
     if (message.role === 'assistant') {
       // 存量自愈：清洗历史里已持久化的行首 `course` / `课` 泄漏
       // （见 `stripCourseLeakFromHistoryContent`）。只清 assistant ——
@@ -583,7 +586,7 @@ export function serializeMessages(
     const parts = regularImageUrls === undefined && !carriesOffloadedImage(regular)
       ? undefined
       : userContentParts(regular, regularImageUrls ?? new Map())
-    if (parts && provider === 'buddy' && (position < boundary || !humanInput(message))) {
+    if (parts && protect && !protect(message)) {
       for (const part of parts) {
         if (part.type === 'image_url') Object.defineProperty(part, OPTIONAL_UPLOAD, {value:true})
       }
@@ -3352,7 +3355,10 @@ export class BuddyAdapter extends LlmAdapter {
         imageUrls.set(id, `data:${image.mediaType};base64,${Buffer.from(image.data).toString('base64')}`)
       }
     }
-    const messages = serializeMessages(wireHistory, imageUrls, this.product.id)
+    const turnIds = this.product.id === 'buddy' && imageUrls?.size
+      ? await currentTurnIds(wireHistory, options.sessionId, this.options.resolveSession, options.signal)
+      : undefined
+    const messages = serializeMessages(wireHistory, imageUrls, this.product.id, turnIds)
     if (options.system !== undefined && options.system.length > 0) {
       // ⚠️ 这条是 `serializeMessages` 之外的**第四个**产出点：`options.system`
       // 不经过那个函数，漏掉它等于「走 messages 的会话被救了、走 system 的会话照样被拦」。
@@ -3525,8 +3531,8 @@ export class BuddyAdapter extends LlmAdapter {
           continue
         }
         if (!limited || result.status !== 413) return result
-        const inspected = await inspectBuddy413(result, options.signal)
-        if (retried || !inspected.retry) return inspected.response
+        const inspected = await inspectBuddy413(result, options.signal, retried)
+        if (!inspected.retry) return inspected.response
         const bodyBytes = Buffer.byteLength(body)
         const smaller = fitBuddyBody(bodyObj, messages, Math.floor(bodyBytes / 2), bodyBytes)
         if (!smaller) return inspected.response

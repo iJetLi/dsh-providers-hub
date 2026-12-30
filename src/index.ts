@@ -3132,6 +3132,10 @@ export function apply(ctx: Context): void {
   // 初值两个 false —— 首轮真正拉取之前没有任何来源可算「取到」。
   buddy.lastCatalogOutcome = { scopedOk: false, configOk: false }
   const buddyAdapter = registerBuddyLlm(ctx, {
+    resolveSession: (id) => {
+      const agents = ctx.get('agents') as {get?(id:string): {session?:unknown} | undefined} | undefined
+      return agents?.get?.(id)?.session
+    },
     credentialRef: credentialRef(BUDDY_CREDENTIAL_REF),
     resolveCredential: createCredentialResolver<BuddyCredential>(
       // ⚠️ 依赖在**每次 apply() 时**构造一次，闭包捕获的是同一批引用。

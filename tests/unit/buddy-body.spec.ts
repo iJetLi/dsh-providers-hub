@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { describe, expect, it, vi } from 'vitest'
-import { BuddyAdapter, serializeMessages } from '../../src/buddy-adapter.js'
+import { BuddyAdapter, serializeMessages, type BuddyAdapterOptions } from '../../src/buddy-adapter.js'
 import { batchToolImages, BUDDY_BODY_LIMIT, fitBuddyBody, TOOL_IMAGE, OPTIONAL_UPLOAD, inspectBuddy413, buddyResetKind } from '../../src/buddy-body.js'
 import { makeReadImageRequest } from '../../src/index.js'
 import { CODEBUDDY, WORKBUDDY } from '../../src/product.js'
@@ -20,7 +20,7 @@ const enhance = () => new TypeError('fetch failed: NGHTTP2_ENHANCE_YOUR_CALM')
 const streamReset = () => new TypeError('fetch failed',{cause:Object.assign(Error('stream closed'),{code:'ERR_HTTP2_STREAM_ERROR'})})
 const success = () => new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
   {headers:{'content-type':'text/event-stream'}})
-function adapter(fetchImpl: typeof fetch, product = CODEBUDDY) {
+function adapter(fetchImpl: typeof fetch, product = CODEBUDDY, resolveSession?: BuddyAdapterOptions['resolveSession']) {
   return new BuddyAdapter({
     credentialRef:credentialRef('TEST_BUDDY_IMAGE_BUDGET'),
     resolveCredential:async()=>({access_token:'fake',refresh_token:'fake',
@@ -30,13 +30,13 @@ function adapter(fetchImpl: typeof fetch, product = CODEBUDDY) {
     readImage:async (ref)=>({
       data:Buffer.alloc(800000,(ref as {attachmentId:string}).attachmentId==='upload'?7:8),mediaType:'image/png',
     }),
-    fetchImpl, product,
+    fetchImpl, product, resolveSession,
   })
 }
 async function collect(a: BuddyAdapter, messages: object[], system = '', signal?: AbortSignal) {
   await a.resolveModel(a.providerInfo('buddy').id,model)
   const result = []
-  for await (const item of a.stream({model, messages, system, signal} as never)) result.push(item)
+  for await (const item of a.stream({model, messages, system, signal, sessionId:"s"} as never)) result.push(item)
   return result
 }
 
@@ -167,7 +167,7 @@ describe('CodeBuddy 二次裁剪与重试边界',()=>{
     expect(JSON.stringify(before)).not.toContain('shot2')
   })
   it.each([null,'','{"error":"Request too large"}','Request exceeds maximum allowed size',
-    '请求内容过大','上传大小超限','request size exceeds limit','请求参数过大','larger than the maximum allowed size'])('413 体积拒绝 %s',async body=>{
+    '请求过大','请求实体过大','图片过大','内容过长','请求内容过大','上传大小超限','request size exceeds limit','请求参数过大','larger than the maximum allowed size'])('413 体积拒绝 %s',async body=>{
     const send=vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(body,{status:413})).mockResolvedValueOnce(success())
     await collect(adapter(send),[...shot(0),...shot(1)])
     expect(send).toHaveBeenCalledTimes(2)
@@ -205,25 +205,76 @@ describe('CodeBuddy 人类上传与 DSH 注入',()=>{
     await expect(collect(adapter(send),[user,{role:'user',content:'补充'},notice('runtime-context')],'x'.repeat(7500000))).rejects.toThrow(/8 MiB/)
     expect(send).not.toHaveBeenCalled()
   })
-  it('已完成的回复划分历史，当前轮多条上传均受保护',async()=>{
+  const first={...upload,id:'first',content:[image('old')]}
+  const latest={...upload,id:'latest'}
+  const steer={...notice('user'),id:'steer'}
+  const answer={role:'assistant',content:[{type:'text',text:'看完了'}]}
+  const start={type:'turn/start'}
+  const event=(data:object)=>({type:'user/message',data})
+  function session(events:object[],id='s'){
+    return {id,seq:events.length,readEvents:vi.fn(async(from:number,to:number)=>events.slice(from,to))}
+  }
+  it.each([answer,{role:'assistant',content:'完成'},
+    {role:'assistant',content:[...answer.content,...shot(0)[0].content]},
+  ])('同轮文本回复后 steer 不解除上传保护 %#',async reply=>{
     const send=vi.fn<typeof fetch>(async()=>success())
-    const messages=[{role:'user',content:[image('old')]},{role:'assistant',content:'已完成'},upload,notice('runtime-context'),user]
-    await collect(adapter(send),messages,'x'.repeat(6100000))
+    const live=session([start,event(latest),{type:'assistant/message'},event(steer)])
+    const a=adapter(send,CODEBUDDY,()=>live)
+    await expect(collect(a,[latest,reply,steer],'x'.repeat(7400000))).rejects.toThrow(/8 MiB/)
+    expect(send).not.toHaveBeenCalled()
+    expect(live.readEvents).toHaveBeenCalledWith(0,4)
+  })
+  it.each(['aborted','error','tool-only'])('上一轮 %s 无完整回复，仍可裁旧图',async reason=>{
+    const send=vi.fn<typeof fetch>(async()=>success())
+    const live=session([start,event(first),{type:'turn/end',data:{reason}},start,event(latest)])
+    const a=adapter(send,CODEBUDDY,id=>id==='s'?live:undefined)
+    await collect(a,[first,...(reason==='tool-only'?shot(0):[]),latest],'x'.repeat(6500000))
     const body=String(send.mock.calls[0][1]?.body)
-    expect(body.split(url).length-1).toBe(2)
-    expect(body.match(/data:image\/png/g)).toHaveLength(2)
-    await expect(collect(adapter(send),messages,'x'.repeat(7000000))).rejects.toThrow(/8 MiB/)
+    expect(body.includes(url)).toBe(true)
+    expect(body.match(/data:image\/png/g)).toHaveLength(1)
+  })
+  it('真实轮次保护所有同轮上传，跨事件分页也不丢图',async()=>{
+    const send=vi.fn<typeof fetch>(async()=>success())
+    const live=session([start,event(first),...Array(300).fill({type:'step/end'}),event(latest)])
+    await expect(collect(adapter(send,CODEBUDDY,()=>live),[first,answer,latest],'x'.repeat(6500000))).rejects.toThrow(/8 MiB/)
+    expect(send).not.toHaveBeenCalled()
+    expect(live.readEvents.mock.calls.length).toBeGreaterThan(1)
+  })
+  it('新一轮纯文本有真实边界时可裁旧图',async()=>{
+    const send=vi.fn<typeof fetch>(async()=>success())
+    const live=session([start,event(first),{type:'turn/end'},start,event(steer)])
+    await collect(adapter(send,CODEBUDDY,()=>live),[first,answer,steer],'x'.repeat(7400000))
     expect(send).toHaveBeenCalledOnce()
   })
-  it('完整回答后相同的文本只有人类来源才开启新一轮',async()=>{
+  it.each(['runtime-context','repeat-tool-reminder','tool-goal','agent-message','subagent-settled'])('带图的 %s 也不能顶替最新人类上传',async kind=>{
     const send=vi.fn<typeof fetch>(async()=>success())
-    const history=[upload,{role:'assistant',content:[{type:'text',text:'完成'}]}]
-    const padding='x'.repeat(7500000)
-    await expect(collect(adapter(send),[...history,notice('runtime-context')],padding)).rejects.toThrow(/8 MiB/)
-    expect(send).not.toHaveBeenCalled()
-    await collect(adapter(send),[...history,notice('user')],padding)
+    const injected={...notice(kind),content:[image('auto')]}
+    await collect(adapter(send),[first,latest,answer,injected,steer],'x'.repeat(6500000))
+    expect(String(send.mock.calls[0][1]?.body).includes(url)).toBe(true)
+  })
+  it('无宿主时保留最近一次上传的整组图片，允许舍弃上一组',async()=>{
+    const send=vi.fn<typeof fetch>(async()=>success())
+    const group={...latest,content:[image('upload'),image('second')]}
+    await collect(adapter(send),[first,group,answer,steer],'x'.repeat(6100000))
+    expect(String(send.mock.calls[0][1]?.body).includes(url)).toBe(true)
+    await expect(collect(adapter(send),[first,group,answer,steer],'x'.repeat(6500000))).rejects.toThrow(/8 MiB/)
     expect(send).toHaveBeenCalledOnce()
-    expect(String(send.mock.calls[0][1]?.body).includes(url)).toBe(false)
+  })
+  it('宿主不可读、会话不匹配、轮次已结束或消息错位时回退',async()=>{
+    const send=vi.fn<typeof fetch>(async()=>success())
+    for(const resolve of [()=>{throw Error('missing')},()=>session([start,event(steer)],'other'),
+      ()=>session([start,event(steer),{type:'turn/end'}]),()=>session([start,event(first)])]){
+      await expect(collect(adapter(send,CODEBUDDY,resolve),[latest,answer,steer],'x'.repeat(7400000))).rejects.toThrow(/8 MiB/)
+    }
+    expect(send).not.toHaveBeenCalled()
+  })
+  it('纯文本、纯工具图和 WorkBuddy 均不查会话日志',async()=>{
+    const resolve=vi.fn()
+    const send=vi.fn<typeof fetch>(async()=>success())
+    await collect(adapter(send,CODEBUDDY,resolve),[steer])
+    await collect(adapter(send,CODEBUDDY,resolve),[steer,...shot(0)])
+    await collect(adapter(send,WORKBUDDY,resolve),[latest])
+    expect(resolve).not.toHaveBeenCalled()
   })
   it('413 重试仍保护尾随通知前的上传',async()=>{
     const send=vi.fn<typeof fetch>().mockResolvedValueOnce(sizeError()).mockResolvedValueOnce(success())
@@ -260,9 +311,22 @@ describe('CodeBuddy 网络故障分类与有界读取',()=>{
     expect((await inspect('x'.repeat(5000)+' Request too large')).retry).toBe(true)
     expect((await inspect('Request too large'+'x'.repeat(5000)+' quota exceeded')).retry).toBe(false)
     expect((await inspect('请求内容过大，积分不足')).retry).toBe(false)
+    expect((await inspect('请求内容过大，配额不足')).retry).toBe(false)
     const over=await inspect('Request too large'+'x'.repeat(66000))
     expect(over.retry).toBe(false)
     expect((await over.response.text()).length).toBe(65536)
+  })
+  it.each([true,false])('已重试或 Retry-After 不等待 413 错误流，retried=%s',async retried=>{
+    const cancel=vi.fn()
+    const body=new ReadableStream({cancel})
+    const response=new Response(body,{status:413,headers:retried?undefined:{'Retry-After':'30'}})
+    const read=vi.spyOn(body,'getReader')
+    const result=await inspectBuddy413(response,undefined,retried)
+    expect(result.retry).toBe(false)
+    expect(result.response.status).toBe(413)
+    expect(result.response.headers.get('Retry-After')).toBe(retried?null:'30')
+    expect(read).not.toHaveBeenCalled()
+    expect(cancel).toHaveBeenCalledOnce()
   })
   it('413 未结束的响应不会卡住后续错误处理',async()=>{
     const cancel=vi.fn()
@@ -279,7 +343,7 @@ describe('CodeBuddy 网络故障分类与有界读取',()=>{
     controller.abort()
     await expect(check).rejects.toMatchObject({name:'AbortError'})
   })
-  it('尚未超过硬上限时也为后续文本预留空间，按整张截图让位',()=>{
+  it('落在 200 KiB 余量内但未超硬上限时不提前丢整图',()=>{
     const project=(padding:number)=>{
       const messages=[{role:'user',content:Array.from({length:7},(_,i)=>({
         type:'image_url',image_url:{url:i+'x'.repeat(762199)},[TOOL_IMAGE]:true,
@@ -289,7 +353,7 @@ describe('CodeBuddy 网络故障分类与有界读取',()=>{
       return JSON.parse(fitBuddyBody(obj,messages,BUDDY_BODY_LIMIT)).messages
     }
     const before=project(2900000)
-    expect(project(3100000)).toEqual(before)
-    expect(JSON.stringify(before).match(/image_url":/g)).toHaveLength(6)
+    expect(JSON.stringify(before).match(/image_url":/g)).toHaveLength(7)
+    expect(JSON.stringify(project(3100000)).match(/image_url":/g)).toHaveLength(6)
   })
 })
