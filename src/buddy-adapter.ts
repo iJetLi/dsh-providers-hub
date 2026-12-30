@@ -1,5 +1,5 @@
 import { setTimeout as waitForBuddy } from 'node:timers/promises'
-import { fitBuddyBody, BUDDY_BODY_LIMIT, HISTORY_IMAGE, TOOL_IMAGE, batchToolImages, isBuddySizeRejection, isBuddyStreamReset } from './buddy-body.js'
+import { fitBuddyBody, BUDDY_BODY_LIMIT, HISTORY_IMAGE, TOOL_IMAGE, batchToolImages, inspectBuddy413, buddyResetKind, humanInput, uploadBoundary, OPTIONAL_UPLOAD } from './buddy-body.js'
 /**
  * buddy (腾讯 CodeBuddy) LlmAdapter
  *
@@ -462,7 +462,8 @@ export function serializeMessages(
   const normalized = normalizeHarnessMessages(messages)
   const { keepCallIds, keepResultIds } = resolveToolPairing(normalized)
 
-  for (const message of normalized) {
+  const boundary = provider === 'buddy' ? uploadBoundary(normalized) : 0
+  for (const [position, message] of normalized.entries()) {
     if (message.role === 'assistant') {
       // 存量自愈：清洗历史里已持久化的行首 `course` / `课` 泄漏
       // （见 `stripCourseLeakFromHistoryContent`）。只清 assistant ——
@@ -582,6 +583,11 @@ export function serializeMessages(
     const parts = regularImageUrls === undefined && !carriesOffloadedImage(regular)
       ? undefined
       : userContentParts(regular, regularImageUrls ?? new Map())
+    if (parts && provider === 'buddy' && (position < boundary || !humanInput(message))) {
+      for (const part of parts) {
+        if (part.type === 'image_url') Object.defineProperty(part, OPTIONAL_UPLOAD, {value:true})
+      }
+    }
     // ⚠️⚠️ **两条互斥分支**（Issue IKLIFH 的落点）：
     //
     // | 本条形态                | 处置                                                  |
@@ -3497,27 +3503,35 @@ export class BuddyAdapter extends LlmAdapter {
     let retried = false
     const sendBudgeted = async (credential: BuddyCredential): Promise<Response> => {
       for (;;) {
-        let rejected: Response | undefined
+        let result: Response
         try {
-          const result = await this.send(credential, body, options, currentAccountId)
-          if (!limited || retried || !(await isBuddySizeRejection(result))) return result
-          rejected = result
+          result = await this.send(credential, body, options, currentAccountId)
         } catch (err) {
-          if (!limited || options.signal?.aborted || !isBuddyStreamReset(err)) throw err
-          // 小请求出现流重置时，裁图通常无益。
-          if (retried || Buffer.byteLength(body) < 1024 * 1024) {
-            throw new LlmError(`${this.product.id}: HTTP/2 流被重置，已停止自动重发，请稍后重试。`, 'UPSTREAM', {cause: err as Error})
+          if (!limited || options.signal?.aborted) throw err
+          const reset = buddyResetKind(err)
+          if (!reset) throw err
+          if (retried) {
+            throw new LlmError(`${this.product.id}: HTTP/2 流被重置，已停止自动重发，请稍后重试。`, 'UPSTREAM', {cause:err as Error})
           }
+          // 小请求和未知原因且无法缩小的请求沿用宿主 TRANSPORT 重试。
+          const bytes = Buffer.byteLength(body)
+          if (bytes < 1024 * 1024) throw err
+          const smaller = fitBuddyBody(bodyObj, messages, Math.floor(bytes / 2), bytes)
+          if (!smaller && reset !== 'enhance') throw err
+          retried = true
+          if (smaller) body = smaller
+          await waitForBuddy(3000, undefined, {signal:options.signal})
+          options.signal?.throwIfAborted()
+          continue
         }
+        if (!limited || result.status !== 413) return result
+        const inspected = await inspectBuddy413(result, options.signal)
+        if (retried || !inspected.retry) return inspected.response
         const bodyBytes = Buffer.byteLength(body)
         const smaller = fitBuddyBody(bodyObj, messages, Math.floor(bodyBytes / 2), bodyBytes)
-        // 明确的体积拒绝不能原样重发。流重置可能是暂时故障，允许一次退避重发。
-        if (!smaller && rejected) return rejected
+        if (!smaller) return inspected.response
         retried = true
-        if (smaller) body = smaller
-        if (rejected) await rejected.body?.cancel().catch(() => {})
-        // 为上游流量保护留出退避时间。413 可以即时用更小请求重试。
-        else await waitForBuddy(3000, undefined, {signal: options.signal})
+        body = smaller
         options.signal?.throwIfAborted()
       }
     }

@@ -3,6 +3,30 @@ import { LlmError } from './llm-error-compat.js'
 // 本地保护阈值。仅改写待发送的消息副本。
 export const HISTORY_IMAGE = Symbol('buddy-history-image')
 export const TOOL_IMAGE = Symbol('buddy-tool-image')
+// 仅标记可让位的上传。标记留在序列化副本，不进入 JSON，也不依赖附件 ID。
+export const OPTIONAL_UPLOAD = Symbol('buddy-optional-upload')
+type InputMessage = {role:string, content?:unknown, source?:unknown}
+
+export function humanInput(message: InputMessage): boolean {
+  const kind = (message.source as {kind?:unknown} | undefined)?.kind
+  return message.role === 'user' && (kind === undefined || kind === 'user') &&
+    (!Array.isArray(message.content) || message.content.some(p => p?.type !== 'tool-result'))
+}
+
+// DSH 投影没有统一的 turn id。最近人类输入之前的完整回答划分历史，
+// 连续输入、工具调用和尾随的运行时注入不结束本轮。
+export function uploadBoundary(messages: readonly InputMessage[]): number {
+  const last = messages.findLastIndex(humanInput)
+  for (let i = last - 1; i >= 0; --i) {
+    const {role, content} = messages[i]
+    if (role !== 'assistant') continue
+    if (typeof content === 'string' && content.trim()) return i + 1
+    if (Array.isArray(content) && !content.some(p => p?.type === 'tool-call') &&
+        content.some(p => p?.type === 'text' && typeof p.text === 'string' && p.text.trim())) return i + 1
+  }
+  return 0
+}
+
 const marker = { type: 'text', text: '[历史图片因请求大小限制省略，原图保存在会话中]' }
 
 // 按含图工具结果分组。每积满一整批才移动边界，仍受整包字节上限约束。
@@ -55,9 +79,6 @@ export function fitBuddyBody(
   limit: number,
   retryFrom?: number,
 ): string {
-  // 工具截图会搭载在合成 user 消息中，不能把它误当成本轮用户上传。
-  const current = messages.findLast(msg => msg.role === 'user' &&
-    (!Array.isArray(msg.content) || msg.content.some(p => p !== marker && p?.type !== HISTORY_IMAGE && !p?.[TOOL_IMAGE])))
   const tools: ImageSlot[] = []
   const history: ImageSlot[] = []
   const removed: ImageSlot[] = []
@@ -69,7 +90,7 @@ export function fitBuddyBody(
       if (part?.type === HISTORY_IMAGE) {
         removed.push({ parts, index, part, delta: 0 })
         parts[index] = marker
-      } else if (part?.type === 'image_url' && (part[TOOL_IMAGE] || msg !== current)) {
+      } else if (part?.type === 'image_url' && (part[TOOL_IMAGE] || part[OPTIONAL_UPLOAD])) {
         const delta = Buffer.byteLength(JSON.stringify(part)) - markerBytes
         if (delta > 0) (part[TOOL_IMAGE] ? tools : history).push({parts, index, part, delta})
       }
@@ -81,9 +102,9 @@ export function fitBuddyBody(
   if (latest && retryFrom === undefined) optional.push(latest)
   for (const {parts, index} of optional) parts[index] = marker
   const mandatoryBytes = Buffer.byteLength(JSON.stringify(obj))
-  const fullBytes = optional.reduce((n, slot) => n + slot.delta, mandatoryBytes)
-  // 仅在已经需要按字节裁剪时为追加文本留 200 KiB，不为余量牺牲用户图或最新截图。
-  const reserve = retryFrom === undefined && fullBytes > limit ? 200 * 1024 : 0
+  // 旧截图始终按软上限分配，提前为后续文本留出 200 KiB。
+  // 整张图片不可分割，实际余量可能更大。上传和最新工具图仍可用满硬上限。
+  const reserve = retryFrom === undefined ? 200 * 1024 : 0
   if (retryFrom !== undefined) {
     // 半量只是目标。大文本或最新图占过半时，仍允许只去掉旧截图。
     limit = Math.min(retryFrom - 1, Math.max(limit, mandatoryBytes))
@@ -106,41 +127,71 @@ export function fitBuddyBody(
   return body
 }
 
-/** undici 的通用 stream reset 也可尝试一次有界重发，但不等同于对端明确限流。 */
-export function isBuddyStreamReset(error: unknown): boolean {
+// 裸 ERR_HTTP2_STREAM_ERROR 没有说明重置原因。仅在确实可缩小时尝试，
+// 如果因果链给出了其他 HTTP/2 错误码，则保留宿主的传输错误处理。
+export function buddyResetKind(error: unknown): 'enhance' | 'unknown' | undefined {
   const seen = new Set<unknown>()
+  let generic = false
+  let enhance = false
   while (typeof error === 'object' && error !== null && !seen.has(error)) {
     seen.add(error)
-    const e = error as {code?: string, message?: string, cause?: unknown}
-    if (e.code === 'ERR_HTTP2_STREAM_ERROR' || e.code === 'NGHTTP2_ENHANCE_YOUR_CALM' ||
-        /\bNGHTTP2_ENHANCE_YOUR_CALM\b/.test(e.message ?? '')) return true
+    const e = error as {name?:string, code?: string, message?: string, cause?: unknown}
+    if (e.name === 'AbortError' || e.code === 'ABORT_ERR') return
+    if (e.code === 'ERR_HTTP2_STREAM_ERROR') generic = true
+    const reason = String(e.message ?? '').match(/\bNGHTTP2_[A-Z_]+\b/)?.[0] ?? String(e.code ?? '').match(/^NGHTTP2_[A-Z_]+$/)?.[0]
+    if (reason && reason !== 'NGHTTP2_ENHANCE_YOUR_CALM') return
+    if (reason) enhance = true
     error = e.cause
   }
-  return false
+  return enhance ? 'enhance' : generic ? 'unknown' : undefined
 }
 
-export async function isBuddySizeRejection(response: Response): Promise<boolean> {
-  if (response.status !== 413 || response.headers.has('retry-after')) return false
-  // 只查看前 4 KiB。取消副本时不能等待原响应分支消费完。
-  const reader = response.clone().body?.getReader()
-  if (!reader) return true
+function sizeMessage(text: string) {
+  if (/quota|balance|积分|额度|余额/i.test(text)) return false
+  return !text.trim() ||
+    /(?:request(?: (?:entity|body|content|size))?|payload|content) (?:is )?too large|payload_too_large|request_(?:body_)?too_large/i.test(text) ||
+    /(?:request size|body).{0,40}(?:exceed|limit)|(?:exceeds?|larger than) (?:the )?maximum allowed size/i.test(text) ||
+    /(?:请求(?:参数|内容|体)|上传大小).{0,12}(?:过大|超限)/.test(text)
+}
+
+// 413 只读一次，后续错误处理复用有界副本，避免 clone 分支或 response.text() 再次卡住。
+// 未完整读完时不能排除后文的额度提示，不自动重发。
+export async function inspectBuddy413(response: Response, signal?: AbortSignal): Promise<{response:Response, retry:boolean}> {
+  signal?.throwIfAborted()
+  const reader = response.body?.getReader()
   const decoder = new TextDecoder()
-  let prefix = ''
+  const cap = 64 * 1024
+  let text = ''
   let bytes = 0
-  try {
-    while (bytes < 4096) {
-      const {done, value} = await reader.read()
-      if (done) break
-      prefix += decoder.decode(value.subarray(0, 4096 - bytes), {stream: true})
-      bytes += value.byteLength
+  let complete = !reader
+  if (reader) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 2000)
+    const cancel = () => { void reader.cancel().catch(() => {}) }
+    controller.signal.addEventListener('abort', cancel)
+    signal?.addEventListener('abort', cancel)
+    try {
+      while (bytes <= cap) {
+        const {done, value} = await reader.read()
+        if (done) {
+          complete = !controller.signal.aborted
+          break
+        }
+        text += decoder.decode(value.subarray(0, cap - bytes), {stream:true})
+        bytes += value.byteLength
+      }
+      text += decoder.decode()
+    } catch {
+      complete = false
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', cancel)
+      if (!complete) cancel()
     }
-    prefix += decoder.decode()
-  } catch {
-    return false
-  } finally {
-    void reader.cancel().catch(() => {})
   }
-  if (/quota|balance|积分|额度/i.test(prefix)) return false
-  if (!prefix.trim() || /request (?:is )?too large|(?:exceeds?|larger than) (?:the )?maximum allowed size|请求参数过大/i.test(prefix)) return true
-  return /(?:request (?:entity|body|content)|payload|content) (?:is )?too large|payload_too_large|request_(?:body_)?too_large|body.{0,40}(?:exceed|limit)|请求体.{0,12}(?:过大|超限)/i.test(prefix)
+  signal?.throwIfAborted()
+  return {
+    response: new Response(text, {status:413, headers:response.headers, statusText:response.statusText}),
+    retry: complete && !response.headers.has('retry-after') && sizeMessage(text),
+  }
 }

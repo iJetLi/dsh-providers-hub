@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { describe, expect, it, vi } from 'vitest'
 import { BuddyAdapter, serializeMessages } from '../../src/buddy-adapter.js'
-import { batchToolImages, BUDDY_BODY_LIMIT, fitBuddyBody, TOOL_IMAGE } from '../../src/buddy-body.js'
+import { batchToolImages, BUDDY_BODY_LIMIT, fitBuddyBody, TOOL_IMAGE, OPTIONAL_UPLOAD, inspectBuddy413, buddyResetKind } from '../../src/buddy-body.js'
 import { makeReadImageRequest } from '../../src/index.js'
 import { CODEBUDDY, WORKBUDDY } from '../../src/product.js'
 
@@ -16,6 +16,7 @@ function shot(i: number) {
   ]
 }
 const sizeError = () => new Response('<html>413 Request Entity Too Large</html>',{status:413})
+const enhance = () => new TypeError('fetch failed: NGHTTP2_ENHANCE_YOUR_CALM')
 const streamReset = () => new TypeError('fetch failed',{cause:Object.assign(Error('stream closed'),{code:'ERR_HTTP2_STREAM_ERROR'})})
 const success = () => new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
   {headers:{'content-type':'text/event-stream'}})
@@ -138,7 +139,7 @@ describe('CodeBuddy 二次裁剪与重试边界',()=>{
     return body
   }
   it('先裁旧工具图、再裁最旧上传，合成 user 截图不改变本轮归属',()=>{
-    const body=fit([msg(pic('oldest')),msg(pic('recent')),msg(pic('current1'),pic('current2')),
+    const body=fit([msg({...pic('oldest'),[OPTIONAL_UPLOAD]:true}),msg({...pic('recent'),[OPTIONAL_UPLOAD]:true}),msg(pic('current1'),pic('current2')),
       msg(pic('firstShot',true),pic('lastShot',true))],4000000)
     for(const id of ['recent','current1','current2','lastShot']) expect(body).toContain(id)
     for(const id of ['oldest','firstShot']) expect(body).not.toContain(id)
@@ -166,7 +167,7 @@ describe('CodeBuddy 二次裁剪与重试边界',()=>{
     expect(JSON.stringify(before)).not.toContain('shot2')
   })
   it.each([null,'','{"error":"Request too large"}','Request exceeds maximum allowed size',
-    '请求参数过大','larger than the maximum allowed size'])('413 体积拒绝 %s',async body=>{
+    '请求内容过大','上传大小超限','request size exceeds limit','请求参数过大','larger than the maximum allowed size'])('413 体积拒绝 %s',async body=>{
     const send=vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(body,{status:413})).mockResolvedValueOnce(success())
     await collect(adapter(send),[...shot(0),...shot(1)])
     expect(send).toHaveBeenCalledTimes(2)
@@ -178,9 +179,117 @@ describe('CodeBuddy 二次裁剪与重试边界',()=>{
     expect(send).toHaveBeenCalledOnce()
   })
   it.each(['纯文本','单张截图'])('流重置时 %s 只原样退避一次',async kind=>{
-    const send=vi.fn<typeof fetch>().mockRejectedValueOnce(streamReset()).mockRejectedValueOnce(streamReset()).mockResolvedValueOnce(success())
+    const send=vi.fn<typeof fetch>().mockRejectedValueOnce(enhance()).mockRejectedValueOnce(enhance()).mockResolvedValueOnce(success())
     await expect(collect(adapter(send),kind==='纯文本'?[]:shot(0),kind==='纯文本'?'x'.repeat(5000000):'')).rejects.toThrow(/流被重置/)
     expect(send).toHaveBeenCalledTimes(2)
     expect(send.mock.calls[1][1]?.body).toBe(send.mock.calls[0][1]?.body)
   },10000)
+})
+
+describe('CodeBuddy 人类上传与 DSH 注入',()=>{
+  const upload={...user,source:{kind:'user'}}
+  const notice=(kind:string)=>({role:'user',source:{kind},content:[{type:'text',text:'<system-reminder>notice</system-reminder>'}]})
+  const url='data:image/png;base64,'+Buffer.alloc(12,7).toString('base64')
+  it.each(['runtime-context','repeat-tool-reminder','tool-goal','agent-message','subagent-settled'])('尾随 %s 不得裁掉本轮上传',async kind=>{
+    const send=vi.fn<typeof fetch>(async()=>success())
+    const messages=[upload,...shot(0),notice(kind)]
+    const original=JSON.stringify(messages)
+    await collect(adapter(send),messages,'x'.repeat(6300000))
+    const body=String(send.mock.calls[0][1]?.body)
+    expect(body.includes(url)).toBe(true)
+    expect(body.match(/data:image\/png/g)).toHaveLength(1)
+    expect(JSON.stringify(messages)).toBe(original)
+  })
+  it('旧宿主连续人类输入和尾随注入不解除保护，超限不发送',async()=>{
+    const send=vi.fn<typeof fetch>(async()=>success())
+    await expect(collect(adapter(send),[user,{role:'user',content:'补充'},notice('runtime-context')],'x'.repeat(7500000))).rejects.toThrow(/8 MiB/)
+    expect(send).not.toHaveBeenCalled()
+  })
+  it('已完成的回复划分历史，当前轮多条上传均受保护',async()=>{
+    const send=vi.fn<typeof fetch>(async()=>success())
+    const messages=[{role:'user',content:[image('old')]},{role:'assistant',content:'已完成'},upload,notice('runtime-context'),user]
+    await collect(adapter(send),messages,'x'.repeat(6100000))
+    const body=String(send.mock.calls[0][1]?.body)
+    expect(body.split(url).length-1).toBe(2)
+    expect(body.match(/data:image\/png/g)).toHaveLength(2)
+    await expect(collect(adapter(send),messages,'x'.repeat(7000000))).rejects.toThrow(/8 MiB/)
+    expect(send).toHaveBeenCalledOnce()
+  })
+  it('完整回答后相同的文本只有人类来源才开启新一轮',async()=>{
+    const send=vi.fn<typeof fetch>(async()=>success())
+    const history=[upload,{role:'assistant',content:[{type:'text',text:'完成'}]}]
+    const padding='x'.repeat(7500000)
+    await expect(collect(adapter(send),[...history,notice('runtime-context')],padding)).rejects.toThrow(/8 MiB/)
+    expect(send).not.toHaveBeenCalled()
+    await collect(adapter(send),[...history,notice('user')],padding)
+    expect(send).toHaveBeenCalledOnce()
+    expect(String(send.mock.calls[0][1]?.body).includes(url)).toBe(false)
+  })
+  it('413 重试仍保护尾随通知前的上传',async()=>{
+    const send=vi.fn<typeof fetch>().mockResolvedValueOnce(sizeError()).mockResolvedValueOnce(success())
+    await collect(adapter(send),[upload,...shot(0),...shot(1),notice('runtime-context')])
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(String(send.mock.calls[1][1]?.body).includes(url)).toBe(true)
+  })
+})
+
+describe('CodeBuddy 网络故障分类与有界读取',()=>{
+  it.each([
+    ['小请求',enhance(),0],
+    ['普通传输故障',new TypeError('fetch failed',{cause:Error('ECONNREFUSED')}),1500000],
+    ['无明确原因且不可缩小',streamReset(),1500000],
+    ['明确的其他重置',new TypeError('fetch failed',{cause:Object.assign(Error('NGHTTP2_CANCEL'),{code:'ERR_HTTP2_STREAM_ERROR'})}),1500000],
+  ] as const)('%s 交回宿主 TRANSPORT，不额外重发',async(_name,error,size)=>{
+    const send=vi.fn<typeof fetch>().mockRejectedValueOnce(error).mockResolvedValueOnce(success())
+    await expect(collect(adapter(send),[],'x'.repeat(size))).rejects.toMatchObject({code:'TRANSPORT'})
+    expect(send).toHaveBeenCalledOnce()
+  },8000)
+  it('识别纯文案和嵌套错误码，主动取消优先',()=>{
+    expect(buddyResetKind(enhance())).toBe('enhance')
+    expect(buddyResetKind({cause:{cause:{code:'NGHTTP2_ENHANCE_YOUR_CALM'}}})).toBe('enhance')
+    expect(buddyResetKind({name:'AbortError',cause:enhance()})).toBeUndefined()
+    expect(buddyResetKind({code:'ERR_HTTP2_STREAM_ERROR',cause:{code:'NGHTTP2_REFUSED_STREAM'}})).toBeUndefined()
+  })
+  it('413 后流重置不得再获得一次重试',async()=>{
+    const send=vi.fn<typeof fetch>().mockResolvedValueOnce(sizeError()).mockRejectedValueOnce(enhance()).mockResolvedValueOnce(success())
+    await expect(collect(adapter(send),[...shot(0),...shot(1)])).rejects.toMatchObject({code:'UPSTREAM'})
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+  it('超过 4 KiB 后仍检查体积文案和额度，超出读取上限不盲目重发',async()=>{
+    const inspect=(text:string)=>inspectBuddy413(new Response(text,{status:413}))
+    expect((await inspect('x'.repeat(5000)+' Request too large')).retry).toBe(true)
+    expect((await inspect('Request too large'+'x'.repeat(5000)+' quota exceeded')).retry).toBe(false)
+    expect((await inspect('请求内容过大，积分不足')).retry).toBe(false)
+    const over=await inspect('Request too large'+'x'.repeat(66000))
+    expect(over.retry).toBe(false)
+    expect((await over.response.text()).length).toBe(65536)
+  })
+  it('413 未结束的响应不会卡住后续错误处理',async()=>{
+    const cancel=vi.fn()
+    const send=vi.fn<typeof fetch>(async()=>new Response(new ReadableStream({
+      start(c){c.enqueue(new TextEncoder().encode('Request too large'))},cancel,
+    }),{status:413}))
+    await expect(collect(adapter(send),[...shot(0),...shot(1)])).rejects.toMatchObject({failure:{status:413}})
+    expect(send).toHaveBeenCalledOnce()
+    expect(cancel).toHaveBeenCalledOnce()
+  },6000)
+  it('等待 413 内容时主动取消',async()=>{
+    const controller=new AbortController()
+    const check=inspectBuddy413(new Response(new ReadableStream(),{status:413}),controller.signal)
+    controller.abort()
+    await expect(check).rejects.toMatchObject({name:'AbortError'})
+  })
+  it('尚未超过硬上限时也为后续文本预留空间，按整张截图让位',()=>{
+    const project=(padding:number)=>{
+      const messages=[{role:'user',content:Array.from({length:7},(_,i)=>({
+        type:'image_url',image_url:{url:i+'x'.repeat(762199)},[TOOL_IMAGE]:true,
+      }))}]
+      const obj={messages,text:'x'.repeat(padding)}
+      if (padding===2900000) expect(Buffer.byteLength(JSON.stringify(obj))).toBeLessThan(BUDDY_BODY_LIMIT)
+      return JSON.parse(fitBuddyBody(obj,messages,BUDDY_BODY_LIMIT)).messages
+    }
+    const before=project(2900000)
+    expect(project(3100000)).toEqual(before)
+    expect(JSON.stringify(before).match(/image_url":/g)).toHaveLength(6)
+  })
 })
