@@ -568,7 +568,7 @@ raccoon 在 `7b524ff` 收窄后 loomy **未同步**，于是同一报文在两�
 
 1. 工具输出被当成普通 user 消息下发，`tool_call_id` 关联丢失；
 2. `resolveToolPairing` 的 `allResultIds` 恒为**空集**
-   → `usable.every(block => allResultIds.has(...))` 恒 false
+   → 逐调用判据（PR #350 起）下没有任何调用能进 `keepCallIds`
    → **assistant 的 `tool_calls` 被整体剔除**。
 
 wire 上于是完全没有工具调用记录，模型看到的是「我说了段话，用户回了段工具输出」。

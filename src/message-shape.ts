@@ -20,7 +20,7 @@
  *
  * 1. 工具输出被当成**普通用户消息**下发，`tool_call_id` 关联丢失；
  * 2. `resolveToolPairing` 收集到的结果 id 集合为**空**
- *    → `usable.every(block => allResultIds.has(...))` 恒 false
+ *    → 逐调用判据下没有任何调用能进 `keepCallIds`
  *    → **assistant 的 `tool_calls` 被整体剔除**。
  *
  * 最终 wire 上完全没有工具调用记录，模型看到的是"我说了段话，用户回了段工具

@@ -305,7 +305,7 @@ export function resolveToolPairing(
 ): { keepCallIds: Set<string>; keepResultIds: Set<string> } {
   // ⚠️ 先归一化 DSH 0.1.7 的消息形状：0.1.7 把工具结果改为一等 `role:'tool'`
   // 消息，不再有 `tool-result` 块。若不归一化，下面的 `allResultIds` 恒为空集，
-  // `usable.every(block => allResultIds.has(...))` 恒 false → **assistant 的
+  // 逐调用判据没有任何调用能进 `keepCallIds` → **assistant 的
   // 全部 tool_calls 被剔除**，模型在 wire 上看不到自己调用过什么，表现为
   // 「无工具调用即判对话结束」或「陷入循环思考」。详见 `message-shape.ts`。
   const normalized = normalizeHarnessMessages(messages)
