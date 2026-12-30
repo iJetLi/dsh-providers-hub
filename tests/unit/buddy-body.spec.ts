@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { describe, expect, it, vi } from 'vitest'
 import { BuddyAdapter, serializeMessages } from '../../src/buddy-adapter.js'
-import { batchToolImages, BUDDY_BODY_LIMIT, fitBuddyBody } from '../../src/buddy-body.js'
+import { batchToolImages, BUDDY_BODY_LIMIT, fitBuddyBody, TOOL_IMAGE } from '../../src/buddy-body.js'
 import { makeReadImageRequest } from '../../src/index.js'
 import { CODEBUDDY, WORKBUDDY } from '../../src/product.js'
 
@@ -97,7 +97,7 @@ describe('CodeBuddy 图片请求保护', () => {
     const send=vi.fn<typeof fetch>(async()=>kind==='一直超限'?sizeError():kind==='Retry-After'
       ?new Response('Payload Too Large',{status:413,headers:{'Retry-After':'60'}})
       :new Response('{"code":40001,"message":"quota exceeded"}',{status:413}))
-    await expect(collect(adapter(send),[...shot(0),...shot(1)])).rejects.toMatchObject({failure:{status:413}})
+    await expect(collect(adapter(send),[...shot(0),...shot(1),...shot(2),...shot(3),...shot(4)])).rejects.toMatchObject({failure:{status:413}})
     expect(send).toHaveBeenCalledTimes(kind==='一直超限'?2:1)
   })
 
@@ -126,4 +126,61 @@ describe('CodeBuddy 图片请求保护', () => {
     expect(result?.mediaType).toBe('image/jpeg')
     expect(read).toHaveBeenCalledWith(ref,{width:800,height:600,maxBytes:2097152,maxImageBytes:2097152,imageTargetBytes:1782579})
   })
+})
+
+
+describe('CodeBuddy 二次裁剪与重试边界',()=>{
+  const pic=(id:string,tool=false)=>({type:'image_url',image_url:{url:id+'x'.repeat(1066667)},[TOOL_IMAGE]:tool})
+  const msg=(...content:unknown[])=>({role:'user',content})
+  const fit=(messages:object[],padding:number)=>{
+    const body=fitBuddyBody({messages,padding:'x'.repeat(padding)},messages as Record<string,unknown>[],BUDDY_BODY_LIMIT)
+    expect(Buffer.byteLength(body)).toBeLessThanOrEqual(BUDDY_BODY_LIMIT)
+    return body
+  }
+  it('先裁旧工具图、再裁最旧上传，合成 user 截图不改变本轮归属',()=>{
+    const body=fit([msg(pic('oldest')),msg(pic('recent')),msg(pic('current1'),pic('current2')),
+      msg(pic('firstShot',true),pic('lastShot',true))],4000000)
+    for(const id of ['recent','current1','current2','lastShot']) expect(body).toContain(id)
+    for(const id of ['oldest','firstShot']) expect(body).not.toContain(id)
+    expect(()=>fit([msg(pic('current1'),pic('current2')),msg(pic('shot',true))],6500000)).toThrow(/8 MiB/)
+  })
+  it('已经生成的历史占位符不能在重试时把本轮上传误判成历史图',()=>{
+    const messages=[msg(pic('current')),msg(...Array.from({length:8},(_,i)=>pic('shot'+i,true)))]
+    const obj={messages}
+    const before=fitBuddyBody(obj,messages,BUDDY_BODY_LIMIT)
+    const after=fitBuddyBody(obj,messages,1000000,Buffer.byteLength(before))
+    expect(after).toContain('current')
+    expect(after).toContain('shot7')
+    expect(after).not.toContain('shot6')
+  })
+  it('仅本轮上传能容纳时，最后截图让位给用户上传',()=>{
+    const body=fit([msg(pic('current')),msg(pic('lastShot',true))],7000000)
+    expect(body).toContain('current')
+    expect(body).not.toContain('lastShot')
+  })
+  it('触及硬上限后，预留追加文本空间，保留最新截图',()=>{
+    const project=(size:number)=>JSON.parse(fit([msg(...Array.from({length:7},(_,i)=>pic('shot'+i,true)))],size)).messages
+    const before=project(2900000)
+    expect(project(3100000)).toEqual(before)
+    expect(JSON.stringify(before)).toContain('shot6')
+    expect(JSON.stringify(before)).not.toContain('shot2')
+  })
+  it.each([null,'','{"error":"Request too large"}','Request exceeds maximum allowed size',
+    '请求参数过大','larger than the maximum allowed size'])('413 体积拒绝 %s',async body=>{
+    const send=vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(body,{status:413})).mockResolvedValueOnce(success())
+    await collect(adapter(send),[...shot(0),...shot(1)])
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(String(send.mock.calls[1][1]?.body).length).toBeLessThan(String(send.mock.calls[0][1]?.body).length)
+  })
+  it('空 413 无法缩小时不原样发送',async()=>{
+    const send=vi.fn<typeof fetch>(async()=>new Response(null,{status:413}))
+    await expect(collect(adapter(send),shot(0))).rejects.toThrow()
+    expect(send).toHaveBeenCalledOnce()
+  })
+  it.each(['纯文本','单张截图'])('流重置时 %s 只原样退避一次',async kind=>{
+    const send=vi.fn<typeof fetch>().mockRejectedValueOnce(streamReset()).mockRejectedValueOnce(streamReset()).mockResolvedValueOnce(success())
+    await expect(collect(adapter(send),kind==='纯文本'?[]:shot(0),kind==='纯文本'?'x'.repeat(5000000):'')).rejects.toThrow(/流被重置/)
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(send.mock.calls[1][1]?.body).toBe(send.mock.calls[0][1]?.body)
+  },10000)
 })

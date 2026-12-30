@@ -1,11 +1,11 @@
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { LlmError } from './llm-error-compat.js'
 
 // 本地保护阈值。仅改写待发送的消息副本。
 export const HISTORY_IMAGE = Symbol('buddy-history-image')
 export const TOOL_IMAGE = Symbol('buddy-tool-image')
 const marker = { type: 'text', text: '[历史图片因请求大小限制省略，原图保存在会话中]' }
 
-// 按含图工具结果分组。每积满一整批才移动边界，追加纯文本不会改变已发送的图片。
+// 按含图工具结果分组。每积满一整批才移动边界，仍受整包字节上限约束。
 // 先在附件读取前处理，重复引用同一附件的不同位置互不影响。用户上传的图不参与分批。
 export function batchToolImages(messages: readonly {role: string, content: unknown}[]) {
   const groups: object[][] = []
@@ -55,7 +55,11 @@ export function fitBuddyBody(
   limit: number,
   retryFrom?: number,
 ): string {
-  const optional: ImageSlot[] = []
+  // 工具截图会搭载在合成 user 消息中，不能把它误当成本轮用户上传。
+  const current = messages.findLast(msg => msg.role === 'user' &&
+    (!Array.isArray(msg.content) || msg.content.some(p => p !== marker && p?.type !== HISTORY_IMAGE && !p?.[TOOL_IMAGE])))
+  const tools: ImageSlot[] = []
+  const history: ImageSlot[] = []
   const removed: ImageSlot[] = []
   const markerBytes = Buffer.byteLength(JSON.stringify(marker))
   for (const msg of messages) {
@@ -65,15 +69,21 @@ export function fitBuddyBody(
       if (part?.type === HISTORY_IMAGE) {
         removed.push({ parts, index, part, delta: 0 })
         parts[index] = marker
-      } else if (part?.type === 'image_url' && part[TOOL_IMAGE] === true) {
-        optional.push({parts, index, part, delta: Buffer.byteLength(JSON.stringify(part)) - markerBytes})
+      } else if (part?.type === 'image_url' && (part[TOOL_IMAGE] || msg !== current)) {
+        const delta = Buffer.byteLength(JSON.stringify(part)) - markerBytes
+        if (delta > 0) (part[TOOL_IMAGE] ? tools : history).push({parts, index, part, delta})
       }
     }
   }
-  // 用户上传图始终原样保留。保住最新工具截图，剩余预算从新到旧分配。
-  optional.pop()
+  // 按从低到高的优先级排列。只有硬上限容不下时才舍弃最后一张工具图。
+  const latest = tools.pop()
+  const optional = [...tools, ...history]
+  if (latest && retryFrom === undefined) optional.push(latest)
   for (const {parts, index} of optional) parts[index] = marker
   const mandatoryBytes = Buffer.byteLength(JSON.stringify(obj))
+  const fullBytes = optional.reduce((n, slot) => n + slot.delta, mandatoryBytes)
+  // 仅在已经需要按字节裁剪时为追加文本留 200 KiB，不为余量牺牲用户图或最新截图。
+  const reserve = retryFrom === undefined && fullBytes > limit ? 200 * 1024 : 0
   if (retryFrom !== undefined) {
     // 半量只是目标。大文本或最新图占过半时，仍允许只去掉旧截图。
     limit = Math.min(retryFrom - 1, Math.max(limit, mandatoryBytes))
@@ -84,8 +94,10 @@ export function fitBuddyBody(
     throw new LlmError('buddy: 文本、工具定义或必保图片超出 8 MiB 请求预算。请压缩会话或缩小图片。', 'INVALID_REQUEST')
   }
   let bytes = mandatoryBytes
-  for (const {parts, index, part, delta} of optional.reverse()) {
-    if (bytes + delta > limit) break
+  for (let i = optional.length - 1; i >= 0; i--) {
+    const {parts, index, part, delta} = optional[i]
+    const budget = i < tools.length ? limit - reserve : limit
+    if (bytes + delta > budget) break
     parts[index] = part
     bytes += delta
   }
@@ -111,7 +123,7 @@ export async function isBuddySizeRejection(response: Response): Promise<boolean>
   if (response.status !== 413 || response.headers.has('retry-after')) return false
   // 只查看前 4 KiB。取消副本时不能等待原响应分支消费完。
   const reader = response.clone().body?.getReader()
-  if (!reader) return false
+  if (!reader) return true
   const decoder = new TextDecoder()
   let prefix = ''
   let bytes = 0
@@ -129,5 +141,6 @@ export async function isBuddySizeRejection(response: Response): Promise<boolean>
     void reader.cancel().catch(() => {})
   }
   if (/quota|balance|积分|额度/i.test(prefix)) return false
+  if (!prefix.trim() || /request (?:is )?too large|(?:exceeds?|larger than) (?:the )?maximum allowed size|请求参数过大/i.test(prefix)) return true
   return /(?:request (?:entity|body|content)|payload|content) (?:is )?too large|payload_too_large|request_(?:body_)?too_large|body.{0,40}(?:exceed|limit)|请求体.{0,12}(?:过大|超限)/i.test(prefix)
 }

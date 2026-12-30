@@ -3494,29 +3494,27 @@ export class BuddyAdapter extends LlmAdapter {
     if (maxTokens !== undefined) bodyObj.max_tokens = maxTokens
     const limited = this.product.id === 'buddy'
     let body = limited ? fitBuddyBody(bodyObj, messages, BUDDY_BODY_LIMIT) : JSON.stringify(bodyObj)
-    let reduced = false
+    let retried = false
     const sendBudgeted = async (credential: BuddyCredential): Promise<Response> => {
       for (;;) {
         let rejected: Response | undefined
         try {
           const result = await this.send(credential, body, options, currentAccountId)
-          if (!limited || reduced || !(await isBuddySizeRejection(result))) return result
+          if (!limited || retried || !(await isBuddySizeRejection(result))) return result
           rejected = result
         } catch (err) {
           if (!limited || options.signal?.aborted || !isBuddyStreamReset(err)) throw err
           // 小请求出现流重置时，裁图通常无益。
-          if (reduced || Buffer.byteLength(body) < 1024 * 1024) {
+          if (retried || Buffer.byteLength(body) < 1024 * 1024) {
             throw new LlmError(`${this.product.id}: HTTP/2 流被重置，已停止自动重发，请稍后重试。`, 'UPSTREAM', {cause: err as Error})
           }
         }
         const bodyBytes = Buffer.byteLength(body)
         const smaller = fitBuddyBody(bodyObj, messages, Math.floor(bodyBytes / 2), bodyBytes)
-        if (!smaller) {
-          if (rejected) return rejected
-          throw new LlmError(`${this.product.id}: HTTP/2 流被重置，无法继续缩小请求，请稍后重试。`, 'UPSTREAM')
-        }
-        reduced = true
-        body = smaller
+        // 明确的体积拒绝不能原样重发。流重置可能是暂时故障，允许一次退避重发。
+        if (!smaller && rejected) return rejected
+        retried = true
+        if (smaller) body = smaller
         if (rejected) await rejected.body?.cancel().catch(() => {})
         // 为上游流量保护留出退避时间。413 可以即时用更小请求重试。
         else await waitForBuddy(3000, undefined, {signal: options.signal})
