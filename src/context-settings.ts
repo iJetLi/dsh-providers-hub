@@ -68,9 +68,13 @@ export function policyForRequest(base: Config, rule: Budget, window: number | un
   const desiredThreshold = Math.floor(window * ratio)
   if (Math.min(desiredThreshold, available - headroom) > retain) return {config: base, usesRule: false}
   if (desiredThreshold < 2) return {config: base, usesRule: false}
-  const safeRetain = Math.min(retain, available - 1, desiredThreshold - 1)
+  // 对放不下的固定余量，按宿主触发比例分配剩余预算，不能只给保留量多留一个 token。
+  const safeHeadroom = Math.min(headroom, available - Math.max(2, Math.floor(available * ratio)))
+  const safeThreshold = Math.min(desiredThreshold, available - safeHeadroom)
+  const retainRatio = Number(previous?.retainRatio ?? defaults.retainRatio ?? .16)
+  const safeRetain = Math.min(retain, Math.floor(available * retainRatio), Math.floor(safeThreshold / 2))
   const row: Row = {...previous, provider: rule.provider, model: rule.model,
-    headroomTokens: Math.min(headroom, available - safeRetain - 1), retainTokens: safeRetain}
+    headroomTokens: safeHeadroom, retainTokens: safeRetain}
   delete row.retainRatio
   return {config: replacePolicy(base, row), usesRule: false}
 }
@@ -214,8 +218,11 @@ export function withContextSettings<T extends object>(llm: object, adapter: T): 
           const rule = store.rules.find(r => same(r, { provider, model }))
           const info = key === 'prepareCall' ? result?.model : result
           if (!rule || !info || !info.context?.contextWindow) return result
-          const adjusted = { ...info, context: { ...info.context, contextWindow: Math.min(info.context.contextWindow, rule.window) },
-            defaultMaxTokens: Math.min(info.defaultMaxTokens ?? rule.output, rule.output, Math.max(1, info.context.contextWindow - 1)) }
+          const contextWindow = Math.min(info.context.contextWindow, rule.window)
+          // 容量缩水时，默认输出最多占一半，给历史和压缩余量留空间。显式请求上限另行处理。
+          const cap = contextWindow < rule.window ? Math.max(1, Math.floor(contextWindow / 2)) : rule.output
+          const adjusted = { ...info, context: { ...info.context, contextWindow },
+            defaultMaxTokens: Math.min(info.defaultMaxTokens ?? rule.output, rule.output, cap) }
           return key === 'prepareCall' ? { ...result, model: adjusted } : adjusted
         }
       methods.set(key, wrapped)

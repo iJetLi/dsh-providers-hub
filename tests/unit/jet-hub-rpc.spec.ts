@@ -3,9 +3,7 @@ import {
   recordClineRequest,
   resetClineRequestHistory,
 } from '../../src/cline-request-log.js'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { installContextSettings } from '../../src/context-settings.js'
+import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -9055,40 +9053,4 @@ describe('★★ account.retest（单账号）：纯 policy 账号必须用本 p
     expect(value.clearedCount).toBe(0)
     expect(providersAsked, '普通账号重测不得读目录').toEqual([])
   })
-})
-
-it('上下文 RPC 在连接子作用域校验当前窗口并保存、读取、清除单个模型', async () => {
-  const dir=mkdtempSync(join(tmpdir(),'context-rpc-'))
-  const old=process.env.DSH_JET_HUB_STATE_DIR
-  try {
-    process.env.DSH_JET_HUB_STATE_DIR=dir
-    let handler: ((request:Request)=>Promise<Response>) | undefined
-    const connection={fetch:{register(entry:{path:string,fetch:(request:Request)=>Promise<Response>}) {
-      if(entry.path===JET_HUB_API_PATH) handler=entry.fetch
-    }}}
-    const parent={
-      get:(key:string)=>key==='connection'?connection:undefined,
-      effect:()=>{}, on:()=>{}, logger:{warn:()=>{},info:()=>{}},
-      inject:(_deps:string[],fn:(ctx:unknown)=>void)=>fn({...parent}),
-    }
-    installContextSettings(parent as never)
-    const adapter={listAllModels:()=>[{id:'flash',name:'Flash'}],resolveModel:async()=>({context:{contextWindow:600000}})}
-    registerJetHubRpc(parent as never, {listAccounts:async()=>[]} as never, authsStub(), {buddy:adapter})
-    async function rpc(method:string,payload:unknown) {
-      const response = await handler!(new Request('http://localhost/api/jet-hub',{
-        method:'POST',headers:{'content-type':'application/json'},
-        body:JSON.stringify({type:'client-request',rpcId:'context',method:'jet-hub',payload:{method,payload}}),
-      }))
-      return (await response.json() as {result:unknown}).result
-    }
-    const rule={provider:'buddy',model:'flash',window:512000,percent:95,output:16384,retain:65536}
-    expect(await rpc('context.save',{...rule,window:700000})).toMatchObject({ok:false,error:{message:'超出模型窗口 600000'}})
-    expect(await rpc('context.save',rule)).toMatchObject({ok:true,value:{rules:[rule]}})
-    expect(await rpc('context.list',{})).toMatchObject({ok:true,value:{rules:[rule]}})
-    expect(await rpc('context.reset',{provider:'buddy',model:'flash'})).toMatchObject({ok:true,value:{rules:[]}})
-  } finally {
-    if(old===undefined)delete process.env.DSH_JET_HUB_STATE_DIR
-    else process.env.DSH_JET_HUB_STATE_DIR=old
-    rmSync(dir,{recursive:true,force:true})
-  }
 })

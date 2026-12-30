@@ -1,3 +1,4 @@
+import { JET_HUB_API_PATH, registerJetHubRpc } from '../../src/jet-hub-rpc.js'
 import { describe, expect, it } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -98,7 +99,7 @@ describe('按路由设置上下文预算', () => {
       expect(await engine.compactPressure(null,headers[0])).toMatchObject({window:200000,retain:20000})
       window = 64000
       s.save({...b,retain:180000},false)
-      expect(await engine.compactPressure(null,headers[0])).toMatchObject({window:64000,output:16384})
+      expect(await engine.compactPressure(null,headers[0])).toMatchObject({window:64000,output:16384,threshold:38092,retain:7618})
       s.save(b,true)
       expect(new ContextSettings(file).rules).toEqual([])
       s.dispose()
@@ -125,6 +126,13 @@ describe('按路由设置上下文预算', () => {
       expect(result).toEqual({context:{contextWindow:512000},defaultMaxTokens:16384})
       expect(await wrapped.prepareCall('test','flash')).toEqual({model:result,stream})
       expect(await wrapped.resolveModel('other','flash')).toBe(original)
+      store.save({...b,percent:10,output:200000,retain:16384},false)
+      original.context.contextWindow=200000
+      Reflect.deleteProperty(original,'defaultMaxTokens')
+      const reduced = {context:{contextWindow:200000},defaultMaxTokens:100000}
+      expect(await wrapped.resolveModel('test','flash')).toEqual(reduced)
+      expect(await wrapped.prepareCall('test','flash')).toEqual({model:reduced,stream})
+      store.save(b,false)
       original.context.contextWindow=128000
       expect(await wrapped.resolveModel('test','flash')).toEqual({context:{contextWindow:128000},defaultMaxTokens:16384})
     } finally {
@@ -133,4 +141,40 @@ describe('按路由设置上下文预算', () => {
       rmSync(dir,{recursive:true,force:true})
     }
   })
+})
+
+it('上下文 RPC 在连接子作用域校验当前窗口并保存、读取、清除单个模型', async () => {
+  const dir=mkdtempSync(join(tmpdir(),'context-rpc-'))
+  const old=process.env.DSH_JET_HUB_STATE_DIR
+  try {
+    process.env.DSH_JET_HUB_STATE_DIR=dir
+    let handler: ((request:Request)=>Promise<Response>) | undefined
+    const connection={fetch:{register(entry:{path:string,fetch:(request:Request)=>Promise<Response>}) {
+      if(entry.path===JET_HUB_API_PATH) handler=entry.fetch
+    }}}
+    const parent={
+      get:(key:string)=>key==='connection'?connection:undefined,
+      effect:()=>{}, on:()=>{}, logger:{warn:()=>{},info:()=>{}},
+      inject:(_deps:string[],fn:(ctx:unknown)=>void)=>fn({...parent}),
+    }
+    installContextSettings(parent as never)
+    const adapter={listAllModels:()=>[{id:'flash',name:'Flash'}],resolveModel:async()=>({context:{contextWindow:600000}})}
+    registerJetHubRpc(parent as never, {listAccounts:async()=>[]} as never, {} as never, {buddy:adapter})
+    async function rpc(method:string,payload:unknown) {
+      const response = await handler!(new Request('http://localhost/api/jet-hub',{
+        method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify({type:'client-request',rpcId:'context',method:'jet-hub',payload:{method,payload}}),
+      }))
+      return (await response.json() as {result:unknown}).result
+    }
+    const rule={provider:'buddy',model:'flash',window:512000,percent:95,output:16384,retain:65536}
+    expect(await rpc('context.save',{...rule,window:700000})).toMatchObject({ok:false,error:{message:'超出模型窗口 600000'}})
+    expect(await rpc('context.save',rule)).toMatchObject({ok:true,value:{rules:[rule]}})
+    expect(await rpc('context.list',{})).toMatchObject({ok:true,value:{rules:[rule]}})
+    expect(await rpc('context.reset',{provider:'buddy',model:'flash'})).toMatchObject({ok:true,value:{rules:[]}})
+  } finally {
+    if(old===undefined)delete process.env.DSH_JET_HUB_STATE_DIR
+    else process.env.DSH_JET_HUB_STATE_DIR=old
+    rmSync(dir,{recursive:true,force:true})
+  }
 })
