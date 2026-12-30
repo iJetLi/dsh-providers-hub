@@ -327,7 +327,7 @@ describe('★ index.ts 的能力注册表接线（行为断言，替代源码文
     //   范围内 ⇒ 下面仍显式断言它不得有 runtime，把这条缺口**如实留在这里**。
     // codely 与 doubao 无 auth 服务（authIds 来自本文件顶部的 AUTH_SERVICE_OF，未含两者），
     // 但均已注册进能力注册表（codely 有 probe/credits，doubao 有 credits/expiry）。
-    const PROBE_ONLY_NO_AUTH = ['codely', 'doubao']
+    const PROBE_ONLY_NO_AUTH = ['codely', 'doubao', 'teleagent']
     expect(ids).toEqual([...new Set([...authIds, ...PROBE_ONLY_NO_AUTH])].sort())
     // opencode 凭据是静态 API key，没有续期概念 ⇒ 刻意不注册（见设计文档 §3.3）。
     expect(ids).not.toContain('opencode')
@@ -498,7 +498,7 @@ describe('★ index.ts 的能力注册表接线（行为断言，替代源码文
     //    `shouldRegister` 里，不得再额外加 `'codely'`（会重复）。
     // doubao 为浏览器 Cookie 导入型渠道，没有 XxxAuth 服务（不在 shouldRegister 中），
     // 但已注册 credits + expiry 运行时能力。
-    ).toEqual([...shouldRegister, 'doubao'].sort())
+    ).toEqual([...shouldRegister, 'doubao', 'teleagent'].sort())
   })
 })
 
@@ -625,6 +625,10 @@ describe('★ index.ts 的 probe 域接线（Task 8 复审补齐：此前零守�
     // `rateLimit: false`，与 officeace / astudio 同形。留空是**被验证的声明**
     // （下面那条「登记为不写标记的确实没有写点」会真跑源码确认）。
     ['doubao-adapter.ts', []],
+    // ⚠️ TeleAgent（天翼 AI，2026-12）**不写** `modelRateLimits`：请求级失败只
+    // 在内存里换下一个账号重试，没有冷却标记（registry 里 `rateLimit: false`，
+    // 不挂 probe）。留空是**被验证的声明**（下面那条用例会真跑源码确认没有写点）。
+    ['teleagent-adapter.ts', []],
     // ⚠️ DevEco Code（2026-12-24，GitHub #295）**会写** `modelRateLimits`：
     //    `QuotaExhausted`（账号 free quota 用尽）写「账号×模型」标记并换号
     //    ⇒ registry 里 `rateLimit` 省略（= true）、必须同时进 `probeById`

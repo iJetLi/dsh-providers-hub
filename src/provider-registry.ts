@@ -1392,6 +1392,29 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     channel: true,
   },
   {
+    // TeleAgent（天翼 AI / 星辰超级智能体，2026-12 接入）。
+    //
+    // ## 能力登记的依据（本机真实账号 + 旧连接器 1.2.6 协议）
+    // · `balance: true`：`GET /user/portal/companyStore/userCenter` 实测
+    //   `data.current_points_balance`（字符串小数）与 `plan_display_name`。
+    // · `dailyCheckin: true`：`GET /user/portal/companyStore/v2/checkDayTask`
+    //   读数 + `GET .../checkTask?type=daily_login` 领取，实测今日已领 100 分。
+    // · 省略 `creditPackages`：上游只下发单一积分总数，没有逐包到期批次。
+    // · `rateLimit: false`：请求级换号**不写** `modelRateLimits`（只在内存内
+    //   换下一个槽重试，没有冷却标记）⇒ 不挂 probe，也不显示限流按钮。
+    // · 省略 `autoCheckinExcluded`：纳入 Jet Hub 自动签到（每日 100 积分）。
+    // · 省略 `settingsNamespace`：新渠道不进老契约 20 家清单。
+    // · 省略 `usesExpiryWindow` / `permanentLock` / `accountTest`：无到期窗口，
+    //   探活要真发一次推理（消耗额度），故不提供。
+    id: 'teleagent',
+    label: 'TeleAgent (天翼 AI)',
+    displayName: 'TeleAgent (天翼 AI)',
+    logoClass: 'teleagent',
+    credits: { balance: true, dailyCheckin: true },
+    rateLimit: false,
+    channel: true,
+  },
+  {
     // 腾讯 Marvis（2026-11-09 接入）。
     //
     // ## 目录：11 个文本模型（2026-12-23 对齐 magpie 插件）

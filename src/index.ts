@@ -240,6 +240,10 @@ import { MonkeycodeAuth } from './monkeycode-auth.js'
 import { MonkeycodeAdapter, registerMonkeycodeLlm } from './monkeycode-adapter.js'
 // 豆包（doubao，2026-11-22）：网页端私有协议适配器（额度/模型目录/对话）。
 import { registerDoubaoLlm, type DoubaoAdapter } from './doubao-adapter.js'
+// TeleAgent（天翼 AI，2026-12）：v1 两轮 HMAC 签名 + 静态三档模型 + 积分/签到。
+import { registerTeleagentLlm, type TeleagentSlot } from './teleagent-adapter.js'
+import { TELEAGENT } from './teleagent-product.js'
+import { parseTeleagentCredential } from './teleagent.js'
 import { MONKEYCODE, MONKEYCODE_INTL, type MonkeycodeProduct } from './monkeycode-product.js'
 // 百智云（`baizhi`，2026-11-02）：凭据是长期静态 `sk-…`（实测 67 位），**主路径**
 // 是浏览器登录后从「大模型商店」取
@@ -5858,6 +5862,37 @@ export function apply(ctx: Context): void {
     warn: (message) => ctx.logger.warn(message),
   })
 
+  // ===== TeleAgent（天翼 AI，2026-12 接入）=====
+  //
+  // 旧连接器 `dsh-connect-teleagent` 的纯 HTTP 协议（v1 两轮 HMAC 签名 +
+  // 静态三档模型 + 余额/签到）。凭据由 `account.create` 的 `import-existing`
+  // （导入本机旧 `TELEAGENT_ACCESS_TOKEN`）或 `token`（粘贴）落库，没有 refresh 端点。
+  // 槽制与 marvis / agnescode 同形：接线层按账号池解析凭据，适配器按序换号重试。
+  const teleagentAdapter = registerTeleagentLlm(ctx, {
+    credentialRef: credentialRef(TELEAGENT.defaultCredentialRef),
+    slots: async (modelId?: string, sessionId?: string): Promise<readonly TeleagentSlot[]> => {
+      const entries = await pool.listAccounts(TELEAGENT.id)
+      const usable = await Promise.all(entries.map(async (entry): Promise<TeleagentSlot | undefined> => {
+        // 停用账号不参与自动选号（与其余 provider 同款）。
+        if (!entry.enabled || isPolicyBlockedAccount(entry)) return undefined
+        // 模型级限流标记：只在推理路径按 modelId 过滤（目录路径不传，避免拖空目录）。
+        if (modelId !== undefined && modelId.length > 0) {
+          const resetAt = entry.modelRateLimits?.[modelId]
+          if (typeof resetAt === 'number' && resetAt > Date.now()) return undefined
+        }
+        const resolved = await ctx.credentials.resolve(credentialRef(entry.credentialRef))
+        if (!resolved) return undefined
+        const credential = parseTeleagentCredential(resolved.value)
+        // 坏凭据跳过，不影响其它账号。
+        if (credential === undefined) return undefined
+        return { id: entry.id, credential }
+      }))
+      return usable.filter((slot): slot is TeleagentSlot => slot !== undefined)
+    },
+    accountPool: pool,
+    warn: (message) => ctx.logger?.warn?.(`[teleagent] ${message}`),
+  })
+
   // ===== AgnesCode（`agnescode` + `agnescodeintl`）—— **本 fork 独有** =====
   //
   // 与 MonkeyCode 的**根本差异**：凭据来自**桌面客户端的本机会话**
@@ -7703,6 +7738,9 @@ async function fetchBalanceReading(
     // ⚠️ 腾讯 Marvis（2026-11-09）：必须进这张表，理由与 modelscope / qiniu
     //    逐条相同（`provider.status` 的「已关闭」判据读的是不套黑名单的全量目录）。
     marvis: pruned(MARVIS.id, marvisAdapter),
+    // ⚠️ TeleAgent（天翼 AI，2026-12）：静态三档目录，同样必须进本表 ——
+    //    `provider.status` 的「已关闭」判据读的是 `listAllModels()` 全量目录。
+    teleagent: pruned(TELEAGENT.id, teleagentAdapter),
     // ⚠️ **本 fork 独有**（qiniu，2026-10-29）。必须进这张表，理由与 modelscope
     //    逐条相同：`provider.status` 的「已关闭」判据是 `total > 0 &&
     //    disabled === total`，读的是 `listAllModels()` 那份**不套黑名单**的全量
@@ -8409,6 +8447,17 @@ async function fetchBalanceReading(
       descriptor: doubaoRuntimeDescriptor,
       credits: creditsOf(creditsTable, 'doubao'),
       expiry: expiryOf(expiryTable, 'doubao'),
+    }, ctx.fiber)
+  }
+
+  // TeleAgent（天翼 AI，2026-12）：无 XxxAuth 服务与续期端点（JWT 约 30 天，
+  // 过期只能重新导入）⇒ 与豆包同型，只挂 credits / expiry runtime 域。
+  const teleagentRuntimeDescriptor = descriptorOf(TELEAGENT.id)
+  if (teleagentRuntimeDescriptor !== undefined) {
+    registerProviderRuntime({
+      descriptor: teleagentRuntimeDescriptor,
+      credits: creditsOf(creditsTable, TELEAGENT.id),
+      expiry: expiryOf(expiryTable, TELEAGENT.id),
     }, ctx.fiber)
   }
 

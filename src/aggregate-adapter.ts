@@ -1855,6 +1855,11 @@ export class AggregateAdapter extends LlmAdapter {
     //    （本数组 + `WIRED_EXPIRY_PROVIDERS` + `createProviderExpiry()`）。
     'doubao',
     'qwenwork', 'qwenworkintl',
+    // ⚠️ TeleAgent（天翼 AI，2026-12）：`channel: true` ⇒ 必须进本数组，否则模型
+    //    永不进聚合目录。与 marvis 同格：已接临期折算（`teleagentExpiry`，
+    //    有余额即 `NEVER`、烧光即 `UNUSABLE`），三处同改（本数组 +
+    //    `WIRED_EXPIRY_PROVIDERS` + `createProviderExpiry()`）。
+    'teleagent',
   ])
 
   /**

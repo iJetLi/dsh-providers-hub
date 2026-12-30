@@ -332,6 +332,13 @@
 - **2026-12-23 起**：纯 JS uskey（`src/marvis-uskey.ts`）+ qimei36 申请（`src/marvis-qimei.ts`）现签接入；目录对齐 magpie 插件 **11 个文本模型**（10 个声明 `reasoning.efforts = low/high/max`，`hunyuan-turbos-vision` 无档位；`main-auto` 现为 200k 真实槽位，旧别名 `'0'` / `deepseek-v4-1-flash-261017` 仍归一到 `deepseek-v4-pro-external`）；**不声明 `maxTokens`**（`reasoning.efforts` 已改为声明）；`claude-*` 在部分账号实测 `400 4130001`
 - **注意**：客户端 marvis **不在** `PROVIDERS_ASKING_OPTIONS` 白名单（加进去会弹成「添加 ZCode 账号」），走 `createAccount` 里独立的早退分支。
 
+### `docs/agent-notes/providers-teleagent.md`
+
+- **TeleAgent（天翼 AI，`teleagent`，2026-12）**：v1 两轮 HMAC-SHA256 签名（JWT 第三段为密钥、`/` 与 `\n` 分隔、秒级时间戳、请求体只序列化一次）、业务接口只要 `X-Token`；静态三档 `chat-nano`/`chat-lite`/`chat-pro`，仅文本 + 工具、无图片无思考档位
+- 登录：导入本机旧连接器 `TELEAGENT_ACCESS_TOKEN`（只读、沿用设备 id）或粘贴 token / `teleai-cowork://` 深链 / 旧凭据 JSON；授权 `code` 明确不是 token；按 `account_id` 判重；写入新 ref 失败撤卡；无 refresh 端点（约 30 天过期）
+- 余额 `current_points_balance` 是字符串、`plan_display_name` 显示套餐；签到 `checkDayTask` 的 `daily_task` 映射 `CheckinStatus`，领取走 `GET checkTask?type=daily_login` 后重查确认（`precheckStatus:false` 因为 claim 自带预检）；已接自动签到与聚合（有余额即 NEVER）
+- 与旧连接器同 provider id，不能同时启用；详见笔记正文与 `tests/unit/teleagent*.spec.ts`
+
 ### `docs/agent-notes/providers-monkeycode.md`
 
 - **bili 拒发 `x-ohmyagent-signature` ⇒ `undici.request` 直连**（模块导入，bili 只替换 `globalThis.fetch`）

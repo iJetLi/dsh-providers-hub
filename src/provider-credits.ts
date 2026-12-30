@@ -157,6 +157,13 @@ import type { QurworkCredential } from './qurwork.js'
 import { DEVECO } from './deveco-product.js'
 import { fetchDevecoCreditBalance } from './deveco-credits.js'
 import type { DevecoCredential } from './deveco.js'
+// TeleAgent（天翼 AI，2026-12）：积分余额与每日签到（均为纯 HTTP，无签名）。
+import {
+  claimTeleagentDaily,
+  fetchTeleagentBalanceDetailed,
+  fetchTeleagentCheckinStatus,
+} from './teleagent-credits.js'
+import type { TeleagentCredential } from './teleagent.js'
 import type { MonkeycodeCredential } from './monkeycode.js'
 import { MONKEYCODE, MONKEYCODE_INTL } from './monkeycode-product.js'
 
@@ -865,6 +872,26 @@ export function createProviderCredits(
       //    （`src/doubao-signin.ts:214-217` 逐字记着这条）。预检拿不到确定性结论，
       //    只会白发一次带 `a_bogus` 签名的请求（签名走 vm 沙箱，不开任何浏览器）。
       //    与 codely / loomy 同因。
+      precheckStatus: false,
+    },
+
+    /**
+     * TeleAgent（天翼 AI）：业务接口只认 `X-Token`，**不需要签名**。
+     *
+     * - 余额：`GET /user/portal/companyStore/userCenter` 的
+     *   `data.current_points_balance`（字符串，如 `"6200"`）；缺失时返回
+     *   `balance: null` + 原因，**绝不写成 0**；`plan_display_name` 作为账号规格。
+     * - 签到：`checkDayTask` 是权威状态端点；领取 `checkTask?type=daily_login`
+     *   后重新查询确认。`precheckStatus: false` 是因为 `claimTeleagentDaily`
+     *   **自己先查状态**再决定是否调领取接口（避免重复发领取请求），不是没有状态。
+     */
+    teleagent: {
+      fetchBalanceDetailed: async (credential) =>
+        await fetchTeleagentBalanceDetailed(credential as TeleagentCredential),
+      fetchStatus: async (credential) =>
+        await fetchTeleagentCheckinStatus(credential as TeleagentCredential),
+      claim: async (credential) =>
+        await claimTeleagentDaily(credential as TeleagentCredential),
       precheckStatus: false,
     },
 

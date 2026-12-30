@@ -892,6 +892,9 @@ describe('SELF_HEAL_REFRESHABLE_PROVIDERS 与真实分派的一致性', () => {
       // QuWork（2026-12-08）：`llm_token` 只在网页登录时下发一次、无 refresh
       // 端点；`access_token` 的续期只服务积分查询，不改变模型材料 ⇒ 自愈链无事可做。
       ['qurwork', '模型令牌 llm_token 无 refresh 端点（只在网页登录时下发一次）；access_token 续期只服务积分查询 ⇒ 自愈链无事可做'],
+      // TeleAgent（天翼 AI，2026-12）：JWT 约 30 天、没有 refresh 端点，也没有
+      // XxxAuth 服务（过期只能重新导入登录）⇒ 自愈链无事可做。
+      ['teleagent', 'JWT 约 30 天、无 refresh 端点；没有 XxxAuth 服务，过期只能重新导入登录'],
     ])
     const { literals, constants } = selfHealSetParts()
     const inSet = new Set([...literals, ...constants.map((c) => ID_OF[c] ?? c)])

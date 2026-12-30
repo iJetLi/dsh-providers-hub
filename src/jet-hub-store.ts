@@ -2070,6 +2070,11 @@ const REF_PREFIX_TO_PROVIDER: ReadonlyArray<readonly [string, string]> = [
   //    ⇒ 重启后**静默消失**（凭据还在 `.credentials.yaml` 里）。
   //    ⚠️ 前缀必须与 `DevecoProduct.refPrefix` / `defaultCredentialRef` 逐字一致。
   ['DEVECO', 'deveco'],
+  // ⚠️ TeleAgent（`TELEAGENT_ACCOUNT_*`，2026-12）：漏加 = `state.json` 缺失/损坏时
+  //    账号从凭据 ref 反推 provider 失败 ⇒ 重启后静默消失（凭据仍在
+  //    `.credentials.yaml`）。前缀必须与 `account.create` 生成的
+  //    `${provider.toUpperCase()}_ACCOUNT_${suffix}` 逐字对上。
+  ['TELEAGENT', 'teleagent'],
   // ⚠️ 第 14 个 provider（gemini，2026-10-03）—— 同款坑第 **三** 次。
   // 漏加 = `GEMINI_ACCOUNT_*` 的账号在 `state.json` 缺失时静默消失
   //（凭据还在 `.credentials.yaml` 里，只是索引建不出来，用户只能重新授权）。

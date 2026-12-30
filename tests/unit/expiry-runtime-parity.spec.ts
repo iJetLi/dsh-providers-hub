@@ -104,6 +104,8 @@ const EXPECTED_WIRED = [
   'modelscope', 'monkeycode', 'monkeycodeintl', 'officeace', 'qoder', 'qodercn',
   'qwenwork', 'qwenworkintl',
   'raccoon',
+  // TeleAgent（天翼 AI，2026-12）：无逐包到期时间，走有余额即 NEVER 口径。
+  'teleagent',
   'today', 'todayintl', 'trae', 'workbuddy', 'zcode',
 ]
 

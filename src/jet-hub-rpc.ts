@@ -31,6 +31,19 @@ import { credentialRef, type CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { dedupeMinimaxAccount } from './minimax-dedup.js'
 // 豆包 cookie 导入的文本归一化（2026-11-26，见 src/doubao-cookie.ts 模块头）。
 import { normalizePastedCookie } from './doubao-cookie.js'
+// TeleAgent（天翼 AI，2026-12）：导入本机旧连接器登录 / 粘贴 token / 判重。
+import {
+  fetchTeleagentUserInfo,
+  generateTeleagentDeviceId,
+  generateTeleagentInstallId,
+  parseTeleagentCredential,
+  parseTeleagentInput,
+  TeleagentRequestError,
+  TELEAGENT_CODE_ONLY_GUIDE,
+  teleagentTokenExpiresAtMs,
+  type TeleagentCredential,
+  type TeleagentPastedCredential,
+} from './teleagent.js'
 import { codeArtsBenefitModelIds } from './models.js'
 import { openIncognitoWindow, type ManualCallbackSubmitResult } from './login.js'
 import { type ManualTraeCallbackSubmitResult } from './trae-oauth.js'
@@ -2386,6 +2399,32 @@ async function findAgnescodeAccountDuplicate(params: {
     const otherUser = parsed.user_id ?? ''
     if (myUser !== '' && otherUser !== '' && myUser === otherUser) return existing
     if (parsed.access_token === credential.access_token) return existing
+  }
+  return undefined
+}
+
+/**
+ * 在账号池里找「**同一个 TeleAgent 账号**」的既有条目。
+ *
+ * 判据：`account_id`（`cowork/user_info` 返回的稳定账号 id）。同一个账号重新
+ * 登录 / 重新粘贴 token 会换 JWT，但 `account_id` 不变 ⇒ 只有它能判重。
+ *
+ * 边界（与 marvis / agnescode 判重同纪律）：读不到凭据、非 JSON、解析失败、
+ * 缺 `account_id` 的条目一律**跳过**（无法判定 ≠ 失配）。
+ */
+async function findTeleagentAccountByAccountId(params: {
+  ctx: Context
+  pool: AccountPool
+  accountId: string
+}): Promise<ProviderAccountEntry | undefined> {
+  const { ctx, pool, accountId } = params
+  if (accountId.length === 0) return undefined
+  for (const existing of pool.listAccountsByProvider('teleagent')) {
+    const resolved = await ctx.credentials.resolve(credentialRef(existing.credentialRef))
+      .catch(() => undefined)
+    if (resolved === undefined) continue
+    const parsed = parseTeleagentCredential(resolved.value)
+    if (parsed !== undefined && parsed.account_id === accountId) return existing
   }
   return undefined
 }
@@ -7148,6 +7187,152 @@ function registerJetHubEndpoints(
          * 失效会话回 `710012001 登录已过期`。⚠️ 探活**失败但不确定**时放行 ——
          * 一次网络抖动不该把有效 cookie 拒掉，真失效留到首次签到暴露。
          */
+        /**
+         * ★★ **TeleAgent（天翼 AI，2026-12）登录入口**。
+         *
+         * 两条路：
+         * - `mode: 'import-existing'`：只读本机旧连接器的 `TELEAGENT_ACCESS_TOKEN`
+         *   （**不覆盖**该 ref，保留回滚能力）；设备 id 优先沿用旧 ref
+         *   `TELEAGENT_INSTALL_ID` / `TELEAGENT_DEVICE_ID`；
+         * - `mode: 'token'`：解析粘贴的 token / deeplink / 旧凭据 JSON。
+         *
+         * 两边都先调 `cowork/user_info` 校验，再按稳定 `account_id` 判重：
+         * 同一账号再次导入只更新原卡片与凭据，不新建重复卡。凭据写入新 ref
+         * `TELEAGENT_ACCOUNT_*` 失败时撤回刚建的卡（与豆包同款）。
+         * 没有 refresh 端点（JWT 约 30 天），过期只能重新导入。
+         */
+        if (provider === 'teleagent') {
+          const log = (message: string) => { ctx.logger?.info?.(`[jet-hub] ${message}`) }
+          if (req.mode !== 'token' && req.mode !== 'import-existing') {
+            return {
+              ok: false,
+              error: {
+                code: 'bad-request',
+                message: 'TeleAgent 只支持导入本机已有登录（mode: "import-existing"）或粘贴登录 token（mode: "token"）。',
+              },
+            }
+          }
+          const readLegacyRef = async (name: string): Promise<string | undefined> => {
+            try {
+              const resolved = await ctx.credentials.resolve(credentialRef(name))
+              const value = resolved?.value?.trim()
+              return value !== undefined && value !== '' ? value : undefined
+            } catch {
+              return undefined
+            }
+          }
+          let pasted: TeleagentPastedCredential
+          if (req.mode === 'import-existing') {
+            const legacy = await readLegacyRef('TELEAGENT_ACCESS_TOKEN')
+            if (legacy === undefined) {
+              return {
+                ok: false,
+                error: {
+                  code: 'bad-request',
+                  message: '没有在本机找到旧的 TeleAgent 登录（TELEAGENT_ACCESS_TOKEN）。请先在旧连接器里登录 TeleAgent，或改用粘贴 token。',
+                },
+              }
+            }
+            const parsed = parseTeleagentCredential(legacy)
+            if (parsed === undefined) {
+              return {
+                ok: false,
+                error: {
+                  code: 'bad-request',
+                  message: '本机旧的 TeleAgent 登录凭据格式无法识别。请改用粘贴 token（可从官方客户端登录后的 teleai-cowork:// 链接获取）。',
+                },
+              }
+            }
+            pasted = {
+              token: parsed.access_token,
+              ...(parsed.install_id !== undefined ? { install_id: parsed.install_id } : {}),
+              ...(parsed.device_id !== undefined ? { device_id: parsed.device_id } : {}),
+              ...(parsed.account_id !== undefined ? { account_id: parsed.account_id } : {}),
+              ...(parsed.nickname !== undefined ? { nickname: parsed.nickname } : {}),
+              ...(parsed.expires_at !== undefined ? { expires_at: parsed.expires_at } : {}),
+            }
+          } else {
+            const parsed = parseTeleagentInput(req.token)
+            if ('reason' in parsed) {
+              const message = parsed.kind === 'code-only'
+                ? `${parsed.reason}。${TELEAGENT_CODE_ONLY_GUIDE}`
+                : `无法解析 TeleAgent 登录内容：${parsed.reason}。请粘贴登录 token、teleai-cowork:// 登录链接，或旧连接器导出的凭据 JSON。`
+              return { ok: false, error: { code: 'bad-request', message } }
+            }
+            pasted = parsed.credential
+          }
+          const token = pasted.token
+          // 设备 id 一经生成不更换（否则签名 / 风控指纹变化导致 40103/40104）。
+          const installId = pasted.install_id ?? await readLegacyRef('TELEAGENT_INSTALL_ID')
+            ?? generateTeleagentInstallId()
+          const deviceId = pasted.device_id ?? await readLegacyRef('TELEAGENT_DEVICE_ID')
+            ?? generateTeleagentDeviceId()
+          const expiresAt = teleagentTokenExpiresAtMs(token) ?? pasted.expires_at
+          let info: { accountId: string; nickname: string }
+          try {
+            info = await fetchTeleagentUserInfo({
+              access_token: token,
+              install_id: installId,
+              device_id: deviceId,
+            })
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error)
+            const status = error instanceof TeleagentRequestError ? error.status : undefined
+            const hint = status === 401 || status === 403
+              ? '请重新登录官方 TeleAgent 客户端后再导入或粘贴新的 token。'
+              : '请检查网络连接后重试。'
+            return {
+              ok: false,
+              error: { code: 'bad-request', message: `TeleAgent 登录校验失败：${reason}。${hint}` },
+            }
+          }
+          const credential: TeleagentCredential = {
+            access_token: token,
+            install_id: installId,
+            device_id: deviceId,
+            account_id: info.accountId,
+            nickname: info.nickname,
+            ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
+          }
+          const existing = await findTeleagentAccountByAccountId({ ctx, pool, accountId: info.accountId })
+          const targetId = existing?.id ?? id
+          const targetRef = existing?.credentialRef ?? refName
+          if (existing === undefined) {
+            await pool.addAccount({
+              id: targetId,
+              provider: 'teleagent',
+              nickname: info.nickname,
+              enabled: true,
+              credentialRef: targetRef,
+              refreshable: false,
+              createdAt: Date.now(),
+              ...(expiresAt !== undefined ? { expiresAt } : {}),
+            })
+          }
+          try {
+            await ctx.credentials.set(credentialRef(targetRef), JSON.stringify(credential))
+          } catch (error) {
+            // 先建卡再写凭据：写失败必须撤卡，否则留下永远点不动的幽灵卡。
+            if (existing === undefined) await pool.removeAccount(targetId).catch(() => undefined)
+            log('[teleagent] 凭据写入失败，已撤回刚建的占位卡片')
+            return {
+              ok: false,
+              error: {
+                code: 'store-failed',
+                message: `TeleAgent 登录已验证，但写入凭据库失败：${error instanceof Error ? error.message : String(error)}。请检查磁盘空间/权限后重试。`,
+              },
+            }
+          }
+          if (existing !== undefined) {
+            await pool.updateAccount(targetId, {
+              nickname: info.nickname,
+              ...(expiresAt !== undefined ? { expiresAt } : {}),
+            }).catch(() => undefined)
+          }
+          log(`[teleagent] 已${existing === undefined ? '新建' : '更新既有'}账号 ${info.nickname}（account_id=${info.accountId}）`)
+          return { ok: true, value: { accountId: targetId, loginUrl: '' } }
+        }
+
         if (provider === 'doubao' && req.mode === 'cookie') {
           const log = (message: string) => { ctx.logger?.info?.(`[jet-hub] ${message}`) }
           const cookie = normalizePastedCookie(req.cookie)

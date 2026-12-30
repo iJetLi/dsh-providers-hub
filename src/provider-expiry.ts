@@ -92,6 +92,8 @@ import {
   // ⚠️ 商汤小浣熊 / DevEco Code（2026-12-19 新增）：两家均无逐包到期时间。
   raccoonExpiry,
   devecoExpiry,
+  // ⚠️ TeleAgent（天翼 AI，2026-12 新增）：无逐包到期时间（有余额即 NEVER）。
+  teleagentExpiry,
 } from './aggregate-expiry.js'
 // ⚠️ AgnesCode（2026-11-19）：两站共用同一个折算原语，但**必须各传各的 product**
 //（账号池不互通、域名族不同）。
@@ -103,6 +105,8 @@ import type { DoubaoCredential } from './doubao.js'
 // ⚠️ 商汤小浣熊 / DevEco Code（2026-12-19 新增）。
 import type { RaccoonCredential } from './raccoon.js'
 import type { DevecoCredential } from './deveco.js'
+// ⚠️ TeleAgent（天翼 AI，2026-12 新增）。
+import type { TeleagentCredential } from './teleagent.js'
 // ⚠️ Qoder（国际版 / 中国版，2026-10-20 新增）：与 minimax 同款 —— 两站共用
 //    同一套 `src/qoder*.ts` 实现，差异全在 `src/qoder-product.ts` 的
 //    `QODER` / `QODER_CN` 常量（域名 / client_id / 模型表）。
@@ -412,6 +416,16 @@ export function createProviderExpiry(deps: ProviderExpiryDeps = {}): Readonly<Re
     deveco: {
       credentialExpiry: (c, context) => devecoExpiry(
         c as DevecoCredential,
+        context?.cachedBalance === undefined
+          ? undefined
+          : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,
+      ),
+    },
+    // ⚠️ TeleAgent（天翼 AI，2026-12）：无逐包到期时间 ⇒ 与 marvis / deveco 同格。
+    //    三处必须同改（本表 + `WIRED_EXPIRY_PROVIDERS` + 折算原语 `teleagentExpiry`）。
+    teleagent: {
+      credentialExpiry: (c, context) => teleagentExpiry(
+        c as TeleagentCredential,
         context?.cachedBalance === undefined
           ? undefined
           : () => context.cachedBalance!(context.accountId) as Promise<CreditBalance | null | undefined>,

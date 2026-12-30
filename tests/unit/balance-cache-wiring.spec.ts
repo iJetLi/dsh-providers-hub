@@ -280,6 +280,9 @@ describe('★★ 接线的**透传**腿（`provider-expiry.ts` 的 `context.cach
     'deveco',
     'qwenwork',
     'qwenworkintl',
+    // TeleAgent（天翼 AI，2026-12）：无逐包到期时间，折算走有余额即 NEVER；
+    // 接入了 sharedPackageExpiry 的 cachedBalance 透传。
+    'teleagent',
   ] as const
 
   it('★★ 所有接了 `cachedBalance` 透传的渠道都必须真的透传（本表即清单）', async () => {

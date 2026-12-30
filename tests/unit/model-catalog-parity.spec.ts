@@ -88,6 +88,7 @@ import { TodayAdapter } from '../../src/today-adapter.js'
 import { TODAY, TODAY_INTL } from '../../src/today-product.js'
 import { parseTodayCredential } from '../../src/today.js'
 import { DoubaoAdapter } from '../../src/doubao-adapter.js'
+import { TeleagentAdapter } from '../../src/teleagent-adapter.js'
 // ⚠️ **本 fork 独有**（qiniu/七牛云，2026-10-29）。
 import { QiniuAdapter } from '../../src/qiniu-adapter.js'
 import { QurworkAdapter } from '../../src/qurwork-adapter.js'
@@ -995,6 +996,15 @@ id: 'autoclaw',
         slots: async () => [],
       } as never),
     },
+    {
+      // TeleAgent（天翼 AI，2026-12）：静态三档目录，无远端端点。
+      // ⚠️ 目录按账号门控 ⇒ slots 必须给一个槽，否则 listModels 返回空数组。
+      id: 'teleagent',
+      make: () => new TeleagentAdapter({
+        ...NO_CRED,
+        slots: async () => [{ id: 'teleagent-parity', credential: { access_token: 'x' } as never }],
+      } as never),
+    },
   ]
 
   /**
@@ -1030,6 +1040,9 @@ id: 'autoclaw',
     // 先报一个服务端可能不认的模态、让请求打到上游才 400。
     // ⚠️ 与 buddy 系同型：这是**保守侧**的省略，不是漏配。
     'baizhi',
+    // TeleAgent（天翼 AI，2026-12）：已知三档模型明确 `['text']`；未知 id 刻意
+    // 省略（不声明模态 = 未知），宁可拒绝未经验证的图片输入，也不臆造能力。
+    'teleagent',
   ])
 
   /**
@@ -1120,7 +1133,8 @@ id: 'autoclaw',
     // ⚠️ 加 doubao（豆包翻 channel: true 接入聚合路由）⇒ 33 → 34。
     // ⚠️ 加 qurwork（QuWork，2026-12-08）⇒ 34 → 35。
     // 2026-12-12: 加 deveco（DevEco Code）⇒ 35 → 36。
-    expect(CASES).toHaveLength(38)
+    // TeleAgent（天翼 AI，2026-12）接入后是 39 个 channel（本表 38 → 39）。
+    expect(CASES).toHaveLength(39)
   })
 
   it('★★ `catalog` 具备 `refresh` 的家，适配器上必须**存在** `refresh` 成员（转发接线）', () => {

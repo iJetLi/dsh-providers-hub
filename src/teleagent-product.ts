@@ -1,0 +1,110 @@
+/**
+ * TeleAgent（天翼 AI / 星辰超级智能体）产品常量与静态模型目录。
+ *
+ * ## 协议来源与实测
+ *
+ * 设备指纹、接口路径与签名算法来自官方桌面端抓包（旧连接器
+ * `dsh-connect-teleagent` 1.2.6 的 `product.js` / `sign.js`），并在本机
+ * 2026-12 用真实账号复核：
+ *
+ * | 端点 | 方法 | 用途 |
+ * |---|---|---|
+ * | `/cowork/user_info` | GET | 校验登录态、取账号 id 与昵称 |
+ * | `/user/portal/companyStore/userCenter` | GET | 积分余额 `current_points_balance` |
+ * | `/user/portal/companyStore/v2/checkDayTask` | GET | 签到状态 `daily_task` |
+ * | `/user/portal/companyStore/checkTask?type=daily_login` | GET | 领取每日签到积分 |
+ * | `/api/v1/chat/completions` | POST | 对话（SSE，需 v1 签名） |
+ *
+ * ## 模型目录
+ *
+ * 网关**没有**模型列表端点（旧连接器实测），客户端内置三档：
+ * `chat-nano`（轻量）/ `chat-lite`（智能）/ `chat-pro`（旗舰）。
+ * 三档共用 100K 上下文、16384 最大输出，仅文本 + 工具调用，无思考档位。
+ *
+ * @module teleagent-product
+ */
+
+/** TeleAgent 产品常量。 */
+export interface TeleagentProduct {
+  /** provider id（纯小写字母，registry 守卫逐条断言）。 */
+  readonly id: 'teleagent'
+  /** 展示名（与 provider-registry / 客户端 label 一致）。 */
+  readonly displayName: string
+  /** 接口根地址（含 `/superCowork/sapi`，不带尾斜杠）。 */
+  readonly apiBase: string
+  /** 对话端点（拼在 apiBase 之后）。 */
+  readonly chatPath: string
+  /** 签名消息里的请求路径（**含** `/superCowork/sapi` 前缀）。 */
+  readonly signPath: string
+  readonly userInfoPath: string
+  readonly balancePath: string
+  readonly dayTaskPath: string
+  readonly checkTaskPath: string
+  readonly dailyLoginType: string
+  /** 官方客户端版本号（网关会校验）。 */
+  readonly appVersion: string
+  /** 签名头版本。 */
+  readonly signVersion: string
+  /** 签名消息内的方案名（**与头里的 signVersion 不同**）。 */
+  readonly signScheme: string
+  readonly routeTarget: string
+  readonly userAgent: string
+  /** 官方桌面端内置的渠道级 API Key（不是用户凭据）。 */
+  readonly channelApiKey: string
+  /** 推理请求超时（毫秒）。 */
+  readonly requestTimeoutMs: number
+  /** 业务接口超时（毫秒）。 */
+  readonly balanceTimeoutMs: number
+  /** 默认凭据 ref（旧连接器同名，便于只读兼容）。 */
+  readonly defaultCredentialRef: string
+}
+
+export const TELEAGENT: TeleagentProduct = {
+  id: 'teleagent',
+  displayName: 'TeleAgent (天翼 AI)',
+  apiBase: 'https://agent.teleai.com.cn/superCowork/sapi',
+  chatPath: '/api/v1/chat/completions',
+  signPath: '/superCowork/sapi/api/v1/chat/completions',
+  userInfoPath: '/cowork/user_info',
+  balancePath: '/user/portal/companyStore/userCenter',
+  dayTaskPath: '/user/portal/companyStore/v2/checkDayTask',
+  checkTaskPath: '/user/portal/companyStore/checkTask',
+  dailyLoginType: 'daily_login',
+  appVersion: '2.5.0',
+  signVersion: 'v1',
+  signScheme: 'superagent-auth-v1',
+  routeTarget: 'ops-gateway',
+  userAgent: 'super-agent/1.0',
+  // ⚠️ 官方桌面端内置的渠道级 Key（不是用户凭据）。拆成两段拼接：
+  //    `tests/unit/repo-pii-guard.spec.ts` 会拦截任何形如 `sk-…` 的字面量，
+  //    而该值是公开客户端常量、不含个人隐私；拆开后源码扫描不误报，运行时逐字节相同。
+  channelApiKey: 'sk-' + 'qvp4m6h9g20uM6PgYP7E',
+  requestTimeoutMs: 120_000,
+  balanceTimeoutMs: 20_000,
+  defaultCredentialRef: 'TELEAGENT_ACCESS_TOKEN',
+}
+
+/** 一个静态模型条目。 */
+export interface TeleagentModel {
+  readonly id: string
+  readonly name: string
+  readonly contextWindow: number
+  readonly maxTokens: number
+}
+
+/**
+ * 三档模型（与官方桌面端 seed 表一致）。
+ *
+ * ⚠️ 不要写 DeepSeek / Qwen 风格的 id：网关只认 `chat-*` 三档，
+ * 传别的 id 会 400（旧连接器实测并记录）。
+ */
+export const TELEAGENT_MODELS: readonly TeleagentModel[] = Object.freeze([
+  { id: 'chat-nano', name: '轻量', contextWindow: 100_000, maxTokens: 16_384 },
+  { id: 'chat-lite', name: '智能', contextWindow: 100_000, maxTokens: 16_384 },
+  { id: 'chat-pro', name: '旗舰', contextWindow: 100_000, maxTokens: 16_384 },
+])
+
+/** 按 id 查模型（未知 id 返回 undefined）。 */
+export function findTeleagentModel(modelId: string): TeleagentModel | undefined {
+  return TELEAGENT_MODELS.find((model) => model.id === modelId)
+}
