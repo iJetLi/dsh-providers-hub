@@ -83,7 +83,7 @@ export function ContextSection({providers,rpcCall}) {
         h('div',{style:{display:'flex',height:6,borderRadius:4,overflow:'hidden',margin:'10px 0'}},
           ...[[trigger,'#398baf'],[draft.output,'#d9a044'],[margin,'#8999aa']].map(([n,color])=>h('span',{key:color,style:{flex:Math.max(0,n),background:color}}))),
         h('div',null,'默认输出 '+fmt(draft.output)+' · 安全余量 '+fmt(margin))),
-      h('small',null,state.status+'。按 1K = 1,000 计算。显式指定更大输出可能提前触发压缩。缩小窗口可能在下次请求时生成摘要。'),
+      h('small',null,state.status+'。按 1K = 1,000 计算。窗口缩小或输出增大时，如果保留量放不下，本次使用宿主压缩策略。缩小窗口可能在下次请求时生成摘要。'),
       h('div',{className:'dim-jh-settingsSectionActions'},
         h('button',{type:'button',className:'dim-jh-btn',disabled:!model||invalid||busy,onClick:()=>update(false)},busy?'保存中…':'保存设置'),
         h('button',{type:'button',className:'dim-jh-btn',disabled:!saved||busy,onClick:()=>update(true)},'恢复默认'))),

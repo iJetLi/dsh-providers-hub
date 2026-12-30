@@ -43,29 +43,66 @@ describe('按路由设置上下文预算', () => {
       expect(() => validateBudget({...b,...p})).toThrow()
     }
   })
-  it('保存、重载、按模型覆盖、卸载还原', () => {
+  it('按每次实际容量和输出计算策略，共享引擎的并发请求互不覆盖', async () => {
     const dir = mkdtempSync(join(tmpdir(),'ctx-test-'))
     try {
       const file = join(dir,'rules.json')
-      const s = new ContextSettings(file)
+      const warnings: string[] = []
+      const s = new ContextSettings(file, message => warnings.push(message))
       const base = {auto:true,maxTokens:65536,modelPolicies:[{provider:'test',model:'other',thresholdRatio:.75}]}
-      const pressure = (_agent: unknown, header: {config: {provider:string,model:string,maxTokens?:number},adapterDefaults?:{maxTokens?:boolean}}) => header.config.maxTokens
-      const engine = {config:base,compactIfNeeded(){},_registerAutomaticCompaction(){},compactPressure:pressure}
+      let window = 512000
+      let lookups = 0
+      type Header = {config: {provider:string, model:string, maxTokens?:number}, adapterDefaults?:{maxTokens?:boolean}}
+      const llm = {async resolveModelInfo(_p: string, _m: string) {
+        lookups++
+        return {context:{contextWindow:window},defaultMaxTokens:16384}
+      }}
+      const engine = {config:base,ctx:{llm},compactIfNeeded(){},_registerAutomaticCompaction(){},
+        async compactPressure(_agent: unknown, header: Header) {
+          const {provider,model,maxTokens} = header.config
+          const {context,defaultMaxTokens} = await this.ctx.llm.resolveModelInfo(provider,model)
+          const row = this.config.modelPolicies.find(r=>r.provider===provider&&r.model===model) as
+            {thresholdRatio:number,headroomTokens?:number,retainTokens?:number,maxTokens?:number} | undefined
+          const output = maxTokens ?? defaultMaxTokens
+          const threshold = Math.floor(Math.min(context.contextWindow * (row?.thresholdRatio ?? .8),
+            context.contextWindow - output - (row?.headroomTokens ?? 65536)))
+          const retain = row?.retainTokens ?? Math.floor((context.contextWindow - output) * .16)
+          if (threshold <= retain) throw Error('invalid pressure budget')
+          return {window:context.contextWindow,output,threshold,retain,summaryCap:row?.maxTokens ?? this.config.maxTokens}
+        },
+      }
+      const original = engine.compactPressure
       s.attach(engine)
-      s.save(b,false)
-      const old = {config:{provider:b.provider,model:b.model,maxTokens:128000},adapterDefaults:{maxTokens:true}}
-      expect(engine.compactPressure(null,old)).toBeUndefined()
-      expect(old.config.maxTokens).toBe(128000)
-      expect(engine.compactPressure(null,{config:old.config})).toBe(128000)
-      expect(new ContextSettings(file).rules).toEqual([b])
-      expect(engine.config.modelPolicies[0]).toEqual(base.modelPolicies[0])
-      expect(engine.config.modelPolicies[1]).toMatchObject({thresholdRatio:.95,headroomTokens:9216,retainTokens:65536})
-      s.save(b,true)
-      expect(engine.compactPressure).toBe(pressure)
+      const rule = {...b,retain:300000}
+      s.save(rule,false)
+      expect(new ContextSettings(file).rules).toEqual([rule])
+      const headers = [
+        {config:{provider:b.provider,model:b.model,maxTokens:128000},adapterDefaults:{maxTokens:true}},
+        {config:{provider:b.provider,model:b.model,maxTokens:210000}},
+      ]
+      const [normal, explicit] = await Promise.all(headers.map(h=>engine.compactPressure(null,h)))
+      expect(normal).toEqual({window:512000,output:16384,threshold:486400,retain:300000,summaryCap:65536})
+      expect(explicit).toMatchObject({output:210000,threshold:236464})
+      expect(lookups).toBe(2)
+      expect(headers[0].config.maxTokens).toBe(128000)
       expect(engine.config).toBe(base)
-      s.save(b,false)
+      expect(await engine.compactPressure(null,{config:{provider:'test',model:'other',maxTokens:128000},adapterDefaults:{maxTokens:true}}))
+        .toMatchObject({output:128000})
+      window = 200000
+      s.save({...b,retain:180000},false)
+      expect(await engine.compactPressure(null,headers[0])).toMatchObject({window:200000,output:16384,retain:180000})
+      expect(await engine.compactPressure(null,{config:{provider:b.provider,model:b.model,maxTokens:20000}}))
+        .toMatchObject({window:200000,output:20000,retain:28800})
+      expect(warnings).toHaveLength(2)
+      s.save({...b,retain:20000},false)
+      expect(await engine.compactPressure(null,headers[0])).toMatchObject({window:200000,retain:20000})
+      window = 64000
+      s.save({...b,retain:180000},false)
+      expect(await engine.compactPressure(null,headers[0])).toMatchObject({window:64000,output:16384})
+      s.save(b,true)
+      expect(new ContextSettings(file).rules).toEqual([])
       s.dispose()
-      expect(engine.compactPressure).toBe(pressure)
+      expect(engine.compactPressure).toBe(original)
       expect(engine.config).toBe(base)
     } finally { rmSync(dir,{recursive:true,force:true}) }
   })
@@ -89,7 +126,7 @@ describe('按路由设置上下文预算', () => {
       expect(await wrapped.prepareCall('test','flash')).toEqual({model:result,stream})
       expect(await wrapped.resolveModel('other','flash')).toBe(original)
       original.context.contextWindow=128000
-      expect(await wrapped.resolveModel('test','flash')).toBe(original)
+      expect(await wrapped.resolveModel('test','flash')).toEqual({context:{contextWindow:128000},defaultMaxTokens:16384})
     } finally {
       if(prev===undefined)delete process.env.DSH_JET_HUB_STATE_DIR
       else process.env.DSH_JET_HUB_STATE_DIR=prev
