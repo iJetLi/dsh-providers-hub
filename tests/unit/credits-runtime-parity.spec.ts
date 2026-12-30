@@ -768,6 +768,8 @@ const BALANCE_PATH_OF: Readonly<Record<string, string>> = {
   // DevEco Code 使用第一方客户端内部查询端点（服务端 schema 未公开）。
   deveco: '/codeGenie/credit/query',
   qurwork: '/api/user/self',
+  // TeleAgent（天翼 AI，2026-12）：积分余额端点在账号域 `agent.teleai.com.cn/superCowork/sapi`。
+  teleagent: '/user/portal/companyStore/userCenter',
 }
 
 /**
@@ -1015,7 +1017,8 @@ describe('★★ 生产积分表的内容（源码文本断言的行为替代）
     //    `{apiRoot}/api/v2/subscription/credits-balance`（**不在 `/v1` 下**、
     //    信封 `code` 是字符串 `"000000"`），两站同一路径、不同 host。
     // DevEco Code 加入 credits.balance（2026-12-13）：30 → 31。
-    expect(expected.length).toBe(33)
+    // TeleAgent（天翼 AI，2026-12）加入 credits.balance（不含特例）⇒ 33 → 34。
+    expect(expected.length).toBe(34)
     // ⚠️ **关键集合判据必须对「生产真正调用的那种形态」也成立**（2026-10-08 复审 C1）：
     //    上面那次是 `createProviderCredits()`（无 deps），而端点与 `index.ts` 调的
     //    都是 `createProviderCredits({ loomy, raccoon, zcode })`。deps 只应影响**实现**，
@@ -1071,7 +1074,10 @@ describe('★★ 生产积分表的内容（源码文本断言的行为替代）
       .filter(([, impl]) => impl.fetchStatus !== undefined)
       .map(([id]) => id)
       .sort()
-    expect(withStatus).toEqual(['buddy', 'minimax', 'minimaxintl', 'qwenwork', 'qwenworkintl', 'workbuddy'])
+    // ⚠️ 2026-12：teleagent 加入 fetchStatus（`checkDayTask` 的 `daily_task` 与
+    //    `CheckinStatus` 同构：claimed_today → todayCheckedIn、daily_claimable_points →
+    //    dailyCredit、total_claim_days → streakDays、total_claimed_points → totalCredits）。
+    expect(withStatus).toEqual(['buddy', 'minimax', 'minimaxintl', 'qwenwork', 'qwenworkintl', 'teleagent', 'workbuddy'])
   })
 
   it('★ 余额查询优先走**传入的 auth 实例**（它可能带注入的 fetchImpl）', async () => {

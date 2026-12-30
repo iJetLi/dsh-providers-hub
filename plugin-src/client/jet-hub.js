@@ -101,6 +101,8 @@ import {
 import { MarvisLoginModal } from './marvis-login-modal.js';
 // 豆包登录弹窗（本 fork，2026-11-26）：只支持粘贴浏览器 Cookie 导入，不再扫码。
 import { DoubaoCookieModal } from './doubao-cookie-modal.js';
+// TeleAgent（天翼 AI，2026-12）：导入本机旧连接器登录 / 粘贴 token 弹窗。
+import { TeleagentTokenModal } from './teleagent-token-modal.js';
 import { TodayCookieModal } from './today-cookie-modal.js';
 import {
   copyToClipboard,
@@ -5245,6 +5247,10 @@ function ProviderPanel({
    *    的语法（`provider` 字段 + 逐分支配对）多出第三种语义。
    */
   const [doubaoCookie, setDoubaoCookie] = React.useState(null);
+  // TeleAgent（天翼 AI，2026-12）：登录弹窗状态，与豆包同款——独立于
+  // `credentialModal`（那条状态机是「选登录方式 / 粘贴凭据」的，本家只有
+  // 「导入本机旧登录 / 粘贴 token」两条无选项的路）。
+  const [teleagentModal, setTeleagentModal] = React.useState(null);
   const [todayModal, setTodayModal] = React.useState(null);
   // 正在进行的限流操作：null | 'one' | 'all'。用于禁用按钮并显示进度。
   const [probeBusy, setProbeBusy] = React.useState(null);
@@ -7116,6 +7122,17 @@ function ProviderPanel({
       setDoubaoCookie({ importing: false, importError: '' });
       return;
     }
+    /**
+     * ⚠️ TeleAgent（天翼 AI，2026-12）：登录只有两条路 —— 导入本机旧连接器
+     * `TELEAGENT_ACCESS_TOKEN`，或粘贴 token / deeplink / 旧凭据 JSON。
+     * 与豆包同款：**刻意不调 `account.create` 占位**，真正的建号在导入 / 提交
+     * 处理器里发（`mode: 'import-existing'` / `'token'`）；用户只是打开弹窗
+     * 看一眼就关掉时，池里不会多出幽灵卡。
+     */
+    if (provider === 'teleagent') {
+      setTeleagentModal({ importing: false, importError: '' });
+      return;
+    }
     if (provider === 'today') {
       setTodayModal({ provider: 'today', error: '' });
       return;
@@ -7767,6 +7784,45 @@ function ProviderPanel({
     }
   };
 
+
+  /**
+   * TeleAgent（天翼 AI，2026-12）：登录两条入口共用同一段收尾。
+   *
+   * ⚠️ 成功后必须把弹窗整块收掉（`setTeleagentModal(null)`）：宿主已按
+   * `account_id` 判重并落库，弹窗留着会让用户以为还没完成。
+   * ⚠️ 失败只写 `importError`、**保留 textarea 内容**：粘贴的 token / 链接很长，
+   * 清空了用户得重新抓一遍。
+   */
+  const finishTeleagentLogin = async (payload, successText) => {
+    setTeleagentModal((prev) => (prev ? { ...prev, importing: true, importError: '' } : prev));
+    try {
+      await rpcCall('account.create', payload);
+      if (!mounted.current) return;
+      setTeleagentModal(null);
+      await loadAccounts();
+      setProbeNotice({ tone: 'ok', text: successText, details: [] });
+    } catch (caught) {
+      if (!mounted.current) return;
+      const message = caught && caught.message ? caught.message : 'TeleAgent 登录失败';
+      setTeleagentModal((prev) => (prev ? { ...prev, importing: false, importError: message } : prev));
+    }
+  };
+
+  const importTeleagentExisting = async () => {
+    await finishTeleagentLogin(
+      { provider: 'teleagent', mode: 'import-existing' },
+      '已导入本机 TeleAgent 登录；余额、对话与每日签到已接入 Jet Hub。',
+    );
+  };
+
+  const submitTeleagentToken = async (tokenText) => {
+    const text = String(tokenText == null ? '' : tokenText).trim();
+    if (text === '') return;
+    await finishTeleagentLogin(
+      { provider: 'teleagent', mode: 'token', token: text },
+      'TeleAgent 登录已保存；余额、对话与每日签到已接入 Jet Hub。',
+    );
+  };
 
   const toggleAccount = async (accountId, enabled) => {
     try {
@@ -9574,6 +9630,15 @@ function ProviderPanel({
       importError: doubaoCookie.importError || '',
       onImportCookie: (text) => void importDoubaoCookie(text),
       onClose: () => setDoubaoCookie(null),
+    }) : null,
+    // TeleAgent（天翼 AI，2026-12）：与豆包同款独立弹窗；组件必须走
+    // `React.createElement`（直接调用会把 hook 算进 ProviderPanel）。
+    teleagentModal ? React.createElement(TeleagentTokenModal, {
+      busy: !!teleagentModal.importing,
+      importError: teleagentModal.importError || '',
+      onImportExisting: () => void importTeleagentExisting(),
+      onSubmitToken: (text) => void submitTeleagentToken(text),
+      onClose: () => { if (!teleagentModal.importing) setTeleagentModal(null); },
     }) : null,
     todayModal ? React.createElement(TodayCookieModal, {
       provider: todayModal.provider,
@@ -11827,6 +11892,9 @@ function GatewayPanel({ status, busy, notice, onToggle, onToggleAllowLan, onRelo
 //    `WIRED_EXPIRY_PROVIDERS` 集合相等（有 spec 守着）。
 // ⚠️ AgnesCode 两站（2026-11-19）：`agnescodeExpiry` 同走共享 `fetchBalanceWithCache`
 //    ⇒ 同改。漏了它的症状：只登了 AgnesCode 的用户看到「请先在……登录账号」这句错话。
+// ⚠️ TeleAgent（天翼 AI，2026-12）：已接入临期折算（有余额即 NEVER）⇒ 必须与
+// WIRED_EXPIRY_PROVIDERS 同步，否则空态文案会漏掉它（aggregate-panel-logic 守卫）。
+// ⚠️ 注释必须写在常量外：守卫用正则抽取 `[...]` 内的字面量并按逗号切分。
 const AGG_WIRED_CHANNEL_IDS = [
   'buddy', 'workbuddy', 'loomy', 'codearts', 'zcode', 'lobsterai', 'trae',
   'accio', 'officeace', 'modelscope', 'autoclaw', 'autoclawintl',
@@ -11839,6 +11907,7 @@ const AGG_WIRED_CHANNEL_IDS = [
   'doubao',
   'raccoon', 'deveco',
   'qwenwork', 'qwenworkintl',
+  'teleagent',
 ];
 
 /**

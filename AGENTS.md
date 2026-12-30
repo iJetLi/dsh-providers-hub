@@ -1034,6 +1034,7 @@ cmd /c mklink /J "D:\...\wt-a1\node_modules" "D:\...\主工作区\node_modules"
 | `docs/agent-notes/providers-magicrew.md` | `magicrew` / `magicrewintl` | 统一 `MAGICREW_USER_AGENT` 防 Chrome/141.0.0.0 WAF 403/405、SSTable+Snappy 解码与 sequence 去重、`MAGIC:user:` 整套配对、5 处必带 `referer` |
 | `docs/agent-notes/providers-marvis.md` | `marvis` | 同域双鉴权（推理禁带 UAL 签名）、Request 阶段截停 code 并带 Guid 兑换、每号随机 guid、`text/plain` SSE 放行、字符串数字余额与 `expiryUnknown` |
 | `docs/agent-notes/providers-monkeycode.md` | `monkeycode` / `monkeycodeintl` | 避开 `fetch` 拦截改用 `undici.request` 直连（继承代理、非 `node:https`）、205/600 状态码边界与 3xx 不跟随 |
+| `docs/agent-notes/providers-teleagent.md` | `teleagent` | v1 两轮 HMAC-SHA256（JWT 第三段密钥、秒级时间戳、请求体只序列化一次）、静态三档模型、导入旧连接器/粘贴 token、`current_points_balance` 字符串余额、`checkTask` GET 领取后重查、无 refresh 端点、自动签到 + 聚合（有余额即 NEVER） |
 | `docs/agent-notes/providers-officeace.md` | `officeace` | V11 签名三铁律（GET 无 CT、hex key、LF+尾斜杠）、同步池/Promise 兼容、`maasBaseUrl` 动态路由、无痕切号、聚合 `WIRED_EXPIRY_PROVIDERS` 与按账号 ref 透传 |
 | `docs/agent-notes/providers-opencode.md` | `opencode` | Key 放行 `oc_sk_` 及合法 ref 防撞、同源 `proxyFetch`、models.dev `provider.api` 权威可达性、`src/models-dev-cache.ts` 白名单三级缓存 |
 | `docs/agent-notes/providers-qiniu.md` | `qiniu` | 无余额/无 refresh、模型 id 原样透传、非空静态快照防误判已关闭、UTC+8 自然日 250 额度冷却、超限映射 `CONTEXT_WINDOW_EXCEEDED_CODE`、`QINIU` ref 哈希后缀 |

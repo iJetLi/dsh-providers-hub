@@ -150,6 +150,9 @@ const STYLES = `
 /* 千问办公（国内 / 国际共用同一图标）：内联 SVG 自带蓝紫渐变圆角底 + Q 与星芒，
    本身即完整图形，容器保持透明（与 zcode / officeace / codely 同因）。 */
 .dim-jh-providerIcon.qwenwork { background: transparent; }
+/* TeleAgent（天翼 AI）：手绘内联 SVG 自带蓝青渐变圆角底，本身即完整图形，
+   容器保持透明（与 qwenwork / zcode 同因）。 */
+.dim-jh-providerIcon.teleagent { background: transparent; }
 
 /* provider 文案：align dsh-im .dim-channelCopy */
 .dim-jh-providerLabel { min-width: 0; display: grid; }

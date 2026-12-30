@@ -374,7 +374,7 @@ export interface RpcCreateAccountRequest {
    * 无浏览器环境下必然卡在 `2156 服务繁忙`。粘 cookie 不经过 passport 的
    * 强校验，是等价且稳定的入口。
    */
-  mode?: 'local-browser' | 'browser' | 'magpie-import' | 'cookie' | 'web' | 'local' | 'pat'
+  mode?: 'local-browser' | 'browser' | 'magpie-import' | 'cookie' | 'web' | 'local' | 'pat' | 'token' | 'import-existing'
   /** 千问办公登录方式（web / local / pat）。 */
   qwenworkMode?: string
   /** 千问办公个人令牌 PAT。 */
@@ -386,6 +386,13 @@ export interface RpcCreateAccountRequest {
    * 归一化。凭据里只存这份 cookie 与由 `sessionid` 派生的设备身份。
    */
   cookie?: string
+  /**
+   * TeleAgent 登录内容（**仅 `provider: 'teleagent'`**）。
+   *
+   * `mode: 'token'` 时是用户粘贴的 token / deeplink / 旧连接器凭据 JSON；
+   * `mode: 'import-existing'` 时忽略，由宿主读取本机 `TELEAGENT_ACCESS_TOKEN`。
+   */
+  token?: string
   /**
    * 手机号（**仅 Loomy 需要**）。
    *

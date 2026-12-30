@@ -72,11 +72,14 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
     //（`ia - ii === 1` / `ii - im === 1`），插在两者之间会把它们挤开 ⇒ 直接红。
     // 2026-12-12: deveco（DevEco Code，本 fork）接入 -> 36 -> 37（同批 channel 35 -> 36）。
     //    声明位置在 qurwork 之后、marvis 之前（不动上面那条「marvis 紧邻 magicrew」）。
-    expect(PROVIDER_REGISTRY).toHaveLength(39)
+    // 2026-12: teleagent（TeleAgent 天翼 AI，本 fork）接入 -> 39 -> 40（同批 channel 38 -> 39）。
+    //    声明位置在 qwenworkintl 之后、marvis 之前（不动「marvis 紧邻 magicrew」）。
+    expect(PROVIDER_REGISTRY).toHaveLength(40)
     // doubao（豆包）已翻 `channel: true` 接入聚合路由，故 channel 计数 33 -> 34。
     // QuWork（2026-12-08）接入后 34 -> 35。
     // DevEco Code（2026-12-12）接入后 35 -> 36。
-    expect(PROVIDER_REGISTRY.filter((d) => d.channel).length).toBe(38)
+    // TeleAgent（2026-12）接入后 38 -> 39。
+    expect(PROVIDER_REGISTRY.filter((d) => d.channel).length).toBe(39)
     expect(
       PROVIDER_REGISTRY.find((d) => d.id === 'codely')?.channel,
       'codely 已接线完成，必须是 channel: true（否则它的模型永不进聚合目录）',
@@ -441,7 +444,7 @@ describe('从 registry 派生的能力表与既有断言逐条相等', () => {
   //    「重测 / 重置」入口；已接上 `probeById.deveco` 与
   //    `WRITES_RATE_LIMIT_PROVIDERS`（三处同改）。
   //    ⚠️ `UserSessionLimitExceeded`（新会话闸）仍然不写、不换号（同码不同动作）。
-  expect(off).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'doubao', 'gemini', 'loomy', 'magicrew', 'magicrewintl', 'modelscope', 'officeace'])
+  expect(off).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'doubao', 'gemini', 'loomy', 'magicrew', 'magicrewintl', 'modelscope', 'officeace', 'teleagent'])
   })
 
   it('accountTest === true 恰好是 gemini', () => {

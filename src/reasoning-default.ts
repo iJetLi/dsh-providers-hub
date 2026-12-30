@@ -308,6 +308,9 @@ export const PROVIDERS_WITHOUT_REASONING: readonly string[] = Object.freeze([
   // Today（国内版 / 国际版）：模型目录来自 /v1/pricing/status，模型条目不声明思考档位。
   'today',
   'todayintl',
+  // TeleAgent（天翼 AI，2026-12）：静态三档 chat-nano / chat-lite / chat-pro
+  // 均只有文本与工具调用，没有思考档位（适配器不写 reasoning 字段）。
+  'teleagent',
 ])
 
 /**

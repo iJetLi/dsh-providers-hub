@@ -116,6 +116,10 @@ import type { RaccoonCredential } from './raccoon.js'
 import { fetchDevecoCreditBalance } from './deveco-credits.js'
 import { DEVECO } from './deveco-product.js'
 import type { DevecoCredential } from './deveco.js'
+// ⚠️ TeleAgent（天翼 AI，2026-12）：积分余额只有单一标量、无逐包到期时间，
+//    折算走「有余额即 NEVER、烧光即 UNUSABLE」（与 marvis / deveco 同格）。
+import { fetchTeleagentCreditBalance } from './teleagent-credits.js'
+import type { TeleagentCredential } from './teleagent.js'
 import { runtimeOf, type ProviderExpiryContext } from './provider-runtime.js'
 
 /**
@@ -377,6 +381,10 @@ export const WIRED_EXPIRY_PROVIDERS: readonly string[] = Object.freeze([
   //    但**必须传 `MAGICREW_INTL`**（传国内版会拿国内基址查国际账号余额）。
   'magicrewintl',
   'doubao', 'qwenwork', 'qwenworkintl',
+  // ⚠️ TeleAgent（天翼 AI，2026-12）：无逐包到期时间 ⇒ 有余额即 NEVER、
+  //    烧光即 UNUSABLE。三处同改（本表 + `provider-expiry.ts` 的条目 +
+  //    折算原语 `teleagentExpiry`）。漏加本表 ⇒ 聚合候选层静默剔除。
+  'teleagent',
 ])
 
 /**
@@ -1604,6 +1612,21 @@ export async function devecoExpiry(
       const result = await fetchDevecoCreditBalance(credential, DEVECO)
       return result.balance
     },
+  ))
+}
+
+/**
+ * TeleAgent（天翼 AI，2026-12）：余额端点只回单一积分标量、没有任何日期字段
+ * ⇒ 与 marvis / deveco 同格：有余额即 `NEVER`、烧光即 `UNUSABLE`。
+ * ⚠️ 不把 JWT 的 30 天有效期当积分到期时间（那是登录态，不是额度）。
+ */
+export async function teleagentExpiry(
+  credential: TeleagentCredential,
+  cached?: () => Promise<CreditBalance | null | undefined>,
+): Promise<number> {
+  return sharedPackageExpiry(() => fetchBalanceWithCache(
+    cached,
+    async () => await fetchTeleagentCreditBalance(credential),
   ))
 }
 

@@ -391,6 +391,13 @@ const DEVECO_ICON = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53M
 
 const QWENWORK_ICON = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiM2MzY2ZjEiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM5MzMzZWEiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB4PSI0IiB5PSI0IiB3aWR0aD0iNTYiIGhlaWdodD0iNTYiIHJ4PSIxNCIgZmlsbD0idXJsKCNnKSIvPjxjaXJjbGUgY3g9IjI5IiBjeT0iMzAiIHI9IjE0IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmZmZmYiIHN0cm9rZS13aWR0aD0iNi41Ii8+PHBhdGggZD0iTTMzIDM1bDEzIDEzIiBzdHJva2U9IiNmZmZmZmYiIHN0cm9rZS13aWR0aD0iNi41IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48cGF0aCBkPSJNNDcgMTNsMS44IDQuMkw1MyAxOWwtNC4yIDEuOEw0NyAyNWwtMS44LTQuMkw0MSAxOWw0LjItMS44eiIgZmlsbD0iI2UwZTdmZiIvPjwvc3ZnPg==';
 
+/**
+ * TeleAgent（天翼 AI，2026-12）面板图标：**手写内联 SVG 占位**（蓝青渐变圆角方块 +
+ * 白色 T 字与圆点），**不是官方素材**。做法与 DEVECO_ICON 等手绘占位一致；
+ * 将来拿到官方 logo 只换本常量，`PROVIDER_ICONS` 的键名不动。
+ */
+const TELEAGENT_ICON = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiMxYTczZTgiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiMwMGI4ZDkiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHJ4PSI1IiBmaWxsPSJ1cmwoI2cpIi8+PHBhdGggZD0iTTUuOCA3LjJoMTIuNHYyLjNoLTVWMThIMTAuNlY5LjVINS44eiIgZmlsbD0iI2ZmZiIvPjxjaXJjbGUgY3g9IjE3LjQiIGN5PSIxNS44IiByPSIxLjUiIGZpbGw9IiNmZmYiLz48L3N2Zz4='
+
 export const PROVIDER_ICONS = {
   codearts: CODEARTS_ICON,
   buddy: CODEBUDDY_ICON,
@@ -477,4 +484,7 @@ export const PROVIDER_ICONS = {
   // 千问办公国内 / 国际：logoClass 同为 qwenwork，但键各占一行且不重复。
   qwenwork: QWENWORK_ICON,
   qwenworkintl: QWENWORK_ICON,
+  // TeleAgent（天翼 AI，2026-12）：手绘内联 SVG 占位（见 TELEAGENT_ICON 注释）。
+  // 漏加这行会让 provider-registry / provider-icon-coverage 的键集合断言变红。
+  teleagent: TELEAGENT_ICON,
 };
