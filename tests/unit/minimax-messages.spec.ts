@@ -445,10 +445,33 @@ describe('serializeMinimaxMessages —— 一等 tool 消息（2013 回归）', 
     expect(out).toEqual([])
   })
 
-  it('⚠️⚠️ 缺结果的 tool_use 也被剔除（不能留下无 tool_result 的 tool_use）', () => {
+  it('⚠️⚠️ 部分缺结果的 tool_use 只剔除无结果项：c1 与其 tool_result 成对相邻保留（#39）', () => {
     const out = serializeMinimaxMessages([assistantCalls(['c1', 'c2']), toolMsg('c1', 'A')])
-    // c2 无结果 ⇒ 该批 tool_calls 全部剔除（同 resolveToolPairing 的 all() 口径）
-    expect(out).toEqual([])
+    // c2 无结果被剔除，但 c1 已配对：不得留下孤儿 c2，也不得把有结果的 c1 一起丢掉
+    expect(out).toEqual([
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'read', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: [{ type: 'text', text: 'A' }] }] },
+    ])
+  })
+
+  it('⚠️⚠️ 3 个 tool_use 缺中间一个时：保留 [c1,c3] 的结果合并成紧跟的一条 user 消息（2013 配对防线不退）', () => {
+    const out = serializeMinimaxMessages([assistantCalls(['c1', 'c2', 'c3']), toolMsg('c1', 'A'), toolMsg('c3', 'C')])
+    expect(out).toEqual([
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'c1', name: 'read', input: {} },
+          { type: 'tool_use', id: 'c3', name: 'read', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'c1', content: [{ type: 'text', text: 'A' }] },
+          { type: 'tool_result', tool_use_id: 'c3', content: [{ type: 'text', text: 'C' }] },
+        ],
+      },
+    ])
   })
 
   it('⚠️ 空 name 的 tool-call 被剔除（否则上游 400，同 resolveToolPairing）', () => {

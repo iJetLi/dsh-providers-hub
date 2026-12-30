@@ -89,11 +89,25 @@ describe('resolveToolPairing 跨形状等价', () => {
   })
 
   it('still drops orphan tool calls (regression guard for the original defense)', () => {
-    // 原有防线不能被削弱：无结果的调用必须仍被剔除，否则后端 400。
-    const messages = history('tool-role').filter(message =>
-      !(message.role === 'tool' && message.toolCallId === 'call_b'))
-    const { keepCallIds } = resolveToolPairing(messages)
-    expect(keepCallIds.size).toBe(0)
+    // 原有防线不能被削弱：无结果的调用（call_b）必须仍被剔除，否则后端 400。
+    // 原断言写的是 `keepCallIds.size === 0`，那是被旧「整批全有才留」连带把有结果的 call_a 也删掉所致，
+    // 与本用例自身注释「无结果的调用必须仍被剔除」不符；改为精确断言「剔 call_b、留 call_a」，两种形状同口径（#39）。
+    const dropResultB = (shape: 'legacy' | 'tool-role') =>
+      history(shape).filter(message => {
+        if (shape === 'tool-role') return !(message.role === 'tool' && message.toolCallId === 'call_b')
+        if (message.role !== 'user' || !Array.isArray(message.content)) return true
+        return !(message.content as Array<{ type?: string; toolCallId?: string }>)
+          .some(block => block.type === 'tool-result' && block.toolCallId === 'call_b')
+      })
+    for (const shape of ['tool-role', 'legacy'] as const) {
+      const { keepCallIds, keepResultIds } = resolveToolPairing(dropResultB(shape))
+      expect(keepCallIds.has('call_b')).toBe(false)
+      expect(keepResultIds.has('call_b')).toBe(false)
+      expect(keepCallIds.has('call_a')).toBe(true)
+      expect(keepResultIds.has('call_a')).toBe(true)
+      expect(keepCallIds.size).toBe(1)
+      expect(keepResultIds.size).toBe(1)
+    }
   })
 })
 
@@ -124,5 +138,32 @@ describe('serializeMessages 跨形状等价（CodeArts 走共享实现）', () =
       .filter(message => message.role === 'tool')
       .map(message => String((message as { content: unknown }).content))
     expect(texts).toEqual(['FILE A', 'MATCH B'])
+  })
+
+  it('OpenAI wire：call_b 无结果时只下发 call_a 调用与 1 条紧跟 tool 结果，两种输入形状产物逐字节等价（#39）', () => {
+    const withoutB = (shape: 'legacy' | 'tool-role') =>
+      history(shape).filter(message => {
+        if (shape === 'tool-role') return !(message.role === 'tool' && message.toolCallId === 'call_b')
+        if (message.role !== 'user' || !Array.isArray(message.content)) return true
+        return !(message.content as Array<{ type?: string; toolCallId?: string }>)
+          .some(block => block.type === 'tool-result' && block.toolCallId === 'call_b')
+      })
+    const wireToolRole = serializeCodeArts(withoutB('tool-role'))
+    const wireLegacy = serializeCodeArts(withoutB('legacy'))
+    // 跨形状逐字节等价（比单边断言更强，且对实现方式中立）
+    expect(wireToolRole).toEqual(wireLegacy)
+
+    const assistantIndex = wireToolRole.findIndex(message => message.role === 'assistant')
+    expect(assistantIndex).toBeGreaterThanOrEqual(0)
+    const assistant = wireToolRole[assistantIndex] as { tool_calls?: Array<{ id: string }> }
+    expect(assistant.tool_calls?.map(call => call.id)).toEqual(['call_a'])
+
+    // OpenAI 协议：紧跟在 assistant 后的连续 role:tool 消息必须与 tool_calls 严格一一对应
+    const followingToolIds: string[] = []
+    for (let i = assistantIndex + 1; i < wireToolRole.length && wireToolRole[i]!.role === 'tool'; i++) {
+      followingToolIds.push((wireToolRole[i] as unknown as { tool_call_id: string }).tool_call_id)
+    }
+    expect(followingToolIds).toEqual(['call_a'])
+    expect(wireToolRole.filter(message => message.role === 'tool')).toHaveLength(1)
   })
 })

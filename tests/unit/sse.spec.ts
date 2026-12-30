@@ -108,16 +108,21 @@ describe('resolveToolPairing', () => {
     expect(keepResultIds.has('c1')).toBe(false)
   })
 
-  it('drops the whole batch when only some calls got results', () => {
-    const { keepCallIds } = resolveToolPairing([
+  // GitHub #39：同批只有部分调用拿到结果（其余被用户打断/取消）时，
+  // 只剔除无结果项，保留已配对项；保留的调用与保留的结果集合严格相等（不产生孤儿任一侧）。
+  it('keeps only the answered calls when only some calls got results (#39)', () => {
+    const { keepCallIds, keepResultIds } = resolveToolPairing([
       { role: 'assistant', content: [
         { type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' },
         { type: 'tool-call', id: 'c2', name: 'read', arguments: '{}' },
       ] },
       { role: 'user', content: [{ type: 'tool-result', toolCallId: 'c1', content: [] }] },
     ])
-    expect(keepCallIds.has('c1')).toBe(false)
+    expect(keepCallIds.has('c1')).toBe(true)
     expect(keepCallIds.has('c2')).toBe(false)
+    expect(keepResultIds.has('c1')).toBe(true)
+    expect(keepResultIds.has('c2')).toBe(false)
+    expect([...keepCallIds].sort()).toEqual([...keepResultIds].sort())
   })
 
   it('keeps a fully answered round-trip', () => {
@@ -213,6 +218,54 @@ describe('resolveToolPairing', () => {
     expect(keepCallIds.has('good')).toBe(true)
     expect(keepResultIds.has('bad')).toBe(false)
     expect(keepResultIds.has('good')).toBe(true)
+  })
+
+  it('3 个并发工具只有最后一个无结果（打断）：前 2 个调用与 2 条结果全部保留（#39 场景）', () => {
+    const { keepCallIds, keepResultIds } = resolveToolPairing([
+      { role: 'assistant', content: [
+        { type: 'tool-call', id: 'c1', name: 'read', arguments: '{"file_path":"a.ts"}' },
+        { type: 'tool-call', id: 'c2', name: 'read', arguments: '{"file_path":"b.ts"}' },
+        { type: 'tool-call', id: 'c3', name: 'bash', arguments: '{"command":"npm test"}' },
+      ] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'A' }], isError: false },
+      { role: 'tool', toolCallId: 'c2', content: [{ type: 'text', text: 'B' }], isError: false },
+      { role: 'user', content: [{ type: 'text', text: '继续' }] },
+    ])
+    expect([...keepCallIds].sort()).toEqual(['c1', 'c2'])
+    expect([...keepResultIds].sort()).toEqual(['c1', 'c2'])
+  })
+
+  it('空 name、无结果、正常配对三者同批时：只保留「名字可用且有结果」的那一项（11133 防线不退）', () => {
+    const { keepCallIds, keepResultIds } = resolveToolPairing([
+      { role: 'assistant', content: [
+        { type: 'tool-call', id: 'u', name: '', arguments: '{}' },
+        { type: 'tool-call', id: 'ok', name: 'read', arguments: '{}' },
+        { type: 'tool-call', id: 'missing', name: 'read', arguments: '{}' },
+      ] },
+      { role: 'tool', toolCallId: 'u', content: [{ type: 'text', text: '空名结果' }], isError: false },
+      { role: 'tool', toolCallId: 'ok', content: [{ type: 'text', text: '正常结果' }], isError: false },
+    ])
+    expect([...keepCallIds]).toEqual(['ok'])
+    expect([...keepResultIds]).toEqual(['ok'])
+  })
+
+  it('多轮相互独立：前一轮部分缺结果不连坐自己已配对项，也不误伤后一轮完整批次', () => {
+    const { keepCallIds, keepResultIds } = resolveToolPairing([
+      { role: 'assistant', content: [
+        { type: 'tool-call', id: 'r1a', name: 'read', arguments: '{}' },
+        { type: 'tool-call', id: 'r1b', name: 'read', arguments: '{}' },
+      ] },
+      { role: 'tool', toolCallId: 'r1a', content: [{ type: 'text', text: 'r1a' }], isError: false },
+      { role: 'user', content: [{ type: 'text', text: '接着做' }] },
+      { role: 'assistant', content: [
+        { type: 'tool-call', id: 'r2a', name: 'grep', arguments: '{}' },
+        { type: 'tool-call', id: 'r2b', name: 'grep', arguments: '{}' },
+      ] },
+      { role: 'tool', toolCallId: 'r2a', content: [{ type: 'text', text: 'r2a' }], isError: false },
+      { role: 'tool', toolCallId: 'r2b', content: [{ type: 'text', text: 'r2b' }], isError: false },
+    ])
+    expect([...keepCallIds].sort()).toEqual(['r1a', 'r2a', 'r2b'])
+    expect([...keepResultIds].sort()).toEqual(['r1a', 'r2a', 'r2b'])
   })
 })
 

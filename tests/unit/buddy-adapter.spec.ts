@@ -2979,9 +2979,10 @@ describe('BuddyAdapter message serialization', () => {
     expect(assistant, '孤儿批次整条不得发出（空 content 会被严格上游 400）').toBeUndefined()
   })
 
-  // 回归：只有部分工具调用拿到结果时同样不合法——后端要求 tool_calls 中
-  // 的每一个 id 都有对应 tool 消息，缺一个就整体拒绝。
-  it('drops a whole tool_calls batch when only part of it has results', async () => {
+  // GitHub #39：只有部分工具调用拿到结果时，保留已配对的调用与结果、剔除无结果项。
+  // 仍满足上游的严格协议要求：每个发出的 tool_call 都有紧跟的对应 tool 消息，且不遗留孤儿 tool 消息。
+  // （「整批都未拿到结果 ⇒ 整条空 assistant 不下发」的 #335 防线由上面相邻用例继续守住。）
+  it('keeps the answered call and its adjacent tool message when only part of a batch has results (#39)', async () => {
     let body: string | undefined
     const adapter = makeAdapter({
       fetchImpl: async (_url, init) => {
@@ -2996,19 +2997,27 @@ describe('BuddyAdapter message serialization', () => {
           { type: 'tool-call', id: 'call_1', name: 'read', arguments: '{"path":"a"}' },
           { type: 'tool-call', id: 'call_2', name: 'read', arguments: '{"path":"b"}' },
         ] },
-        // 只有 call_1 拿到结果；call_2 是孤儿。
+        // 只有 call_1 拿到结果；call_2 未拿到结果（中断/取消）。
         { role: 'user', content: [{ type: 'tool-result', toolCallId: 'call_1', content: [{ type: 'text', text: 'ok' }] }] },
       ] as never,
       signal: new AbortController().signal,
     } as never)
 
     const payload = JSON.parse(body!) as { messages: Array<Record<string, any>> }
-    /**
-     * ⚠️ 2026-12-28（GitHub #335）：整批 tool_calls 被剔除后这条 assistant 没有
-     * 任何内容 ⇒ 整条不发（旧实现会发 `content:''`，严格上游 400）。
-     */
-    const assistant = payload.messages.find((m) => m.role === 'assistant')
-    expect(assistant, '整批被剔除后不得留下空 assistant').toBeUndefined()
+    const messages = payload.messages
+    const assistantIndex = messages.findIndex((m) => m.role === 'assistant')
+    expect(assistantIndex, '已配对的 call_1 所在 assistant 必须下发（带非空 tool_calls，不触发 #335 空 assistant 规则）').toBeGreaterThanOrEqual(0)
+    const assistant = messages[assistantIndex]!
+    expect(assistant.tool_calls.map((t: { id: string }) => t.id)).toEqual(['call_1'])
+    expect(String(assistant.content ?? '').length + assistant.tool_calls.length, '不得发出空白消息').toBeGreaterThan(0)
+
+    // OpenAI 协议：紧跟 assistant 的连续 role:tool 消息必须恰好是 call_1 的结果（且无其他 tool 消息残留）
+    const adjacentToolIds: string[] = []
+    for (let i = assistantIndex + 1; i < messages.length && messages[i]!.role === 'tool'; i++) {
+      adjacentToolIds.push(messages[i]!.tool_call_id as string)
+    }
+    expect(adjacentToolIds).toEqual(['call_1'])
+    expect(messages.filter((m) => m.role === 'tool')).toHaveLength(1)
   })
 
   // 回归：孤儿的 role:'tool' 消息（没有对应的前置 tool_call）同样会被后端

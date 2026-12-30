@@ -291,8 +291,9 @@ export function createBlankReasoningSuppressor(): {
  *
  * ## 为什么由适配器兜底
  *
- * 坏块已在会话里，harness 不会自愈。适配器是最后一道防线：发出请求前剔除，
- * 宁可丢失一轮工具上下文，也好过整条会话死亡。
+ * 坏块已在会话里，harness 不会自愈。适配器是最后一道防线：发出请求前按**单个调用**
+ * 剔除无法配对或名称不可用的项及其结果 —— 既不把悬挂调用/孤儿结果发给后端导致整条
+ * 会话 400 死亡，也不让某一个被打断/取消的调用连坐丢掉同批已完成工具的结果（GitHub #39）。
  *
  * @param messages - harness 会话消息（按时间顺序）。
  * @returns 应当保留的 tool_call id 与 tool 结果 id 集合。
@@ -330,11 +331,12 @@ export function resolveToolPairing(
     if (calls.length === 0) continue
     const usable = calls.filter(block => hasUsableToolName(block.name))
     if (usable.length === 0) continue
-    // 一批里可用的那些只有**全部**拿到结果才能保留：部分保留会留下无结果的
-    // tool_call，后端照样拒绝。
-    if (usable.every(block => allResultIds.has(String(block.id)))) {
-      for (const block of usable) keepCallIds.add(String(block.id))
-    }
+    // 可用且**已拿到结果**的调用逐个保留：没拿到结果（中断 / 取消 / 未回写）的调用只剔除它自己，
+    // 不连累同批已配对的调用（GitHub #39，与上方空名调用「一个坏块不连累同批」同一原则）。
+    // 下方 `keepResultIds` 仍从 `keepCallIds` 与 `allResultIds` 的交集产出，因此保留的调用与结果
+    // 在 wire 上严格一一配对，不会留下无结果的 `tool_call` 或孤儿 `tool_result`。
+    for (const block of usable.filter(block => allResultIds.has(String(block.id))))
+      keepCallIds.add(String(block.id))
   }
   // 结果消息只有在对应 tool_call 被保留时才保留。
   const keepResultIds = new Set<string>()
