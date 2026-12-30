@@ -15,12 +15,6 @@
  * | `/user/portal/companyStore/checkTask?type=daily_login` | GET | 领取每日签到积分 |
  * | `/api/v1/chat/completions` | POST | 对话（SSE，需 v1 签名） |
  *
- * ## 模型目录
- *
- * 网关**没有**模型列表端点（旧连接器实测），客户端内置三档：
- * `chat-nano`（轻量）/ `chat-lite`（智能）/ `chat-pro`（旗舰）。
- * 三档共用 100K 上下文、16384 最大输出，仅文本 + 工具调用，无思考档位。
- *
  * @module teleagent-product
  */
 
@@ -90,19 +84,29 @@ export interface TeleagentModel {
   readonly name: string
   readonly contextWindow: number
   readonly maxTokens: number
+  readonly rate?: number
+  readonly isFree?: boolean
 }
 
-/**
- * 三档模型（与官方桌面端 seed 表一致）。
- *
- * ⚠️ 不要写 DeepSeek / Qwen 风格的 id：网关只认 `chat-*` 三档，
- * 传别的 id 会 400（旧连接器实测并记录）。
- */
 export const TELEAGENT_MODELS: readonly TeleagentModel[] = Object.freeze([
-  { id: 'chat-nano', name: '轻量', contextWindow: 100_000, maxTokens: 16_384 },
-  { id: 'chat-lite', name: '智能', contextWindow: 100_000, maxTokens: 16_384 },
-  { id: 'chat-pro', name: '旗舰', contextWindow: 100_000, maxTokens: 16_384 },
+  { id: 'chat-pro', name: '智能', rate: 0.3, isFree: false, contextWindow: 400_000, maxTokens: 65_536 },
+  { id: 'chat-flagship', name: '旗舰', rate: 1.0, isFree: false, contextWindow: 400_000, maxTokens: 65_536 },
+  { id: 'chat-flash', name: '极速', rate: 0.1, isFree: false, contextWindow: 400_000, maxTokens: 65_536 },
+  { id: 'xing4.1-preview', name: 'Xing4.1-Preview', rate: 0, isFree: true, contextWindow: 1_024_000, maxTokens: 128_000 },
+  { id: 'qwen4-max', name: 'Qwen4-Max', rate: 1.7, isFree: false, contextWindow: 1_000_000, maxTokens: 65_536 },
+  { id: 'kimi-k3.1-pro-a', name: 'Kimi K3.1 Pro', rate: 2.3, isFree: false, contextWindow: 1_000_000, maxTokens: 65_536 },
+  { id: 'deepseek-v4.1-flash-1214-53zmyk', name: 'DeepSeek V4.1 Flash 1214', rate: 0.4, isFree: false, contextWindow: 1_000_000, maxTokens: 65_536 },
+  { id: 'chat-lite', name: '轻量', rate: 0.5, isFree: false, contextWindow: 100_000, maxTokens: 16_384 },
+  { id: 'chat-nano', name: '轻速', rate: 0.1, isFree: false, contextWindow: 100_000, maxTokens: 16_384 },
 ])
+
+export function formatTeleagentModelName(model: TeleagentModel): string {
+  if (model.isFree === true || model.rate === 0) return `${model.name} · 免费`
+  if (typeof model.rate === 'number' && Number.isFinite(model.rate) && model.rate > 0) {
+    return `${model.name} · x${Number.isInteger(model.rate) ? model.rate.toFixed(1) : model.rate}`
+  }
+  return model.name
+}
 
 /** 按 id 查模型（未知 id 返回 undefined）。 */
 export function findTeleagentModel(modelId: string): TeleagentModel | undefined {

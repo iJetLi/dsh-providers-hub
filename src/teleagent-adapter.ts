@@ -9,7 +9,6 @@
  *
  * ## 目录
  *
- * 静态三档 `chat-nano` / `chat-lite` / `chat-pro`（网关无模型列表端点）
  * 共享 `createModelCatalog` 做门控 / 黑名单 / 模态三态。
  *
  * ## 多账号
@@ -37,7 +36,13 @@ import { LlmError } from './llm-error-compat.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
 import { createModelCatalog, type CatalogEntry } from './model-catalog.js'
 import { collectImages, consumeOpenAiSse, errorDetail, httpErrorCode, serializeMessages } from './openai-compat.js'
-import { TELEAGENT, TELEAGENT_MODELS, type TeleagentModel, type TeleagentProduct } from './teleagent-product.js'
+import {
+  formatTeleagentModelName,
+  TELEAGENT,
+  TELEAGENT_MODELS,
+  type TeleagentModel,
+  type TeleagentProduct,
+} from './teleagent-product.js'
 import { buildTeleagentInferHeaders } from './teleagent-sign.js'
 import { isTeleagentCredentialExpired, type TeleagentCredential } from './teleagent.js'
 
@@ -107,13 +112,15 @@ export class TeleagentAdapter extends LlmAdapter {
   // ── 目录 ────────────────────────────────────────────────────────────────
 
   private toCatalogEntry(model: TeleagentModel): CatalogEntry {
+    const isFree = model.isFree === true || model.rate === 0
     return {
       id: model.id,
-      name: model.name,
-      // 三档均为纯文本 + 工具调用（官方客户端目录，无图片输入）。
+      name: formatTeleagentModelName(model),
+      bareName: model.name,
       inputModalities: ['text'],
       contextWindow: model.contextWindow,
       maxTokens: model.maxTokens,
+      ...(isFree ? { isFree: true } : {}),
     }
   }
 
@@ -134,7 +141,11 @@ export class TeleagentAdapter extends LlmAdapter {
 
   /** 同步全量目录（不套黑名单；`listAllModels` 契约要求同步）。 */
   listAllModels(): readonly { id: string; name: string; isFree?: boolean }[] {
-    return this.catalogEntries().map((entry) => ({ id: entry.id, name: entry.name }))
+    return this.catalogEntries().map((entry) => ({
+      id: entry.id,
+      name: entry.name,
+      ...(entry.isFree === true ? { isFree: true } : {}),
+    }))
   }
 
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {

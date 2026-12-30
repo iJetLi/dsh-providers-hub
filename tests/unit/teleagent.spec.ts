@@ -29,7 +29,12 @@ import {
 } from '../../src/teleagent-credits.js'
 import { createProviderCredits } from '../../src/provider-credits.js'
 import { TeleagentAdapter } from '../../src/teleagent-adapter.js'
-import { TELEAGENT, TELEAGENT_MODELS } from '../../src/teleagent-product.js'
+import {
+  formatTeleagentModelName,
+  TELEAGENT,
+  TELEAGENT_MODELS,
+} from '../../src/teleagent-product.js'
+import { priceFactorFromName } from '../../src/aggregate-core.js'
 
 function makeToken(expSeconds: number = Math.floor(Date.now() / 1000) + 86_400): string {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
@@ -342,6 +347,86 @@ describe('TeleAgent 积分能力表条目', () => {
   })
 })
 
+describe('TeleAgent 模型目录与积分倍率', () => {
+  const EXPECTED: ReadonlyArray<{
+    id: string
+    bareName: string
+    displayName: string
+    isFree: boolean
+    contextWindow: number
+    maxTokens: number
+    price: number
+  }> = [
+    { id: 'chat-pro', bareName: '智能', displayName: '智能 · x0.3', isFree: false, contextWindow: 400_000, maxTokens: 65_536, price: 0.3 },
+    { id: 'chat-flagship', bareName: '旗舰', displayName: '旗舰 · x1.0', isFree: false, contextWindow: 400_000, maxTokens: 65_536, price: 1 },
+    { id: 'chat-flash', bareName: '极速', displayName: '极速 · x0.1', isFree: false, contextWindow: 400_000, maxTokens: 65_536, price: 0.1 },
+    { id: 'xing4.1-preview', bareName: 'Xing4.1-Preview', displayName: 'Xing4.1-Preview · 免费', isFree: true, contextWindow: 1_024_000, maxTokens: 128_000, price: 0 },
+    { id: 'qwen4-max', bareName: 'Qwen4-Max', displayName: 'Qwen4-Max · x1.7', isFree: false, contextWindow: 1_000_000, maxTokens: 65_536, price: 1.7 },
+    { id: 'kimi-k3.1-pro-a', bareName: 'Kimi K3.1 Pro', displayName: 'Kimi K3.1 Pro · x2.3', isFree: false, contextWindow: 1_000_000, maxTokens: 65_536, price: 2.3 },
+    { id: 'deepseek-v4.1-flash-1214-53zmyk', bareName: 'DeepSeek V4.1 Flash 1214', displayName: 'DeepSeek V4.1 Flash 1214 · x0.4', isFree: false, contextWindow: 1_000_000, maxTokens: 65_536, price: 0.4 },
+    { id: 'chat-lite', bareName: '轻量', displayName: '轻量 · x0.5', isFree: false, contextWindow: 100_000, maxTokens: 16_384, price: 0.5 },
+    { id: 'chat-nano', bareName: '轻速', displayName: '轻速 · x0.1', isFree: false, contextWindow: 100_000, maxTokens: 16_384, price: 0.1 },
+  ]
+
+  function makeAdapter(): TeleagentAdapter {
+    return new TeleagentAdapter({
+      slots: async () => [{ id: 'teleagent-catalog', credential: { access_token: 'x' } as never }],
+      accountPool: {
+        hasLoggedInAccount: async () => true,
+        disabledModelsFor: () => new Set(),
+        providerClosedFor: () => false,
+      } as never,
+    })
+  }
+
+  it('listAllModels 输出精确展示名，且仅 xing4.1-preview 标记 isFree', () => {
+    const all = makeAdapter().listAllModels()
+    expect(all.map((m) => m.id)).toEqual(EXPECTED.map((m) => m.id))
+    for (const expected of EXPECTED) {
+      const entry = all.find((m) => m.id === expected.id)
+      expect(entry, expected.id).toBeDefined()
+      expect(entry!.name, expected.id).toBe(expected.displayName)
+      if (expected.isFree) {
+        expect(entry!.isFree, expected.id).toBe(true)
+      } else {
+        expect('isFree' in entry!, expected.id).toBe(false)
+      }
+    }
+  })
+
+  it('listModels 与 listAllModels 的展示名逐条一致（均为带倍率后缀的名字）', async () => {
+    const adapter = makeAdapter()
+    const listed = await adapter.listModels('teleagent')
+    expect(listed.map((m) => m.name)).toEqual(EXPECTED.map((m) => m.displayName))
+    expect(listed.map((m) => m.id)).toEqual(EXPECTED.map((m) => m.id))
+  })
+
+  it('formatTeleagentModelName 对每个条目给出逐字一致的展示名', () => {
+    for (const expected of EXPECTED) {
+      const model = TELEAGENT_MODELS.find((m) => m.id === expected.id)
+      expect(model, expected.id).toBeDefined()
+      expect(formatTeleagentModelName(model!), expected.id).toBe(expected.displayName)
+    }
+  })
+
+  it('resolveModel 返回裸名（不含倍率后缀），且窗口 / 最大输出与表一致', async () => {
+    const adapter = makeAdapter()
+    for (const expected of EXPECTED) {
+      const resolved = await adapter.resolveModel('teleagent', expected.id)
+      expect(resolved.name, expected.id).toBe(expected.bareName)
+      expect(resolved.name, expected.id).not.toContain(' · ')
+      expect(resolved.context?.contextWindow, expected.id).toBe(expected.contextWindow)
+      expect(resolved.defaultMaxTokens, expected.id).toBe(expected.maxTokens)
+    }
+  })
+
+  it('priceFactorFromName 逐个解析 listAllModels 的展示名，结果与表一致', () => {
+    const all = makeAdapter().listAllModels()
+    const parsed = all.map((m) => priceFactorFromName(m.name))
+    expect(parsed).toEqual(EXPECTED.map((m) => m.price))
+  })
+})
+
 describe('TeleAgent 适配器', () => {
   const sseBody = [
     `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: '你好' }, finish_reason: null }] })}`,
@@ -352,11 +437,21 @@ describe('TeleAgent 适配器', () => {
     '',
   ].join('\n')
 
-  it('静态三档模型与 providerInfo', async () => {
+  it('静态九档模型与 providerInfo', async () => {
     const adapter = new TeleagentAdapter({ slots: async () => [] })
     expect(adapter.providerInfo('teleagent')).toEqual({ id: 'teleagent', name: 'TeleAgent (天翼 AI)' })
     expect(adapter.listAllModels().map((m) => m.id)).toEqual(TELEAGENT_MODELS.map((m) => m.id))
-    expect(TELEAGENT_MODELS.map((m) => m.id)).toEqual(['chat-nano', 'chat-lite', 'chat-pro'])
+    expect(TELEAGENT_MODELS.map((m) => m.id)).toEqual([
+      'chat-pro',
+      'chat-flagship',
+      'chat-flash',
+      'xing4.1-preview',
+      'qwen4-max',
+      'kimi-k3.1-pro-a',
+      'deepseek-v4.1-flash-1214-53zmyk',
+      'chat-lite',
+      'chat-nano',
+    ])
   })
 
   it('推理：只序列化一次请求体、带签名头；40105 首号失败后换下一个号成功', async () => {
