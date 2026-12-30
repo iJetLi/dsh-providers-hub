@@ -39,12 +39,23 @@ import { createModelCatalog, type CatalogEntry } from './model-catalog.js'
 import { collectImages, consumeOpenAiSse, errorDetail, httpErrorCode, serializeMessages } from './openai-compat.js'
 import { TELEAGENT, TELEAGENT_MODELS, type TeleagentModel, type TeleagentProduct } from './teleagent-product.js'
 import { buildTeleagentInferHeaders } from './teleagent-sign.js'
+import {
+  ACCOUNT_BANNED,
+  ACCOUNT_COOLDOWN,
+  createTeleagentTrafficGuard,
+  isTeleagentAccountBanned40109,
+  isTeleagentRiskControl40105,
+  markTeleagentTrafficError,
+  teleagentGuardKeyOf,
+  type TeleagentTrafficGuard,
+} from './teleagent-traffic-guard.js'
 import { isTeleagentCredentialExpired, type TeleagentCredential } from './teleagent.js'
 
 /** 一个可用账号槽（接线层已解析好凭据）。 */
 export interface TeleagentSlot {
   readonly id: string
   readonly credential: TeleagentCredential
+  readonly maxConcurrency?: number
 }
 
 /** 适配器选项。 */
@@ -61,6 +72,7 @@ export interface TeleagentAdapterOptions {
   product?: TeleagentProduct
   /** 单测可注入 fetch；生产不传。 */
   fetchImpl?: typeof fetch
+  guard?: TeleagentTrafficGuard
 }
 
 /** 从 LlmError 上取 HTTP 状态（失败信息挂在 `failure` 上）。 */
@@ -89,10 +101,12 @@ export function teleagentErrorHint(text: string): string {
 export class TeleagentAdapter extends LlmAdapter {
   private readonly product: TeleagentProduct
   private readonly skeletonCatalog
+  private readonly trafficGuard: TeleagentTrafficGuard
 
   constructor(private readonly options: TeleagentAdapterOptions) {
     super()
     this.product = options.product ?? TELEAGENT
+    this.trafficGuard = options.guard ?? createTeleagentTrafficGuard()
     this.skeletonCatalog = createModelCatalog(
       this.options.accountPool === undefined ? {} : { accountPool: this.options.accountPool },
       {
@@ -252,57 +266,99 @@ export class TeleagentAdapter extends LlmAdapter {
 
     // ⚠️ 只序列化一次：这个字符串既用于签名哈希，也用于实际发送。
     const bodyText = JSON.stringify(body)
-    const headers = buildTeleagentInferHeaders({
+    const guardKey = teleagentGuardKeyOf(slot.id, credential)
+    const lease = await this.trafficGuard.acquire({
+      accountId: slot.id,
       credential,
-      body: bodyText,
-      method: 'POST',
-      signPath: this.product.signPath,
+      ...(slot.maxConcurrency === undefined ? {} : { maxConcurrency: slot.maxConcurrency }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
     })
-
-    const fetchImpl = this.options.fetchImpl ?? fetch
-    let response: Response
     try {
-      response = await fetchImpl(this.product.apiBase + this.product.chatPath, {
-        method: 'POST',
-        headers,
+      const headers = buildTeleagentInferHeaders({
+        credential,
         body: bodyText,
-        signal: options.signal ?? AbortSignal.timeout(this.product.requestTimeoutMs),
+        method: 'POST',
+        signPath: this.product.signPath,
       })
-    } catch (error) {
-      if (isAbortLike(error, options.signal)) throw error
-      const detail = error instanceof Error ? error.message : String(error)
-      throw new LlmError(`teleagent: 请求失败：${detail}`, 'TRANSPORT')
-    }
+      const fetchImpl = this.options.fetchImpl ?? fetch
+      let response: Response
+      try {
+        response = await fetchImpl(this.product.apiBase + this.product.chatPath, {
+          method: 'POST',
+          headers,
+          body: bodyText,
+          signal: options.signal ?? AbortSignal.timeout(this.product.requestTimeoutMs),
+        })
+      } catch (error) {
+        if (isAbortLike(error, options.signal)) throw error
+        const detail = error instanceof Error ? error.message : String(error)
+        throw new LlmError(`teleagent: 请求失败：${detail}`, 'TRANSPORT')
+      }
 
-    if (!response.ok) {
-      const text = await response.text().catch(() => '')
-      const code = response.status === 402 ? 'QUOTA_EXCEEDED' : httpErrorCode(response.status)
-      throw new LlmError(
-        `teleagent: HTTP ${response.status}${text === '' ? '' : ` — ${errorDetail(text).slice(0, 500)}`}${teleagentErrorHint(text)}`,
-        code,
-        { status: response.status },
+      if (!response.ok) {
+        const text = await response.text().catch(() => '')
+        const prefix = `teleagent: HTTP ${response.status}${text === '' ? '' : ` — ${errorDetail(text).slice(0, 500)}`}`
+        if (isTeleagentAccountBanned40109(text)) {
+          this.trafficGuard.recordAccountBanned40109(guardKey, credential.access_token)
+          const pool = this.options.accountPool
+          if (slot.id.trim().length > 0) {
+            try {
+              await pool?.markAccountPolicyBlocked?.(slot.id, errorDetail(text).slice(0, 200))
+            } catch {
+              void 0
+            }
+          }
+          throw markTeleagentTrafficError(
+            new LlmError(
+              `${prefix}${teleagentErrorHint(text)}`,
+              'PERMISSION_DENIED',
+              { status: response.status },
+            ),
+            ACCOUNT_BANNED,
+          )
+        }
+        if (isTeleagentRiskControl40105(text)) {
+          this.trafficGuard.recordRiskControl40105(guardKey)
+          throw markTeleagentTrafficError(
+            new LlmError(
+              `${prefix}${teleagentErrorHint(text)}`,
+              'RATE_LIMIT',
+              { status: response.status },
+            ),
+            ACCOUNT_COOLDOWN,
+          )
+        }
+        const code = response.status === 402 ? 'QUOTA_EXCEEDED' : httpErrorCode(response.status)
+        throw new LlmError(
+          `${prefix}${teleagentErrorHint(text)}`,
+          code,
+          { status: response.status },
+        )
+      }
+      const contentType = response.headers.get('content-type') ?? ''
+      if (contentType !== '' && !contentType.includes('text/event-stream') && !contentType.includes('text/plain')) {
+        const peek = await response.text().catch(() => '')
+        throw new LlmError(
+          `teleagent: 上游未返回事件流（content-type: ${contentType}）`
+          + `${peek === '' ? '' : ` —— 服务端原文：${peek.slice(0, 200)}`}`,
+          'SERVER',
+          { status: response.status },
+        )
+      }
+      lease.markSuccess()
+      yield* consumeOpenAiSse(
+        response,
+        options.signal !== undefined ? { signal: options.signal } : {},
+        {
+          label: 'teleagent',
+          firstTokenTimeoutMs: this.product.requestTimeoutMs,
+          chunkTimeoutMs: this.product.requestTimeoutMs,
+          ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+        },
       )
+    } finally {
+      lease.release()
     }
-    const contentType = response.headers.get('content-type') ?? ''
-    if (contentType !== '' && !contentType.includes('text/event-stream') && !contentType.includes('text/plain')) {
-      const peek = await response.text().catch(() => '')
-      throw new LlmError(
-        `teleagent: 上游未返回事件流（content-type: ${contentType}）`
-        + `${peek === '' ? '' : ` —— 服务端原文：${peek.slice(0, 200)}`}`,
-        'SERVER',
-        { status: response.status },
-      )
-    }
-    yield* consumeOpenAiSse(
-      response,
-      options.signal !== undefined ? { signal: options.signal } : {},
-      {
-        label: 'teleagent',
-        firstTokenTimeoutMs: this.product.requestTimeoutMs,
-        chunkTimeoutMs: this.product.requestTimeoutMs,
-        ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
-      },
-    )
   }
 }
 
