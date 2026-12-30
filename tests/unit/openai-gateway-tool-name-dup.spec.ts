@@ -214,6 +214,33 @@ describe('★★★ #201 空首帧边界：首帧字段按「是否已发名字�
     expect(c.idCount).toBe(1)
   })
 
+  /**
+   * ⚠️ **首帧 id 为空串、id 后到**（GitHub #349 双审 P2，2026-12-30）：
+   * `codely-adapter` 的累加器允许 `acc.id` 先 `''`、后续 `record.id` 再补。按 `nameSent` 判首帧后，
+   * 第二帧不再带 id ⇒ 客户端 `id` 永远空着；旧实现靠第二帧重发（顺带重复 name）把 id 填上。
+   * 修法：`idSent` 单独记 —— 首帧照旧带 `id`（哪怕空串），之后第一次出现非空 id 时**只补 id** 一次。
+   */
+  it('★★ 首帧 id 为空串、id 后到：补发一次 id（不重发 name），客户端拿到 call_9', async () => {
+    const seq: StreamChunk[] = [
+      deltaFrame(0, '', 'Read', ''),
+      deltaFrame(0, '{"a":1}', 'Read', 'call_9'),
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ]
+    const out: string[] = []
+    for await (const f of toOpenAiSse(chunks(seq), 'req', 'm')) out.push(f)
+    const calls = toolCallDeltas(out.join(''))
+    expect(calls.length).toBe(2)
+    expect(calls[0]!.id).toBe('')
+    expect(calls[1]!.id, '后到的 id 必须补发').toBe('call_9')
+    // 补 id 的那帧不得把 name 再发一遍
+    expect((calls[1]!.function as { name?: string }).name).toBeUndefined()
+    const c = concatStrict(out)
+    expect(c.name).toBe('Read')
+    expect(c.nameCount).toBe(1)
+    expect(c.id).toBe('call_9')
+    expect(c.args).toBe('{"a":1}')
+  })
+
   it('★★★ 对照守卫：空名 delta 被抑制未发帧、到 block-end 名字才可用时仍须发完整首帧（带 id/name）', async () => {
     // 与「首帧已发空参数」不同：这里前期 delta 因 name 为空被全部抑制、客户端一帧都没收到。
     // nameSent 必须在「真正发出含 name 的帧」时才置 true，不能因为参数被抑制就置位或误吞首帧 id/name。
