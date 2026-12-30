@@ -1,5 +1,5 @@
 import { setTimeout as waitForBuddy } from 'node:timers/promises'
-import { fitBuddyBody, BUDDY_BODY_LIMIT, HISTORY_IMAGE, batchToolImages } from './buddy-body.js'
+import { fitBuddyBody, BUDDY_BODY_LIMIT, HISTORY_IMAGE, TOOL_IMAGE, batchToolImages, isBuddySizeRejection, isBuddyStreamReset } from './buddy-body.js'
 /**
  * buddy (腾讯 CodeBuddy) LlmAdapter
  *
@@ -666,7 +666,7 @@ export function serializeMessages(
          *
          * 与共享实现（`openai-compat.ts`）及 `lobsterai` / `trae` 三处**同口径**。
          */
-        const resultParts = userContentParts(result.content, regularImageUrls ?? new Map())
+        const resultParts = userContentParts(result.content, regularImageUrls ?? new Map(), true)
         if (resultParts !== undefined) {
           pendingToolImages.push(...resultParts.filter((part) => part.type !== 'text'))
           const joined = resultParts
@@ -2246,6 +2246,7 @@ function isTransportError(error: unknown): boolean {
 function userContentParts(
   content: readonly unknown[],
   imageUrls: ReadonlyMap<string, string>,
+  toolImage = false,
 ): Array<Record<string, unknown>> | undefined {
   const parts: Array<Record<string, unknown>> = []
   let hasImage = false
@@ -2282,13 +2283,13 @@ function userContentParts(
       // 解析不到字节时留占位文本，而不是静默吞掉整张图。
       parts.push(url === undefined
         ? { type: 'text', text: '[image unavailable]' }
-        : { type: 'image_url', image_url: { url } })
+        : { type: 'image_url', image_url: { url }, ...(toolImage ? { [TOOL_IMAGE]: true } : {}) })
       continue
     }
     if (block.type === 'tool-result' && Array.isArray(block.content)) {
       // 递归取内层 parts：内层只要出现图片，hasImage 即为真，
       // 从而让整条消息升级为多模态形态。
-      const inner = userContentParts(block.content, imageUrls)
+      const inner = userContentParts(block.content, imageUrls, true)
       if (inner !== undefined) {
         hasImage = true
         parts.push(...inner)
@@ -3268,7 +3269,6 @@ export class BuddyAdapter extends LlmAdapter {
     // 2. 序列化消息
     // 图片：读原始字节并以内联 data URL 发出——这是 CodeBuddy 唯一接受的
     // 图片形态（{type:'image'} 会被服务端 400 拒绝）。
-    const prepareStart = performance.now()
     const wireHistory = this.product.id === 'buddy' ? batchToolImages(options.messages) : options.messages
     const imageRefs = new Map<string, unknown>()
     for (const message of wireHistory) {
@@ -3494,32 +3494,31 @@ export class BuddyAdapter extends LlmAdapter {
     if (maxTokens !== undefined) bodyObj.max_tokens = maxTokens
     const limited = this.product.id === 'buddy'
     let body = limited ? fitBuddyBody(bodyObj, messages, BUDDY_BODY_LIMIT) : JSON.stringify(bodyObj)
-    const trace = limited && imageRefs.size > 0
-    if (trace) console.info('[buddy] prepareMs=%d attachmentReads=%d bytes=%d', Math.round(performance.now() - prepareStart), imageRefs.size, Buffer.byteLength(body))
     let reduced = false
     const sendBudgeted = async (credential: BuddyCredential): Promise<Response> => {
       for (;;) {
         let rejected: Response | undefined
         try {
-          const sent = performance.now()
           const result = await this.send(credential, body, options, currentAccountId)
-          if (trace) console.info('[buddy] headerMs=%d status=%d', Math.round(performance.now() - sent), result.status)
-          if (!limited || result.status !== 413 || reduced || result.headers.has('retry-after')) return result
+          if (!limited || reduced || !(await isBuddySizeRejection(result))) return result
           rejected = result
         } catch (err) {
-          if (!limited || options.signal?.aborted || !/NGHTTP2_ENHANCE_YOUR_CALM/.test(errorMessage(err))) throw err
+          if (!limited || options.signal?.aborted || !isBuddyStreamReset(err)) throw err
+          // 小请求出现流重置时，裁图通常无益。
           if (reduced || Buffer.byteLength(body) < 1024 * 1024) {
-            throw new LlmError(`${this.product.id}: NGHTTP2_ENHANCE_YOUR_CALM，已停止自动重发，请稍后重试。`, 'UPSTREAM', {cause: err as Error})
+            throw new LlmError(`${this.product.id}: HTTP/2 流被重置，已停止自动重发，请稍后重试。`, 'UPSTREAM', {cause: err as Error})
           }
         }
-        const smaller = fitBuddyBody(bodyObj, messages, Math.floor(Buffer.byteLength(body) / 2), true)
+        const bodyBytes = Buffer.byteLength(body)
+        const smaller = fitBuddyBody(bodyObj, messages, Math.floor(bodyBytes / 2), bodyBytes)
         if (!smaller) {
           if (rejected) return rejected
-          throw new LlmError(`${this.product.id}: NGHTTP2_ENHANCE_YOUR_CALM，无法继续缩小请求，请稍后重试。`, 'UPSTREAM')
+          throw new LlmError(`${this.product.id}: HTTP/2 流被重置，无法继续缩小请求，请稍后重试。`, 'UPSTREAM')
         }
         reduced = true
         body = smaller
         if (rejected) await rejected.body?.cancel().catch(() => {})
+        // 为上游流量保护留出退避时间。413 可以即时用更小请求重试。
         else await waitForBuddy(3000, undefined, {signal: options.signal})
         options.signal?.throwIfAborted()
       }
@@ -4640,7 +4639,6 @@ export class BuddyAdapter extends LlmAdapter {
     // 首 token 与 chunk 间超时分阶段使用：第一次读取用 firstTokenTimeout，
     // 收到首 chunk 后切换为 chunkTimeout 并在每次成功读取后重置。没有这层
     // 保护时，半开的 SSE 连接会让 read() 永久挂起，会话卡死在"运行中"。
-    const streamStart = performance.now()
     let firstTokenReceived = false
 
     try {
@@ -4651,10 +4649,7 @@ export class BuddyAdapter extends LlmAdapter {
           const timeoutMs = firstTokenReceived ? resolveChunkTimeoutMs() : resolveFirstTokenTimeoutMs()
           const phase = firstTokenReceived ? 'chunk' : 'first-token'
           result = await readWithIdleTimeout(reader, timeoutMs, 'buddy', options.signal, phase)
-          if (!result.done && !firstTokenReceived) {
-            if (this.product.id === 'buddy') console.info('[buddy] firstSseMs=%d', Math.round(performance.now() - streamStart))
-            firstTokenReceived = true
-          }
+          if (!result.done) firstTokenReceived = true
         } catch (error) {
           if (options.signal?.aborted) throw error
           if (error instanceof LlmError) throw error

@@ -2,6 +2,7 @@ import { LlmError } from '@deepseek-ai/dsh-llm'
 
 // 本地保护阈值。仅改写待发送的消息副本。
 export const HISTORY_IMAGE = Symbol('buddy-history-image')
+export const TOOL_IMAGE = Symbol('buddy-tool-image')
 const marker = { type: 'text', text: '[历史图片因请求大小限制省略，原图保存在会话中]' }
 
 // 按含图工具结果分组。每积满一整批才移动边界，追加纯文本不会改变已发送的图片。
@@ -25,6 +26,7 @@ export function batchToolImages(messages: readonly {role: string, content: unkno
     scan(m.content, m.role === 'tool' ? group : undefined)
     if (group.length) groups.push(group)
   }
+  // 每六组才更新裁剪边界，减少逐轮修改前缀造成的缓存失效。
   const batch = 6
   const cutoff = Math.max(0, Math.floor(groups.length / batch) - 1) * batch
   if (!cutoff) return messages
@@ -43,45 +45,89 @@ export function batchToolImages(messages: readonly {role: string, content: unkno
     ? {...m, content: project(m.content, m.role === 'tool')} : m)
 }
 
+// 本地 CodeBuddy 防线，和上游网关实际限额无关。
 export const BUDDY_BODY_LIMIT = 8 * 1024 * 1024
-export function fitBuddyBody(obj: object, messages: Record<string, unknown>[], limit: number, optional = false): string {
-  const images: {parts: unknown[], index: number, part: unknown}[] = []
-  let skipped = 0
+type ImageSlot = {parts: unknown[], index: number, part: unknown, delta: number}
+
+export function fitBuddyBody(
+  obj: object,
+  messages: Record<string, unknown>[],
+  limit: number,
+  retryFrom?: number,
+): string {
+  const optional: ImageSlot[] = []
+  const removed: ImageSlot[] = []
+  const markerBytes = Buffer.byteLength(JSON.stringify(marker))
   for (const msg of messages) {
     const parts = msg.content
     if (!Array.isArray(parts)) continue
     for (const [index, part] of parts.entries()) {
       if (part?.type === HISTORY_IMAGE) {
+        removed.push({ parts, index, part, delta: 0 })
         parts[index] = marker
-        skipped++
-        continue
-      }
-      if (part?.type === 'image_url' && typeof part.image_url?.url === 'string' && part.image_url.url.startsWith('data:')) {
-        images.push({parts, index, part})
+      } else if (part?.type === 'image_url' && part[TOOL_IMAGE] === true) {
+        optional.push({parts, index, part, delta: Buffer.byteLength(JSON.stringify(part)) - markerBytes})
       }
     }
   }
-  // 先计量不含图片的 JSON，再逐张补回，避免创建完整历史的 Base64 副本。
-
-  const markerBytes = Buffer.byteLength(JSON.stringify(marker))
-  for (const {parts,index} of images) parts[index] = marker
-  let bytes = Buffer.byteLength(JSON.stringify(obj))
-  let kept = 0
-  for (let i = images.length - 1; i >= 0; i--) {
-    const {parts,index,part} = images[i]
-    const delta = Buffer.byteLength(JSON.stringify(part)) - markerBytes
+  // 用户上传图始终原样保留。保住最新工具截图，剩余预算从新到旧分配。
+  optional.pop()
+  for (const {parts, index} of optional) parts[index] = marker
+  const mandatoryBytes = Buffer.byteLength(JSON.stringify(obj))
+  if (retryFrom !== undefined) {
+    // 半量只是目标。大文本或最新图占过半时，仍允许只去掉旧截图。
+    limit = Math.min(retryFrom - 1, Math.max(limit, mandatoryBytes))
+  }
+  if (mandatoryBytes > limit) {
+    for (const {parts, index, part} of [...optional, ...removed]) parts[index] = part
+    if (retryFrom !== undefined) return ''
+    throw new LlmError('buddy: 文本、工具定义或必保图片超出 8 MiB 请求预算。请压缩会话或缩小图片。', 'INVALID_REQUEST')
+  }
+  let bytes = mandatoryBytes
+  for (const {parts, index, part, delta} of optional.reverse()) {
     if (bytes + delta > limit) break
     parts[index] = part
     bytes += delta
-    kept++
-  }
-  if (bytes > limit || (images.length && !kept)) {
-    for (const {parts,index,part} of images) parts[index] = part
-    if (optional) return ''
-    throw new LlmError('buddy: 文本、工具定义或最新图片已超出请求体预算，请压缩上下文或缩小最新图片。', 'INVALID_REQUEST')
   }
   const body = JSON.stringify(obj)
   if (Buffer.byteLength(body) > limit) throw new LlmError('buddy: 请求体超出字节上限', 'INVALID_REQUEST')
-  if (skipped || kept < images.length) console.warn('[buddy] bodyBytes=%d imagesKept=%d imagesOmitted=%d', bytes, kept, skipped + images.length - kept)
   return body
+}
+
+/** undici 的通用 stream reset 也可尝试一次有界重发，但不等同于对端明确限流。 */
+export function isBuddyStreamReset(error: unknown): boolean {
+  const seen = new Set<unknown>()
+  while (typeof error === 'object' && error !== null && !seen.has(error)) {
+    seen.add(error)
+    const e = error as {code?: string, message?: string, cause?: unknown}
+    if (e.code === 'ERR_HTTP2_STREAM_ERROR' || e.code === 'NGHTTP2_ENHANCE_YOUR_CALM' ||
+        /\bNGHTTP2_ENHANCE_YOUR_CALM\b/.test(e.message ?? '')) return true
+    error = e.cause
+  }
+  return false
+}
+
+export async function isBuddySizeRejection(response: Response): Promise<boolean> {
+  if (response.status !== 413 || response.headers.has('retry-after')) return false
+  // 只查看前 4 KiB。取消副本时不能等待原响应分支消费完。
+  const reader = response.clone().body?.getReader()
+  if (!reader) return false
+  const decoder = new TextDecoder()
+  let prefix = ''
+  let bytes = 0
+  try {
+    while (bytes < 4096) {
+      const {done, value} = await reader.read()
+      if (done) break
+      prefix += decoder.decode(value.subarray(0, 4096 - bytes), {stream: true})
+      bytes += value.byteLength
+    }
+    prefix += decoder.decode()
+  } catch {
+    return false
+  } finally {
+    void reader.cancel().catch(() => {})
+  }
+  if (/quota|balance|积分|额度/i.test(prefix)) return false
+  return /(?:request (?:entity|body|content)|payload|content) (?:is )?too large|payload_too_large|request_(?:body_)?too_large|body.{0,40}(?:exceed|limit)|请求体.{0,12}(?:过大|超限)/i.test(prefix)
 }
