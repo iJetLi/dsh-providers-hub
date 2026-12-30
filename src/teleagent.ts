@@ -59,7 +59,6 @@ export interface TeleagentInputFailure {
 
 const MAX_PLAUSIBLE = 8192
 const TOKEN_PATTERN = /^(?:[A-Za-z0-9_-]+:)?eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/
-const TOKEN_IN_TEXT = /(?:[A-Za-z0-9_-]{2,}:)?eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/
 
 /** 授权 code 粘贴时给用户的下一步指引（已实测：地址栏里没有 token）。 */
 export const TELEAGENT_CODE_ONLY_GUIDE =
@@ -67,6 +66,48 @@ export const TELEAGENT_CODE_ONLY_GUIDE =
   + '请在浏览器开发者工具的 Network 面板勾选「保留日志（Preserve log）」，重新完成一次授权，'
   + '查看那条 cowork/auth?code=… 请求的响应头 Location；若响应是 HTML，'
   + '再看页面随后发出的换 token 请求的响应体。把里面的 token（或整条 teleai-cowork://auth?token=… 链接）粘贴过来。'
+
+/**
+ * 在任意文本里找第一个 **JWT 形状** 的 token（可带 `<tenant>:` 前缀）。
+ *
+ * ⚠️⚠️ **不能再用 `/(?:[A-Za-z0-9_-]{2,}:)?eyJ…/` 这种「可选+贪婪」正则**（GitHub #348 双审 P1）
+ * —— 对一段不含 `eyJ` 的长纯文本，它会在**每个起点**都贪心吃掉整段再回退 ⇒ O(n²)：
+ * 实测 `'x'.repeat(20000)` **1850ms**、`50000` **12611ms**，而 RPC 是同步的 ⇒ 粘一段日志就能
+ * 冻住宿主事件循环。这里改成 `indexOf('eyJ')` 逐次向前 + 线性吃字符（整体 O(n)）。
+ */
+function findTokenInText(text: string): string | undefined {
+  let from = 0
+  while (true) {
+    const at = text.indexOf('eyJ', from)
+    if (at < 0) return undefined
+    from = at + 3
+    let end = at + 3
+    while (end < text.length) {
+      const c = text.charCodeAt(end)
+      const isTokenChar = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        || c === 95 /* _ */ || c === 45 /* - */ || c === 46 /* . */
+      if (!isTokenChar) break
+      end += 1
+    }
+    const bare = text.slice(at, end)
+    if (looksLikeTeleagentToken(bare)) return bare
+    // 可选 `<tenant>:` 前缀：只看 `eyJ` 前紧邻的那一段 [A-Za-z0-9_-]+ 加一个冒号
+    if (at >= 3 && text.charCodeAt(at - 1) === 58 /* : */) {
+      let p = at - 1
+      while (p > 0) {
+        const c = text.charCodeAt(p - 1)
+        const isTenantChar = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+          || c === 95 || c === 45
+        if (!isTenantChar) break
+        p -= 1
+      }
+      if (at - 1 - p >= 2) {
+        const withTenant = text.slice(p, end)
+        if (looksLikeTeleagentToken(withTenant)) return withTenant
+      }
+    }
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -194,6 +235,15 @@ function fromDecodedQuery(text: string): TeleagentPastedCredential | undefined {
  */
 export function parseTeleagentInput(input: unknown): { credential: TeleagentPastedCredential } | TeleagentInputFailure {
   if (typeof input !== 'string') return { reason: '登录内容不是文本', kind: 'not-string' }
+  /**
+   * ⚠️ **入口限长**（GitHub #348 双审 P1）：`account.create` 的 `token` 没有长度上限，
+   * 而解析要跑正则 + `decodeURIComponent` + `JSON.parse`。一份 2MB 的日志/Base64 贴进来
+   * 会在这里同步跑很久（实测 50k 纯文本在修正则前 12.6s）⇒ 直接拒。
+   * 正常凭据（JWT + 设备 id 的旧 JSON）不到 2KB，这里给足 128KB 余量。
+   */
+  if (input.length > 131_072) {
+    return { reason: '登录内容过长（超过 128KB）—— 请只粘贴 token 或登录链接本身', kind: 'no-token' }
+  }
   let text = input.trim()
   if (text === '') return { reason: '没有收到登录内容，请粘贴 token 或登录链接', kind: 'empty' }
   // 处理 `window.location.href = "teleai-cowork:\/\/auth?token=…"` 这类转义斜杠。
@@ -204,9 +254,11 @@ export function parseTeleagentInput(input: unknown): { credential: TeleagentPast
   if (json !== undefined) return { credential: json }
 
   let sawCode: string | undefined
-  const schemeMatch = /^[a-z][a-z0-9+.-]*:\/\//i.test(text)
-    ? text
-    : /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/i.exec(text)?.[0]
+  const schemeMatch = !text.includes('://')
+    ? undefined
+    : /^[a-z][a-z0-9+.-]*:\/\//i.test(text)
+      ? text
+      : /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/i.exec(text)?.[0]
   if (schemeMatch !== undefined) {
     const parsedUrl = fromUrl(schemeMatch)
     if (parsedUrl.credential !== undefined) return { credential: parsedUrl.credential }
@@ -218,10 +270,8 @@ export function parseTeleagentInput(input: unknown): { credential: TeleagentPast
     if (looksLikeTeleagentToken(candidate)) return { credential: { token: candidate } }
     const query = fromDecodedQuery(candidate)
     if (query !== undefined) return { credential: query }
-    const match = TOKEN_IN_TEXT.exec(candidate)
-    if (match !== null && looksLikeTeleagentToken(match[0])) {
-      return { credential: { token: match[0] } }
-    }
+    const found = findTokenInText(candidate)
+    if (found !== undefined) return { credential: { token: found } }
   }
 
   const codeMatch = /[?&]code=([^&\s"'<>]+)/i.exec(decoded)

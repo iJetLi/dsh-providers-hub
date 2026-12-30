@@ -21,7 +21,7 @@
  * @module teleagent-credits
  */
 
-import type { CheckinStatus, ClaimOutcome, CreditBalance } from './credits.js'
+import type { CheckinStatus, ClaimOutcome, CreditBalance, CreditPackage } from './credits.js'
 import { TELEAGENT } from './teleagent-product.js'
 import {
   fetchTeleagentJson,
@@ -108,9 +108,36 @@ export async function fetchTeleagentBalanceDetailed(
       }
     }
     const plan = nonEmptyString(record.plan_display_name)
+    const total = roundCredits(raw)
+    /**
+     * ⚠️⚠️ **必须合成一个包**（GitHub #348 双审 P0，2026-12-30）。
+     *
+     * `teleagentExpiry` 经 `sharedPackageExpiry` 折算，而后者只看 `balance.packages` 里
+     * `active && remaining > 0` 的项 —— 这里原来给 `packages: []` ⇒ **恒判 `UNUSABLE`** ⇒
+     * `rankCandidates` 把它过滤掉 ⇒ TeleAgent **永远进不了聚合候选**（`AGGREGATE_CHANNELS` /
+     * `WIRED_EXPIRY_PROVIDERS` 全白登记，「有余额即 NEVER」是假话）。
+     *
+     * 上游只给一个积分标量（`current_points_balance`），没有初始总额 ⇒ `totalKnown: false`
+     * （面板不并列显示，见 `CreditPackage.totalKnown` 的说明）；`ending` 类字段一律空串。
+     * 余额 >0 才有包（0 或负数 ⇒ 没有可用包 ⇒ `UNUSABLE`，与其它家同格）。
+     */
+    const packages: CreditPackage[] = total > 0
+      ? [{
+          name: plan ?? 'TeleAgent 积分',
+          unit: 'credit',
+          remaining: total,
+          total,
+          totalKnown: false,
+          used: 0,
+          active: true,
+          cycleStartTime: '',
+          cycleEndTime: '',
+          expiredTime: '',
+        }]
+      : []
     const balance: CreditBalance = {
-      total: roundCredits(raw),
-      packages: [],
+      total,
+      packages,
       expiredTotal: 0,
     }
     return plan === undefined
@@ -162,7 +189,12 @@ export async function fetchTeleagentCheckinStatus(
   return {
     active: panel.visible,
     todayCheckedIn: panel.claimed,
-    streakDays: panel.totalClaimDays,
+    /**
+     * ⚠️ **上游只给 `total_claim_days`（累计签到天数），没有「连续天数」**（GitHub #348 双审 P3）。
+     * 把累计塞进「连续 N 天」是编造读数 —— 照 `codely-credits.ts` 的先例（`check_in_count` 同样
+     * 是累计）刻意给 0。
+     */
+    streakDays: 0,
     dailyCredit: panel.dailyClaimablePoints,
     todayCredit: panel.claimed ? panel.dailyClaimablePoints : 0,
     isStreakDay: false,
@@ -226,7 +258,7 @@ export async function claimTeleagentDaily(
     return {
       kind: 'claimed',
       credit: before.dailyClaimablePoints,
-      streakDays: before.totalClaimDays + 1,
+      streakDays: 0, // ⚠️ 同上：没有连续天数可报；更不得把累计 +1 编成「连续」
       isStreakDay: false,
     }
   }
@@ -241,7 +273,7 @@ export async function claimTeleagentDaily(
   return {
     kind: 'claimed',
     credit,
-    streakDays: after.totalClaimDays,
+    streakDays: 0,
     isStreakDay: false,
   }
 }

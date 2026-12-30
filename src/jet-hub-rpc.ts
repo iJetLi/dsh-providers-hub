@@ -7286,15 +7286,31 @@ function registerJetHubEndpoints(
               error: { code: 'bad-request', message: `TeleAgent 登录校验失败：${reason}。${hint}` },
             }
           }
+          const existing = await findTeleagentAccountByAccountId({ ctx, pool, accountId: info.accountId })
+          /**
+           * ⚠️⚠️ **同一 account_id 的再次导入必须沿用既有的 `install_id` / `device_id`**（GitHub #348
+           * 双审 P1，2026-12-30）：上游把这两个 id 当设备指纹（`teleagent.ts` 模块头也写明
+           * 「一经生成不能更换，否则 40103/40104」）。旧写法对**裸 token** 每次走
+           * `generateTeleagentInstallId()` ⇒ 重登就换一套指纹 —— 既违反自身契约，也可能触发风控。
+           * 只在「本次没有显式带设备 id（`pasted.install_id` / `pasted.device_id` 为 undefined）」时回填。
+           */
+          let effectiveInstallId = installId
+          let effectiveDeviceId = deviceId
+          if (existing !== undefined) {
+            const prevResolved = await ctx.credentials.resolve(credentialRef(existing.credentialRef))
+              .catch(() => undefined)
+            const prev = prevResolved === undefined ? undefined : parseTeleagentCredential(prevResolved.value)
+            if (pasted.install_id === undefined && prev?.install_id !== undefined) effectiveInstallId = prev.install_id
+            if (pasted.device_id === undefined && prev?.device_id !== undefined) effectiveDeviceId = prev.device_id
+          }
           const credential: TeleagentCredential = {
             access_token: token,
-            install_id: installId,
-            device_id: deviceId,
+            install_id: effectiveInstallId,
+            device_id: effectiveDeviceId,
             account_id: info.accountId,
             nickname: info.nickname,
             ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
           }
-          const existing = await findTeleagentAccountByAccountId({ ctx, pool, accountId: info.accountId })
           const targetId = existing?.id ?? id
           const targetRef = existing?.credentialRef ?? refName
           if (existing === undefined) {

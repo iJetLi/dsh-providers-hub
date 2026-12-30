@@ -210,7 +210,22 @@ export class TeleagentAdapter extends LlmAdapter {
     for (const message of options.messages ?? []) {
       if (Array.isArray(message.content)) collectImages(message.content, imageRefs)
     }
-    if (imageRefs.size > 0) {
+    /**
+     * ⚠️ `collectImages` 只认 `{type:'image', attachment:{attachmentId}}` 这种 DSH 附件块
+     * （GitHub #348 双审 P2，2026-12-30）。但**内联图片块**（`{type:'image_url', image_url:{url}}` /
+     * `input_image` / 已 offloaded 的 `{type:'image'}`）不会进 `imageRefs` —— 旧判据漏掉它们，
+     * 于是会**原样把图片块发给纯文本模型**（或静默发占位文本），与「明确报错」的承诺不符。
+     * 这里独立再扫一遍：只要 content 里出现任何图片形态的块就拒。
+     */
+    const hasInlineImage = (options.messages ?? []).some((message) => {
+      if (!Array.isArray(message.content)) return false
+      return (message.content as ReadonlyArray<Record<string, unknown>>).some((block) => {
+        if (typeof block !== 'object' || block === null) return false
+        const type = typeof block.type === 'string' ? block.type : ''
+        return type === 'image_url' || type === 'input_image' || type === 'image'
+      })
+    })
+    if (imageRefs.size > 0 || hasInlineImage) {
       throw new LlmError('teleagent: TeleAgent 模型不支持图片输入（仅支持文本与工具调用）', 'UNSUPPORTED_CONTENT')
     }
 

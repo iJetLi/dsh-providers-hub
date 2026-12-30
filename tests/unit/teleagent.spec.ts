@@ -204,7 +204,13 @@ describe('TeleAgent v1 签名', () => {
 })
 
 describe('TeleAgent 余额（真实报文形状）', () => {
-  it('解析字符串余额、套餐名，缺失到期字段时 packages 为空', async () => {
+  /**
+   * ⚠️⚠️ **2026-12-30 双审 P0 修正**：这里原来断言 `packages: []`，而那正是 bug 本身 ——
+   * `aggregate-expiry` 的 `sharedPackageExpiry` 只看 `packages` 里 `active && remaining>0` 的项，
+   * 空数组 ⇒ `teleagentExpiry` **恒返回 UNUSABLE** ⇒ `rankCandidates` 剔掉它 ⇒ TeleAgent 永远进不了聚合。
+   * 现在必须由标量余额合成一个 `active/remaining=total` 的包（`totalKnown:false`）。
+   */
+  it('解析字符串余额、套餐名；正余额必须合成一个 active 包（否则聚合永远选不到它）', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
       code: 200,
       msg: 'success',
@@ -216,7 +222,11 @@ describe('TeleAgent 余额（真实报文形状）', () => {
     })))
     const result = await fetchTeleagentBalanceDetailed(FIXED_CREDENTIAL)
     expect(result.error).toBeUndefined()
-    expect(result.balance).toEqual({ total: 6200, packages: [], expiredTotal: 0 })
+    expect(result.balance).toMatchObject({ total: 6200, expiredTotal: 0 })
+    expect(result.balance!.packages).toHaveLength(1)
+    expect(result.balance!.packages[0]).toMatchObject({
+      unit: 'credit', remaining: 6200, total: 6200, totalKnown: false, used: 0, active: true, name: '免费版',
+    })
     expect(result.extra?.accountTier).toEqual({ label: '免费版', title: '免费版' })
   })
 
@@ -257,7 +267,7 @@ describe('TeleAgent 签到状态与领取', () => {
     expect(status).toEqual({
       active: true,
       todayCheckedIn: true,
-      streakDays: 2,
+      streakDays: 0, // ⚠️ 上游只有 total_claim_days（累计）→ 不给「连续天数」
       dailyCredit: 100,
       todayCredit: 100,
       isStreakDay: false,
@@ -295,7 +305,7 @@ describe('TeleAgent 签到状态与领取', () => {
       TELEAGENT.apiBase + TELEAGENT.dayTaskPath,
     ])
     expect(calls.every((c) => c.method === 'GET')).toBe(true)
-    expect(outcome).toMatchObject({ kind: 'claimed', credit: 100, streakDays: 3, isStreakDay: false })
+    expect(outcome).toMatchObject({ kind: 'claimed', credit: 100, streakDays: 0, isStreakDay: false })
   })
 
   it('领取接口成功但状态仍未变成已领 ⇒ failed（不虚报成功）', async () => {
@@ -411,6 +421,33 @@ describe('TeleAgent 适配器', () => {
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 
+  /**
+   * ⚠️ **内联图片块同样必须拒**（GitHub #348 双审 P2，2026-12-30）：`collectImages` 只认
+   * DSH 附件块 `{type:'image', attachment:{attachmentId}}`；`image_url` / `input_image` 这类
+   * OpenAI 风格块不会进 `imageRefs` ⇒ 旧判据漏掉、把图片原样发给纯文本模型。
+   */
+  it('★★ 内联 image_url / input_image 块也必须 UNSUPPORTED_CONTENT（且不发请求）', async () => {
+    for (const block of [
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+      { type: 'input_image', image_url: 'data:image/png;base64,AAAA' },
+    ]) {
+      const fetchImpl = vi.fn(async () => new Response('', { status: 200 }))
+      const adapter = new TeleagentAdapter({
+        slots: async () => [{ id: 't1', credential: FIXED_CREDENTIAL }],
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+      })
+      const run = async () => {
+        for await (const _chunk of adapter.stream({
+          provider: 'teleagent',
+          model: 'chat-lite',
+          messages: [{ role: 'user', content: [block] }],
+        } as never)) { /* consume */ }
+      }
+      await expect(run(), JSON.stringify(block)).rejects.toMatchObject({ code: 'UNSUPPORTED_CONTENT' })
+      expect(fetchImpl, JSON.stringify(block)).not.toHaveBeenCalled()
+    }
+  })
+
   it('过期凭据换下一个号；全部过期时抛出 AUTH', async () => {
     const expired = { ...FIXED_CREDENTIAL, expires_at: Date.now() - 1000 }
     const fetchImpl = vi.fn(async () => {
@@ -455,5 +492,54 @@ describe('TeleAgent user_info 校验', () => {
   it('user_info 没有账号信息时按校验失败抛错', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ code: 200, data: {} })))
     await expect(fetchTeleagentUserInfo(FIXED_CREDENTIAL)).rejects.toThrow(/user_info 未返回账号信息/)
+  })
+})
+
+
+/**
+ * ⚠️⚠️ **GitHub #348 双审 P0 的行为守卫（2026-12-30）**：
+ * `teleagentExpiry` 曾经恒 `UNUSABLE`（`packages: []`）⇒ 聚合候选层直接把它剔掉
+ * （`AGGREGATE_CHANNELS` / `WIRED_EXPIRY_PROVIDERS` 全白登记）。之前只有「接线清单」测试，
+ * 没有任何**行为**用例 —— 这两条把「正余额 ⇒ NEVER、0 ⇒ UNUSABLE」钉死。
+ */
+describe('TeleAgent 临期折算（有余额即 NEVER、烧光即 UNUSABLE）', () => {
+  const NEVER = Number.POSITIVE_INFINITY
+  const UNUSABLE = -1
+
+  it('★★ 正余额 ⇒ NEVER（可路由）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
+      code: 200, msg: 'success',
+      data: { current_points_balance: '16034.51', plan_display_name: '免费版' },
+    })))
+    const { teleagentExpiry } = await import('../../src/aggregate-expiry.js')
+    expect(await teleagentExpiry(FIXED_CREDENTIAL)).toBe(NEVER)
+  })
+
+  it('★★ 余额 0 / 缺失 ⇒ UNUSABLE（不伪装成长期）', async () => {
+    const { teleagentExpiry } = await import('../../src/aggregate-expiry.js')
+    for (const body of [{ current_points_balance: '0' }, { current_points_balance: '0.00' }, {}]) {
+      vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ code: 200, msg: 'success', data: body })))
+      expect(await teleagentExpiry(FIXED_CREDENTIAL), JSON.stringify(body)).toBe(UNUSABLE)
+    }
+  })
+})
+
+/**
+ * ⚠️ **GitHub #348 双审 P1（ReDoS）**：`parseTeleagentInput` 对「不含 token 的长纯文本」
+ * 曾是二次方（`(?:[A-Za-z0-9_-]{2,}:)?` 可选贪婪前缀 × 每个起点）。实测 20k→1.85s、50k→12.6s。
+ * 修正为 indexOf 线性扫描 + 入口限长。这条用例给 50k 纯文本设 1.5s 上限（修前 12.6s 必红）。
+ */
+describe('parseTeleagentInput 的线性复杂度（ReDoS 回归）', () => {
+  it('★★ 50k 不含 token 的纯文本必须在 1.5s 内返回 no-token', () => {
+    const started = Date.now()
+    const result = parseTeleagentInput('x'.repeat(50_000))
+    const elapsed = Date.now() - started
+    expect(result).toMatchObject({ kind: 'no-token' })
+    expect(elapsed, `50k 纯文本耗时 ${elapsed}ms（修前 12611ms）`).toBeLessThan(1500)
+  })
+
+  it('★ 超过 128KB 的输入直接拒（不再跑正则/解码）', () => {
+    const result = parseTeleagentInput('x'.repeat(200_000))
+    expect(result).toMatchObject({ kind: 'no-token' })
   })
 })

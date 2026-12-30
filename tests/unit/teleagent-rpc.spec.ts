@@ -205,6 +205,8 @@ describe('TeleAgent account.create：粘贴 token / 判重 / 失败清理', () =
     const firstId = entriesAfterFirst[0].id
     const firstRef = entriesAfterFirst[0].credentialRef
     expect(storedTeleagentCredential(h.credentials).access_token).toBe(firstToken)
+    const firstInstallId = storedTeleagentCredential(h.credentials).install_id
+    const firstDeviceId = storedTeleagentCredential(h.credentials).device_id
 
     stubUserInfo('acc-same', '第二次昵称')
     const second = await h.call('account.create', { provider: 'teleagent', mode: 'token', token: secondToken })
@@ -216,6 +218,13 @@ describe('TeleAgent account.create：粘贴 token / 判重 / 失败清理', () =
     expect(entries[0].credentialRef).toBe(firstRef)
     expect(entries[0].nickname).toBe('第二次昵称')
     expect(storedTeleagentCredential(h.credentials).access_token).toBe(secondToken)
+    /**
+     * ⚠️⚠️ **重登（裸 token）必须沿用既有设备指纹**（GitHub #348 双审 P1，2026-12-30）：
+     * `teleagent.ts` 模块头写明「install_id / device_id 一经生成不能更换，否则 40103/40104」。
+     * 旧写法每次 `?? generateTeleagentInstallId()` ⇒ 重登就换一套指纹（还烧风控配额）。
+     */
+    expect(storedTeleagentCredential(h.credentials).install_id, 'install_id 不得因重登更换').toBe(firstInstallId)
+    expect(storedTeleagentCredential(h.credentials).device_id, 'device_id 不得因重登更换').toBe(firstDeviceId)
   })
 
   it('粘贴授权 code：返回含下一步指引的可读错误，不发网络请求、不建账号', async () => {
