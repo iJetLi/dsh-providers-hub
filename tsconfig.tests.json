@@ -173,5 +173,7 @@
     "tests/unit/qwenwork-tasks.spec.ts",
     "tests/unit/qwenwork-protocol.spec.ts",
     "tests/unit/qwenwork-adapter.spec.ts",
-]
+    // Freecode（官方桌面端本地中继）：配置校验、Anthropic 请求体、流式/错误映射。
+    "tests/unit/freecode.spec.ts",
+  ]
 }

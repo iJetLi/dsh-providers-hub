@@ -339,6 +339,14 @@
 - 余额 `current_points_balance` 是字符串、`plan_display_name` 显示套餐；签到 `checkDayTask` 的 `daily_task` 映射 `CheckinStatus`，领取走 `GET checkTask?type=daily_login` 后重查确认（`precheckStatus:false` 因为 claim 自带预检）；已接自动签到与聚合（有余额即 NEVER）
 - 与旧连接器同 provider id，不能同时启用；详见笔记正文与 `tests/unit/teleagent*.spec.ts`
 
+### `docs/agent-notes/providers-freecode.md`
+
+- **Freecode（freecode.sh，`freecode`，2026-12）**：不发行 API Key、无公开推理 API ⇒ 本接入**只复用官方桌面端本地中继**（`127.0.0.1:<随机端口>/v1` + 一次性 relayKey，写在 `~/.freecode/native/desktop/config/opencode/opencode.json`）
+- **不做的三件事**：不直连 `api.freecode.sh`（需自签 DPoP + 自造设备身份）、不做多账号轮换、不读 `session.json`/Cookie/令牌 —— 均与服务条款「不得规避用量限制、不得轮换账号设备」冲突
+- relayKey 只发回环地址、每次现读配置、不进凭据库/日志；401 时重读配置（确有轮换才重试一次）
+- 目录读配置（`freecode/<id>` 路由前缀）；仅文本 + 工具，图片 `UNSUPPORTED_CONTENT`；无余额/签到/临期折算（`NOT_EXPIRY_WIRED` 已登记理由）
+- 2026-12-31 本机核对：rc.2046 中继鉴权通过后推理返回 `403`，**真机对话未跑通**，详见笔记正文与 `tests/unit/freecode.spec.ts`
+
 ### `docs/agent-notes/providers-monkeycode.md`
 
 - **bili 拒发 `x-ohmyagent-signature` ⇒ `undici.request` 直连**（模块导入，bili 只替换 `globalThis.fetch`）

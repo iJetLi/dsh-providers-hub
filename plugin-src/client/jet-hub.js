@@ -7133,6 +7133,16 @@ function ProviderPanel({
       setTeleagentModal({ importing: false, importError: '' });
       return;
     }
+    // Freecode（2026-12）：只复用本机官方桌面端中继，没有 Jet Hub 账号/凭据可新建。
+    // 不调用 account.create（否则会留下没有凭据的幽灵占位卡），只给操作提示。
+    if (provider === 'freecode') {
+      setProbeNotice({
+        tone: 'ok',
+        text: 'Freecode 通过本机官方桌面端中继接入，无需在 Jet Hub 新建账号。请启动并登录 Freecode 桌面端，模型会自动出现在选择器中。',
+        details: [],
+      });
+      return;
+    }
     if (provider === 'today') {
       setTodayModal({ provider: 'today', error: '' });
       return;

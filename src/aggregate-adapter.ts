@@ -1860,6 +1860,11 @@ export class AggregateAdapter extends LlmAdapter {
     //    有余额即 `NEVER`、烧光即 `UNUSABLE`），三处同改（本数组 +
     //    `WIRED_EXPIRY_PROVIDERS` + `createProviderExpiry()`）。
     'teleagent',
+    // ⚠️ Freecode（freecode.sh，2026-12）：`channel: true` ⇒ 必须进本数组，否则它的模型
+    //    永不进聚合目录。⚠️ 它**不在** `WIRED_EXPIRY_PROVIDERS` 里（有意）：
+    //    官方中继不暴露用量接口，没有可信的临期折算；故它在候选表里只取**显式允许**
+    //    白名单路径（未接线渠道的默认态），绝不因为「有余额」被默认放行。
+    'freecode',
   ])
 
   /**

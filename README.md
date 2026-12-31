@@ -522,6 +522,7 @@ dsh
 | `workbuddy` | WorkBuddy（国际版） | 同上 | 余额 + 每日签到（含活跃上报）+ 锁定永久积分 |
 | `marvis` | 腾讯 Marvis（应用宝 AI 助手） | QQ / 微信 OAuth（隔离窗口 + 回调拦截） | 余额（钱包额度；**无签到**） |
 | `teleagent` | TeleAgent（天翼 AI / 星辰超级智能体） | 导入本机旧连接器登录 / 粘贴 token 或 `teleai-cowork://` 链接 | 余额（积分；显示免费版/套餐）+ 每日签到（默认参与自动签到） |
+| `freecode` | Freecode（freecode.sh） | **不需要在 Jet Hub 登录**：复用本机官方 Freecode 桌面端自带中继（桌面端需运行且已登录） | 无（官方中继不提供用量接口；额度由桌面端自行管理与展示） |
 | `trae` | TRAE（字节跳动） | 浏览器回调 | 余额 + 签到 |
 | `doubao` | 豆包（字节跳动） | 粘贴浏览器 Cookie | 余额（含套餐到期日）+ 每日签到（默认参与自动签到，可关） |
 | `qoder` | Qoder (国际版) | 设备码轮询 | 余额 + 每日领取 + **个人资源包逐笔到期**（可选：粘贴网页会话 Cookie 后读官网明细） |
@@ -882,6 +883,24 @@ DevEco Code 是 **DevEco Studio 内嵌的 AI 编程助手**。它与本插件的
 - **注意**：TeleAgent 没有 refresh 接口，登录 JWT 约 30 天有效，过期后回面板重新导入或粘贴新 token。
   它与旧连接器 `dsh-connect-teleagent` 使用同一个 provider id `teleagent`，安装本插件后请停用旧连接器，二者不要同时启用。
 - **聚合**：与「有余额但不下发到期时间」的渠道同格（有余额即长期、烧光即不可用），可参与聚合轮换。
+
+#### Freecode（`freecode`：复用官方桌面端本地中继）
+
+- **接入方式**：Freecode 不发行 API Key，也没有公开推理 API。本插件**只复用你本机官方
+  Freecode 桌面端自带的中继**：桌面端登录后会在 `127.0.0.1` 的随机端口启动中继，并把地址
+  与一次性 relayKey 写进 `~/.freecode/native/desktop/config/opencode/opencode.json`。
+  Jet Hub 每次请求前现读该配置，把标准 Anthropic Messages 请求交给官方中继。
+- **不需要也不会新建账号**：在 Freecode 面板点「新建账号」只会给出操作提示。
+  **不读取** `session.json`、Cookie 或令牌，**不伪造**设备身份，**不做**多账号轮换 ——
+  登录、设备校验、免费额度与风控全部由官方桌面端负责。relayKey 只发往本机回环地址，
+  不落 Jet Hub 凭据库、不进日志与错误文案。
+- **模型**：目录实时来自桌面端配置（通常是 `free` / DeepSeek 4.1 Flash 与 `muse-ember` /
+  Muse Ember，随账号与活动变化），请求体按官方约定使用 `freecode/<id>`。
+- **能力边界**：目前支持**文本与工具调用**；图片输入会被明确拒绝（不会静默丢图）。
+  没有思考档位。**没有余额与签到**：官方中继不提供用量接口，自造签名去查额度既超出官方
+  支持面、也违反 Freecode 服务条款，因此本渠道如实不声明这两项能力。
+- **排障**：桌面端退出/未登录时目录为空、对话会提示「请启动并登录 Freecode 桌面端」；
+  桌面端重启换端口或密钥时，请求遇 401 会自动重读配置并重试一次。
 
 #### 千问办公（`qwenwork` / `qwenworkintl`：双站独立、三登录方式与每日任务积分）
 

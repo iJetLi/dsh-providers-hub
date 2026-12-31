@@ -1415,6 +1415,23 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     channel: true,
   },
   {
+    // Freecode（freecode.sh，2026-12 接入）：只复用官方桌面端本机中继。
+    //
+    // ## 能力登记的依据
+    // · `balance: false`：官方中继不暴露用量接口；不读取桌面端私有缓存、不伪造签名查额度。
+    // · `dailyCheckin: false`：无签到端点。
+    // · `rateLimit: false`：不维护账号池、不写 modelRateLimits；额度与设备校验由官方桌面端负责。
+    // · `channel: true`：在模型选择器与设置页占一个渠道；没有 Jet Hub 账号/凭据，登录在官方桌面端完成。
+    // · 省略 `settingsNamespace`：新渠道不进老契约 20 家清单。
+    id: 'freecode',
+    label: 'Freecode',
+    displayName: 'Freecode',
+    logoClass: 'freecode',
+    credits: { balance: false, dailyCheckin: false },
+    rateLimit: false,
+    channel: true,
+  },
+  {
     // 腾讯 Marvis（2026-11-09 接入）。
     //
     // ## 目录：11 个文本模型（2026-12-23 对齐 magpie 插件）

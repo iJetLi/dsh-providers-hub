@@ -2075,6 +2075,9 @@ const REF_PREFIX_TO_PROVIDER: ReadonlyArray<readonly [string, string]> = [
   //    `.credentials.yaml`）。前缀必须与 `account.create` 生成的
   //    `${provider.toUpperCase()}_ACCOUNT_${suffix}` 逐字对上。
   ['TELEAGENT', 'teleagent'],
+  // ⚠️ Freecode（`FREECODE_ACCOUNT_*`，2026-12）：本渠道不建 Jet Hub 账号，但统一恢复表
+  //    按 registry 全量派生；登记后即使未来出现同前缀 ref 也能正确反推 provider。
+  ['FREECODE', 'freecode'],
   // ⚠️ 第 14 个 provider（gemini，2026-10-03）—— 同款坑第 **三** 次。
   // 漏加 = `GEMINI_ACCOUNT_*` 的账号在 `state.json` 缺失时静默消失
   //（凭据还在 `.credentials.yaml` 里，只是索引建不出来，用户只能重新授权）。

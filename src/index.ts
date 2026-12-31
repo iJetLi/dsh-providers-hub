@@ -244,6 +244,9 @@ import { registerDoubaoLlm, type DoubaoAdapter } from './doubao-adapter.js'
 import { registerTeleagentLlm, type TeleagentSlot } from './teleagent-adapter.js'
 import { TELEAGENT } from './teleagent-product.js'
 import { parseTeleagentCredential } from './teleagent.js'
+// Freecode（freecode.sh，2026-12）：只读官方桌面端本地中继配置，不保存账号凭据。
+import { registerFreecodeLlm } from './freecode-adapter.js'
+import { FREECODE } from './freecode-product.js'
 import { MONKEYCODE, MONKEYCODE_INTL, type MonkeycodeProduct } from './monkeycode-product.js'
 // 百智云（`baizhi`，2026-11-02）：凭据是长期静态 `sk-…`（实测 67 位），**主路径**
 // 是浏览器登录后从「大模型商店」取
@@ -5893,6 +5896,19 @@ export function apply(ctx: Context): void {
     warn: (message) => ctx.logger?.warn?.(`[teleagent] ${message}`),
   })
 
+  // ===== Freecode（freecode.sh，2026-12 接入）=====
+  //
+  // 官方桌面端登录后在本机随机端口启动中继，配置写在
+  // `~/.freecode/native/desktop/config/opencode/opencode.json`。适配器每次现读该配置，
+  // 只把标准 Anthropic Messages 请求交给官方中继；不提取/保存桌面端登录凭据，
+  // 不参与账号池与自动续期。桌面端未运行时目录为空、请求给出启动提示。
+  const freecodeAdapter = registerFreecodeLlm(ctx, {
+    // ⚠️ 必传：`createModelCatalog` 靠它执行模型黑名单与「关闭整个供应商」，
+    //    缺了就是静默 no-op（`catalog-shared-skeleton` / `ikp8of-provider-closed` 守卫）。
+    accountPool: pool,
+    warn: (message) => ctx.logger?.warn?.(`[freecode] ${message}`),
+  })
+
   // ===== AgnesCode（`agnescode` + `agnescodeintl`）—— **本 fork 独有** =====
   //
   // 与 MonkeyCode 的**根本差异**：凭据来自**桌面客户端的本机会话**
@@ -7741,6 +7757,9 @@ async function fetchBalanceReading(
     // ⚠️ TeleAgent（天翼 AI，2026-12）：静态三档目录，同样必须进本表 ——
     //    `provider.status` 的「已关闭」判据读的是 `listAllModels()` 全量目录。
     teleagent: pruned(TELEAGENT.id, teleagentAdapter),
+    // Freecode（2026-12）：目录来自官方桌面端本地中继配置；无账号/凭据，仍须进本表
+    // 供 `provider.status` 读取全量目录与关闭整个 provider 的黑名单逻辑。
+    freecode: pruned(FREECODE.id, freecodeAdapter),
     // ⚠️ **本 fork 独有**（qiniu，2026-10-29）。必须进这张表，理由与 modelscope
     //    逐条相同：`provider.status` 的「已关闭」判据是 `total > 0 &&
     //    disabled === total`，读的是 `listAllModels()` 那份**不套黑名单**的全量
@@ -8459,6 +8478,14 @@ async function fetchBalanceReading(
       credits: creditsOf(creditsTable, TELEAGENT.id),
       expiry: expiryOf(expiryTable, TELEAGENT.id),
     }, ctx.fiber)
+  }
+
+  // Freecode（freecode.sh，2026-12）：只复用官方桌面端本地中继，没有 Jet Hub auth /
+  // credits / expiry 域；登记 descriptor 使其进入 provider runtime 表（状态查询与
+  // `registeredRuntimeIds()` 的一致性守卫都读它）。
+  const freecodeRuntimeDescriptor = descriptorOf(FREECODE.id)
+  if (freecodeRuntimeDescriptor !== undefined) {
+    registerProviderRuntime({ descriptor: freecodeRuntimeDescriptor }, ctx.fiber)
   }
 
   /**
