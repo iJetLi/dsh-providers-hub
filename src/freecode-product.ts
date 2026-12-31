@@ -31,26 +31,39 @@ export interface FreecodeModel {
 export interface FreecodeProduct {
   readonly id: 'freecode'
   readonly displayName: string
-  /** 官方桌面端配置目录（`~/.freecode/native/desktop/config/opencode`）。 */
+  /**
+   * 官方桌面端配置文件的默认相对路径（相对 `$HOME`）：
+   * `~/.freecode/native/desktop/config/opencode/opencode.json`。
+   */
   readonly relayConfigRelativePath: readonly string[]
-  /** 官方桌面端配置的环境变量覆盖（与官方 `FREECODE_HOME` 对齐）。 */
+  /**
+   * `FREECODE_HOME` 覆盖下的**候选**相对路径（相对 `$FREECODE_HOME`）。
+   *
+   * ⚠️ 官方运行时对同一个变量有**两种**用法，故这里两个布局都试：
+   * - `join(FREECODE_HOME, 'config', 'opencode', 'opencode.json')` —— 视它替换
+   *   `~/.freecode/native/desktop`（`runtime.mjs` 的 worktrees 根用的是这个读法）；
+   * - `join(FREECODE_HOME, 'native', 'desktop', 'config', 'opencode', 'opencode.json')`
+   *   —— 视它替换 `~/.freecode`（同文件里 scratch 根用的是这个读法）。
+   * 两者**都出现在同一份官方产物里**（`FREECODE_HOME || join(homedir(), '.freecode',
+   * 'native', 'desktop')` 与 `FREECODE_HOME ? join(FREECODE_HOME, 'scratch') : …`），
+   * 无法从代码判定哪一个是「配置」的语义 ⇒ 不做猜测，按顺序尝试。
+   */
+  readonly homeOverrideRelativePaths: readonly (readonly string[])[]
+  /** 官方桌面端配置的环境变量名。 */
   readonly homeEnv: string
-  readonly defaultCredentialRef: string
   readonly requestTimeoutMs: number
-  readonly fallbackModels: readonly FreecodeModel[]
 }
 
 export const FREECODE: FreecodeProduct = {
   id: 'freecode',
   displayName: 'Freecode',
   relayConfigRelativePath: Object.freeze(['.freecode', 'native', 'desktop', 'config', 'opencode', 'opencode.json']),
-  homeEnv: 'FREECODE_HOME',
-  defaultCredentialRef: 'FREECODE_ACCESS_TOKEN',
-  requestTimeoutMs: 240_000,
-  fallbackModels: Object.freeze([
-    { id: 'free', name: 'DeepSeek 4.1 Flash 12-14' },
-    { id: 'muse-ember', name: 'Muse Ember 1.1' },
+  homeOverrideRelativePaths: Object.freeze([
+    Object.freeze(['config', 'opencode', 'opencode.json']),
+    Object.freeze(['native', 'desktop', 'config', 'opencode', 'opencode.json']),
   ]),
+  homeEnv: 'FREECODE_HOME',
+  requestTimeoutMs: 240_000,
 }
 
 /** 上游路由前缀；桌面配置里的模型 id 不带前缀，请求体使用 `freecode/<id>`。 */

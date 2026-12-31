@@ -901,6 +901,12 @@ DevEco Code 是 **DevEco Studio 内嵌的 AI 编程助手**。它与本插件的
   支持面、也违反 Freecode 服务条款，因此本渠道如实不声明这两项能力。
 - **排障**：桌面端退出/未登录时目录为空、对话会提示「请启动并登录 Freecode 桌面端」；
   桌面端重启换端口或密钥时，请求遇 401 会自动重读配置并重试一次。
+- **⚠️ 当前可用性（如实披露）**：在作者本机（桌面端 `0.1.0-rc.2046`）实测，中继鉴权
+  通过后 `POST /v1/messages` 返回 `403`（`x-freecode-request-id: mdl_…`），
+  **本渠道尚未取得过一次成功的推理响应**。该 403 来自上游模型网关而非中继本身，
+  推测与官方引擎特有的请求封包有关；本插件不复刻该私有封包，故**不保证可用**。
+  若你看到模型出现在选择器里但对话报 403，属预期现象，请以上游放行为准。
+  详细核对记录见 `docs/agent-notes/providers-freecode.md`。
 
 #### 千问办公（`qwenwork` / `qwenworkintl`：双站独立、三登录方式与每日任务积分）
 
@@ -1501,7 +1507,7 @@ lobsterai（模型目录每行 `limitedFree` 四件套的**绝对时刻**窗口�
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `DSH_HIDE_MODELS_WITHOUT_ACCOUNT` | 关闭 | 设为真值时，**没有已登录账号的渠道**在模型选择器里整体隐藏 |
+| `DSH_HIDE_MODELS_WITHOUT_ACCOUNT` | **开启**（缺省即隐藏） | **没有已登录账号的渠道**在模型选择器里整体隐藏；设为 `0` / `false` / `no` / `off` 才关闭该门控（`src/account-pool.ts` 的 `resolveHideWithoutAccountFlag`） |
 | `DSH_OPENAI_GATEWAY_ENABLED` | `1` | 设为 `0` / `false` / `off` / `no` 时完全不启动网关 |
 | `DSH_OPENAI_GATEWAY_HOST` | `127.0.0.1` | 网关监听地址。容器/端口映射场景填**容器自身 IP**（`hostname -i`）；填 `0.0.0.0` / `::` 等通配地址会被拒绝并跳过启动 |
 | `DSH_OPENAI_GATEWAY_PORT` | `8326` | 网关监听端口 |

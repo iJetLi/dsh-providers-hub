@@ -70,6 +70,21 @@ body: 标准 Anthropic Messages（{"model":"freecode/<id>","messages":[…],"sys
 返回错误）。因此本 PR **无法声明「真机对话已跑通」**；单测覆盖的是配置解析、请求构造、
 SSE 翻译与错误映射，真机联调需在桌面端正常放行时复测。
 
+### 403 的归因（2026-12-31 进一步核对）
+
+- 响带 `x-freecode-request-id: mdl_…` ⇒ 拒绝来自**上游模型网关**，不是本机中继
+  （中继对错误的 relayKey 会回 401，两者可区分）。
+- `runtime.mjs` 里引擎只在 `x-freecode-surface === 'desktop'` **且**同时具备
+  `x-freecode-resumable` / `x-freecode-resume-id|protocol|created-at` 与
+  gzip + `freecode_attempt` 封包时才走「可恢复推理」分支：
+  `ep=!!(MR&&Re&&Sue(ce))`。本插件**没有**复刻这个私有封包。
+- ⇒ 最可能的原因是「缺引擎私有封包」。**未验证**（验证需要桌面端在运行）：
+  本机桌面端退出后 `Start-Process freecode.exe` 立即以 `0` 退出，无法完成对照实验。
+
+**结论：把该封包复刻进来，等于照抄官方引擎的私有线格式** —— 这正是本接入刻意
+不做的事（与 §1 的理由一致）。因此在该封包被官方公开或桌面端另有官方接入点之前，
+本渠道**不保证可用**。
+
 ## 4. 刻意不做的事
 
 | 不做 | 原因 |
@@ -79,6 +94,22 @@ SSE 翻译与错误映射，真机联调需在桌面端正常放行时复测。
 | 余额 / 用量 / 签到 | 官方中继不暴露用量接口；自签查询超出官方支持面 |
 | 图片输入 | 首版只声明文本 + 工具；收到图片明确 `UNSUPPORTED_CONTENT` |
 | 临期折算 | 见上：没有合规数据源 ⇒ 不进 `WIRED_EXPIRY_PROVIDERS` |
+| 复刻引擎可恢复封包 | 与「不逆向私有线格式」冲突；见上面 403 的归因 |
+
+## 4.1 「无账号渠道」的两处豁免（双审 P0-1 / P0-2）
+
+本渠道 `channel: true` 但 **Jet Hub 里永远没有账号**，而两处共享判据都默认
+「`channel: true` ⇒ 池里有账号」：
+
+| 消费者 | 原判据 | 缺豁免的症状 |
+|---|---|---|
+| `providerCatalogVisible`（`account-pool.ts`）| `hasEnabledLoggedInAccount` | `listModels` 恒 `[]` ⇒ 选择器里一个模型都没有，而设置页 `listAllModels()` 非空 |
+| 聚合 `availableByModel` / `targetAvailableNow` | `getAvailableAccount` 非 null | 候选在分发前被整条丢掉，手工 allowed 也救不回 |
+
+⇒ registry 新增 `accountless?: boolean`（当前只有 `freecode`），由
+`isAccountlessProvider()` 在**这两处**放行。**豁免范围很窄**：
+模型黑名单、`providerClosedFor`（关闭整个供应商）、`modelRoutable` 三道判据仍然生效，
+两条守卫都有反向用例（去掉豁免即变红，已实测）。
 
 ## 5. 若上游变化
 

@@ -46,6 +46,9 @@ import type { AccountPool } from './account-pool.js'
 // 适配器不直接碰 `state.json`（保持「适配器不持有持久化」的分层）。
 import type { AggregateAllowedMap, AggregateOrderMap, AggregateRejectionMap } from './jet-hub-store.js'
 import { sourceKey, type AggregateAliases, type GroupAction } from './aggregate-aliases.js'
+// ⚠️ 纯数据查询，`provider-registry.ts` 零 import ⇒ 不引入环。
+//    用于「无账号渠道」的候选可用性豁免（见 `availableByModel`）。
+import { isAccountlessProvider } from './provider-registry.js'
 import type { RpcAggregateCatalogResponse } from './types.js'
 import { clearGatewayCatalogCache } from './openai-gateway/models.js'
 import { applyModelAliases, buildVirtualModels, type CatalogModel, type VirtualModel } from './aggregate-catalog.js'
@@ -1861,9 +1864,11 @@ export class AggregateAdapter extends LlmAdapter {
     //    `WIRED_EXPIRY_PROVIDERS` + `createProviderExpiry()`）。
     'teleagent',
     // ⚠️ Freecode（freecode.sh，2026-12）：`channel: true` ⇒ 必须进本数组，否则它的模型
-    //    永不进聚合目录。⚠️ 它**不在** `WIRED_EXPIRY_PROVIDERS` 里（有意）：
-    //    官方中继不暴露用量接口，没有可信的临期折算；故它在候选表里只取**显式允许**
-    //    白名单路径（未接线渠道的默认态），绝不因为「有余额」被默认放行。
+    //    永不进聚合目录。⚠️ 本数组只管**模型层归并**；它在轮换里的默认态是
+    //    `default-rejected`（**未接临期折算**，见 `aggregate-expiry.ts` 的
+    //    `NOT_EXPIRY_WIRED` 与官方中继不提供用量接口那条理由），用户可在面板里
+    //    手工放行。候选**能进表**靠的是 registry 的 `accountless: true`
+    //    （否则 `availableByModel` 会因「池里没账号」把候选整个丢掉）。
     'freecode',
   ])
 
@@ -3147,6 +3152,22 @@ export class AggregateAdapter extends LlmAdapter {
         out.set(candidate, reused)
         continue
       }
+      /**
+       * ★★★ **无账号渠道恒可用**（双审 P0-2，2026-12）。
+       *
+       * `getAvailableAccount` 的语义是「池里挑一个能用的账号」—— 对 `freecode`
+       * 恒返回 `null`（它按设计没有 Jet Hub 账号）⇒ 候选被判不可用 ⇒
+       * `rankCandidates` 直接把它剔掉，**连用户手工 allowed 白名单都救不回**。
+       * 症状是「已进 `AGGREGATE_CHANNELS`、注释也写着可参与轮换」但**永远选不到**，
+       * 且零报错零日志。
+       *
+       * ⚠️ 豁免只跳过**账号存在性**；`modelRoutable`（用户关闭的模型）与
+       *    registry 黑名单仍在上面的判据里生效。
+       */
+      if (isAccountlessProvider(candidate.provider)) {
+        out.set(candidate, true)
+        continue
+      }
       try {
         const available = await accountPool.getAvailableAccount(candidate.provider, candidate.realId)
         out.set(candidate, available !== null && available !== undefined)
@@ -3186,6 +3207,8 @@ export class AggregateAdapter extends LlmAdapter {
       getAvailableAccount?: (provider: string, modelId: string) => Promise<unknown>
     }
     if (this.options.modelRoutable?.(target.provider, target.realId) === false) return false
+    // ⚠️ 与 `availableByModel` 逐字同构的豁免（无账号渠道恒可用），两份判据必须同改。
+    if (isAccountlessProvider(target.provider)) return true
     if (typeof accountPool.getAvailableAccount !== 'function') return true
     try {
       const available = await accountPool.getAvailableAccount(target.provider, target.realId)

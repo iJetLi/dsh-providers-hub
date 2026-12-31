@@ -11,14 +11,16 @@ import {
 } from '../../src/freecode-adapter.js'
 import {
   FreecodeRelayUnavailableError,
+  freecodeRelayConfigCandidates,
   freecodeRelayConfigPath,
   isFreecodeLoopbackRelayUrl,
   parseFreecodeRelayConfig,
+  redactFreecodeSecrets,
   readFreecodeRelayConfigSync,
   tryReadFreecodeRelayConfigSync,
   type FreecodeRelayConfig,
 } from '../../src/freecode.js'
-import { FREECODE, normalizeFreecodeModelId } from '../../src/freecode-product.js'
+import { normalizeFreecodeModelId } from '../../src/freecode-product.js'
 
 const tempDirs: string[] = []
 afterEach(() => {
@@ -74,17 +76,19 @@ describe('Freecode 本地中继配置', () => {
     expect(JSON.stringify(config)).not.toContain('another-secret')
   })
 
-  it('默认模型缺失或不在目录中时回落到目录首项；空模型表使用内置兜底目录', () => {
+  it('默认模型缺失或不在目录中时回落到目录首项；空模型表**如实为空**（不编造兜底）', () => {
     const fallbackDefault = parseFreecodeRelayConfig({
       model: 'freecode/not-exist',
       providers: { freecode: { settings: { baseURL: 'http://localhost:1234/v1/', apiKey: 'k' }, models: { a: { name: 'A' } } } },
     })
     expect(fallbackDefault.defaultModel).toBe('a')
     expect(fallbackDefault.baseURL).toBe('http://localhost:1234/v1')
-    const fallbackModels = parseFreecodeRelayConfig({
+    // ⚠️ 双审 P2：曾内置 `free` / `muse-ember` 兜底，与「不编造在线目录」矛盾。
+    const emptyCatalog = parseFreecodeRelayConfig({
       providers: { freecode: { settings: { baseURL: 'http://127.0.0.1:1/v1', apiKey: 'k' }, models: {} } },
     })
-    expect(fallbackModels.models.map((m) => m.id)).toEqual(FREECODE.fallbackModels.map((m) => m.id))
+    expect(emptyCatalog.models).toEqual([])
+    expect(emptyCatalog.defaultModel).toBe('')
   })
 
   it('relayKey 只允许发往本机回环 HTTP 中继', () => {
@@ -120,13 +124,44 @@ describe('Freecode 本地中继配置', () => {
     const home = 'C:/Users/fixture'
     expect(freecodeRelayConfigPath({}, home).replaceAll('\\', '/')).toBe('C:/Users/fixture/.freecode/native/desktop/config/opencode/opencode.json')
     expect(freecodeRelayConfigPath({ FREECODE_HOME: 'D:/fc-home' }, home).replaceAll('\\', '/')).toBe('D:/fc-home/config/opencode/opencode.json')
+    /**
+     * ⚠️ 双审 P3：官方运行时对 `FREECODE_HOME` 有**两种**读法（worktrees 根视它替换
+     * `~/.freecode/native/desktop`；scratch 根视它替换 `~/.freecode`）⇒ 不做猜测，
+     * **两个布局都试**。本断言锁住「候选顺序」这件事本身。
+     */
+    expect(freecodeRelayConfigCandidates({}, home).map((p) => p.replaceAll('\\', '/'))).toEqual([
+      'C:/Users/fixture/.freecode/native/desktop/config/opencode/opencode.json',
+    ])
+    expect(freecodeRelayConfigCandidates({ FREECODE_HOME: 'D:/fc-home' }, home).map((p) => p.replaceAll('\\', '/'))).toEqual([
+      'D:/fc-home/config/opencode/opencode.json',
+      'D:/fc-home/native/desktop/config/opencode/opencode.json',
+    ])
     const dir = mkdtempSync(join(tmpdir(), 'freecode-relay-'))
     tempDirs.push(dir)
     mkdirSync(join(dir, 'config', 'opencode'), { recursive: true })
     writeFileSync(join(dir, 'config', 'opencode', 'opencode.json'), JSON.stringify(officialLikeConfig))
     const config = readFreecodeRelayConfigSync({ env: { FREECODE_HOME: dir } })
     expect(config.models.map((m) => m.id)).toEqual(['free', 'muse-ember'])
+    // 第二种布局（`$FREECODE_HOME/native/desktop/...`）也必须能找到。
+    const dir2 = mkdtempSync(join(tmpdir(), 'freecode-relay-alt-'))
+    tempDirs.push(dir2)
+    mkdirSync(join(dir2, 'native', 'desktop', 'config', 'opencode'), { recursive: true })
+    writeFileSync(join(dir2, 'native', 'desktop', 'config', 'opencode', 'opencode.json'), JSON.stringify(officialLikeConfig))
+    expect(readFreecodeRelayConfigSync({ env: { FREECODE_HOME: dir2 } }).baseURL).toBe('http://127.0.0.1:65465/v1')
     expect(tryReadFreecodeRelayConfigSync({ env: { FREECODE_HOME: join(dir, 'missing') } }).config).toBeUndefined()
+  })
+
+  it('redactFreecodeSecrets：明文 key 与 Bearer 形态都被抹掉，且不留密钥碎片', () => {
+    const key = 'relay-key-secret'
+    expect(redactFreecodeSecrets(`invalid key ${key}`, key)).toBe('invalid key [redacted]')
+    expect(redactFreecodeSecrets(`Authorization: Bearer ${key}`, key)).toBe('Authorization: Bearer [redacted]')
+    // 只抹 Bearer 也能兜住「没拿到 key 值」的场景（如配置读取失败）。
+    expect(redactFreecodeSecrets('denied: Bearer abc.def-123= ')).toBe('denied: Bearer [redacted] ')
+    // 含正则元字符的 key 也必须被字面量替换（split/join 而非 RegExp）。
+    expect(redactFreecodeSecrets('x a.b*c y', 'a.b*c')).toBe('x [redacted] y')
+    // 无 key 时原样返回（不引入额外破坏）。
+    expect(redactFreecodeSecrets('plain text', undefined)).toBe('plain text')
+    expect(redactFreecodeSecrets('plain text', '   ')).toBe('plain text')
   })
 })
 
@@ -204,6 +239,41 @@ describe('Freecode Anthropic Messages 请求体', () => {
 })
 
 describe('Freecode 适配器', () => {
+  /**
+   * ★★★ **双审 P0-1 的回归用例**：真 `accountPool` 下目录必须仍然可见。
+   *
+   * 原 16 条用例都**不传 pool**，而 `providerCatalogVisible` 在
+   * `accountPool === undefined` 时直接放行 ⇒ 「默认配置下模型不可见」这个缺陷
+   * 被整组用例漏掉（全绿假象）。本用例必须传一个**真实的池形状**：
+   * `hasEnabledLoggedInAccount` 恒 `false`（freecode 按设计永不建账号）。
+   */
+  it('★ 无账号渠道：传真 pool（无任何账号）时 listModels 仍非空（双审 P0-1）', async () => {
+    const pool = {
+      hasEnabledLoggedInAccount: async () => false,
+      hasLoggedInAccount: async () => false,
+      providerClosedFor: () => false,
+      disabledModelsFor: () => new Set<string>(),
+    } as never
+    const adapter = new FreecodeAdapter({ readConfig: () => makeConfig(), accountPool: pool })
+    expect((await adapter.listModels('freecode')).map((m) => m.id)).toEqual(['free', 'muse-ember'])
+    // 反向：豁免**只针对账号存在性**，用户「关闭整个供应商」仍然生效。
+    const closedPool = {
+      hasEnabledLoggedInAccount: async () => false,
+      providerClosedFor: () => true,
+      disabledModelsFor: () => new Set<string>(),
+    } as never
+    const closed = new FreecodeAdapter({ readConfig: () => makeConfig(), accountPool: closedPool })
+    expect(await closed.listModels('freecode')).toEqual([])
+    // 反向：模型级黑名单仍然生效。
+    const blockedPool = {
+      hasEnabledLoggedInAccount: async () => false,
+      providerClosedFor: () => false,
+      disabledModelsFor: () => new Set(['muse-ember']),
+    } as never
+    const blocked = new FreecodeAdapter({ readConfig: () => makeConfig(), accountPool: blockedPool })
+    expect((await blocked.listModels('freecode')).map((m) => m.id)).toEqual(['free'])
+  })
+
   it('目录来自注入配置；配置不可用时返回空目录且不抛错', async () => {
     const adapter = new FreecodeAdapter({ readConfig: () => makeConfig() })
     expect(adapter.providerInfo('')).toEqual({ id: 'freecode', name: 'Freecode' })
@@ -363,6 +433,110 @@ describe('Freecode 适配器', () => {
     expect(freecodeRelayErrorDetail('{"type":"error","error":{"message":"busy","code":"rate_limited"}}')).toBe('busy [rate_limited]')
     expect(freecodeRelayErrorDetail('plain failure')).toBe('plain failure')
     expect(freecodeRelayErrorDetail('')).toBe('')
+  })
+
+  /**
+   * ★★ **双审 P2 的牙口补齐**（原 16 条里这些全绿存活）：
+   * 下面每条都对着一个「改坏了也不会红」的变异。
+   */
+  it('★ 401 但配置**没变**时不得重试（变异：去掉轮换判据会变红）', async () => {
+    const calls: string[] = []
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig(),
+      fetchImpl: async (input) => {
+        calls.push(String(input))
+        return new Response('{"error":{"message":"nope"}}', { status: 401, headers: { 'content-type': 'application/json' } })
+      },
+    })
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    }).rejects.toMatchObject({ code: 'AUTH' })
+    expect(calls, '配置没轮换却重发了一次请求').toHaveLength(1)
+  })
+
+  it('★ 401 只重试**一次**（变异：`if`→`while` 会变红）', async () => {
+    let config = makeConfig()
+    let n = 0
+    const adapter = new FreecodeAdapter({
+      // 每次都返回「又换了一把新钥匙」⇒ 若实现写成循环就会无限重试。
+      readConfig: () => config,
+      fetchImpl: async () => {
+        n += 1
+        config = makeConfig({ baseURL: `http://127.0.0.1:${65465 + n}/v1`, apiKey: `k${n}` })
+        return new Response('{"error":{"message":"again"}}', { status: 401, headers: { 'content-type': 'application/json' } })
+      },
+    })
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    }).rejects.toMatchObject({ code: 'AUTH' })
+    expect(n, '401 重试次数必须恰好是 2（首发 + 一次重试）').toBe(2)
+  })
+
+  it('★ 429 归 RATE_LIMIT（原用例只有标题声称 429，从未真发过）', async () => {
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig(),
+      fetchImpl: async () => new Response('{"error":{"message":"slow down"}}', { status: 429, headers: { 'content-type': 'application/json' } }),
+    })
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    }).rejects.toMatchObject({ code: 'RATE_LIMIT', failure: { status: 429 } })
+  })
+
+  it('★ 上游在错误体里回显 relayKey 时必须脱敏（双审 P1 的核心场景）', async () => {
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig(),
+      fetchImpl: async (_input, init) => {
+        const auth = new Headers(init?.headers).get('authorization') ?? ''
+        // 模拟中继/网关把被拒的 Authorization 原样回显。
+        return new Response(
+          JSON.stringify({ error: { message: `invalid key: ${auth}`, code: 'invalid_dpop_proof' } }),
+          { status: 401, headers: { 'content-type': 'application/json' } },
+        )
+      },
+    })
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    }).rejects.toSatisfy((error: unknown) => {
+      const message = (error as Error).message
+      expect(message).toContain('HTTP 401')
+      expect(message).not.toContain('relay-key-secret')
+      expect(message).toContain('[redacted]')
+      return true
+    })
+  })
+
+  it('★ 非默认模型必须按自己的 id 出网（变异：写死 freecode/free 会变红）', async () => {
+    const bodies: string[] = []
+    const textSse = 'event: message_start\ndata: {"type":"message_start","message":{"id":"m","usage":{"input_tokens":1}}}\n\nevent: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\nevent: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n'
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig(),
+      fetchImpl: async (_input, init) => {
+        bodies.push(String(init?.body ?? ''))
+        return new Response(textSse, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      },
+    })
+    for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'muse-ember', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    expect(JSON.parse(bodies[0]!).model).toBe('freecode/muse-ember')
+  })
+
+  it('★ 请求头与 redirect 策略被锁住（去掉任一都会红）', async () => {
+    let seen: RequestInit | undefined
+    const textSse = 'event: message_start\ndata: {"type":"message_start","message":{"id":"m","usage":{"input_tokens":1}}}\n\nevent: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\nevent: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n'
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig(),
+      fetchImpl: async (_input, init) => {
+        seen = init
+        return new Response(textSse, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      },
+    })
+    for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', sessionId: 'session-hdr', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    const headers = new Headers(seen?.headers)
+    expect(seen?.redirect, '必须禁止跟随重定向，否则 relayKey 可能被带到别处').toBe('error')
+    expect(headers.get('x-freecode-conversation')).toBe('session-hdr')
+    expect(headers.get('x-freecode-engine-session')).toBe('session-hdr')
+    expect(headers.get('x-freecode-conversation-created-at')).toMatch(/^\d{13}$/)
+    expect(headers.get('x-freecode-desktop-funded-catalog')).toBe('1')
+    expect(headers.get('anthropic-version')).toBe('2023-06-01')
   })
 
   it('网络失败归为 TRANSPORT；取消信号透传不伪装成网络错误', async () => {

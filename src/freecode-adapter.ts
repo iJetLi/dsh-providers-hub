@@ -36,6 +36,7 @@ import { toAnthropicMessages, toAnthropicTools, consumeAnthropicSse } from './zc
 import { FREECODE, FREECODE_ROUTE_PREFIX, normalizeFreecodeModelId, type FreecodeModel, type FreecodeProduct } from './freecode-product.js'
 import {
   FreecodeRelayUnavailableError,
+  redactFreecodeSecrets,
   readFreecodeRelayConfigSync,
   tryReadFreecodeRelayConfigSync,
   type FreecodeRelayConfig,
@@ -58,7 +59,12 @@ export interface FreecodeAdapterOptions {
   fetchImpl?: typeof fetch
   /** 产品配置。 */
   product?: FreecodeProduct
-  /** 换配置重试/状态提示的日志出口。 */
+  /**
+   * 日志出口（换配置重试、目录异常等需要出声的事件）。
+   *
+   * ⚠️ **只用于「与安全无关」的事件**：任何含 relayKey 的文本都不得传进来
+   * （调用方若拼接上游原文，必须自己先过 `redactFreecodeSecrets`）。
+   */
   warn?: (message: string) => void
 }
 
@@ -274,6 +280,13 @@ export class FreecodeAdapter extends LlmAdapter {
     const modelId = normalizeFreecodeModelId(options.model)
     const model = config.models.find((m) => m.id === modelId)
     if (model === undefined) {
+      // 空目录单独说：用户此时该做的是「去官方桌面端确认已登录」，不是「换个模型 id」。
+      if (config.models.length === 0) {
+        throw new LlmError(
+          `freecode: 官方桌面端当前未下发任何可用模型（${config.configPath}）。请确认 Freecode 桌面端已登录且账号状态正常。`,
+          'MISSING_CREDENTIAL',
+        )
+      }
       throw new LlmError(
         `freecode: 模型 ${options.model} 不在本机官方桌面端当前可用目录中（${config.models.map((m) => m.id).join(' / ')}）`,
         'INVALID_REQUEST',
@@ -317,11 +330,19 @@ export class FreecodeAdapter extends LlmAdapter {
     })
 
     let response: Response
+    /**
+     * 401 分支必须**先读完响应体再决定是否重试**。
+     *
+     * ⚠️ 早先写法是「先 `body.cancel()` 再判轮换」，后果是：不重试时那条 401 的
+     * **服务端原因被整个丢掉**（`response.text()` 已是空串），用户只看到一句
+     * 「中继密钥无效」而看不到上游真正说的话。这里改用局部变量把它留住。
+     */
+    let unauthorizedDetail: string | undefined
     try {
       response = await send(config)
       // 桌面端重启会轮换端口与 relayKey：401 时重读一次配置，若确实变了才重试（仍只发回环地址）。
       if (response.status === 401) {
-        await response.body?.cancel().catch(() => undefined)
+        unauthorizedDetail = await response.text().catch(() => '')
         let latest: FreecodeRelayConfig | undefined
         try {
           latest = this.readConfig()
@@ -329,13 +350,20 @@ export class FreecodeAdapter extends LlmAdapter {
           latest = undefined
         }
         if (latest !== undefined && (latest.baseURL !== config.baseURL || latest.apiKey !== config.apiKey)) {
+          // 只记「发生了轮换」这一事实，**不记任何密钥内容**。
+          this.options.warn?.('freecode: 检测到官方桌面端中继配置已轮换（端口或密钥变化），已重读并重试一次')
           config = latest
           response = await send(config)
+          // 已换成新响应 ⇒ 旧的 401 原因作废。
+          unauthorizedDetail = undefined
         }
       }
     } catch (error) {
       if (isAbortLike(error, options.signal)) throw error
-      const detail = error instanceof Error ? error.message : String(error)
+      const detail = redactFreecodeSecrets(
+        error instanceof Error ? error.message : String(error),
+        config.apiKey,
+      )
       throw new LlmError(
         `freecode: 无法连接本机官方桌面端中继（${detail}）。请确认 Freecode 桌面端正在运行且已登录。`,
         'TRANSPORT',
@@ -343,8 +371,13 @@ export class FreecodeAdapter extends LlmAdapter {
     }
 
     if (!response.ok) {
-      const text = await response.text().catch(() => '')
-      const detail = freecodeRelayErrorDetail(text)
+      const text = unauthorizedDetail ?? await response.text().catch(() => '')
+      /**
+       * ⚠️⚠️ **必须脱敏后再拼进 `LlmError`**（双审 P1）：中继/网关在 401/403 里
+       * 回显被拒的 Authorization 是常见形态，不脱敏就会让 relayKey 进 UI 与会话日志。
+       * 依赖「上游不回显」不成立 —— 那是对方的实现细节，不是我们的保证。
+       */
+      const detail = freecodeRelayErrorDetail(redactFreecodeSecrets(text, config.apiKey))
       const hint = response.status === 401
         ? '（中继密钥无效或已轮换，请重启 Freecode 桌面端后重试）'
         : response.status === 403
@@ -360,7 +393,7 @@ export class FreecodeAdapter extends LlmAdapter {
     if (!contentType.includes('text/event-stream') && !contentType.includes('text/plain')) {
       const peek = await response.text().catch(() => '')
       throw new LlmError(
-        `freecode: 官方桌面中继未返回事件流（content-type: ${contentType || 'unknown'}）${peek === '' ? '' : ` —— ${freecodeRelayErrorDetail(peek).slice(0, 300)}`}`,
+        `freecode: 官方桌面中继未返回事件流（content-type: ${contentType || 'unknown'}）${peek === '' ? '' : ` —— ${freecodeRelayErrorDetail(redactFreecodeSecrets(peek, config.apiKey)).slice(0, 300)}`}`,
         'SERVER',
         { status: response.status },
       )
