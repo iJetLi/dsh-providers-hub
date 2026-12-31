@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { copyFileSync, rmSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { resolveJetHubHome } from './jet-hub-store.js'
@@ -52,7 +52,9 @@ export function policyForRequest(base: Config, rule: Budget, window: number | un
   const previous = base.modelPolicies.find(row => same(row, rule))
   if (threshold > rule.retain) {
     const row: Row = {...previous, provider: rule.provider, model: rule.model,
-      thresholdRatio, headroomTokens, retainTokens: rule.retain}
+      thresholdRatio, headroomTokens,
+      // 按整条消息切分。即使 retain 略低于阈值，也可能没有可用的消息边界。
+      retainTokens: Math.min(rule.retain, Math.floor(threshold / 2))}
     delete row.retainRatio
     return {config: replacePolicy(base, row), usesRule: true}
   }
@@ -66,7 +68,8 @@ export function policyForRequest(base: Config, rule: Budget, window: number | un
   const explicitRetain = previous?.retainTokens ?? (previous?.retainRatio === undefined ? defaults.retainTokens : undefined)
   const retain = Number(explicitRetain ?? Math.floor(available * Number(previous?.retainRatio ?? defaults.retainRatio ?? .16)))
   const desiredThreshold = Math.floor(window * ratio)
-  if (Math.min(desiredThreshold, available - headroom) > retain) return {config: base, usesRule: false}
+  const baseThreshold = Math.min(desiredThreshold, available - headroom)
+  if (baseThreshold >= 2 && retain <= Math.floor(baseThreshold / 2)) return {config: base, usesRule: false}
   if (desiredThreshold < 2) return {config: base, usesRule: false}
   // 对放不下的固定余量，按宿主触发比例分配剩余预算，不能只给保留量多留一个 token。
   const safeHeadroom = Math.min(headroom, available - Math.max(2, Math.floor(available * ratio)))
@@ -95,22 +98,61 @@ export class ContextSettings {
   rules: Budget[] = []
   status = '等待会话启动后检测压缩后端'
   private restores = new Map<Engine, () => void>()
+  recovery = ''
   constructor(readonly file: string, private readonly warn = (_message: string) => {}) {
-    try {
-      this.rules = JSON.parse(readFileSync(file, 'utf8')).map(validateBudget)
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+    const loaded = this.readRules()
+    this.rules = loaded.rules
+    if (loaded.damaged) {
+      this.recovery = '部分配置损坏，已载入有效规则。下次保存或恢复默认时将备份原文件。'
+      warn(this.recovery)
     }
   }
+
+  private readRules() {
+    let raw: string
+    try {
+      raw = readFileSync(this.file, 'utf8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {rules:[], damaged:false}
+      throw err
+    }
+    const rules: Budget[] = []
+    let damaged = false
+    try {
+      const rows: unknown = JSON.parse(raw)
+      if (!Array.isArray(rows)) return {rules, damaged:true}
+      for (const row of rows) {
+        try { rules.push(validateBudget(row)) } catch { damaged = true }
+      }
+    } catch { damaged = true }
+    return {rules, damaged}
+  }
+
   save(rule: Budget, remove: boolean) {
     if (!validId(rule?.provider) || !validId(rule?.model)) throw Error('缺少模型标识')
-    const next = this.rules.filter(r => !same(r, rule))
-    if (!remove) next.push(validateBudget(rule))
+    const value = remove ? undefined : validateBudget(rule)
     mkdirSync(dirname(this.file), { recursive: true })
+    const lock = this.file + '.lock'
     const temp = this.file + '.' + randomUUID() + '.tmp'
-    writeFileSync(temp, JSON.stringify(next, null, 2), { mode: 0o600, flag: 'wx' })
-    renameSync(temp, this.file)
-    this.rules = next
+    try {
+      writeFileSync(lock, String(process.pid), {mode:0o600, flag:'wx'})
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw Error('上下文设置正在写入，请稍后重试')
+      throw err
+    }
+    try {
+      // 跨进程保存必须在锁内重新读取，避免旧面板覆盖其他模型的新设置。
+      const {rules,damaged} = this.readRules()
+      const next = rules.filter(r => !same(r, rule))
+      if (value) next.push(value)
+      if (damaged) copyFileSync(this.file, this.file + '.' + randomUUID() + '.bak')
+      writeFileSync(temp, JSON.stringify(next, null, 2), { mode: 0o600, flag: 'wx' })
+      renameSync(temp, this.file)
+      this.rules = next
+      this.recovery = ''
+    } finally {
+      try { rmSync(temp,{force:true}) } finally { rmSync(lock,{force:true}) }
+    }
   }
   attach(engine: Engine | undefined) {
     if (!engine || typeof engine._registerAutomaticCompaction !== 'function' ||

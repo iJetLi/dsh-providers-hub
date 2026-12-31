@@ -3,24 +3,35 @@ import {test} from 'node:test'
 import {createRequire} from 'node:module'
 import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
-import {installContextSettings, settingsFor, withContextSettings} from '../lib/context-settings.js'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 
-// npm run build && node --test tests/context-engine.test.mjs
 // DSH_ENGINE_ROOT 指向安装了 @deepseek-ai/dsh-compaction-basic@0.3.0-rc.4 的独立项目。
 const host = createRequire(resolve(process.env.DSH_ENGINE_ROOT ?? '.', 'package.json'))
 const load = name => import(pathToFileURL(host.resolve('@deepseek-ai/' + name)))
-const {BasicCompactionEngine} = await load('dsh-compaction-basic')
-const {Context} = await load('cordis')
+let available = true
+try {
+  host.resolve('@deepseek-ai/dsh-compaction-basic')
+} catch (error) {
+  if (error.code !== 'MODULE_NOT_FOUND' || process.env.DSH_ENGINE_ROOT) throw error
+  available = false
+}
 const route = {provider:'test',model:'flash'}
 const rule = {...route,window:512000,percent:95,output:16384,retain:65536}
 
-for (const [window,rawDefault,settings,count] of [
-  [64000,128000,rule,40],
-  [200000,undefined,{...rule,percent:10,output:200000,retain:16384},30],
-  [512000,128000,rule,490],
-]) test('真实压力压缩和检查点替换 ' + window, async t => {
+for (const [window,rawDefault,settings,count,price,expected] of [
+  [64000,128000,rule,40,1000,8100],
+  [200000,undefined,{...rule,percent:10,output:200000,retain:16384},30,1000,10100],
+  [512000,128000,rule,490,1000,66100],
+  [64000,128000,{...rule,window:1000000,percent:50,retain:30000},8,4000,16100],
+  [200000,16384,{...rule,window:200000,percent:80,retain:159999},200,800,80100],
+  [200000,16384,{...rule,retain:180000},20,9181,91910],
+]) for (const strict of [false,true]) test(
+  '真实压力压缩 '+window+' / '+count+'×'+price+' / strict='+strict,
+  {skip:available ? false : '未安装 DSH 压缩引擎，请设置 DSH_ENGINE_ROOT'}, async t => {
+  const {BasicCompactionEngine} = await load('dsh-compaction-basic')
+  const {Context} = await load('cordis')
+  const {installContextSettings, settingsFor, withContextSettings} = await import('../lib/context-settings.js')
   const home = mkdtempSync(resolve(tmpdir(),'pressure-'))
   t.after(()=>rmSync(home,{recursive:true,force:true}))
   const ctx = new Context()
@@ -62,7 +73,7 @@ for (const [window,rawDefault,settings,count] of [
     estimateMessage:()=>100,
     measure(){
       const nodes = surface.nodes.map(seq=>{
-        const tokens = events[seq].data.source ? 100 : 1000
+        const tokens = events[seq].data.source ? 100 : price
         return {seq,tokens,heuristicTokens:tokens}
       })
       return {nodes,totalTokens:nodes.reduce((n,node)=>n+node.tokens,0)}
@@ -77,18 +88,19 @@ for (const [window,rawDefault,settings,count] of [
   store.attach(engine)
   session.append('turn/start',{turn:1})
   const add = ()=>session.append('user/message',{role:'user',content:'sample'})
-  for(let i=0;i<8;i++) add()
-  const check = ()=>engine.compactPressure({session},header,undefined,true)
+  const initial = Math.min(8,count-1)
+  for(let i=0;i<initial;i++) add()
+  const check = ()=>engine.compactPressure({session},header,undefined,strict)
   assert.equal(await check(),null)
-  for(let i=8;i<count;i++) add()
+  for(let i=initial;i<count;i++) add()
   const result = await check()
-  assert.ok(result.shadowedSeqs.length>1)
+  assert.ok(result?.shadowedSeqs.length>1)
   assert.deepEqual(events.slice(-4).map(e=>e.type),['compaction/start','compaction/summary','user/message','compaction/end'])
   assert.equal(surface.replaceGeneration,1)
   assert.equal(surface.nodes.at(-1),count)
-  assert.ok(meter.measure().totalTokens < count*1000)
+  assert.equal(meter.measure().totalTokens,expected)
   assert.equal(await check(),null)
-  t.diagnostic(count*1000+' -> '+meter.measure().totalTokens)
+  t.diagnostic(count*price+' -> '+meter.measure().totalTokens)
   store.dispose()
   assert.equal(Object.hasOwn(engine,'compactPressure'),false)
 })

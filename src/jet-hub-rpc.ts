@@ -5686,7 +5686,7 @@ function registerJetHubEndpoints(
           }
           store.save(rule, method === 'context.reset')
         }
-        return { ok: true, value: { rules: store.rules, status: store.status } }
+        return { ok: true, value: { rules: store.rules, status: store.status, recovery: store.recovery } }
       } catch (e) {
         return { ok: false, error: { code: 'bad-request', message: e instanceof Error ? e.message : '设置失败' } }
       }

@@ -1,6 +1,6 @@
 import { JET_HUB_API_PATH, registerJetHubRpc } from '../../src/jet-hub-rpc.js'
 import { describe, expect, it } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -82,7 +82,7 @@ describe('按路由设置上下文预算', () => {
         {config:{provider:b.provider,model:b.model,maxTokens:210000}},
       ]
       const [normal, explicit] = await Promise.all(headers.map(h=>engine.compactPressure(null,h)))
-      expect(normal).toEqual({window:512000,output:16384,threshold:486400,retain:300000,summaryCap:65536})
+      expect(normal).toEqual({window:512000,output:16384,threshold:486400,retain:243200,summaryCap:65536})
       expect(explicit).toMatchObject({output:210000,threshold:236464})
       expect(lookups).toBe(2)
       expect(headers[0].config.maxTokens).toBe(128000)
@@ -91,7 +91,7 @@ describe('按路由设置上下文预算', () => {
         .toMatchObject({output:128000})
       window = 200000
       s.save({...b,retain:180000},false)
-      expect(await engine.compactPressure(null,headers[0])).toMatchObject({window:200000,output:16384,retain:180000})
+      expect(await engine.compactPressure(null,headers[0])).toMatchObject({window:200000,output:16384,retain:91808})
       expect(await engine.compactPressure(null,{config:{provider:b.provider,model:b.model,maxTokens:20000}}))
         .toMatchObject({window:200000,output:20000,retain:28800})
       expect(warnings).toHaveLength(2)
@@ -177,4 +177,37 @@ it('上下文 RPC 在连接子作用域校验当前窗口并保存、读取、�
     else process.env.DSH_JET_HUB_STATE_DIR=old
     rmSync(dir,{recursive:true,force:true})
   }
+})
+
+it('交错保存不丢其他模型，写锁冲突不覆盖文件',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'ctx-writers-'))
+  try {
+    const file=join(dir,'rules.json')
+    const a=new ContextSettings(file), other=new ContextSettings(file)
+    a.save(b,false)
+    other.save({...b,model:'second'},false)
+    expect(other.rules.map(r=>r.model)).toEqual(['flash','second'])
+    a.save(b,true)
+    expect(new ContextSettings(file).rules.map(r=>r.model)).toEqual(['second'])
+    if(process.platform!=='win32') expect(statSync(file).mode & 0o077).toBe(0)
+    writeFileSync(file+'.lock','another')
+    expect(()=>a.save(b,false)).toThrow(/正在写入/)
+    expect(readFileSync(file+'.lock','utf8')).toBe('another')
+  } finally { rmSync(dir,{recursive:true,force:true}) }
+})
+
+it.each(['{broken',JSON.stringify([b,null])])('损坏的配置可以恢复且写前备份 %#',raw=>{
+  const dir=mkdtempSync(join(tmpdir(),'ctx-repair-'))
+  try {
+    const file=join(dir,'rules.json')
+    writeFileSync(file,raw)
+    const store=new ContextSettings(file)
+    expect(store.recovery).toContain('备份')
+    expect(store.rules).toEqual(raw.startsWith('[')?[b]:[])
+    store.save(b,true)
+    const backup=readdirSync(dir).find(f=>f.endsWith('.bak'))!
+    expect(readFileSync(join(dir,backup),'utf8')).toBe(raw)
+    expect(new ContextSettings(file).rules).toEqual([])
+    expect(store.recovery).toBe('')
+  } finally { rmSync(dir,{recursive:true,force:true}) }
 })
