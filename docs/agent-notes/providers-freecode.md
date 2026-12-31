@@ -74,11 +74,42 @@ body: Anthropic Messages（model 用 freecode/<id>；tools 必须含 gravity_ind
 | `POST /v1/messages?beta=true` + `x-freecode-engine-session`（同会话 id）+ `x-freecode-account-turn`（UUID） | 缺 `engine-session` 且缺 `account-turn` → 中继本地 **409**「Invalid account turn」（4ms）；缺 `account-turn` 有概率 409 | 逐头去掉做 A/B |
 
 另外：
-- 429「All runs are busy」是中继/上游的**并发限流**（同一账号同时只能跑有限个 run），
-  不是协议问题；4 个连续请求里会间歇出现，稍后重试即可；
 - 模型 `muse-ember` 在 `max_tokens` 太小时会**思考用光 token**、只返回
   `stop_reason: max_tokens` 且无 text（实测 `max_tokens=32/64` → 空响应，
   `256` → `OK`）。这是模型自身特性，不是本插件缺陷。
+
+### 429 并发限流与自动退避（2026-12-31 实测）
+
+中继在「同一账号并发 run 已满」时回 **HTTP 429**：
+
+```http
+HTTP/1.1 429 Too Many Requests
+content-type: application/json
+retry-after: 5
+x-freecode-request-id: mdl_…
+x-should-retry: false
+
+{"type":"error","error":{"type":"rate_limit_error","message":"All runs are busy. Wait for a reply to finish or stop one to keep going."}}
+```
+
+实测（本机）：6 路并发里 1 路 429、其余 200；**8 路并发把槽位打满时 7 路 429、
+重试后仍大多 429**（并发额度是上游硬限，不是协议问题）；安静后单路 OK、
+两路并发也 OK。典型 DSH 用法（1~2 并发）下偶发 429 可被重试救回。
+
+本插件策略（`src/freecode-adapter.ts`）：
+
+| 项 | 取值 | 理由 |
+|---|---|---|
+| 重试范围 | **仅 HTTP 429**（流尚未开始） | 流已开始后重放会重复已交付的 chunk；429 是请求级拒绝，未产生输出 |
+| 重试次数 | **1 次** | 并发 run 满时等一会儿多半就空出槽位；无限重试只会让 UI 长时间无响应 |
+| 等待时长 | `retry-after` 头（秒）→ 毫秒；**夹在 [1s, 15s]**；无/非法头用 5s | 服务端给的建议优先；封顶避免畸形头拖死、下限避免立刻撞墙 |
+| 可取消 | `options.signal` abort ⇒ 立刻抛 `AbortError` | 等待期间用户点停止必须立刻停 |
+| 失败文案 | 带 `All runs are busy` 原文 + 已重试次数 + 服务端建议秒数 | 用户知道该等多久、不是自己的错 |
+
+⚠️ **踩过的坑（必须记住）**：等待用的 `setTimeout` **不能 `unref()`**。第一版加了
+`timer.unref?.()`，结果真机跑 8 路并发时 Node 认为「没有待办事件」直接退出
+（`Detected unsettled top-level await`），7 路等待中的请求**永远不 settle**。
+等待是一次请求的一部分，必须保持事件循环存活（有 15s 上限，不会无限拖）。
 
 ## 3. 实测结果（2026-12-31，本机，官方桌面端 rc.2046 运行中）
 

@@ -1,4 +1,8 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { dirname, join as joinPath, resolve as resolvePath } from 'node:path'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -6,10 +10,12 @@ import {
   FREECODE_GATEWAY_INDEX_TOOL,
   FreecodeAdapter,
   buildFreecodeMessagesBody,
+  clampRateLimitWait,
   freecodeConversationId,
   freecodeHasImageContent,
   freecodeRelayErrorDetail,
   randomFreecodeSessionId,
+  sleepAbortable,
   stripFreecodeInternalToolCalls,
 } from '../../src/freecode-adapter.js'
 import {
@@ -508,13 +514,21 @@ describe('Freecode 适配器', () => {
   })
 
   it('★ 429 归 RATE_LIMIT（原用例只有标题声称 429，从未真发过）', async () => {
+    let calls = 0
     const adapter = new FreecodeAdapter({
       readConfig: () => makeConfig(),
-      fetchImpl: async () => new Response('{"error":{"message":"slow down"}}', { status: 429, headers: { 'content-type': 'application/json' } }),
+      // 429 会先退避重试一次（见下组用例）；这里注入立即返回的 sleep 并记录调用。
+      sleep: async () => { /* no-op */ },
+      fetchImpl: async () => {
+        calls += 1
+        return new Response('{"error":{"message":"slow down"}}', { status: 429, headers: { 'content-type': 'application/json' } })
+      },
     })
     await expect(async () => {
       for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
     }).rejects.toMatchObject({ code: 'RATE_LIMIT', failure: { status: 429 } })
+    // 首发 + 退避后一次重试 = 2 次。
+    expect(calls).toBe(2)
   })
 
   it('★ 上游在错误体里回显 relayKey 时必须脱敏（双审 P1 的核心场景）', async () => {
@@ -650,5 +664,155 @@ describe('Freecode 适配器', () => {
     await expect(async () => {
       for await (const _chunk of aborted.stream({ provider: 'freecode', model: 'free', messages: [], signal: controller.signal } as never)) { /* consume */ }
     }).rejects.toBe(abortError)
+  })
+
+  /**
+   * ★★ **429 并发限流自动退避一次**（2026-12-31 实测：同账号并发 run 满时中继回
+   * `429 rate_limit_error`「All runs are busy」并带 `retry-after: 5`；实测 6 并发里
+   * 1 个 429、其余 200 —— 等一会儿再发通常就成功）。
+   *
+   * ⚠️ 只在 **HTTP 层 429**（流还没开始）重试，且**只重试 1 次**；流已开始后不重放。
+   */
+  describe('429 并发限流退避重试', () => {
+    const textSse = 'event: message_start\ndata: {"type":"message_start","message":{"id":"m","usage":{"input_tokens":2}}}\n\nevent: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}\n\nevent: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n'
+
+    function rateLimited(retryAfter?: string): Response {
+      return new Response(
+        '{"type":"error","error":{"type":"rate_limit_error","message":"All runs are busy. Wait for a reply to finish or stop one to keep going."}}',
+        { status: 429, headers: { 'content-type': 'application/json', ...(retryAfter === undefined ? {} : { 'retry-after': retryAfter }) } },
+      )
+    }
+
+    it('★ 429 后按 retry-after 等待并重试一次，最终成功（且只发两次请求）', async () => {
+      const calls: string[] = []
+      const waits: number[] = []
+      const adapter = new FreecodeAdapter({
+        readConfig: () => makeConfig(),
+        sleep: async (ms) => { waits.push(ms) },
+        fetchImpl: async (input) => {
+          calls.push(String(input))
+          return calls.length === 1
+            ? rateLimited('5')
+            : new Response(textSse, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+        },
+      })
+      const chunks: Array<Record<string, unknown>> = []
+      for await (const chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'hi' }] } as never)) {
+        chunks.push(chunk as unknown as Record<string, unknown>)
+      }
+      expect(calls).toHaveLength(2)
+      // retry-after: 5 秒 ⇒ 等待 5000ms。
+      expect(waits).toEqual([5_000])
+      expect(chunks.some((c) => c.type === 'text-delta' && c['text'] === 'OK')).toBe(true)
+    })
+
+    it('★ 连续两次 429 时只重试 1 次后抛 RATE_LIMIT（不无限重试），且错误带服务端原因', async () => {
+      let calls = 0
+      let waits = 0
+      const adapter = new FreecodeAdapter({
+        readConfig: () => makeConfig(),
+        sleep: async () => { waits += 1 },
+        fetchImpl: async () => {
+          calls += 1
+          return rateLimited('1')
+        },
+      })
+      await expect(async () => {
+        for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'hi' }] } as never)) { /* consume */ }
+      }).rejects.toMatchObject({
+        code: 'RATE_LIMIT',
+        failure: { status: 429 },
+        message: expect.stringContaining('All runs are busy'),
+      })
+      expect(calls).toBe(2)
+      expect(waits).toBe(1)
+    })
+
+    it('★ 无 retry-after 头时用默认 5s 退避；等待时间被夹在 [1s,15s]', () => {
+      expect(clampRateLimitWait(undefined)).toBe(5_000)
+      expect(clampRateLimitWait(Number.NaN)).toBe(5_000)
+      expect(clampRateLimitWait(5_000)).toBe(5_000)
+      expect(clampRateLimitWait(100)).toBe(1_000)
+      expect(clampRateLimitWait(600_000)).toBe(15_000)
+      expect(clampRateLimitWait(12_345)).toBe(12_345)
+    })
+
+    it('★ 等待期间 signal 取消：立刻抛 AbortError（不把取消伪装成网络错误）', async () => {
+      const controller = new AbortController()
+      const promise = sleepAbortable(10_000, controller.signal)
+      controller.abort()
+      await expect(promise).rejects.toMatchObject({ name: 'AbortError' })
+      // 已取消的 signal 直接拒绝。
+      await expect(sleepAbortable(10_000, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    })
+
+    it('★ 默认真实等待能正常 resolve（不传 sleep 替身时走 sleepAbortable）', async () => {
+      let calls = 0
+      const adapter = new FreecodeAdapter({
+        readConfig: () => makeConfig(),
+        // 不传 sleep ⇒ 走真实 sleepAbortable；retry-after: 1 秒被夹到下限 1s。
+        fetchImpl: async () => {
+          calls += 1
+          return calls === 1
+            ? rateLimited('1')
+            : new Response(textSse, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+        },
+      })
+      const started = Date.now()
+      const chunks: Array<Record<string, unknown>> = []
+      for await (const chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'hi' }] } as never)) {
+        chunks.push(chunk as unknown as Record<string, unknown>)
+      }
+      expect(calls).toBe(2)
+      // 真的等满了 ~1s（若 timer 被 unref 且无 handle，这里会直接失败/不 settle）。
+      expect(Date.now() - started).toBeGreaterThanOrEqual(900)
+      expect(chunks.some((c) => c.type === 'text-delta' && c['text'] === 'OK')).toBe(true)
+    })
+
+    /**
+     * ★★ **等待 timer 不得 `unref()`**（2026-12-31 真机踩到的回归）。
+     *
+     * 第一版在 `sleepAbortable` 里写了 `timer.unref?.()`，结果并发撞 429 时 Node 认为
+     * 「没有待办事件」直接退出（`Detected unsettled top-level await`）——等待中的请求
+     * **永远不 settle**。vitest 主进程里有大量其它 handle，所以普通用例抓不住它；
+     * 必须起一个**只做这一件事**的裸子进程：成功的等待会打印 `done <ms>` 并退出，
+     * 被 unref 的 timer 会在不打印任何东西的情况下立刻退出（或 timeout 兜底）。
+     *
+     * ⚠️ 跑的是 `lib/` 编译产物（真实运行路径）；`lib` 未构建时 skip（与仓库既有
+     * `lib` 产物测试同规）。
+     */
+    it('★★ 裸子进程里 sleepAbortable 必须真正等待并 settle（unref() 回归会红）', () => {
+      const here = dirname(fileURLToPath(import.meta.url))
+      const lib = resolvePath(here, '../../lib/freecode-adapter.js')
+      if (!existsSync(lib)) return // lib 未构建 ⇒ skip（不假绿：CI 会先 build）
+      const script = `import { sleepAbortable } from ${JSON.stringify('file:///' + lib.replaceAll('\\\\', '/'))}; const t = Date.now(); await sleepAbortable(150); console.log('done', Date.now() - t);`
+      const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+        encoding: 'utf8',
+        timeout: 5_000,
+      })
+      const match = /^done (\d+)\s*$/m.exec(out)
+      expect(match, `子进程应打印 "done <ms>"（实际输出：${JSON.stringify(out.slice(0, 200))}）`).not.toBeNull()
+      expect(Number(match![1]), '实际等待时间应 >= 150ms（被 unref 的 timer 会是 0 或直接无输出）').toBeGreaterThanOrEqual(140)
+    })
+
+    it('★ 429 重试等待中 signal 取消：stream 抛出取消错误，不再发第二次请求', async () => {
+      let calls = 0
+      const controller = new AbortController()
+      const adapter = new FreecodeAdapter({
+        readConfig: () => makeConfig(),
+        // 注入一个会响应 signal 的 sleep 替身（真实 sleepAbortable 行为另有用例覆盖）。
+        sleep: (ms, signal) => sleepAbortable(ms, signal),
+        fetchImpl: async () => {
+          calls += 1
+          // 返回 429 后立即安排取消，让等待期间收到 abort。
+          setTimeout(() => controller.abort(), 20)
+          return rateLimited('15')
+        },
+      })
+      await expect(async () => {
+        for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'hi' }], signal: controller.signal } as never)) { /* consume */ }
+      }).rejects.toMatchObject({ name: 'AbortError' })
+      expect(calls, '取消后不得重发').toBe(1)
+    })
   })
 })

@@ -33,6 +33,7 @@ import { LlmError } from './llm-error-compat.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
 import { createModelCatalog, type CatalogEntry } from './model-catalog.js'
 import { contentToText, httpErrorCode, serializeMessages } from './openai-compat.js'
+import { retryAfterMsFromResponse } from './retry-after.js'
 import { toAnthropicMessages, toAnthropicTools, consumeAnthropicSse } from './zcode-anthropic.js'
 import { FREECODE, FREECODE_ROUTE_PREFIX, normalizeFreecodeModelId, type FreecodeModel, type FreecodeProduct } from './freecode-product.js'
 import {
@@ -67,6 +68,13 @@ export interface FreecodeAdapterOptions {
    * （调用方若拼接上游原文，必须自己先过 `redactFreecodeSecrets`）。
    */
   warn?: (message: string) => void
+  /**
+   * 429 退避的等待器（默认 {@link sleepAbortable}）。
+   *
+   * ⚠️ 单测必须注入**立即 resolve** 的替身，否则真实会等 `retry-after` 秒（5s 以上）
+   * 而撞上 vitest 默认超时。生产不传。
+   */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
 }
 
 const CONVERSATION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
@@ -82,6 +90,26 @@ const DEFAULT_MAX_TOKENS = 8192
 const SESSION_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
 const SESSION_RANDOM_LENGTH = 30
 const FREE_SESSION_ID = /^ses_[0-9A-Za-z]{30}$/
+
+/**
+ * 429 并发限流的退避参数。
+ *
+ * 官方中继的 429 是「同账号并发 run 已满」（`All runs are busy. Wait for a reply to
+ * finish or stop one to keep going.`），**带 `retry-after: 5`（秒）**。等一会儿再发
+ * 通常就成功（实测 6 并发里 1 个 429、其余 5 个 200）。
+ *
+ * - 只重试 **1 次**：这是「同一账号并发 run 满」，不是全局限流；无限重试只会让
+ *   UI 长时间无响应；
+ * - 等待时长优先用服务端的 `retry-after`，**夹在 [1s, 15s]** 内（避免被畸形头部
+ *   拖死，也避免过短等于立刻撞墙）；
+ * - 可被 `options.signal` 取消（等待期间收到 abort 立刻抛 `AbortError`）；
+ * - 只在 **HTTP 层 429** 重试（流还没开始）。一旦开始消费 SSE 就不再重试 ——
+ *   重放会重复已交付的 chunk。
+ */
+const MAX_RATE_LIMIT_RETRIES = 1
+const RATE_LIMIT_MIN_WAIT_MS = 1_000
+const RATE_LIMIT_MAX_WAIT_MS = 15_000
+const RATE_LIMIT_DEFAULT_WAIT_MS = 5_000
 
 /**
  * 生成一个 OpenCode 格式的会话 id（`ses_` + 30 位 base62，加密随机）。
@@ -267,6 +295,45 @@ function relayUnavailableError(error: unknown, product: FreecodeProduct): LlmErr
   )
 }
 
+/**
+ * 把 `retry-after` 换算成实际等待毫秒：缺省/非法用 {@link RATE_LIMIT_DEFAULT_WAIT_MS}，
+ * 否则夹在 [{@link RATE_LIMIT_MIN_WAIT_MS}, {@link RATE_LIMIT_MAX_WAIT_MS}] 内。
+ */
+export function clampRateLimitWait(retryAfterMs: number | undefined): number {
+  if (retryAfterMs === undefined || !Number.isFinite(retryAfterMs)) return RATE_LIMIT_DEFAULT_WAIT_MS
+  return Math.min(RATE_LIMIT_MAX_WAIT_MS, Math.max(RATE_LIMIT_MIN_WAIT_MS, Math.ceil(retryAfterMs)))
+}
+
+/**
+ * 等待 `ms` 毫秒，可被 `signal` 取消。
+ *
+ * ⚠️ 取消时抛 `AbortError`（`isAbortLike` 认 `name === 'AbortError'`）—— 调用方在
+ * `catch` 里会把它原样上抛，不会误报成网络错误。
+ *
+ * ⚠️⚠️ **不要 `timer.unref()`**（2026-12-31 真机踩到）：实测并发 8 路里 7 路撞 429，
+ * 退避的 timer 一旦 unref，Node 认为「没有待办事件」直接退出（`node e2e.mjs` 报
+ * `Detected unsettled top-level await`），等待中的请求**永远不 settle**。等待是
+ * 一次请求的一部分，必须保持事件循环存活（15s 上限，不会无限拖）。
+ */
+export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted === true) {
+      reject(Object.assign(new Error('freecode: 等待重试期间已取消'), { name: 'AbortError' }))
+      return
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      reject(Object.assign(new Error('freecode: 等待重试期间已取消'), { name: 'AbortError' }))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 /** Freecode 桌面中继适配器。 */
 export class FreecodeAdapter extends LlmAdapter {
   private readonly product: FreecodeProduct
@@ -433,33 +500,61 @@ export class FreecodeAdapter extends LlmAdapter {
     })
 
     let response: Response
-    /**
-     * 401 分支必须**先读完响应体再决定是否重试**。
-     *
-     * ⚠️ 早先写法是「先 `body.cancel()` 再判轮换」，后果是：不重试时那条 401 的
-     * **服务端原因被整个丢掉**（`response.text()` 已是空串），用户只看到一句
-     * 「中继密钥无效」而看不到上游真正说的话。这里改用局部变量把它留住。
-     */
+    /** 401 的响应体：不重试时要拿它做错误详情（见下）。 */
     let unauthorizedDetail: string | undefined
+    /** 429「All runs are busy」重试次数与最后一次的响应文本（供错误提示）。 */
+    let rateLimitAttempts = 0
+    let rateLimitedDetail: string | undefined
+    let rateLimitedRetryAfterMs: number | undefined
     try {
-      response = await send(config)
-      // 桌面端重启会轮换端口与 relayKey：401 时重读一次配置，若确实变了才重试（仍只发回环地址）。
-      if (response.status === 401) {
-        unauthorizedDetail = await response.text().catch(() => '')
-        let latest: FreecodeRelayConfig | undefined
-        try {
-          latest = this.readConfig()
-        } catch {
-          latest = undefined
+      for (;;) {
+        response = await send(config)
+        /**
+         * ⚠️ **先读完响应体再决定是否重试**（401 与 429 同规）。
+         *
+         * 早先 401 分支是「先 `body.cancel()` 再判轮换」，不重试时那条 401 的
+         * **服务端原因被整个丢掉**（`response.text()` 已是空串）。这里统一先读文本。
+         */
+        const status = response.status
+        if (status === 429) {
+          rateLimitedDetail = await response.text().catch(() => '')
+          rateLimitedRetryAfterMs = retryAfterMsFromResponse(response.headers)
+          /**
+           * 仅当是「All runs are busy」这类并发限流时重试（带上限次数）。
+           * 其它 429（如账号级额度耗尽）也会进这里 —— 等服务端给的 `retry-after`
+           * 再试一次同样合理（额度耗尽时 `retry-after` 通常很大，会被夹到 15s，
+           * 再失败就把原文报给用户）。
+           */
+          if (rateLimitAttempts < MAX_RATE_LIMIT_RETRIES) {
+            rateLimitAttempts += 1
+            const waitMs = clampRateLimitWait(rateLimitedRetryAfterMs)
+            // 只记「正在退避」这一事实（短暂等待、次数、毫秒），**不记任何密钥**。
+            this.options.warn?.(
+              `freecode: 中继并发限流（HTTP 429），等待 ${waitMs}ms 后重试一次（第 ${rateLimitAttempts} 次）`,
+            )
+            await (this.options.sleep ?? sleepAbortable)(waitMs, options.signal)
+            continue
+          }
         }
-        if (latest !== undefined && (latest.baseURL !== config.baseURL || latest.apiKey !== config.apiKey)) {
-          // 只记「发生了轮换」这一事实，**不记任何密钥内容**。
-          this.options.warn?.('freecode: 检测到官方桌面端中继配置已轮换（端口或密钥变化），已重读并重试一次')
-          config = latest
-          response = await send(config)
-          // 已换成新响应 ⇒ 旧的 401 原因作废。
-          unauthorizedDetail = undefined
+        // 桌面端重启会轮换端口与 relayKey：401 时重读一次配置，若确实变了才重试（仍只发回环地址）。
+        if (status === 401) {
+          unauthorizedDetail = await response.text().catch(() => '')
+          let latest: FreecodeRelayConfig | undefined
+          try {
+            latest = this.readConfig()
+          } catch {
+            latest = undefined
+          }
+          if (latest !== undefined && (latest.baseURL !== config.baseURL || latest.apiKey !== config.apiKey)) {
+            // 只记「发生了轮换」这一事实，**不记任何密钥内容**。
+            this.options.warn?.('freecode: 检测到官方桌面端中继配置已轮换（端口或密钥变化），已重读并重试一次')
+            config = latest
+            response = await send(config)
+            // 已换成新响应 ⇒ 旧的 401 原因作废。
+            unauthorizedDetail = undefined
+          }
         }
+        break
       }
     } catch (error) {
       if (isAbortLike(error, options.signal)) throw error
@@ -474,7 +569,7 @@ export class FreecodeAdapter extends LlmAdapter {
     }
 
     if (!response.ok) {
-      const text = unauthorizedDetail ?? await response.text().catch(() => '')
+      const text = unauthorizedDetail ?? rateLimitedDetail ?? await response.text().catch(() => '')
       /**
        * ⚠️⚠️ **必须脱敏后再拼进 `LlmError`**（双审 P1）：中继/网关在 401/403 里
        * 回显被拒的 Authorization 是常见形态，不脱敏就会让 relayKey 进 UI 与会话日志。
@@ -485,7 +580,9 @@ export class FreecodeAdapter extends LlmAdapter {
         ? '（中继密钥无效或已轮换，请重启 Freecode 桌面端后重试）'
         : response.status === 403
           ? '（官方桌面端拒绝了本次请求：请确认桌面端已登录、账号状态正常且当前网络可用；本插件不会绕过官方校验）'
-          : ''
+          : response.status === 429
+            ? `（同一账号的并发 run 已满：稍等几秒再发；本插件已自动重试 ${rateLimitAttempts} 次${rateLimitedRetryAfterMs === undefined ? '' : `，服务端建议等待 ${Math.ceil(rateLimitedRetryAfterMs / 1000)} 秒`}）`
+            : ''
       throw new LlmError(
         `freecode: 官方桌面中继返回 HTTP ${response.status}${detail === '' ? '' : `：${detail}`}${hint}`,
         httpErrorCode(response.status),
