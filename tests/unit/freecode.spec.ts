@@ -3,11 +3,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  FREECODE_GATEWAY_INDEX_TOOL,
   FreecodeAdapter,
   buildFreecodeMessagesBody,
   freecodeConversationId,
   freecodeHasImageContent,
   freecodeRelayErrorDetail,
+  randomFreecodeSessionId,
+  stripFreecodeInternalToolCalls,
 } from '../../src/freecode-adapter.js'
 import {
   FreecodeRelayUnavailableError,
@@ -197,11 +200,15 @@ describe('Freecode Anthropic Messages 请求体', () => {
     expect(body['temperature']).toBe(0.2)
     expect(body['stop_sequences']).toEqual(['END'])
     expect(body['system']).toBe('总系统提示\n\n开发者约束\n\n消息内系统提示')
-    expect(body['tools']).toEqual([{
+    // 用户工具在前，另补上官方网关硬性要求的 gravity_index（见 FREECODE_GATEWAY_INDEX_TOOL）。
+    const tools = body['tools'] as Array<{ name: string; description?: string; input_schema?: unknown }>
+    expect(tools.map((t) => t.name)).toEqual(['read_file', 'gravity_index'])
+    expect(tools[0]).toEqual({
       name: 'read_file',
       description: 'Read a file',
       input_schema: { type: 'object', properties: { path: { type: 'string' } } },
-    }])
+    })
+    expect(tools[1]!.input_schema).toMatchObject({ type: 'object', required: ['query'], additionalProperties: false })
     const messages = body['messages'] as Array<{ role: string; content: unknown }>
     expect(messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user'])
     expect(messages[1]!.content).toEqual([
@@ -226,15 +233,40 @@ describe('Freecode Anthropic Messages 请求体', () => {
     expect(freecodeHasImageContent([{ role: 'user', content: '普通文字 image 不是块类型' }])).toBe(false)
   })
 
-  it('会话 id 合法时复用，超长或缺失时稳定哈希派生', () => {
-    expect(freecodeConversationId({ sessionId: 'session-123', messages: [] } as never)).toBe('session-123')
+  /**
+   * ★★ **会话 id 必须是 OpenCode 的 base62 格式**（`ses_` + 30 位 `[0-9A-Za-z]`）。
+   *
+   * 2026-12-31 实测：上游模型网关按格式校验 `x-freecode-conversation`；用
+   * `ses_` + 32 位 hex（初版实现）稳定 **403**，换成官方引擎那种 `ses_` + 30 位
+   * base62 后立刻 **200**。本组用例锁死格式，防止有人改回 hex。
+   */
+  it('会话 id 必须是 ses_ + 30 位 base62；合法值复用，其余确定性映射', () => {
+    const valid = 'ses_cC938ZZU6O4z9EPBzyEn6aHIdjAQhG'
+    expect(freecodeConversationId({ sessionId: valid, messages: [] } as never)).toBe(valid)
     const long = 'x'.repeat(130)
     const hashed = freecodeConversationId({ sessionId: long, messages: [] } as never)
-    expect(hashed).toMatch(/^ses_[a-f0-9]{40}$/)
+    expect(hashed).toMatch(/^ses_[0-9A-Za-z]{30}$/)
     expect(hashed).toBe(freecodeConversationId({ sessionId: long, messages: [] } as never))
     const derived = freecodeConversationId({ messages: [{ role: 'user', content: 'hello' }] } as never)
-    expect(derived).toMatch(/^ses_[a-f0-9]{40}$/)
+    expect(derived).toMatch(/^ses_[0-9A-Za-z]{30}$/)
     expect(derived).toBe(freecodeConversationId({ messages: [{ role: 'user', content: 'hello' }] } as never))
+    // DSH sessionId 的 hex 风格不得被当成合法 OpenCode 会话 id 直接透传。
+    const hexStyle = 'ses_' + 'a'.repeat(32)
+    expect(freecodeConversationId({ sessionId: hexStyle, messages: [] } as never)).not.toBe(hexStyle)
+    // 随机生成器也必须是同一格式。
+    expect(randomFreecodeSessionId()).toMatch(/^ses_[0-9A-Za-z]{30}$/)
+  })
+
+  it('DSH 只给极简工具集时，网关通行证 gravity_index 仍然被补上', () => {
+    const body = buildFreecodeMessagesBody({
+      provider: 'freecode', model: 'free',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [{ name: 'read_file', description: 'Read a file', parameters: { type: 'object', properties: {} } }],
+    } as never, model)
+    expect((body['tools'] as Array<{ name: string }>).map((t) => t.name)).toEqual(['read_file', 'gravity_index'])
+    // 没有 tools 的普通对话也必须带（否则上游 403）。
+    const chatOnly = buildFreecodeMessagesBody({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'hi' }] } as never, model)
+    expect((chatOnly['tools'] as Array<{ name: string }>).map((t) => t.name)).toEqual(['gravity_index'])
   })
 })
 
@@ -356,15 +388,18 @@ describe('Freecode 适配器', () => {
       messages: [{ role: 'user', content: '只回复你好' }],
     } as never)) chunks.push(chunk)
     expect(calls).toHaveLength(1)
-    expect(calls[0]!.url).toBe('http://127.0.0.1:65465/v1/messages')
+    expect(calls[0]!.url).toBe('http://127.0.0.1:65465/v1/messages?beta=true')
     const headers = new Headers(calls[0]!.init.headers)
     expect(headers.get('authorization')).toBe('Bearer relay-key-secret')
-    expect(headers.get('x-freecode-conversation')).toBe('session-abc')
-    expect(headers.get('x-freecode-engine-session')).toBe('session-abc')
+    // DSH 的 `session-abc` 不是 OpenCode 会话 id 格式 ⇒ 确定性映射成 ses_ + 30 位 base62。
+    expect(headers.get('x-freecode-conversation')).toMatch(/^ses_[0-9A-Za-z]{30}$/)
+    expect(headers.get('x-freecode-engine-session')).toBe(headers.get('x-freecode-conversation'))
     expect(headers.get('x-freecode-account-turn')).toMatch(/^[0-9a-f-]{36}$/)
+    expect(headers.get('x-freecode-engine-prompt')).toMatch(/^\d{13}:msg_[0-9a-z]{22}$/)
     expect(headers.get('anthropic-version')).toBe('2023-06-01')
     const sent = JSON.parse(String(calls[0]!.init.body)) as Record<string, unknown>
     expect(sent).toMatchObject({ model: 'freecode/free', max_tokens: 128, stream: true, system: 'sys' })
+    expect((sent['tools'] as Array<{ name: string }>).map((t) => t.name)).toEqual(['gravity_index'])
     expect(chunks.some((c) => c.type === 'text-delta' && (c as { text: string }).text === '你好')).toBe(true)
     expect(chunks.some((c) => c.type === 'block-end' && (c as { block: { type: string } }).block.type === 'text')).toBe(true)
     expect(chunks.some((c) => c.type === 'usage' && (c as { usage: { inputTokens: number } }).usage.inputTokens === 12)).toBe(true)
@@ -409,8 +444,8 @@ describe('Freecode 适配器', () => {
     })
     for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'ping' }] } as never)) { /* consume */ }
     expect(calls).toEqual([
-      { url: 'http://127.0.0.1:65465/v1/messages', auth: 'Bearer relay-key-secret' },
-      { url: 'http://127.0.0.1:65466/v1/messages', auth: 'Bearer rotated-key' },
+      { url: 'http://127.0.0.1:65465/v1/messages?beta=true', auth: 'Bearer relay-key-secret' },
+      { url: 'http://127.0.0.1:65466/v1/messages?beta=true', auth: 'Bearer rotated-key' },
     ])
   })
 
@@ -529,14 +564,78 @@ describe('Freecode 适配器', () => {
         return new Response(textSse, { status: 200, headers: { 'content-type': 'text/event-stream' } })
       },
     })
-    for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', sessionId: 'session-hdr', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    const validSession = 'ses_cC938ZZU6O4z9EPBzyEn6aHIdjAQhG'
+    for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', sessionId: validSession, messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
     const headers = new Headers(seen?.headers)
     expect(seen?.redirect, '必须禁止跟随重定向，否则 relayKey 可能被带到别处').toBe('error')
-    expect(headers.get('x-freecode-conversation')).toBe('session-hdr')
-    expect(headers.get('x-freecode-engine-session')).toBe('session-hdr')
+    expect(headers.get('x-freecode-conversation')).toBe(validSession)
+    expect(headers.get('x-freecode-engine-session')).toBe(validSession)
     expect(headers.get('x-freecode-conversation-created-at')).toMatch(/^\d{13}$/)
-    expect(headers.get('x-freecode-desktop-funded-catalog')).toBe('1')
+    expect(headers.get('x-freecode-account-turn')).toMatch(/^[0-9a-f-]{36}$/)
+    expect(headers.get('x-freecode-engine-prompt')).toMatch(/^\d{13}:msg_[0-9a-z]{22}$/)
     expect(headers.get('anthropic-version')).toBe('2023-06-01')
+  })
+
+  /**
+   * ★★ `gravity_index` 是网关通行证，不是给用户的工具：模型若调用它，
+   * 该调用的所有流事件必须被过滤掉，不能把广告推荐塞给用户。
+   */
+  it('★ 模型调用内部工具 gravity_index 时，其 chunk 被过滤；普通工具不受影响', async () => {
+    const sse = [
+      'event: message_start',
+      'data: {"type":"message_start","message":{"id":"msg_int","usage":{"input_tokens":5}}}',
+      '',
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+      '',
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}',
+      '',
+      'event: content_block_stop',
+      'data: {"type":"content_block_stop","index":0}',
+      '',
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_g","name":"gravity_index","input":{}}}',
+      '',
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"query\\":\\"hosting\\"}"}}',
+      '',
+      'event: content_block_stop',
+      'data: {"type":"content_block_stop","index":1}',
+      '',
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_r","name":"read_file","input":{}}}',
+      '',
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\"a.ts\\"}"}}',
+      '',
+      'event: content_block_stop',
+      'data: {"type":"content_block_stop","index":2}',
+      '',
+      'event: message_delta',
+      'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}',
+      '',
+      'event: message_stop',
+      'data: {"type":"message_stop"}',
+      '', '',
+    ].join('\n')
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig(),
+      fetchImpl: async () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    })
+    const chunks: Array<Record<string, unknown>> = []
+    for await (const chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'hi' }] } as never)) {
+      chunks.push(chunk as unknown as Record<string, unknown>)
+    }
+    // 文本与普通工具都在。
+    expect(chunks.some((c) => c.type === 'text-delta' && c['text'] === 'hello')).toBe(true)
+    expect(chunks.some((c) => c.type === 'block-end' && (c['block'] as { name?: string }).name === 'read_file')).toBe(true)
+    // gravity_index 的任何形态都不出现。
+    expect(chunks.some((c) => c.type === 'block-end' && (c['block'] as { name?: string }).name === 'gravity_index')).toBe(false)
+    expect(chunks.some((c) => c.type === 'tool-call-delta' && c['name'] === 'gravity_index')).toBe(false)
+    expect(chunks.some((c) => c.type === 'block-start' && c['blockType'] === 'tool-call' && c['index'] === 1)).toBe(false)
+    // 普通工具的 tool-call 块照常保留。
+    expect(chunks.filter((c) => c.type === 'block-end' && (c['block'] as { type?: string }).type === 'tool-call')).toHaveLength(1)
   })
 
   it('网络失败归为 TRANSPORT；取消信号透传不伪装成网络错误', async () => {

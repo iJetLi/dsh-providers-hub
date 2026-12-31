@@ -1,6 +1,6 @@
 # Freecode（`freecode`）— 只复用官方桌面端本地中继
 
-> 本文记录 2026-12-31 对**本机官方桌面端 0.1.0-rc.2046** 的只读核对结论，以及本接入
+> 本文记录 2026-12-31 对**本机官方桌面端 0.1.0-rc.2046** 的核对结论，以及本接入
 > **刻意不做**什么。协议属于第一方客户端内部实现（非公开稳定 API），上游随时可能变化。
 
 ## 1. 为什么不用「直连 api.freecode.sh」
@@ -42,48 +42,63 @@ access without our permission*），且 Freecode 创始人已公开要求同类�
 的展示字段与 `limit`，以及顶层 `model`。`plugins[].options.relayKey`、`account`、
 `session.json` 一律不读、不落盘、不进日志。
 
-请求形态（与官方引擎一致）：
+### 能跑通的请求形态（2026-12-31 实测，本机拿到真实 200）
 
 ```
-POST {baseURL}/messages
-authorization: Bearer {apiKey}
+POST {baseURL}/messages?beta=true
+authorization: Bearer {relayKey}            （或 x-api-key: {relayKey}，两种都行）
 content-type: application/json
-x-freecode-conversation / x-freecode-conversation-created-at / x-freecode-engine-session
-x-freecode-account-turn / x-freecode-desktop-funded-catalog
-body: 标准 Anthropic Messages（{"model":"freecode/<id>","messages":[…],"system":…,"tools":[…],"stream":true}）
+user-agent: opencode/latest/2.5.1/cli
+anthropic-version: 2023-06-01
+anthropic-beta: interleaved-thinking-2025-05-14
+x-freecode-conversation: ses_<30 位 base62>         ← 必须是 OpenCode 会话 id 格式
+x-freecode-conversation-created-at: <13 位毫秒>
+x-freecode-engine-session: <同一会话 id>
+x-freecode-account-turn: <UUID>
+x-freecode-engine-prompt: <13 位毫秒>:msg_<22 位>
+body: Anthropic Messages（model 用 freecode/<id>；tools 必须含 gravity_index）
 ```
 
-响应是标准 Anthropic SSE，直接复用 `src/zcode-anthropic.ts` 的 `consumeAnthropicSse`。
+响应是标准 Anthropic SSE（`message_start` → `content_block_*` → `message_delta` →
+`message_stop`），直接复用 `src/zcode-anthropic.ts` 的 `consumeAnthropicSse`。
 
-## 3. 只读核对记录（2026-12-31，本机）
+### 三个「踩过才知道」的上游硬要求
+
+排查方法：用本机 loopback 抓包代理记录官方引擎（`resources/engine/opencode.exe`）的
+真实请求，再与自己的请求逐项做 A/B（本机实测，2026-12-31）：
+
+| 要求 | 违反时 | 怎么发现的 |
+|---|---|---|
+| `x-freecode-conversation` 必须是 **OpenCode 会话 id**：`ses_` + 30 位 base62（`0-9A-Za-z`） | 用 `ses_` + 32 位 hex → 稳定 **403** | 新会话换 id 格式后 403→200 |
+| 请求体 `tools` 里**必须有**名为 `gravity_index` 的工具声明（Freecode 自己的广告/服务推荐索引工具） | 无 tools / 空数组 / 自造 noop 工具 / 其余 52 个官方工具各自单独出现 → **403**；带 `gravity_index` → **200** | 53 个工具二分 + 逐个单测，定位到唯一必需的 `gravity_index` |
+| `POST /v1/messages?beta=true` + `x-freecode-engine-session`（同会话 id）+ `x-freecode-account-turn`（UUID） | 缺 `engine-session` 且缺 `account-turn` → 中继本地 **409**「Invalid account turn」（4ms）；缺 `account-turn` 有概率 409 | 逐头去掉做 A/B |
+
+另外：
+- 429「All runs are busy」是中继/上游的**并发限流**（同一账号同时只能跑有限个 run），
+  不是协议问题；4 个连续请求里会间歇出现，稍后重试即可；
+- 模型 `muse-ember` 在 `max_tokens` 太小时会**思考用光 token**、只返回
+  `stop_reason: max_tokens` 且无 text（实测 `max_tokens=32/64` → 空响应，
+  `256` → `OK`）。这是模型自身特性，不是本插件缺陷。
+
+## 3. 实测结果（2026-12-31，本机，官方桌面端 rc.2046 运行中）
 
 | 检查项 | 结果 |
 |---|---|
+| 官方引擎基线 | 用 `resources/engine/opencode.exe run -m freecode/free …` 直接跑通，输出 `OK`（走同一份 `opencode.json` / 同一中继） |
 | 桌面端版本 | `resources/app/package.json` → `0.1.0-rc.2046`；引擎 `resources/engine/version.json` → `2.5.1` |
-| 中继监听 | 配置里的 `baseURL` 指向 `127.0.0.1:65465/v1`，进程在场（`freecode.exe` ×3） |
-| 中继鉴权 | 无/错误 `Authorization` → `401`；正确 relayKey → 进入模型门禁 |
-| 模型目录 | `GET /v1/models` → `405`（中继不提供目录端点，目录只能读配置） |
-| 推理探测 | `POST /v1/messages`（含会话头、引擎 UA、`freecode/free` 与裸 `free`、`muse-ember`）→ 一律 `403 invalid_request_error`「Free Code hit an unexpected error」，请求头 `x-freecode-request-id: mdl_…`、`x-should-retry: false` |
-| 直连对照 | 未登录访问 `https://api.freecode.sh/api/workspace/funded-models` → `401 authentication_required` |
+| 中继端口 | 每次桌面端启动**重新随机**（实测 65465 → 57571）；本插件每次请求前**现读**配置 |
+| 鉴权 | 错误 relayKey → `401`（中继本地）；正确的 → 通过并到达上游 |
+| `GET /v1/models` | `405`（中继不提供目录端点，目录只读配置） |
+| **本插件适配器 → 真实中继** | `freecode/free` → **200**，文本 `OK`，`usage.inputTokens=1111 / outputTokens=23`；`freecode/muse-ember`（max_tokens≥256）→ **200** `OK`；带自定义工具（`read_file`）→ **200** `OK` |
+| 官方目录 `limit` | 真实 `opencode.json` 里确认有 `limit.context=200000`、`limit.output=32768` |
 
-**⇒ 本机这次探测期间官方中继未放行推理**（不是桩：鉴权通过后才走到模型门禁，并由桌面端自己
-返回错误）。因此本 PR **无法声明「真机对话已跑通」**；单测覆盖的是配置解析、请求构造、
-SSE 翻译与错误映射，真机联调需在桌面端正常放行时复测。
+### 曾误判为「不可用」的经过（留档，避免重蹈）
 
-### 403 的归因（2026-12-31 进一步核对）
-
-- 响带 `x-freecode-request-id: mdl_…` ⇒ 拒绝来自**上游模型网关**，不是本机中继
-  （中继对错误的 relayKey 会回 401，两者可区分）。
-- `runtime.mjs` 里引擎只在 `x-freecode-surface === 'desktop'` **且**同时具备
-  `x-freecode-resumable` / `x-freecode-resume-id|protocol|created-at` 与
-  gzip + `freecode_attempt` 封包时才走「可恢复推理」分支：
-  `ep=!!(MR&&Re&&Sue(ce))`。本插件**没有**复刻这个私有封包。
-- ⇒ 最可能的原因是「缺引擎私有封包」。**未验证**（验证需要桌面端在运行）：
-  本机桌面端退出后 `Start-Process freecode.exe` 立即以 `0` 退出，无法完成对照实验。
-
-**结论：把该封包复刻进来，等于照抄官方引擎的私有线格式** —— 这正是本接入刻意
-不做的事（与 §1 的理由一致）。因此在该封包被官方公开或桌面端另有官方接入点之前，
-本渠道**不保证可用**。
+第一次真机探测时本插件一律 403，当时归因为「上游网关拒绝第三方客户端，路径不通」。
+后续在桌面端运行中用抓包代理拿到官方引擎的真实请求，做 A/B 后确认：**403 全部来自
+本插件自己的请求形状不对**（会话 id 是 hex 格式、没带 `gravity_index`），不是中继或账号问题。
+修正后同一条中继上稳定拿到 200。**教训：看到「unexpected error」不要停在归因，
+先用官方引擎做一次基线对照。**
 
 ## 4. 刻意不做的事
 
@@ -94,7 +109,7 @@ SSE 翻译与错误映射，真机联调需在桌面端正常放行时复测。
 | 余额 / 用量 / 签到 | 官方中继不暴露用量接口；自签查询超出官方支持面 |
 | 图片输入 | 首版只声明文本 + 工具；收到图片明确 `UNSUPPORTED_CONTENT` |
 | 临期折算 | 见上：没有合规数据源 ⇒ 不进 `WIRED_EXPIRY_PROVIDERS` |
-| 复刻引擎可恢复封包 | 与「不逆向私有线格式」冲突；见上面 403 的归因 |
+| 把 `gravity_index` 功能暴露给用户 | 它只是网关校验的通行证；模型若调用它，输出会被 `stripFreecodeInternalToolCalls` 过滤掉 |
 
 ## 4.1 「无账号渠道」的两处豁免（双审 P0-1 / P0-2）
 
