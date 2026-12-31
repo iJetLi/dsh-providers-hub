@@ -38,6 +38,7 @@ import { createModelCatalog, type CatalogEntry } from './model-catalog.js'
 import { collectImages, consumeOpenAiSse, errorDetail, httpErrorCode, serializeMessages } from './openai-compat.js'
 import {
   formatTeleagentModelName,
+  isTeleagentFreeModel,
   TELEAGENT,
   TELEAGENT_MODELS,
   type TeleagentModel,
@@ -112,7 +113,7 @@ export class TeleagentAdapter extends LlmAdapter {
   // ── 目录 ────────────────────────────────────────────────────────────────
 
   private toCatalogEntry(model: TeleagentModel): CatalogEntry {
-    const isFree = model.isFree === true || model.rate === 0
+    const isFree = isTeleagentFreeModel(model)
     return {
       id: model.id,
       name: formatTeleagentModelName(model),

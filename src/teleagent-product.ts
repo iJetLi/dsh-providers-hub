@@ -14,6 +14,16 @@
  * | `/user/portal/companyStore/v2/checkDayTask` | GET | 签到状态 `daily_task` |
  * | `/user/portal/companyStore/checkTask?type=daily_login` | GET | 领取每日签到积分 |
  * | `/api/v1/chat/completions` | POST | 对话（SSE，需 v1 签名） |
+ * | `/api/v1/model-options?language=zh-CN` | GET | 动态模型目录快照（display_name / points_multiplier / context_limit） |
+ *
+ * ## 官方目录重映射（2026-12 快照）
+ *
+ * ⚠️ `chat-pro` 的**语义已被官方改写**：旧版（base `1ba0f5ed`）它是「旗舰 100K/16K」，
+ * 现官方目录里它是「智能 · x0.3 400K/65K」；旗舰档改由 `chat-flagship`（旗舰 · x1.0）
+ * 承载，另有 `chat-flash`（极速 · x0.1）与 4 档前沿模型（`xing4.1-preview` / `qwen4-max` /
+ * `kimi-k3.1-pro-a` / `deepseek-v4.1-flash-1214-53zmyk`）。
+ * 为兼容老用户，旧版两档保留但改名区分：`chat-lite`（经典轻量 (Lite) · x0.5）、
+ * `chat-nano`（经典极简 (Nano) · x0.1）。详见 `docs/agent-notes/providers-teleagent.md`。
  *
  * @module teleagent-product
  */
@@ -85,23 +95,26 @@ export interface TeleagentModel {
   readonly contextWindow: number
   readonly maxTokens: number
   readonly rate?: number
-  readonly isFree?: boolean
 }
 
 export const TELEAGENT_MODELS: readonly TeleagentModel[] = Object.freeze([
-  { id: 'chat-pro', name: '智能', rate: 0.3, isFree: false, contextWindow: 400_000, maxTokens: 65_536 },
-  { id: 'chat-flagship', name: '旗舰', rate: 1.0, isFree: false, contextWindow: 400_000, maxTokens: 65_536 },
-  { id: 'chat-flash', name: '极速', rate: 0.1, isFree: false, contextWindow: 400_000, maxTokens: 65_536 },
-  { id: 'xing4.1-preview', name: 'Xing4.1-Preview', rate: 0, isFree: true, contextWindow: 1_024_000, maxTokens: 128_000 },
-  { id: 'qwen4-max', name: 'Qwen4-Max', rate: 1.7, isFree: false, contextWindow: 1_000_000, maxTokens: 65_536 },
-  { id: 'kimi-k3.1-pro-a', name: 'Kimi K3.1 Pro', rate: 2.3, isFree: false, contextWindow: 1_000_000, maxTokens: 65_536 },
-  { id: 'deepseek-v4.1-flash-1214-53zmyk', name: 'DeepSeek V4.1 Flash 1214', rate: 0.4, isFree: false, contextWindow: 1_000_000, maxTokens: 65_536 },
-  { id: 'chat-lite', name: '轻量', rate: 0.5, isFree: false, contextWindow: 100_000, maxTokens: 16_384 },
-  { id: 'chat-nano', name: '轻速', rate: 0.1, isFree: false, contextWindow: 100_000, maxTokens: 16_384 },
+  { id: 'chat-pro', name: '智能', rate: 0.3, contextWindow: 400_000, maxTokens: 65_536 },
+  { id: 'chat-flagship', name: '旗舰', rate: 1.0, contextWindow: 400_000, maxTokens: 65_536 },
+  { id: 'chat-flash', name: '极速', rate: 0.1, contextWindow: 400_000, maxTokens: 65_536 },
+  { id: 'xing4.1-preview', name: 'Xing4.1-Preview', rate: 0, contextWindow: 1_024_000, maxTokens: 128_000 },
+  { id: 'qwen4-max', name: 'Qwen4-Max', rate: 1.7, contextWindow: 1_000_000, maxTokens: 65_536 },
+  { id: 'kimi-k3.1-pro-a', name: 'Kimi K3.1 Pro', rate: 2.3, contextWindow: 1_000_000, maxTokens: 65_536 },
+  { id: 'deepseek-v4.1-flash-1214-53zmyk', name: 'DeepSeek V4.1 Flash 1214', rate: 0.4, contextWindow: 1_000_000, maxTokens: 65_536 },
+  { id: 'chat-lite', name: '经典轻量 (Lite)', rate: 0.5, contextWindow: 100_000, maxTokens: 16_384 },
+  { id: 'chat-nano', name: '经典极简 (Nano)', rate: 0.1, contextWindow: 100_000, maxTokens: 16_384 },
 ])
 
+export function isTeleagentFreeModel(model: TeleagentModel): boolean {
+  return model.rate === 0
+}
+
 export function formatTeleagentModelName(model: TeleagentModel): string {
-  if (model.isFree === true || model.rate === 0) return `${model.name} · 免费`
+  if (isTeleagentFreeModel(model)) return `${model.name} · 免费`
   if (typeof model.rate === 'number' && Number.isFinite(model.rate) && model.rate > 0) {
     return `${model.name} · x${Number.isInteger(model.rate) ? model.rate.toFixed(1) : model.rate}`
   }

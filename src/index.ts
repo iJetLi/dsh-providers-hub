@@ -240,7 +240,7 @@ import { MonkeycodeAuth } from './monkeycode-auth.js'
 import { MonkeycodeAdapter, registerMonkeycodeLlm } from './monkeycode-adapter.js'
 // 豆包（doubao，2026-11-22）：网页端私有协议适配器（额度/模型目录/对话）。
 import { registerDoubaoLlm, type DoubaoAdapter } from './doubao-adapter.js'
-// TeleAgent（天翼 AI，2026-12）：v1 两轮 HMAC 签名 + 静态三档模型 + 积分/签到。
+// TeleAgent（天翼 AI，2026-12）：v1 两轮 HMAC 签名 + 静态九档模型 + 积分/签到。
 import { registerTeleagentLlm, type TeleagentSlot } from './teleagent-adapter.js'
 import { TELEAGENT } from './teleagent-product.js'
 import { parseTeleagentCredential } from './teleagent.js'
@@ -5865,7 +5865,7 @@ export function apply(ctx: Context): void {
   // ===== TeleAgent（天翼 AI，2026-12 接入）=====
   //
   // 旧连接器 `dsh-connect-teleagent` 的纯 HTTP 协议（v1 两轮 HMAC 签名 +
-  // 静态三档模型 + 余额/签到）。凭据由 `account.create` 的 `import-existing`
+  // 静态九档模型 + 余额/签到）。凭据由 `account.create` 的 `import-existing`
   // （导入本机旧 `TELEAGENT_ACCESS_TOKEN`）或 `token`（粘贴）落库，没有 refresh 端点。
   // 槽制与 marvis / agnescode 同形：接线层按账号池解析凭据，适配器按序换号重试。
   const teleagentAdapter = registerTeleagentLlm(ctx, {
@@ -7738,7 +7738,7 @@ async function fetchBalanceReading(
     // ⚠️ 腾讯 Marvis（2026-11-09）：必须进这张表，理由与 modelscope / qiniu
     //    逐条相同（`provider.status` 的「已关闭」判据读的是不套黑名单的全量目录）。
     marvis: pruned(MARVIS.id, marvisAdapter),
-    // ⚠️ TeleAgent（天翼 AI，2026-12）：静态三档目录，同样必须进本表 ——
+    // ⚠️ TeleAgent（天翼 AI，2026-12）：静态九档目录，同样必须进本表 ——
     //    `provider.status` 的「已关闭」判据读的是 `listAllModels()` 全量目录。
     teleagent: pruned(TELEAGENT.id, teleagentAdapter),
     // ⚠️ **本 fork 独有**（qiniu，2026-10-29）。必须进这张表，理由与 modelscope

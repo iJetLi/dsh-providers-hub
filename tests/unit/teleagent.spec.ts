@@ -31,8 +31,10 @@ import { createProviderCredits } from '../../src/provider-credits.js'
 import { TeleagentAdapter } from '../../src/teleagent-adapter.js'
 import {
   formatTeleagentModelName,
+  isTeleagentFreeModel,
   TELEAGENT,
   TELEAGENT_MODELS,
+  type TeleagentModel,
 } from '../../src/teleagent-product.js'
 import { priceFactorFromName } from '../../src/aggregate-core.js'
 
@@ -364,8 +366,8 @@ describe('TeleAgent 模型目录与积分倍率', () => {
     { id: 'qwen4-max', bareName: 'Qwen4-Max', displayName: 'Qwen4-Max · x1.7', isFree: false, contextWindow: 1_000_000, maxTokens: 65_536, price: 1.7 },
     { id: 'kimi-k3.1-pro-a', bareName: 'Kimi K3.1 Pro', displayName: 'Kimi K3.1 Pro · x2.3', isFree: false, contextWindow: 1_000_000, maxTokens: 65_536, price: 2.3 },
     { id: 'deepseek-v4.1-flash-1214-53zmyk', bareName: 'DeepSeek V4.1 Flash 1214', displayName: 'DeepSeek V4.1 Flash 1214 · x0.4', isFree: false, contextWindow: 1_000_000, maxTokens: 65_536, price: 0.4 },
-    { id: 'chat-lite', bareName: '轻量', displayName: '轻量 · x0.5', isFree: false, contextWindow: 100_000, maxTokens: 16_384, price: 0.5 },
-    { id: 'chat-nano', bareName: '轻速', displayName: '轻速 · x0.1', isFree: false, contextWindow: 100_000, maxTokens: 16_384, price: 0.1 },
+    { id: 'chat-lite', bareName: '经典轻量 (Lite)', displayName: '经典轻量 (Lite) · x0.5', isFree: false, contextWindow: 100_000, maxTokens: 16_384, price: 0.5 },
+    { id: 'chat-nano', bareName: '经典极简 (Nano)', displayName: '经典极简 (Nano) · x0.1', isFree: false, contextWindow: 100_000, maxTokens: 16_384, price: 0.1 },
   ]
 
   function makeAdapter(): TeleagentAdapter {
@@ -407,6 +409,28 @@ describe('TeleAgent 模型目录与积分倍率', () => {
       expect(model, expected.id).toBeDefined()
       expect(formatTeleagentModelName(model!), expected.id).toBe(expected.displayName)
     }
+  })
+
+  it('★★ isTeleagentFreeModel 只在 rate === 0 时为 true（undefined / 0.1 / 2.5 都是 false）', () => {
+    const base = { id: 'x', name: 'Test', contextWindow: 100_000, maxTokens: 16_384 }
+    expect(isTeleagentFreeModel({ ...base, rate: 0 })).toBe(true)
+    expect(isTeleagentFreeModel({ ...base, rate: undefined })).toBe(false)
+    expect(isTeleagentFreeModel({ ...base, rate: 0.1 })).toBe(false)
+    expect(isTeleagentFreeModel({ ...base, rate: 2.5 })).toBe(false)
+  })
+
+  it('★★ 双判据回潮守卫：{ isFree: true, rate: 2.5 } 不得被当成免费', () => {
+    const model = {
+      id: 'x',
+      name: 'Test',
+      contextWindow: 100_000,
+      maxTokens: 16_384,
+      rate: 2.5,
+      isFree: true,
+    } as TeleagentModel
+    expect(isTeleagentFreeModel(model)).toBe(false)
+    expect(formatTeleagentModelName(model)).toBe('Test · x2.5')
+    expect(priceFactorFromName(formatTeleagentModelName(model))).toBe(2.5)
   })
 
   it('resolveModel 返回裸名（不含倍率后缀），且窗口 / 最大输出与表一致', async () => {

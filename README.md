@@ -875,8 +875,7 @@ DevEco Code 是 **DevEco Studio 内嵌的 AI 编程助手**。它与本插件的
   `TELEAGENT_ACCESS_TOKEN` 并沿用原来的设备指纹（不覆盖旧凭据，便于回滚）；
   也可以粘贴 token、`teleai-cowork://auth?token=…` 链接或旧连接器导出的凭据 JSON。
   同一账号按稳定 `account_id` 自动判重，再次导入只更新原卡片。
-- **模型**：静态三档 `chat-nano`（轻量）、`chat-lite`（智能）、`chat-pro`（旗舰），
-  共享 100K 上下文 / 16384 输出。仅支持**文本与工具调用**，**不支持图片输入**（会明确报错，不静默丢图），也没有思考档位。
+- **模型**：静态**九档**快照（取自官方 `model-options` 目录）—— `chat-pro`（**已对齐官方为「智能 · x0.3（400K/65536）」**，旧版它是「旗舰 100K/16384」）、`chat-flagship`（旗舰 · x1.0）、`chat-flash`（极速 · x0.1）、`xing4.1-preview`（免费）、`qwen4-max`（x1.7）、`kimi-k3.1-pro-a`（x2.3）、`deepseek-v4.1-flash-1214-53zmyk`（x0.4），以及两个**兼容档** `chat-lite`（经典轻量 (Lite) · x0.5）、`chat-nano`（经典极简 (Nano) · x0.1）。上下文 100K / 400K / 1M 三档。仅支持**文本与工具调用**，**不支持图片输入**（会明确报错，不静默丢图），也没有思考档位。
 - **余额与签到**：读取 `current_points_balance` 与 `plan_display_name`（免费版/套餐原样显示）；
   每日签到默认 100 积分。支持手动领取（今日已领时不会重复请求领取接口）与 Jet Hub 自动签到。
 - **注意**：TeleAgent 没有 refresh 接口，登录 JWT 约 30 天有效，过期后回面板重新导入或粘贴新 token。

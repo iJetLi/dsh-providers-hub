@@ -4,7 +4,7 @@
 > `product.js` / `sign.js` / `callback.js` / `service.js` / `adapter.js`，并在本机
 > 用真实账号对业务接口做了只读复核（user_info / 余额 / 签到状态）。实现位于：
 >
-> - `src/teleagent-product.ts` — 产品常量、静态三档模型
+> - `src/teleagent-product.ts` — 产品常量、静态九档模型快照
 > - `src/teleagent-sign.ts` — v1 两轮 HMAC-SHA256 签名与请求头
 > - `src/teleagent.ts` — 凭据解析、粘贴输入解析、业务接口与 user_info
 > - `src/teleagent-credits.ts` — 余额、签到状态、领取
@@ -16,10 +16,10 @@
 | 能力 | 状态 | 说明 |
 |---|---|---|
 | 登录 / 导入 | ✅ | 导入本机旧连接器 `TELEAGENT_ACCESS_TOKEN`，或粘贴 token / `teleai-cowork://auth?token=…` / 旧凭据 JSON |
-| 模型对话 | ✅ | 静态三档 `chat-nano`（轻量）/ `chat-lite`（智能）/ `chat-pro`（旗舰），共享 100K 上下文、16384 输出 |
+| 模型对话 | ✅ | 静态九档快照：`chat-pro`（智能 · x0.3）、`chat-flagship`（旗舰 · x1.0）、`chat-flash`（极速 · x0.1）、`xing4.1-preview`（免费）、`qwen4-max`（x1.7）、`kimi-k3.1-pro-a`（x2.3）、`deepseek-v4.1-flash-1214-53zmyk`（x0.4）、`chat-lite`（经典轻量 Lite · x0.5）、`chat-nano`（经典极简 Nano · x0.1）；上下文 100K / 400K / 1M 三档，输出上限 16K / 64K / 128K |
 | 工具调用 | ✅ | OpenAI Chat Completions `tools`（`type:'function'`）原样透传 |
 | 图片输入 | ❌ | 模型仅文本 + 工具；适配器检测到图片直接抛 `UNSUPPORTED_CONTENT`，**不静默丢弃** |
-| 思考档位 | ❌ | 三档均无 reasoning；`PROVIDERS_WITHOUT_REASONING` 已登记 `teleagent` |
+| 思考档位 | ❌ | 九档均无 reasoning 声明；`PROVIDERS_WITHOUT_REASONING` 已登记 `teleagent`。⚠️ 已知风险：2026-12 实测 9 档中 **7 档**的响应带 `reasoning_content`，**尚未逐档核验**是否可配置 ⇒ 本次仍**保持**在名单里、**保持** `inputModalities: ['text']`，待后续单独核验后再决定是否放开 |
 | 余额 | ✅ | `current_points_balance`（字符串）+ `plan_display_name` 套餐显示 |
 | 每日签到 / 领取 | ✅ | 每账号每日 100 积分；默认参与 Jet Hub 自动签到 |
 | 刷新 token | ❌ | 上游无 refresh 端点；JWT 约 30 天，过期只能重新导入或粘贴新 token |
@@ -39,8 +39,44 @@
 | `/user/portal/companyStore/v2/checkDayTask` | GET | 签到面板：`data.daily_task.{claimed_today,daily_claimable_points,total_claim_days,total_claimed_points,button_text,visible}`、`data.activity.activity_title` |
 | `/user/portal/companyStore/checkTask?type=daily_login` | GET | 领取每日签到积分（**GET 不是 POST**） |
 | `/api/v1/chat/completions` | POST | 推理（SSE），需 v1 签名 |
+| `/api/v1/model-options?language=zh-CN` | GET | 动态模型目录快照（`display_name` / `points_multiplier` / `context_limit` / `category`） |
 
 业务接口只需 `X-Token`，**不需要签名**。
+
+### 2.1 `model-options` 快照（2026-12，脱敏精简）
+
+官方目录端点（`GET /superCowork/sapi/api/v1/model-options?language=zh-CN`）返回**动态**模型目录：
+本插件不拉它（拉了也不能注册成远端目录），而是把 2026-12 的**一次性快照**写进
+`src/teleagent-product.ts` 的静态九档表。**脱敏**后的字段形状如下（只保留字段名与
+倍率 / 上下文上限，无账号 id、无 token、无内网地址）：
+
+| `model` | 裸名（`name`） | 展示名（`formatTeleagentModelName`） | 来源 / 分类 | `rate`（倍率） | `contextWindow` / `maxTokens` |
+|---|---|---|---|---|---|
+| `chat-pro` | `智能` | `智能 · x0.3` | `model-options`（智能） | 0.3 | 400000 / 65536 |
+| `chat-flagship` | `旗舰` | `旗舰 · x1.0` | `model-options`（旗舰） | 1.0 | 400000 / 65536 |
+| `chat-flash` | `极速` | `极速 · x0.1` | `model-options`（极速） | 0.1 | 400000 / 65536 |
+| `xing4.1-preview` | `Xing4.1-Preview` | `Xing4.1-Preview · 免费` | `model-options`（前沿） | 0 | 1024000 / 128000 |
+| `qwen4-max` | `Qwen4-Max` | `Qwen4-Max · x1.7` | `model-options`（前沿） | 1.7 | 1000000 / 65536 |
+| `kimi-k3.1-pro-a` | `Kimi K3.1 Pro` | `Kimi K3.1 Pro · x2.3` | `model-options`（前沿） | 2.3 | 1000000 / 65536 |
+| `deepseek-v4.1-flash-1214-53zmyk` | `DeepSeek V4.1 Flash 1214` | `DeepSeek V4.1 Flash 1214 · x0.4` | `model-options`（前沿） | 0.4 | 1000000 / 65536 |
+| `chat-lite` | `经典轻量 (Lite)` | `经典轻量 (Lite) · x0.5` | 保留兼容档（已实测 200） | 0.5 | 100000 / 16384 |
+| `chat-nano` | `经典极简 (Nano)` | `经典极简 (Nano) · x0.1` | 保留兼容档（已实测 200） | 0.1 | 100000 / 16384 |
+
+⚠️ **`chat-pro` 的语义重映射**（base `1ba0f5ed` → 当前官方目录）：
+
+| 时点 | `chat-pro` | 旗舰档 | 上下文 / 输出 |
+|---|---|---|---|
+| 旧版（base `1ba0f5ed`） | 旗舰 | `chat-pro` 本体 | 100K / 16384 |
+| 当前官方目录 | **智能 · x0.3** | `chat-flagship`（旗舰 · x1.0） | 400K / 65536 |
+
+⇒ 旧版三档（`chat-nano` / `chat-lite` / `chat-pro`）在当前官方目录里已被
+`chat-flash`（极速）/ `chat-pro`（智能）/ `chat-flagship`（旗舰）覆盖；
+为兼容老用户，`chat-lite` / `chat-nano` 两个 id **保留**为「兼容档」并**改名区分**
+（`经典轻量 (Lite)` / `经典极简 (Nano)`，倍率 x0.5 / x0.1），而 `chat-pro` 这个 id
+**保留但语义随官方改写**（旗舰 → 智能），不再是旧语义。
+
+⚠️ `deepseek-v4.1-flash-1214-53zmyk` 是**跨账号固定**的模型 ID（不是每账号随机串）：
+已在真实账号与公开实测目录上**交叉验证**（多个账号取到同一 id）。
 
 ## 3. v1 签名（`teleagent-sign.ts`）
 
@@ -120,10 +156,23 @@ sig2     = hex(HMAC-SHA256(sig1, m2))   → X-Superagent-Signature
 
 ## 6. 适配器行为
 
-- 静态目录三档（网关**无**模型列表端点）；走共享 `createModelCatalog`：
+- 静态目录**九档快照**（网关的动态目录端点是 `model-options`，但本插件用**编译期静态
+  快照**而非拉远端）；走共享 `createModelCatalog`：
   `loadCatalog` 在 `slots()` 为空时返回 `[]`（无账号隐藏整家），`syncCatalog` 返回静态全量
-  （`listAllModels` 必须同步且冷缓存非空）。已知三档声明 `inputModalities: ['text']`、
-  `contextWindow: 100000`、`maxTokens: 16384`；未知 id 不声明模态/上下文/思考档位。
+  （`listAllModels` 必须同步且冷缓存非空）。已知九档声明 `inputModalities: ['text']`、
+  `contextWindow` 100000 / 400000 / 1000000 / 1024000、`maxTokens` 16384 / 65536 / 128000；
+  未知 id 不声明模态/上下文/思考档位。
+- ⚠️ **`chat-pro` 的语义已重映射**：旧版（base `1ba0f5ed`）它是「旗舰 100K/16384」，
+  现按官方目录它是「**智能 · x0.3 400K/65536**」；旗舰档改由 `chat-flagship`
+  （旗舰 · x1.0）承载，`chat-flash`（极速 · x0.1）为第三档。
+- ⚠️ `deepseek-v4.1-flash-1214-53zmyk` 为**跨账号固定模型 ID**（已在真实账号及公开实测目录
+  **交叉验证**，**不是**每账号随机串）。
+- 展示名末尾的倍率 `· x{n}` / `· 免费` 与 `priceFactorFromName()` **对齐**（同一套正则口径），
+  因而**参与聚合的候选排序 / auto 排序**（倍率升序 = 同档里挑便宜的）；凭据依据即上文
+  `model-options` 快照与 **10/10 真机 HTTP 200 实测**。
+- ⚠️ **老用户可见性变化**：若此前**逐条关闭**过旧 3 档（`chat-nano` / `chat-lite` / `chat-pro`
+  的模型级开关，**不是**关闭供应商开关），升级后新增的 6 档**默认可见** ⇒ release note
+  需提示用户核对。
 - 槽制（接线层 `index.ts` 从账号池解析 `parseTeleagentCredential`，过滤停用、策略封禁、
   模型级限流窗口）；适配器按序换号重试。
 - 分类动作：
@@ -171,5 +220,9 @@ sig2     = hex(HMAC-SHA256(sig1, m2))   → X-Superagent-Signature
 - 签到状态接口返回 `claimed_today: true`、`daily_claimable_points: 100`、
   `total_claim_days: 2`、`total_claimed_points: 200`、`button_text: "今日已领"`、
   `activity.activity_title: "邀请共享积分礼"`；
+- **九档实测（脱敏）**：9 档**非流式**请求 + `xing4.1-preview` 的 **SSE** 流式请求，
+  共 **10/10 HTTP 200**；其中 4 个前沿模型（`xing4.1-preview` / `qwen4-max` /
+  `kimi-k3.1-pro-a` / `deepseek-v4.1-flash-1214-53zmyk`）均**命中对应底座**，
+  **无静默回落**（不返回别的模型的答案）。
 - 领取动作因当日已领：`claimTeleagentDaily` 只查一次状态即回 `already-claimed`，不会重复调用领取接口；
 - 部署后验证项：Jet Hub TeleAgent 面板「导入本机已有登录」→ 余额 6200、今日已领、三档模型可对话、自动签到状态正常。

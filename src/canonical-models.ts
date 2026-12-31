@@ -715,6 +715,15 @@ const CANONICAL_NAMES: Readonly<Record<string, string>> = Object.freeze({
   'kimi-k3-1-pro-highspeed': 'Kimi-K3.1-Pro-Highspeed',
   'mimo-v2-6-pro': 'MiMo-V2.6-Pro',
   'mimo-v2-6-flash': 'MiMo-V2.6-Flash',
+  'chat-pro': '智能 (TeleAgent)',
+  'chat-flagship': '旗舰 (TeleAgent)',
+  'chat-flash': '极速 (TeleAgent)',
+  'xing4-1-preview': 'Xing4.1-Preview',
+  'xing4-1-preview-free': 'Xing4.1-Preview (免费)',
+  'kimi-k3-1-pro-a': 'Kimi K3.1 Pro (TeleAgent)',
+  'deepseek-v4-1-flash-1214-53zmyk': 'DeepSeek V4.1 Flash 1214 (TeleAgent)',
+  'chat-lite': '经典轻量 (Lite · TeleAgent)',
+  'chat-nano': '经典极简 (Nano · TeleAgent)',
 })
 
 /** 规范键 → 展示名；未登记的回退为键本身（不编造）。 */

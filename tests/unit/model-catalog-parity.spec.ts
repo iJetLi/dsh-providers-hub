@@ -997,7 +997,7 @@ id: 'autoclaw',
       } as never),
     },
     {
-      // TeleAgent（天翼 AI，2026-12）：静态三档目录，无远端端点。
+      // TeleAgent（天翼 AI，2026-12）：静态九档目录，不拉远端目录。
       // ⚠️ 目录按账号门控 ⇒ slots 必须给一个槽，否则 listModels 返回空数组。
       id: 'teleagent',
       make: () => new TeleagentAdapter({
@@ -1040,7 +1040,7 @@ id: 'autoclaw',
     // 先报一个服务端可能不认的模态、让请求打到上游才 400。
     // ⚠️ 与 buddy 系同型：这是**保守侧**的省略，不是漏配。
     'baizhi',
-    // TeleAgent（天翼 AI，2026-12）：已知三档模型明确 `['text']`；未知 id 刻意
+    // TeleAgent（天翼 AI，2026-12）：已知九档模型明确 `['text']`；未知 id 刻意
     // 省略（不声明模态 = 未知），宁可拒绝未经验证的图片输入，也不臆造能力。
     'teleagent',
   ])

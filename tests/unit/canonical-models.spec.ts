@@ -329,6 +329,26 @@ describe('规范展示名', () => {
   it('未登记的键回退为键本身（不编造展示名）', () => {
     expect(canonicalDisplayName('some-unknown-model')).toBe('some-unknown-model')
   })
+
+  it('★★ TeleAgent 九档的规范键都有可读展示名（且均不等于裸键）', () => {
+    const expected: ReadonlyArray<readonly [key: string, display: string]> = [
+      ['chat-pro', '智能 (TeleAgent)'],
+      ['chat-flagship', '旗舰 (TeleAgent)'],
+      ['chat-flash', '极速 (TeleAgent)'],
+      ['xing4-1-preview', 'Xing4.1-Preview'],
+      ['xing4-1-preview-free', 'Xing4.1-Preview (免费)'],
+      ['kimi-k3-1-pro-a', 'Kimi K3.1 Pro (TeleAgent)'],
+      ['deepseek-v4-1-flash-1214-53zmyk', 'DeepSeek V4.1 Flash 1214 (TeleAgent)'],
+      ['chat-lite', '经典轻量 (Lite · TeleAgent)'],
+      ['chat-nano', '经典极简 (Nano · TeleAgent)'],
+    ]
+    expect(expected).toHaveLength(9)
+    for (const [key, display] of expected) {
+      expect(canonicalDisplayName(key), key).toBe(display)
+      expect(canonicalDisplayName(key), key).not.toBe(key)
+    }
+    expect(canonicalDisplayName('qwen4-max')).toBe('Qwen4-Max')
+  })
 })
 
 describe('★ M9：原型链键不得被当成登记项（全分支终审）', () => {
