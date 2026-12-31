@@ -40,12 +40,10 @@ import { collectImages, consumeOpenAiSse, errorDetail, httpErrorCode, serializeM
 import { TELEAGENT, TELEAGENT_MODELS, type TeleagentModel, type TeleagentProduct } from './teleagent-product.js'
 import { buildTeleagentInferHeaders } from './teleagent-sign.js'
 import {
-  ACCOUNT_BANNED,
-  ACCOUNT_COOLDOWN,
   createTeleagentTrafficGuard,
   isTeleagentAccountBanned40109,
   isTeleagentRiskControl40105,
-  markTeleagentTrafficError,
+  isTeleagentSlotBusy,
   teleagentGuardKeyOf,
   type TeleagentTrafficGuard,
 } from './teleagent-traffic-guard.js'
@@ -55,7 +53,6 @@ import { isTeleagentCredentialExpired, type TeleagentCredential } from './teleag
 export interface TeleagentSlot {
   readonly id: string
   readonly credential: TeleagentCredential
-  readonly maxConcurrency?: number
 }
 
 /** 适配器选项。 */
@@ -88,10 +85,10 @@ export function teleagentErrorHint(text: string): string {
     || /unsupported sign version|invalid signature/i.test(text)) {
     return '（网关签名校验失败：请确认导入的登录凭据包含与该 token 匹配的 installId / deviceId；仍失败请重新登录）'
   }
-  if (/"?code"?\s*:\s*"?40109"?/.test(text) || /current user is banned/i.test(text)) {
+  if (isTeleagentAccountBanned40109(text)) {
     return '（账号已被风控封禁：请立即停止请求、等待解封）'
   }
-  if (/"?code"?\s*:\s*"?40105"?/.test(text) || /疑似攻击/.test(text)) {
+  if (isTeleagentRiskControl40105(text)) {
     return '（触发风控 40105：请立即停止请求并降低频率，避免账号级封禁 40109）'
   }
   return ''
@@ -186,6 +183,7 @@ export class TeleagentAdapter extends LlmAdapter {
     }
 
     let lastError: unknown
+    const busySlots: TeleagentSlot[] = []
     for (const slot of slots) {
       let delivered = false
       try {
@@ -195,19 +193,58 @@ export class TeleagentAdapter extends LlmAdapter {
         }
         return
       } catch (error) {
-        // 已交付内容的流不重放（否则用户看到两份重复输出）。
         if (delivered) throw error
-        // 取消必须最先判：否则被当成可换号重试，用户点了取消还在继续发请求。
         if (isAbortLike(error, options.signal)) throw error
         const status = failureStatus(error)
-        // 400 / 404 / 422：换号无益（每个槽发的是同一个请求体），原样上抛。
         if (status === 400 || status === 404 || status === 422) throw error
+        if (isTeleagentSlotBusy(error)) busySlots.push(slot)
         lastError = error
         const detail = error instanceof Error ? error.message : String(error)
         this.options.warn?.(`teleagent: 账号 ${slot.id} 请求失败，换下一个账号：${detail.slice(0, 300)}`)
       }
     }
+    if (busySlots.length > 0 && busySlots.length === slots.length) {
+      const busyKeys = busySlots.map((slot) => teleagentGuardKeyOf(slot.id, slot.credential))
+      const woke = await this.trafficGuard.waitForAnyRelease(busyKeys, options.signal)
+      if (woke) {
+        for (const slot of busySlots) {
+          let delivered = false
+          try {
+            for await (const chunk of this.streamVia(slot, options)) {
+              delivered = true
+              yield chunk
+            }
+            return
+          } catch (error) {
+            if (delivered) throw error
+            if (isAbortLike(error, options.signal)) throw error
+            const status = failureStatus(error)
+            if (status === 400 || status === 404 || status === 422) throw error
+            lastError = error
+            const detail = error instanceof Error ? error.message : String(error)
+            this.options.warn?.(`teleagent: 账号 ${slot.id} 短等重试失败，换下一个账号：${detail.slice(0, 300)}`)
+          }
+        }
+      }
+    }
     throw lastError instanceof Error ? lastError : new LlmError(String(lastError), 'SERVER')
+  }
+
+  private throwIfRiskPayload(
+    text: string,
+    status: number,
+    guardKey: string,
+    accessToken: string,
+    prefix: string,
+  ): void {
+    if (isTeleagentAccountBanned40109(text)) {
+      this.trafficGuard.recordAccountBanned40109(guardKey, accessToken)
+      throw new LlmError(`${prefix}${teleagentErrorHint(text)}`, 'PERMISSION_DENIED', { status })
+    }
+    if (isTeleagentRiskControl40105(text)) {
+      this.trafficGuard.recordRiskControl40105(guardKey)
+      throw new LlmError(`${prefix}${teleagentErrorHint(text)}`, 'RATE_LIMIT', { status })
+    }
   }
 
   /** 指定槽发一次请求（轮换循环的复用单元）。 */
@@ -270,7 +307,6 @@ export class TeleagentAdapter extends LlmAdapter {
     const lease = await this.trafficGuard.acquire({
       accountId: slot.id,
       credential,
-      ...(slot.maxConcurrency === undefined ? {} : { maxConcurrency: slot.maxConcurrency }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     })
     try {
@@ -298,36 +334,7 @@ export class TeleagentAdapter extends LlmAdapter {
       if (!response.ok) {
         const text = await response.text().catch(() => '')
         const prefix = `teleagent: HTTP ${response.status}${text === '' ? '' : ` — ${errorDetail(text).slice(0, 500)}`}`
-        if (isTeleagentAccountBanned40109(text)) {
-          this.trafficGuard.recordAccountBanned40109(guardKey, credential.access_token)
-          const pool = this.options.accountPool
-          if (slot.id.trim().length > 0) {
-            try {
-              await pool?.markAccountPolicyBlocked?.(slot.id, errorDetail(text).slice(0, 200))
-            } catch {
-              void 0
-            }
-          }
-          throw markTeleagentTrafficError(
-            new LlmError(
-              `${prefix}${teleagentErrorHint(text)}`,
-              'PERMISSION_DENIED',
-              { status: response.status },
-            ),
-            ACCOUNT_BANNED,
-          )
-        }
-        if (isTeleagentRiskControl40105(text)) {
-          this.trafficGuard.recordRiskControl40105(guardKey)
-          throw markTeleagentTrafficError(
-            new LlmError(
-              `${prefix}${teleagentErrorHint(text)}`,
-              'RATE_LIMIT',
-              { status: response.status },
-            ),
-            ACCOUNT_COOLDOWN,
-          )
-        }
+        this.throwIfRiskPayload(text, response.status, guardKey, credential.access_token, prefix)
         const code = response.status === 402 ? 'QUOTA_EXCEEDED' : httpErrorCode(response.status)
         throw new LlmError(
           `${prefix}${teleagentErrorHint(text)}`,
@@ -338,6 +345,8 @@ export class TeleagentAdapter extends LlmAdapter {
       const contentType = response.headers.get('content-type') ?? ''
       if (contentType !== '' && !contentType.includes('text/event-stream') && !contentType.includes('text/plain')) {
         const peek = await response.text().catch(() => '')
+        const riskPrefix = `teleagent: 上游返回风控/封禁响应（HTTP ${response.status}）${peek === '' ? '' : ` — ${errorDetail(peek).slice(0, 500)}`}`
+        this.throwIfRiskPayload(peek, response.status, guardKey, credential.access_token, riskPrefix)
         throw new LlmError(
           `teleagent: 上游未返回事件流（content-type: ${contentType}）`
           + `${peek === '' ? '' : ` —— 服务端原文：${peek.slice(0, 200)}`}`,
