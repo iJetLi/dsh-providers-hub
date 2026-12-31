@@ -112,6 +112,16 @@ const RATE_LIMIT_MAX_WAIT_MS = 15_000
 const RATE_LIMIT_DEFAULT_WAIT_MS = 5_000
 
 /**
+ * 错误响应体的**读取上限**与读超时（双审第二轮 P2）。
+ *
+ * 问题：原先 `await response.text()` 对 401/429 的 body **无上限、无超时** ——
+ * 实测一条 256 MiB 的 401 body 让 RSS 从 112MB 涨到 626MB（只为了留最后 560 字符），
+ * 无边界的 body 在无 signal 时 800ms 仍挂起。这里统一改成带上限的流式读。
+ */
+const ERROR_BODY_MAX_BYTES = 64 * 1024
+const ERROR_BODY_READ_TIMEOUT_MS = 5_000
+
+/**
  * 生成一个 OpenCode 格式的会话 id（`ses_` + 30 位 base62，加密随机）。
  *
  * ⚠️ 必须**随机**而不是从 DSH 的 sessionId 哈希：哈希值可能包含 `-` 或不是 base62，
@@ -334,6 +344,99 @@ export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> 
   })
 }
 
+/**
+ * TS 的控制流收窄会把「上面刚判过 `signal.aborted === true` 且抛了」带进后面，
+ * 进而把后续同类比较判成「恒 false」而报 TS2367。用一个函数调用切断收窄路径。
+ */
+function isSignalAborted(signal?: AbortSignal): boolean {
+  return signal?.aborted === true
+}
+
+/**
+ * 带上限地读取错误响应体（**不把整条 body 读进内存**）。
+ *
+ * 规则（双审第二轮 P2）：
+ * - 最多读 {@link ERROR_BODY_MAX_BYTES} 字节，达到上限即 `cancel()` 取消剩余流；
+ * - 整体不超过 {@link ERROR_BODY_READ_TIMEOUT_MS} 毫秒（超时同样取消并返回已读部分）；
+ * - **不吞 `AbortError`**：调用方 `options.signal` 被 abort 时原样抛出（上层 `isAbortLike`
+ *   会识别为取消而不是 AUTH）；读超时/其它 IO 错则返回已读部分（best-effort）。
+ * - 读到的字节用 UTF-8 解码（错误体可能是任意编码，这里按 UTF-8 容错）。
+ */
+export async function readErrorBodyLimited(response: Response, signal?: AbortSignal): Promise<string> {
+  const body = response.body
+  if (body === null) return ''
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), ERROR_BODY_READ_TIMEOUT_MS)
+  /**
+   * ⚠️ 调用方 signal 也要打断读取：`reader.read()` 的底层流**未必**绑到调用方的
+   * signal（例如注入的流对象、或 fetch 已完成但 body 还在流动）。这样 abort 会
+   * 立即退出读取循环并抛 `AbortError`（上层归为取消，不归 AUTH）。
+   */
+  const onCallerAbort = (): void => {
+    try {
+      void reader.cancel('caller aborted')
+    } catch {
+      // ignore
+    }
+  }
+  if (isSignalAborted(signal)) {
+    try { await reader.cancel('caller aborted') } catch { /* ignore */ }
+    throw Object.assign(new Error('freecode: 读取错误响应体期间已取消'), { name: 'AbortError' })
+  }
+  signal?.addEventListener('abort', onCallerAbort, { once: true })
+  try {
+    while (total < ERROR_BODY_MAX_BYTES) {
+      if (isSignalAborted(signal)) {
+        throw Object.assign(new Error('freecode: 读取错误响应体期间已取消'), { name: 'AbortError' })
+      }
+      const read = reader.read()
+      // 让超时能够打断一个挂起的 read（reader.read 不支持 signal）。
+      const timeout = new Promise<never>((_resolve, reject) => {
+        controller.signal.addEventListener('abort', () => {
+          reject(Object.assign(new Error('freecode: 读取错误响应体超时'), { name: 'TimeoutError' }))
+        }, { once: true })
+      })
+      const { done, value } = await Promise.race([read, timeout])
+      /**
+       * ⚠️ `reader.cancel()`（由 `onCallerAbort` 触发）会让挂起的 `read()` **resolve 成
+       * `done: true`** 而不是 reject ⇒ 必须先看 signal 是否已 abort，不能当成正常 EOF。
+       */
+      if (isSignalAborted(signal)) {
+        throw Object.assign(new Error('freecode: 读取错误响应体期间已取消'), { name: 'AbortError' })
+      }
+      if (done) break
+      if (value === undefined || value.byteLength === 0) continue
+      chunks.push(value)
+      total += value.byteLength
+      if (total >= ERROR_BODY_MAX_BYTES) break
+    }
+  } catch (error) {
+    // ⚠️ 调用方取消（AbortError）必须原样上抛，由上层归为 abort。
+    if (error instanceof Error && error.name === 'AbortError') throw error
+    // 读超时/IO 错：返回已读部分（best-effort，不因错误体读不到而让主错误消失）。
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onCallerAbort)
+    try {
+      await reader.cancel()
+    } catch {
+      // ignore
+    }
+  }
+  const merged = new Uint8Array(Math.min(total, ERROR_BODY_MAX_BYTES))
+  let offset = 0
+  for (const chunk of chunks) {
+    const take = Math.min(chunk.byteLength, merged.byteLength - offset)
+    if (take <= 0) break
+    merged.set(chunk.subarray(0, take), offset)
+    offset += take
+  }
+  return new TextDecoder().decode(merged)
+}
+
 /** Freecode 桌面中继适配器。 */
 export class FreecodeAdapter extends LlmAdapter {
   private readonly product: FreecodeProduct
@@ -517,7 +620,7 @@ export class FreecodeAdapter extends LlmAdapter {
          */
         const status = response.status
         if (status === 429) {
-          rateLimitedDetail = await response.text().catch(() => '')
+          rateLimitedDetail = await readErrorBodyLimited(response, options.signal)
           rateLimitedRetryAfterMs = retryAfterMsFromResponse(response.headers)
           /**
            * 仅当是「All runs are busy」这类并发限流时重试（带上限次数）。
@@ -538,7 +641,7 @@ export class FreecodeAdapter extends LlmAdapter {
         }
         // 桌面端重启会轮换端口与 relayKey：401 时重读一次配置，若确实变了才重试（仍只发回环地址）。
         if (status === 401) {
-          unauthorizedDetail = await response.text().catch(() => '')
+          unauthorizedDetail = await readErrorBodyLimited(response, options.signal)
           let latest: FreecodeRelayConfig | undefined
           try {
             latest = this.readConfig()
@@ -569,7 +672,7 @@ export class FreecodeAdapter extends LlmAdapter {
     }
 
     if (!response.ok) {
-      const text = unauthorizedDetail ?? rateLimitedDetail ?? await response.text().catch(() => '')
+      const text = unauthorizedDetail ?? rateLimitedDetail ?? await readErrorBodyLimited(response, options.signal)
       /**
        * ⚠️⚠️ **必须脱敏后再拼进 `LlmError`**（双审 P1）：中继/网关在 401/403 里
        * 回显被拒的 Authorization 是常见形态，不脱敏就会让 relayKey 进 UI 与会话日志。
@@ -591,7 +694,8 @@ export class FreecodeAdapter extends LlmAdapter {
     }
     const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
     if (!contentType.includes('text/event-stream') && !contentType.includes('text/plain')) {
-      const peek = await response.text().catch(() => '')
+      // ⚠️ 同样是「不可信长度的外部响应」：用带上限的读法（见 readErrorBodyLimited）。
+      const peek = await readErrorBodyLimited(response, options.signal)
       throw new LlmError(
         `freecode: 官方桌面中继未返回事件流（content-type: ${contentType || 'unknown'}）${peek === '' ? '' : ` —— ${freecodeRelayErrorDetail(redactFreecodeSecrets(peek, config.apiKey)).slice(0, 300)}`}`,
         'SERVER',
@@ -605,7 +709,58 @@ export class FreecodeAdapter extends LlmAdapter {
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       idleTimeoutMs: this.product.requestTimeoutMs,
     })
-    yield* stripFreecodeInternalToolCalls(chunks)
+    yield* redactFreecodeStreamErrors(stripFreecodeInternalToolCalls(chunks), config.apiKey)
+  }
+}
+
+/**
+ * ★★ **HTTP 200 的 SSE `event: error` 帧也要脱敏**（双审第二轮 P1）。
+ *
+ * `consumeAnthropicSse` 遇到 `event: error` / `payload.type === 'error'` 会直接
+ * `throw new LlmError('freecode: ' + message, …)` —— 那是**第 4 个出网点**，前三处
+ * （非 2xx、非事件流、TRANSPORT）的 `redactFreecodeSecrets` 包不到它。实测：
+ *
+ * ```
+ * event: error
+ * data: {"type":"error","error":{"type":"server_error","message":"bad key relayKey"}}
+ * → 明文 key 进 LlmError.message（会进 UI 与会话日志）
+ * ```
+ *
+ * 这里在**流消费的外层**兜住：正常 chunk 原样透传；抛出的错误若消息含凭据就脱敏后
+ * 用 `LlmError.fromFailure` 保留 `code` / `status` / `requestId` / `providerRetryAfterMs`
+ * 重建；非 `LlmError` 则用脱敏后的普通 Error 重抛（不吞错、不改行为）。
+ */
+export async function* redactFreecodeStreamErrors(
+  chunks: AsyncIterable<StreamChunk>,
+  apiKey: string,
+): AsyncIterable<StreamChunk> {
+  try {
+    yield* chunks
+  } catch (error) {
+    if (error instanceof LlmError) {
+      const redacted = redactFreecodeSecrets(error.message, apiKey)
+      if (redacted !== error.message) {
+        /**
+         * ⚠️ 用兼容层构造器重建：`LlmError.fromFailure` 不在 `llm-error-compat` 的
+         * 放宽后构造器类型上。`failure` 里保留 `code` / `status` / `providerRetryAfterMs`
+         * / `requestId`（缺失字段保持 `undefined`，构造器会校验）。
+         */
+        const failure = error.failure
+        throw new LlmError(redacted, failure.code, {
+          ...(failure.status === undefined ? {} : { status: failure.status }),
+          ...(failure.providerRetryAfterMs === undefined ? {} : { providerRetryAfterMs: failure.providerRetryAfterMs }),
+          ...(failure.requestId === undefined ? {} : { requestId: failure.requestId }),
+        })
+      }
+      throw error
+    }
+    if (error instanceof Error) {
+      const redacted = redactFreecodeSecrets(error.message, apiKey)
+      if (redacted !== error.message) {
+        throw new Error(redacted, { cause: error })
+      }
+    }
+    throw error
   }
 }
 

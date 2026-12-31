@@ -102,19 +102,50 @@ export function isFreecodeLoopbackRelayUrl(raw: string): boolean {
 /**
  * 把文本里出现的凭据抹掉（**上游回显防线**）。
  *
- * 覆盖两种形态：① 明文 key 本身；② `Bearer <任意>` 形式（中继/网关可能在 401/403
- * 回显被拒的 Authorization）。处理顺序要紧：先抹 `Bearer …`，再抹裸 key —— 反过来的话
- * `Bearer <key>` 会先被替换成 `Bearer [redacted]` 之后第二轮又命中不到裸 key
- *（那其实无害，但先抹 Bearer 能让 `Bearer` 前缀也一起消失，输出更干净）。
+ * 覆盖的形态（**双审第二轮 P1/P2**，都按「不可信上游会回显」的保守口径处理）：
+ *
+ * 1. `Bearer <任意>` —— 先抹，避免只抹 key 而留下 `Bearer` 前缀；
+ * 2. 明文 key 本身，**大小写不敏感**（key 可能在错误体里被转大小写）；
+ * 3. `encodeURIComponent(key)`（key 出现在 query / form 回显里时会被转义）；
+ * 4. 明文 key 的 **base64**（若上游回显 header 的 base64 形式；可选的额外保险）。
+ *
+ * ⚠️ 实现用 `escapeRegExp` + `i` 标志，**不用 `split/join` 裸字面量**：key 可能含
+ * `+ / = _ -` 等正则元字符（如 `relay+Key/Secret==`）。
  */
 export function redactFreecodeSecrets(text: string, apiKey?: string): string {
-  let out = text.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [redacted]')
+  /**
+   * ⚠️ `Bearer` 后的 token 用 `\S+`（非空白）而不是字符集白名单：URL-encode 过的凭据
+   * 含 `%` 等字符，白名单会只吃掉 `Bearer relay` 而把 `%2BKey...` 后缀留在正文里
+   *（双审第二轮 P2 实测）。错误消息里 `Bearer` 后面本来就不该留任何东西。
+   */
+  let out = text.replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
   const key = apiKey?.trim()
   if (key !== undefined && key.length > 0) {
-    // 不用正则：key 可能含正则元字符，`split/join` 是纯字面量替换。
-    out = out.split(key).join('[redacted]')
+    // 三种表示：原样、URL-encode 后的、base64（若与原文不同才替换，避免重复）。
+    const forms = new Set<string>([key])
+    try {
+      const enc = encodeURIComponent(key)
+      if (enc !== key) forms.add(enc)
+    } catch {
+      // 极少数孤立代理项会抛错 ⇒ 只用原样。
+    }
+    try {
+      const b64 = Buffer.from(key, 'utf8').toString('base64')
+      if (b64 !== key && b64.length >= 8) forms.add(b64)
+    } catch {
+      // ignore
+    }
+    for (const form of forms) {
+      // 含正则元字符的 key 必须 escape；`i` 让它大小写不敏感。
+      out = out.replace(new RegExp(escapeRegExp(form), 'gi'), '[redacted]')
+    }
   }
   return out
+}
+
+/** 把字符串里的正则元字符转义（用于把任意 key 当字面量模式）。 */
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 /**
@@ -198,6 +229,8 @@ export function readFreecodeRelayConfigSync(options: {
 
   // 记录「找到了文件但内容有问题」的那一次：它比「文件不存在」更有诊断价值。
   let firstContentError: FreecodeRelayUnavailableError | undefined
+  /** JSON 坏了也**继续**试下一份**（双审 P3：第一份坏 JSON 不该挡住合法的第二份）。 */
+  let firstJsonError: FreecodeRelayUnavailableError | undefined
   for (const configPath of candidates) {
     let text: string
     try {
@@ -209,10 +242,11 @@ export function readFreecodeRelayConfigSync(options: {
     try {
       parsed = JSON.parse(text)
     } catch {
-      throw new FreecodeRelayUnavailableError(
+      firstJsonError ??= new FreecodeRelayUnavailableError(
         `Freecode 桌面端配置不是合法 JSON（${configPath}；桌面端可能正在启动，请稍后重试）`,
         'invalid',
       )
+      continue
     }
     try {
       return parseFreecodeRelayConfig(parsed, configPath, product)
@@ -225,6 +259,7 @@ export function readFreecodeRelayConfigSync(options: {
     }
   }
   if (firstContentError !== undefined) throw firstContentError
+  if (firstJsonError !== undefined) throw firstJsonError
   throw new FreecodeRelayUnavailableError(
     '未找到本机 Freecode 桌面端中继配置。请安装、启动并登录官方 Freecode 桌面端后重试。',
     'not-found',

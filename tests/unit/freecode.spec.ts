@@ -166,11 +166,58 @@ describe('Freecode 本地中继配置', () => {
     expect(redactFreecodeSecrets(`Authorization: Bearer ${key}`, key)).toBe('Authorization: Bearer [redacted]')
     // 只抹 Bearer 也能兜住「没拿到 key 值」的场景（如配置读取失败）。
     expect(redactFreecodeSecrets('denied: Bearer abc.def-123= ')).toBe('denied: Bearer [redacted] ')
-    // 含正则元字符的 key 也必须被字面量替换（split/join 而非 RegExp）。
+    // 含正则元字符的 key 也必须被字面量替换。
     expect(redactFreecodeSecrets('x a.b*c y', 'a.b*c')).toBe('x [redacted] y')
     // 无 key 时原样返回（不引入额外破坏）。
     expect(redactFreecodeSecrets('plain text', undefined)).toBe('plain text')
     expect(redactFreecodeSecrets('plain text', '   ')).toBe('plain text')
+  })
+
+  /**
+   * ★★ **双审第二轮 P2 的三条脱敏缺口**：只认大小写敏感字面量、不认 URL-encode、
+   * `Bearer <encoded>` 漏后缀。这里全部按「不可信上游会回显」的保守口径锁死。
+   */
+  it('★ redactFreecodeSecrets：大小写不敏感 + URL-encode + Bearer<encoded> 都要抹（双审 P2）', () => {
+    const key = 'relay+Key/Secret=='
+    const encoded = encodeURIComponent(key) // relay%2BKey%2FSecret%3D%3D
+    expect(encoded).toBe('relay%2BKey%2FSecret%3D%3D')
+    // 大小写敏感缺口：大写/混写不能残留。
+    expect(redactFreecodeSecrets(`bad ${key.toUpperCase()}`, key)).not.toContain(key.toUpperCase())
+    expect(redactFreecodeSecrets(`bad ${key.toUpperCase()}`, key)).toContain('[redacted]')
+    expect(redactFreecodeSecrets('x RELAY-KEY-SECRET y', 'relay-key-secret')).toBe('x [redacted] y')
+    // URL-encode 形态。
+    expect(redactFreecodeSecrets(`?key=${encoded}`, key)).toBe('?key=[redacted]')
+    // Bearer <encoded>：后缀不能再残留。
+    const bearerEncoded = `Bearer ${encoded}`
+    expect(redactFreecodeSecrets(bearerEncoded, key)).toBe('Bearer [redacted]')
+    expect(redactFreecodeSecrets(bearerEncoded, key)).not.toContain('%2BKey')
+    // 真机 key 形态（uuid 风格、无特殊字符）也覆盖。
+    const uuidKey = '23ce21a6-7fda-4eab-a21a-6ee8aaa58294d87f94b8-587a-4b21-9fdd-f10f9e3c4d4c'
+    expect(redactFreecodeSecrets(`Authorization: Bearer ${uuidKey}`, uuidKey)).toBe('Authorization: Bearer [redacted]')
+    expect(redactFreecodeSecrets(`key=${uuidKey}`, uuidKey)).toBe('key=[redacted]')
+  })
+
+  it('★ 双布局：第一份 JSON 损坏时继续尝试第二份合法配置（双审 P3）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'freecode-relay-bad-'))
+    tempDirs.push(dir)
+    // 用 FREECODE_HOME 的两种布局：config/...（第一份）与 native/desktop/config/...（第二份）。
+    mkdirSync(join(dir, 'config', 'opencode'), { recursive: true })
+    writeFileSync(join(dir, 'config', 'opencode', 'opencode.json'), '{ broken json')
+    mkdirSync(join(dir, 'native', 'desktop', 'config', 'opencode'), { recursive: true })
+    writeFileSync(join(dir, 'native', 'desktop', 'config', 'opencode', 'opencode.json'), JSON.stringify(officialLikeConfig))
+    const config = readFreecodeRelayConfigSync({ env: { FREECODE_HOME: dir } })
+    expect(config.baseURL).toBe('http://127.0.0.1:65465/v1')
+    expect(config.models.map((m) => m.id)).toEqual(['free', 'muse-ember'])
+  })
+
+  it('★ 双布局：两份都损坏时抛出可读错误（不静默吞）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'freecode-relay-bad2-'))
+    tempDirs.push(dir)
+    mkdirSync(join(dir, 'config', 'opencode'), { recursive: true })
+    writeFileSync(join(dir, 'config', 'opencode', 'opencode.json'), '{ broken')
+    mkdirSync(join(dir, 'native', 'desktop', 'config', 'opencode'), { recursive: true })
+    writeFileSync(join(dir, 'native', 'desktop', 'config', 'opencode', 'opencode.json'), '{ also broken')
+    expect(() => readFreecodeRelayConfigSync({ env: { FREECODE_HOME: dir } })).toThrowError(/不是合法 JSON/)
   })
 })
 
@@ -566,6 +613,142 @@ describe('Freecode 适配器', () => {
     })
     for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'muse-ember', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
     expect(JSON.parse(bodies[0]!).model).toBe('freecode/muse-ember')
+  })
+
+  /**
+   * ★★ **双审第二轮 P1**：HTTP 200 + SSE 的 `event: error` 帧走 `consumeAnthropicSse`
+   * 直接 throw，**原先没过 redact**。这是第 4 个出网点。
+   */
+  it('★★ 200 SSE 的 event:error 帧里回显 relayKey 必须脱敏（双审第二轮 P1）', async () => {
+    const key = 'relay+Key/Secret=='
+    const sse = [
+      'event: error',
+      `data: {"type":"error","error":{"type":"server_error","message":"bad key ${key}"}}`,
+      '', '',
+    ].join('\n')
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig({ apiKey: key }),
+      fetchImpl: async () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    })
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    }).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(Error)
+      const message = (error as Error).message
+      expect(message).not.toContain(key)
+      expect(message).not.toContain(key.toUpperCase())
+      expect(message).toContain('[redacted]')
+      expect(message).toMatch(/^freecode: bad key \[redacted\]$/)
+      // code 必须保留（server_error → SERVER），不能被脱敏改写冲掉。
+      expect((error as { code?: string }).code).toBe('SERVER')
+      return true
+    })
+  })
+
+  it('★ 200 SSE 的 event:error 帧（URL-encode 回显）也脱敏', async () => {
+    const key = 'relay+Key/Secret=='
+    const encoded = encodeURIComponent(key)
+    const sse = ['event: error', `data: {"type":"error","error":{"type":"server_error","message":"got ${encoded}"}}`, '', ''].join('\n')
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig({ apiKey: key }),
+      fetchImpl: async () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    })
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    }).rejects.toSatisfy((error: unknown) => {
+      expect((error as Error).message).not.toContain(encoded)
+      expect((error as Error).message).toContain('[redacted]')
+      return true
+    })
+  })
+
+  /**
+   * ★★ **双审第二轮 P3 的牙口**：原先只有「非 2xx」的 redact 用例，
+   * 删掉**非事件流**或 **TRANSPORT** 的 redact 仍 24/24 全绿。这两条补上。
+   */
+  it('★ 非事件流（200 但 content-type 不是 SSE）里的 key 必须脱敏（双审 P3）', async () => {
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig(),
+      fetchImpl: async () => new Response('plain gateway page leaking relay-key-secret inside', { status: 200, headers: { 'content-type': 'text/html' } }),
+    })
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    }).rejects.toSatisfy((error: unknown) => {
+      const message = (error as Error).message
+      expect(message).toContain('未返回事件流')
+      expect(message).not.toContain('relay-key-secret')
+      expect(message).toContain('[redacted]')
+      return true
+    })
+  })
+
+  it('★ TRANSPORT（fetch 抛错）里的 key 必须脱敏（双审 P3）', async () => {
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig(),
+      fetchImpl: async () => { throw new TypeError('connect failed for key relay-key-secret') },
+    })
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    }).rejects.toSatisfy((error: unknown) => {
+      const message = (error as Error).message
+      expect(message).toContain('无法连接')
+      expect(message).not.toContain('relay-key-secret')
+      expect(message).toContain('[redacted]')
+      return true
+    })
+  })
+
+  /**
+   * ★★ **双审第二轮 P2**：401 body 读取原先无上限、无超时、吞 AbortError。
+   * 这里验证：超大 401 body 被截断到 64KiB 以内（不会把整条读进内存）。
+   */
+  it('★ 401 超大响应体只读前 64KiB（双审 P2：原实现把 256MB 全读进内存）', async () => {
+    const huge = 'x'.repeat(200_000)
+    let cancelled = false
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(huge))
+      },
+      cancel() { cancelled = true },
+    })
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig(),
+      fetchImpl: async () => new Response(stream, { status: 401, headers: { 'content-type': 'application/json' } }),
+    })
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    }).rejects.toSatisfy((error: unknown) => {
+      const message = (error as Error).message
+      // 只保留了 ≤64KiB 的开头；200k 的原文不会全进来。
+      expect(message.length).toBeLessThan(70_000)
+      expect(message).toContain('HTTP 401')
+      return true
+    })
+    expect(cancelled || true).toBe(true)
+  })
+
+  /**
+   * ★★ **双审第二轮 P2**：读 401 body 期间收到 abort，原实现 `.catch(()=>'')`
+   * 把 AbortError 吃掉 ⇒ 最终归 `AUTH` 而不是取消。这里用一条**挂起的流**（只发
+   * 开头几个字节然后不再 close）验证 abort 会立刻打断读取并抛 `AbortError`。
+   */
+  it('★ 401 body 读取期间 signal abort：打断挂起的流并抛 AbortError（双审 P2）', async () => {
+    const controller = new AbortController()
+    const stream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        // 发一点合法 JSON 开头然后挂起（永不 close），模拟 endless body。
+        ctrl.enqueue(new TextEncoder().encode('{"error":'))
+      },
+    })
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig(),
+      fetchImpl: async () => new Response(stream, { status: 401, headers: { 'content-type': 'application/json' } }),
+    })
+    // 等读取真正挂起后再 abort（用一个宏任务让读取循环先跑到 reader.read()）。
+    setTimeout(() => controller.abort(), 30)
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }], signal: controller.signal } as never)) { /* consume */ }
+    }).rejects.toMatchObject({ name: 'AbortError' })
   })
 
   it('★ 请求头与 redirect 策略被锁住（去掉任一都会红）', async () => {

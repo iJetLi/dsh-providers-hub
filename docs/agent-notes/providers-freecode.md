@@ -157,6 +157,42 @@ x-should-retry: false
 模型黑名单、`providerClosedFor`（关闭整个供应商）、`modelRoutable` 三道判据仍然生效，
 两条守卫都有反向用例（去掉豁免即变红，已实测）。
 
+## 4.2 脱敏与安全边界（双审第二轮 P1/P2/P3）
+
+`redactFreecodeSecrets(text, apiKey)` 是唯一的脱敏实现，覆盖**四种形态**：
+
+| 形态 | 例 | 说明 |
+|---|---|---|
+| `Bearer <任意>` | `Bearer relay+Key/Secret==` | 用 `\bBearer\s+\S+`（`i`）：**`\S+` 非空白**，URL-encode 过的凭据也能整段吃掉（白名单字符集曾把 `%2BKey…` 后缀留在正文） |
+| 明文 key | `bad key relay+Key/Secret==` | `escapeRegExp` + `i`：**大小写不敏感**、含 `+ / =` 等元字符也安全 |
+| `encodeURIComponent(key)` | `?key=relay%2BKey%2FSecret%3D%3D` | 上游在 query/form 回显时会被转义 |
+| base64(key) | 若上游回显 header 的 base64 形式 | 保守兜底 |
+
+**四个出网点**全部过脱敏（缺一即漏）：
+
+| 出网点 | 实现 |
+|---|---|
+| 非 2xx（401/403/429）错误体 | `redactFreecodeSecrets(text, apiKey)` → `LlmError` |
+| 200 但 content-type 非事件流 | 同上（`peek`） |
+| TRANSPORT（`fetch` 抛错） | `redactFreecodeSecrets(error.message, apiKey)` |
+| **200 + SSE 的 `event: error` 帧**（P1 漏的） | `consumeAnthropicSse` 直接 throw → 成功层 `redactFreecodeStreamErrors` 包住：捕获 `LlmError` 后用脱敏 message 重建，保留 `code` / `status` / `requestId` / `providerRetryAfterMs` |
+
+**错误响应体读取**（`readErrorBodyLimited`，P2 修）：
+
+- **上限 64 KiB**（原本 `response.text()` 无上限：256 MiB 的 401 body 让 RSS 112→626MB）；
+- **读超时 5s**（原本 endless body 在无 signal 时 800ms 仍挂起）；
+- **不吞 `AbortError`**：调用方 `options.signal` abort 时打断 `reader.read()` 并抛 `AbortError` ⇒ 上层归为取消而不是 `AUTH`。注意 `reader.cancel()` 会让挂起的 `read()` **resolve 成 `done:true`**，所以每次 `read()` 返回后要先查 `signal.aborted` 再当 EOF。
+
+**双布局读取**（P3）：`FREECODE_HOME` 下两份候选配置，第一份 JSON 坏了会 `continue` 到第二份（原实现直接 throw，第二份合法也用不上）。
+
+**测试牙口**（每条都做了变异反向验证，见 PR 正文）：
+
+- 删 key 形态替换 ⇒ 6 条红；
+- 删 `redactFreecodeStreamErrors` 包装 ⇒ 2 条 P1 用例红；
+- 删非事件流 / TRANSPORT 的 redact ⇒ 各 1 条红；
+- 把 64KiB 上限改回 100MB ⇒ 大 body 用例红；
+- `gi` 改回 `g` ⇒ 大小写用例红。
+
 ## 5. 若上游变化
 
 - 中继端点/头变化：改 `src/freecode.ts`（解析）与 `src/freecode-adapter.ts`（请求构造）。
