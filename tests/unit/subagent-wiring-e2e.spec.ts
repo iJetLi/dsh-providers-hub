@@ -713,3 +713,19 @@ describe('接线级：真跑 apply() + 真池，观察 codearts 传给选号的�
     ).toBe('R-oa3')
   })
 })
+
+it('apply 只为 CodeBuddy 接入当前会话查询', () => {
+  const {ctx,llm} = applyOnce()
+  const session = {id:'session-a'}
+  ctx.provide('agents',{get:(id:string)=>id===session.id?{session}:undefined} as never)
+  const options = (provider:string) => {
+    const entry = llm.registered.find(r => r.ids.includes(provider))
+    expect(entry).toBeDefined()
+    return entry!.adapter.options as {resolveSession?:(id:string)=>unknown}
+  }
+  const resolve = options('buddy').resolveSession
+  expect(typeof resolve).toBe('function')
+  expect(resolve!(session.id)).toEqual(session)
+  expect(resolve!('other')).toBeUndefined()
+  expect(options('workbuddy').resolveSession).toBeUndefined()
+})

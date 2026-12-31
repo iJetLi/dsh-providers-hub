@@ -1,8 +1,11 @@
+import {createRequire} from 'node:module'
+import {pathToFileURL} from 'node:url'
+import {createUserMessage} from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { describe, expect, it, vi } from 'vitest'
 import { BuddyAdapter, serializeMessages, type BuddyAdapterOptions } from '../../src/buddy-adapter.js'
-import { batchToolImages, BUDDY_BODY_LIMIT, fitBuddyBody, TOOL_IMAGE, OPTIONAL_UPLOAD, inspectBuddy413, buddyResetKind } from '../../src/buddy-body.js'
+import { batchToolImages, BUDDY_BODY_LIMIT, fitBuddyBody, TOOL_IMAGE, OPTIONAL_UPLOAD, currentTurnIds, protectedUploads, inspectBuddy413, buddyResetKind } from '../../src/buddy-body.js'
 import { makeReadImageRequest } from '../../src/index.js'
 import { CODEBUDDY, WORKBUDDY } from '../../src/product.js'
 
@@ -167,7 +170,7 @@ describe('CodeBuddy 二次裁剪与重试边界',()=>{
     expect(JSON.stringify(before)).not.toContain('shot2')
   })
   it.each([null,'','{"error":"Request too large"}','Request exceeds maximum allowed size',
-    '请求过大','请求实体过大','图片过大','内容过长','请求内容过大','上传大小超限','request size exceeds limit','请求参数过大','larger than the maximum allowed size'])('413 体积拒绝 %s',async body=>{
+    '请求内容超长','请求大小超过限制','图片大小超出限制','上传文件过大','body too large','请求过大','请求实体过大','图片过大','内容过长','请求内容过大','上传大小超限','request size exceeds limit','请求参数过大','larger than the maximum allowed size'])('413 体积拒绝 %s',async body=>{
     const send=vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(body,{status:413})).mockResolvedValueOnce(success())
     await collect(adapter(send),[...shot(0),...shot(1)])
     expect(send).toHaveBeenCalledTimes(2)
@@ -249,15 +252,15 @@ describe('CodeBuddy 人类上传与 DSH 注入',()=>{
   it.each(['runtime-context','repeat-tool-reminder','tool-goal','agent-message','subagent-settled'])('带图的 %s 也不能顶替最新人类上传',async kind=>{
     const send=vi.fn<typeof fetch>(async()=>success())
     const injected={...notice(kind),content:[image('auto')]}
-    await collect(adapter(send),[first,latest,answer,injected,steer],'x'.repeat(6500000))
+    await collect(adapter(send),[first,answer,latest,answer,injected,steer],'x'.repeat(6500000))
     expect(String(send.mock.calls[0][1]?.body).includes(url)).toBe(true)
   })
   it('无宿主时保留最近一次上传的整组图片，允许舍弃上一组',async()=>{
     const send=vi.fn<typeof fetch>(async()=>success())
     const group={...latest,content:[image('upload'),image('second')]}
-    await collect(adapter(send),[first,group,answer,steer],'x'.repeat(6100000))
+    await collect(adapter(send),[first,answer,group,answer,steer],'x'.repeat(6100000))
     expect(String(send.mock.calls[0][1]?.body).includes(url)).toBe(true)
-    await expect(collect(adapter(send),[first,group,answer,steer],'x'.repeat(6500000))).rejects.toThrow(/8 MiB/)
+    await expect(collect(adapter(send),[first,answer,group,answer,steer],'x'.repeat(6500000))).rejects.toThrow(/8 MiB/)
     expect(send).toHaveBeenCalledOnce()
   })
   it('宿主不可读、会话不匹配、轮次已结束或消息错位时回退',async()=>{
@@ -268,6 +271,68 @@ describe('CodeBuddy 人类上传与 DSH 注入',()=>{
     }
     expect(send).not.toHaveBeenCalled()
   })
+  it('仓库开发依赖中的 DSH 0.2 Session 实际投影可区分中断前后的输入',async t=>{
+    const resolver=createRequire(import.meta.url)
+    const agent=createRequire(resolver.resolve('@deepseek-ai/dsh-agent'))
+    const {Session}=await import(pathToFileURL(agent.resolve('@deepseek-ai/dsh-session')).href)
+    if (!Session?.create) return t.skip()
+    const live=Session.create('s')
+    live.append('turn/start',{turn:1})
+    live.append('user/message',createUserMessage({source:{kind:'user'},content:[image('upload')]} as never),{surfaceOp:'append'})
+    live.append('turn/end',{turn:1,reason:{kind:'aborted'}})
+    live.append('turn/start',{turn:2})
+    live.append('user/message',createUserMessage({source:{kind:'user'},content:[{type:'text',text:'下一轮'}]}),{surfaceOp:'append'})
+    const send=vi.fn<typeof fetch>(async()=>success())
+    await collect(adapter(send,CODEBUDDY,()=>live),live.deriveMessages(),'x'.repeat(7400000))
+    expect(send).toHaveBeenCalledOnce()
+    expect(String(send.mock.calls[0][1]?.body).includes(url)).toBe(false)
+  })
+  it('0.2 snapshotEvents 分页识别新一轮纯文本，旧图可裁',async()=>{
+    const events=[start,event(first),{type:'turn/end'},start,event(steer),...Array(130).fill({type:'step/end'})]
+    const snapshotEvents=vi.fn((from:number,to:number)=>events.slice(from,to))
+    const send=vi.fn<typeof fetch>(async()=>success())
+    await collect(adapter(send,CODEBUDDY,()=>({id:'s',seq:events.length,snapshotEvents})),[first,answer,steer],'x'.repeat(7400000))
+    expect(send).toHaveBeenCalledOnce()
+    expect(snapshotEvents.mock.calls).toEqual([[7,135],[0,7]])
+  })
+  it('优先使用 readEvents，当前轮也不保护自动注入图',async()=>{
+    const injected={...notice('runtime-context'),id:'auto',content:[image('auto')]}
+    const snapshotEvents=vi.fn()
+    const live={...session([start,event(latest),event(injected)]),snapshotEvents}
+    const messages=[latest,injected]
+    const ids=await currentTurnIds(messages,'s',()=>live)
+    expect(ids?.has('auto')).toBe(true)
+    expect(messages.map(protectedUploads(messages,ids))).toEqual([true,false])
+    expect(snapshotEvents).not.toHaveBeenCalled()
+  })
+  it('无会话时连续两次上传均不可丢失',async()=>{
+    const send=vi.fn<typeof fetch>(async()=>success())
+    await expect(collect(adapter(send),[first,latest],'x'.repeat(6500000))).rejects.toThrow(/8 MiB/)
+    expect(send).not.toHaveBeenCalled()
+  })
+  it('消息无 id、快照截断或读取期间会话变化时不信任轮次',async()=>{
+    const messages=[first,answer,steer]
+    const live=session([start,event(steer)])
+    expect(await currentTurnIds([user,steer],'s',()=>live)).toBeUndefined()
+    expect(live.readEvents).not.toHaveBeenCalled()
+    expect(await currentTurnIds(messages,'s',()=>({...live,seq:3}))).toBeUndefined()
+    const grown=[start,event(steer),{type:'title'}]
+    const once={...live,readEvents:async(from:number,to:number)=>{once.seq=3;return grown.slice(from,to)}}
+    expect(await currentTurnIds(messages,'s',()=>once)).toEqual(new Set(['steer']))
+    const racing={...live,readEvents:async(from:number,to:number)=>{racing.seq++;return grown.slice(from,to)}}
+    expect(await currentTurnIds(messages,'s',()=>racing)).toBeUndefined()
+  })
+  it('会话扫描总等待和页数有界，主动取消无需等待读取完成',async()=>{
+    const stuck=()=>({id:'s',seq:1,readEvents:()=>new Promise(()=>{})})
+    const controller=new AbortController()
+    const pending=currentTurnIds([latest],'s',stuck,controller.signal)
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({name:'AbortError'})
+    expect(await currentTurnIds([latest],'s',stuck)).toBeUndefined()
+    const live=session(Array(9000).fill({type:'step/end'}))
+    expect(await currentTurnIds([latest],'s',()=>live)).toBeUndefined()
+    expect(live.readEvents).toHaveBeenCalledTimes(64)
+  },2000)
   it('纯文本、纯工具图和 WorkBuddy 均不查会话日志',async()=>{
     const resolve=vi.fn()
     const send=vi.fn<typeof fetch>(async()=>success())
@@ -318,14 +383,13 @@ describe('CodeBuddy 网络故障分类与有界读取',()=>{
   })
   it.each([true,false])('已重试或 Retry-After 不等待 413 错误流，retried=%s',async retried=>{
     const cancel=vi.fn()
-    const body=new ReadableStream({cancel})
+    const body=new ReadableStream({start(c){c.enqueue(new TextEncoder().encode('diagnostic detail'))},cancel})
     const response=new Response(body,{status:413,headers:retried?undefined:{'Retry-After':'30'}})
-    const read=vi.spyOn(body,'getReader')
     const result=await inspectBuddy413(response,undefined,retried)
     expect(result.retry).toBe(false)
     expect(result.response.status).toBe(413)
     expect(result.response.headers.get('Retry-After')).toBe(retried?null:'30')
-    expect(read).not.toHaveBeenCalled()
+    expect(await result.response.text()).toBe('diagnostic detail')
     expect(cancel).toHaveBeenCalledOnce()
   })
   it('413 未结束的响应不会卡住后续错误处理',async()=>{
@@ -342,6 +406,12 @@ describe('CodeBuddy 网络故障分类与有界读取',()=>{
     const check=inspectBuddy413(new Response(new ReadableStream(),{status:413}),controller.signal)
     controller.abort()
     await expect(check).rejects.toMatchObject({name:'AbortError'})
+  })
+  it('整包刚好 8 MiB 时保留最后一张可选截图',()=>{
+    const messages=[{role:'user',content:[0,1].map(i=>({type:'image_url',image_url:{url:i+'x'.repeat(250000)},[TOOL_IMAGE]:true}))}]
+    const obj={messages,padding:''}
+    obj.padding='x'.repeat(BUDDY_BODY_LIMIT-Buffer.byteLength(JSON.stringify(obj)))
+    expect(Buffer.byteLength(fitBuddyBody(obj,messages,BUDDY_BODY_LIMIT))).toBe(BUDDY_BODY_LIMIT)
   })
   it('落在 200 KiB 余量内但未超硬上限时不提前丢整图',()=>{
     const project=(padding:number)=>{

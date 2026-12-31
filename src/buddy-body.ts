@@ -18,35 +18,53 @@ function humanUpload(message: InputMessage): boolean {
     message.content.some(p => p?.type === 'image' && p.attachment && !p.offloaded)
 }
 
+type TurnEvent = {type:string, data?:InputMessage}
 type SessionLog = {
   id: string
   seq: number
-  readEvents(from: number, to: number): Promise<readonly {type:string, data?:InputMessage}[]>
+  readEvents?(from:number, to:number): Promise<readonly TurnEvent[]>
+  snapshotEvents?(from:number, to:number): readonly TurnEvent[]
 }
 
-// DSH 的 steer 也是 user 输入。只认尚未结束的 turn/start，不能从回答正文推断轮次。
-// 仅有上传时按页倒读本轮事件，不持有会话或跨请求复用状态。
+// 仅有上传时查询当前轮次。0.3 优先使用异步接口，0.2 的同步接口只读取指定区间。
 export async function currentTurnIds(messages: readonly InputMessage[], sessionId?: string,
   resolveSession?: (id:string)=>unknown, signal?: AbortSignal): Promise<ReadonlySet<string> | undefined> {
   if (!sessionId || !resolveSession || !messages.some(humanUpload)) return
   const last = messages.findLast(humanInput)?.id
   if (typeof last !== 'string' || !last || messages.some(m => humanUpload(m) && (typeof m.id !== 'string' || !m.id))) return
+  signal?.throwIfAborted()
+  // 最多 8192 个事件，所有页共享等待预算。卡住的异步读取不应拖住模型请求。
+  let stop!: () => void
+  const stopped = new Promise<undefined>(resolve => { stop = () => resolve(undefined) })
+  const timer = setTimeout(stop, 250)
+  signal?.addEventListener('abort', stop, {once:true})
   try {
     const session = resolveSession(sessionId) as SessionLog | undefined
-    if (session?.id !== sessionId || typeof session.readEvents !== 'function') return
-    const end = session.seq
+    if (session?.id !== sessionId) return
+    let end = session.seq
     if (!Number.isSafeInteger(end)) return
     const ids = new Set<string>()
-    for (let to = end; to > 0;) {
-      signal?.throwIfAborted()
+    let restarted = false
+    let to = end
+    for (let page = 0; to > 0 && page < 64; ++page) {
       const from = Math.max(0, to - 128)
-      const events = await session.readEvents(from, to)
+      const events = typeof session.readEvents === 'function'
+        ? await Promise.race([session.readEvents(from, to), stopped])
+        : session.snapshotEvents?.(from, to)
       signal?.throwIfAborted()
-      if (events.length !== to - from) return
+      if (!events || events.length !== to - from) return
+      if (session.seq !== end) {
+        // 标题等并发写入会增长 seq。只允许在同一读取预算内重新取一次完整快照。
+        if (restarted || !Number.isSafeInteger(session.seq) || session.seq < end) return
+        restarted = true
+        ids.clear()
+        to = end = session.seq
+        continue
+      }
       for (let i = events.length - 1; i >= 0; --i) {
         const {type, data} = events[i]
         if (type === 'turn/end') return
-        if (type === 'turn/start') return session.seq === end && ids.has(last) ? ids : undefined
+        if (type === 'turn/start') return ids.has(last) ? ids : undefined
         if (type === 'user/message') {
           if (typeof data?.id !== 'string' || !data.id) return
           ids.add(data.id)
@@ -56,15 +74,25 @@ export async function currentTurnIds(messages: readonly InputMessage[], sessionI
     }
   } catch {
     signal?.throwIfAborted()
-    // 旧宿主、服务未挂载或会话已关闭时，使用最近一次人类上传。
+    // 会话不可用时保护最近连续输入中的所有上传。
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', stop)
   }
 }
 
 export function protectedUploads(messages: readonly InputMessage[], ids?: ReadonlySet<string>) {
-  const latest = ids ? undefined : messages.findLast(humanUpload)
-  return (message: InputMessage) => ids
-    ? humanInput(message) && typeof message.id === 'string' && ids.has(message.id)
-    : message === latest
+  if (ids) return (message: InputMessage) =>
+    humanInput(message) && typeof message.id === 'string' && ids.has(message.id)
+  // 从最后一条人类带图消息向前保护整组连续输入。尾随 steer、通知和工具调用不分组。
+  const keep = new Set<InputMessage>()
+  for (let i = messages.findLastIndex(humanUpload); i >= 0; --i) {
+    const message = messages[i]
+    if (message.role === 'assistant' &&
+        !(Array.isArray(message.content) && message.content.some(p => p?.type === 'tool-call'))) break
+    if (humanUpload(message)) keep.add(message)
+  }
+  return (message: InputMessage) => keep.has(message)
 }
 
 const marker = { type: 'text', text: '[历史图片因请求大小限制省略，原图保存在会话中]' }
@@ -189,29 +217,26 @@ export function buddyResetKind(error: unknown): 'enhance' | 'unknown' | undefine
 function sizeMessage(text: string) {
   if (/quota|balance|积分|额度|余额|配额/i.test(text)) return false
   return !text.trim() ||
-    /(?:request(?: (?:entity|body|content|size))?|payload|content) (?:is )?too large|payload_too_large|request_(?:body_)?too_large/i.test(text) ||
+    /(?:request(?: (?:entity|body|content|size))?|payload|content|body) (?:is )?too large|payload_too_large|request_(?:body_)?too_large/i.test(text) ||
     /(?:request size|body).{0,40}(?:exceed|limit)|(?:exceeds?|larger than) (?:the )?maximum allowed size/i.test(text) ||
-    /(?:请求(?:参数|内容|实体|体)?|上传大小|图片|内容).{0,12}(?:过大|超限|过长)/.test(text)
+    /(?:请求|上传|图片|内容).{0,12}(?:过大|超限|过长|超长|超[过出]限制)/.test(text)
 }
 
 // 413 只读一次，后续错误处理复用有界副本，避免 clone 分支或 response.text() 再次卡住。
 // 未完整读完时不能排除后文的额度提示，不自动重发。
 export async function inspectBuddy413(response: Response, signal?: AbortSignal, retried = false): Promise<{response:Response, retry:boolean}> {
   signal?.throwIfAborted()
-  if (retried || response.headers.has('retry-after')) {
-    // 已确定不能重发。取消未读响应，避免后续错误处理再等待原始流。
-    void response.body?.cancel().catch(() => {})
-    return {response:new Response('HTTP 413', {status:413, headers:response.headers}), retry:false}
-  }
+  // 不可重发时只取已到达的诊断片段，下一次计时器调度就停止等待。
+  const diagnosticOnly = retried || response.headers.has('retry-after')
   const reader = response.body?.getReader()
   const decoder = new TextDecoder()
-  const cap = 64 * 1024
+  const cap = diagnosticOnly ? 4096 : 64 * 1024
   let text = ''
   let bytes = 0
   let complete = !reader
   if (reader) {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 2000)
+    const timer = setTimeout(() => controller.abort(), diagnosticOnly ? 0 : 2000)
     const cancel = () => { void reader.cancel().catch(() => {}) }
     controller.signal.addEventListener('abort', cancel)
     signal?.addEventListener('abort', cancel)
@@ -236,7 +261,7 @@ export async function inspectBuddy413(response: Response, signal?: AbortSignal, 
   }
   signal?.throwIfAborted()
   return {
-    response: new Response(text, {status:413, headers:response.headers, statusText:response.statusText}),
-    retry: complete && sizeMessage(text),
+    response: new Response(text || (diagnosticOnly ? 'HTTP 413' : ''), {status:413, headers:response.headers, statusText:response.statusText}),
+    retry: !diagnosticOnly && complete && sizeMessage(text),
   }
 }
