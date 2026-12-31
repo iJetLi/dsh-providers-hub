@@ -188,6 +188,11 @@ if (process.env.DSH_CODEARTS_CACHE_DIR === undefined) {
  */
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-home-model-catalog-'))
 
+const syncIsolationDir = mkdtempSync(join(tmpdir(), 'dsh-sync-isolated-'))
+process.env.PI_CODING_AGENT_DIR = join(syncIsolationDir, 'pi-agent')
+process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = join(syncIsolationDir, 'zcode', 'provider_config.json')
+delete process.env.DSH_OPENAI_GATEWAY_PORT
+
 /**
  * ★★★ **单测里默认关掉模型目录的磁盘缓存**（2026-11-20，实测串味）。
  *
