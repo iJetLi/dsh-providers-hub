@@ -20,6 +20,10 @@ const route = {provider:'test',model:'flash'}
 const rule = {...route,window:512000,percent:95,output:16384,retain:65536}
 
 for (const [window,rawDefault,settings,count,price,expected] of [
+  [100000,1000,{...rule,window:100000,percent:50,output:1000,retain:25000},3,24999,25099],
+  [100000,1000,{...rule,window:100000,percent:1,output:1000,retain:600},3,450,550],
+  // 非等长后缀恰好剩 1 token，固定比例再调低也不能覆盖所有消息粒度。
+  [100000,1000,{...rule,window:100000,percent:50,output:1000,retain:25000},3,[1000,40999,9000],9100],
   [64000,128000,rule,40,1000,8100],
   [200000,undefined,{...rule,percent:10,output:200000,retain:16384},30,1000,10100],
   [512000,128000,rule,490,1000,66100],
@@ -73,7 +77,7 @@ for (const [window,rawDefault,settings,count,price,expected] of [
     estimateMessage:()=>100,
     measure(){
       const nodes = surface.nodes.map(seq=>{
-        const tokens = events[seq].data.source ? 100 : price
+        const tokens = events[seq].data.source ? 100 : Array.isArray(price) ? price[seq-1] : price
         return {seq,tokens,heuristicTokens:tokens}
       })
       return {nodes,totalTokens:nodes.reduce((n,node)=>n+node.tokens,0)}
@@ -81,7 +85,9 @@ for (const [window,rawDefault,settings,count,price,expected] of [
   }
   ctx.provide('tokenMeter',meter)
   const engine = new BasicCompactionEngine(ctx,{auto:true})
+  let calls = 0
   engine.summarize = async input=>{
+    ++calls
     assert.ok(input.messages.length>1)
     return {...route,summary:'short summary'}
   }
@@ -93,14 +99,16 @@ for (const [window,rawDefault,settings,count,price,expected] of [
   const check = ()=>engine.compactPressure({session},header,undefined,strict)
   assert.equal(await check(),null)
   for(let i=initial;i<count;i++) add()
+  const before = meter.measure().totalTokens
   const result = await check()
   assert.ok(result?.shadowedSeqs.length>1)
   assert.deepEqual(events.slice(-4).map(e=>e.type),['compaction/start','compaction/summary','user/message','compaction/end'])
+  assert.equal(calls,1)
   assert.equal(surface.replaceGeneration,1)
   assert.equal(surface.nodes.at(-1),count)
   assert.equal(meter.measure().totalTokens,expected)
   assert.equal(await check(),null)
-  t.diagnostic(count*price+' -> '+meter.measure().totalTokens)
+  t.diagnostic(before+' -> '+meter.measure().totalTokens)
   store.dispose()
   assert.equal(Object.hasOwn(engine,'compactPressure'),false)
 })

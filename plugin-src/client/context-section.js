@@ -83,6 +83,8 @@ export function ContextSection({providers,rpcCall}) {
         h('div',{style:{display:'flex',height:6,borderRadius:4,overflow:'hidden',margin:'10px 0'}},
           ...[[trigger,'#398baf'],[draft.output,'#d9a044'],[margin,'#8999aa']].map(([n,color])=>h('span',{key:color,style:{flex:Math.max(0,n),background:color}}))),
         h('div',null,'默认输出 '+fmt(draft.output)+' · 安全余量 '+fmt(margin))),
+      !invalid&&h('small',null,'按当前预算，近期原文保留目标为 '+fmt(Math.min(draft.retain,Math.floor(trigger/2)))+' tokens。实际切分会考虑整条消息和摘要空间。'),
+      state.backup&&h('p',{role:'status',style:{overflowWrap:'anywhere'}},'已备份原文件至 '+state.backup+'。恢复前请关闭 DSH，核对并修正备份内容，再替换同目录的 model-context.json。'),
       state.recovery&&h('p',{role:'alert'},state.recovery),
       h('small',null,state.status+'。按 1K = 1,000 计算。实际保留目标最多为当次触发值的一半。窗口缩小或输出增大时，若原保留量放不下，会按宿主策略重新分配。缩小窗口可能在下次请求时生成摘要。'),
       h('div',{className:'dim-jh-settingsSectionActions'},

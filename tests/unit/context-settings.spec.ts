@@ -1,10 +1,10 @@
 import { JET_HUB_API_PATH, registerJetHubRpc } from '../../src/jet-hub-rpc.js'
-import { describe, expect, it } from 'vitest'
-import { mkdtempSync, rmSync, writeFileSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync, writeFileSync, readdirSync, readFileSync, statSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
-import { ContextSettings, installContextSettings, shareContextSettings, settingsFor, validateBudget, withContextSettings } from '../../src/context-settings.js'
+import { ContextSettings, installContextSettings, shareContextSettings, settingsFor, policyForRequest, validateBudget, withContextSettings } from '../../src/context-settings.js'
 
 const b = { provider:'test', model:'flash', window:512000, percent:95, output:16384, retain:65536 }
 describe('按路由设置上下文预算', () => {
@@ -184,7 +184,13 @@ it('交错保存不丢其他模型，写锁冲突不覆盖文件',()=>{
   try {
     const file=join(dir,'rules.json')
     const a=new ContextSettings(file), other=new ContextSettings(file)
+    const read=vi.spyOn(a as unknown as {readRules():unknown},'readRules')
+    read.mockImplementationOnce(()=>{
+      expect(readFileSync(file+'.lock','utf8')).toBe(String(process.pid))
+      return {rules:[],damaged:false}
+    })
     a.save(b,false)
+    read.mockRestore()
     other.save({...b,model:'second'},false)
     expect(other.rules.map(r=>r.model)).toEqual(['flash','second'])
     a.save(b,true)
@@ -207,7 +213,36 @@ it.each(['{broken',JSON.stringify([b,null])])('损坏的配置可以恢复且写
     store.save(b,true)
     const backup=readdirSync(dir).find(f=>f.endsWith('.bak'))!
     expect(readFileSync(join(dir,backup),'utf8')).toBe(raw)
+    expect(store.backup).toBe(join(dir,backup))
+    if(process.platform!=='win32') expect(statSync(store.backup).mode & 0o077).toBe(0)
     expect(new ContextSettings(file).rules).toEqual([])
     expect(store.recovery).toBe('')
+  } finally { rmSync(dir,{recursive:true,force:true}) }
+})
+
+it('回退时宿主保留比例超过一半也要给压缩留空间',()=>{
+  const base={auto:true,modelPolicies:[],maxTokens:65536,retainRatio:.9,thresholdRatio:.8,headroomTokens:65536}
+  const result=policyForRequest(base,{...b,retain:180000},64000,16384)
+  expect(result.usesRule).toBe(false)
+  expect(result.config.modelPolicies[0].retainTokens).toBe(19046)
+})
+
+it('面板等待活锁释放，回收已退出进程的锁，仅清理旧临时文件',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'ctx-lock-'))
+  try {
+    const file=join(dir,'rules.json')
+    const store=new ContextSettings(file)
+    const old=file+'.'+'a'.repeat(36)+'.tmp'
+    writeFileSync(old,'')
+    utimesSync(old,0,0)
+    writeFileSync(file+'.lock','999999')
+    store.save(b,false)
+    expect(readdirSync(dir)).toEqual(['rules.json'])
+    writeFileSync(file+'.lock',String(process.pid))
+    const saved=store.saveWithRetry({...b,model:'second'},false)
+    expect(store.rules).toEqual([b])
+    rmSync(file+'.lock')
+    await saved
+    expect(store.rules).toHaveLength(2)
   } finally { rmSync(dir,{recursive:true,force:true}) }
 })

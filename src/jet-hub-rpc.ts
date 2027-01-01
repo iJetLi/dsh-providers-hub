@@ -5684,9 +5684,9 @@ function registerJetHubEndpoints(
             const capacity = info?.context?.contextWindow
             if (!capacity || rule.window > capacity) throw Error(capacity ? '超出模型窗口 ' + capacity : '该模型没有可核实的窗口容量')
           }
-          store.save(rule, method === 'context.reset')
+          await store.saveWithRetry(rule, method === 'context.reset')
         }
-        return { ok: true, value: { rules: store.rules, status: store.status, recovery: store.recovery } }
+        return { ok: true, value: { rules: store.rules, status: store.status, recovery: store.recovery, backup: store.backup } }
       } catch (e) {
         return { ok: false, error: { code: 'bad-request', message: e instanceof Error ? e.message : '设置失败' } }
       }
