@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CreditBalance } from '../../src/credits.js'
 import {
   fetchQwenworkBalanceDetailed,
@@ -74,6 +74,16 @@ function expectConservation(balance: CreditBalance): void {
 }
 
 describe('fetchQwenworkBalanceDetailed', () => {
+  // C-L6：真机夹具 wallets-personal.json 含绝对日期（首个钱包 2027-01-01 到期），
+  // 固定假时钟到 2026-12-31 12:00 (+08:00) 让 3 个钱包在测试中恒为「活跃」状态，防止跨零点基线失败。
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime('2026-12-31T12:00:00+08:00')
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   it('1. 真机 fixture 正常解析：total ≈ 899.9989，3 个有效包带精确 deductionEndTime 且守恒', async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = []
     const fetcher = makeFetcher((url, init) => {
@@ -253,6 +263,44 @@ describe('fetchQwenworkBalanceDetailed', () => {
     expect(expiredPkgs).toHaveLength(1)
     expect(expiredPkgs[0].remaining).toBe(50)
     expectConservation(result.balance!)
+  })
+
+  it('7d. C-L1 回退对账：三档已扣过期（activeSum===tierTotal）时不得再扣一次 expiredSum（反例 300 vs 250）', async () => {
+    const wallets = clone(walletsFixture) as any
+    wallets.data.active_wallets.wallets = [
+      { balance: 100, valid_to: '2099-01-01T00:00:00+08:00' },
+      { balance: 50, valid_to: '2020-01-01T00:00:00+08:00' },
+      { balance: 200, valid_to: '2099-06-01T00:00:00+08:00' },
+    ]
+    wallets.data.active_wallets.total = 10 // truncated ⇒ 走回退分支
+    wallets.data.daily_credits.total_balance = 0
+    wallets.data.monthly_credits.total_balance = 300 // 三档已扣除过期钱包的 50
+    wallets.data.longterm_credits.total_balance = 0
+    const result = await fetchQwenworkBalanceDetailed(product, credential, defaultFetcherFor(wallets))
+    expect(result.balance).not.toBeNull()
+    expect(result.balance!.total).toBe(300)
+    expect(result.balance!.expiredTotal).toBe(50)
+    expect(result.balance!.packages.every((p) => p.active)).toBe(true)
+    expect(result.balance!.packages.reduce((s, p) => s + p.remaining, 0)).toBe(300)
+  })
+
+  it('7e. C-L1 回退对账：activeSum=tierTotal=250、expiredSum=50 时 usableTotal=250（不重复扣成 200）', async () => {
+    const wallets = clone(walletsFixture) as any
+    wallets.data.active_wallets.wallets = [
+      { balance: 100, valid_to: '2099-01-01T00:00:00+08:00' },
+      { balance: 150, valid_to: '2099-06-01T00:00:00+08:00' },
+      { balance: 50, valid_to: '2020-01-01T00:00:00+08:00' },
+    ]
+    wallets.data.active_wallets.total = 10 // truncated ⇒ 回退分支
+    wallets.data.daily_credits.total_balance = 0
+    wallets.data.monthly_credits.total_balance = 250 // 三档已扣除过期 50
+    wallets.data.longterm_credits.total_balance = 0
+    const result = await fetchQwenworkBalanceDetailed(product, credential, defaultFetcherFor(wallets))
+    expect(result.balance).not.toBeNull()
+    expect(result.balance!.total).toBe(250)
+    expect(result.balance!.expiredTotal).toBe(50)
+    expect(result.balance!.packages.every((p) => p.active)).toBe(true)
+    expect(result.balance!.packages.reduce((s, p) => s + p.remaining, 0)).toBe(250)
   })
 
   it('7c. 分页截断回退时从 tierTotal 扣除明细可知的过期钱包余额，过期部分不生成 active 包', async () => {
@@ -444,6 +492,9 @@ describe('fetchQwenworkBalanceDetailed', () => {
     const futureB = '2099-06-01T00:00:00+08:00'
     const futureC = '2099-09-01T00:00:00+08:00'
     const past = '2020-01-01T00:00:00+08:00'
+    // ⚠️ C-L2/D4：以下钱包记录里的 period_type 是**测试合成字段**——真机
+    // tests/fixtures/qwenwork/wallets-personal.json 的钱包只有 balance / valid_to，
+    // 不带任何档位字段；本用例用于锁定「上游未来补档位字段时」的兼容继承分支（保留，不删）。
     wallets.data.active_wallets.wallets = [
       { balance: 10, valid_to: futureA, period_type: 'monthly_credits' },
       { balance: 20, valid_to: futureB, period_type: 'monthly_credits' },
@@ -502,6 +553,8 @@ describe('积分属性测试（固定种子 PRNG 10,000 轮）', () => {
         else if (timeRoll < 0.92) validTo = new Date(realNow + DAY * (1 + rand() * 60)).toISOString().replace('T', ' ').replace(/\..*Z$/, '')
         else validTo = rand() < 0.5 ? null : 'not-a-date'
         const w: Record<string, unknown> = { balance, valid_to: validTo }
+        // ⚠️ C-L2/D4：period_type 是测试合成字段（真机钱包没有档位字段），
+        // 用于覆盖 tierMaxEnds 兼容继承分支；真机恒不触发该分支本身是 fixture 推断（guess）。
         if (rand() < 0.6) w.period_type = tiers[Math.floor(rand() * 3)]!
         wallets.push(w)
       }
@@ -569,9 +622,12 @@ describe('积分属性测试（固定种子 PRNG 10,000 轮）', () => {
       const tolerance = Math.max(0.01, tierTotal * 1e-4)
       const direct = detailTrusted && !truncated && (tierTotal <= 0 || activeSum > 0)
         && (Math.abs(activeSum - tierTotal) <= tolerance || Math.abs(activeSum + expiredSum - tierTotal) <= tolerance)
+      // C-L1：回退路径与 directHit 同口径——三档已扣过期（|activeSum - tierTotal| <= tolerance）时
+      // 不再重复扣 expiredSum；否则按 tierTotal - min(expiredSum, tierTotal) 保守扣减。
+      const fallbackDeduct = expiredSum > 0 && Math.abs(activeSum - tierTotal) > tolerance
       const expectedTotal = direct
         ? activeSum
-        : (expiredSum > 0 ? Math.max(0, tierTotal - Math.min(expiredSum, tierTotal)) : tierTotal)
+        : (fallbackDeduct ? Math.max(0, tierTotal - Math.min(expiredSum, tierTotal)) : tierTotal)
       // ② 各包 remaining 之和与对应路径期望余额守恒
       const activePkgSum = balance.packages.filter((p) => p.active).reduce((s, p) => s + p.remaining, 0)
       expect(Math.abs(balance.total - expectedTotal), 'total at iter ' + iter + ' direct=' + direct).toBeLessThan(0.01)
@@ -582,6 +638,11 @@ describe('积分属性测试（固定种子 PRNG 10,000 轮）', () => {
         if (p.active && p.deductionEndTime !== undefined) {
           expect(p.deductionEndTime, 'active pkg expired at iter ' + iter).toBeGreaterThan(realNow)
         }
+        // C-L3：expiryUnknown 与 deductionEndTime 两种到期表示互斥，绝不同时出现
+        expect(
+          !(p.expiryUnknown === true && p.deductionEndTime !== undefined),
+          'expiryUnknown xor deductionEndTime at iter ' + iter,
+        ).toBe(true)
       }
       if (!direct) {
         // 回退路径：有活跃钱包的档位必须继承其最大 deductionEndTime，绝不留 expiryUnknown；无活跃钱包的档位不得继承过期时刻
@@ -593,6 +654,8 @@ describe('积分属性测试（固定种子 PRNG 10,000 轮）', () => {
             expect(pkg.expiryUnknown, 'inherit expiryUnknown at iter ' + iter).toBeUndefined()
           } else {
             expect(pkg.deductionEndTime, 'no inherited end at iter ' + iter).toBeUndefined()
+            // C-L3：无继承到期时间时，回退包必须标 expiryUnknown（两种到期表示互斥的另一半）
+            expect(pkg.expiryUnknown, 'no end must mean expiryUnknown at iter ' + iter).toBe(true)
           }
         }
       }
@@ -601,6 +664,16 @@ describe('积分属性测试（固定种子 PRNG 10,000 轮）', () => {
 })
 
 describe('★ ⑥ expiryUnknown 包的折算口径（已接受取舍的锁定）', () => {
+  // C-L6：该 describe 同样读取真机夹具的绝对 valid_to（2027-01-01T00:00:00+08:00），
+  // 用与 fetchQwenworkBalanceDetailed 相同的假时钟避免跨零点后首钱包被算作过期。
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime('2026-12-31T12:00:00+08:00')
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   it('★★ 只有 expiryUnknown 的聚合档位包（无 deductionEndTime）⇒ qwenworkExpiry 返回 NEVER（可用、无临期），绝不剔除', async () => {
     const wallets = clone(walletsFixture) as any
     delete wallets.data.active_wallets

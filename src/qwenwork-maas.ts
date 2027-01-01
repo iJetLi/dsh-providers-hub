@@ -230,8 +230,6 @@ function extractErrorCode(text: string): string | undefined {
 interface CachedSession {
   credential: MaasSessionCredential
   mintedAtMs: number
-  /** 用于 invalidate 时与当前 T1 指纹匹配的辅助信息（可选） */
-  t1Fingerprint?: string
 }
 
 interface HostTokenInfo {
@@ -279,8 +277,12 @@ export class QwenworkMaasSessionBroker {
     const prefix = `${host.accountKey}:${sessionUuid}:`
     for (const key of [...this.cache.keys(), ...this.inflight.keys()]) {
       if (!key.startsWith(prefix) || key === keepKey) continue
-      // 仅清理非在途的过期/旧缓存键，避免打断其他仍引用旧 token 的在途调用
-      if (this.cache.has(key) && !this.inflight.has(key)) this.cache.delete(key)
+      // 仅清理非在途的过期/旧缓存键，避免打断其他仍引用旧 token 的在途调用；
+      // 旧键对应的代次条目一并回收（在途键的代次由 finally 在结束时回收）。
+      if (!this.inflight.has(key)) {
+        this.cache.delete(key)
+        this.generations.delete(key)
+      }
     }
   }
 
@@ -315,7 +317,12 @@ export class QwenworkMaasSessionBroker {
           return { ...entry.credential }
         })
         .finally(() => {
-          if (this.inflight.get(key) === task) this.inflight.delete(key)
+          if (this.inflight.get(key) === task) {
+            this.inflight.delete(key)
+            // 代次只对仍在途的键有意义：本任务结束且未落缓存（被 invalidate 抢先或失败）时回收代次条目，
+            // 防止 generations 随 T1 轮换/失效次数无界增长。
+            if (!this.cache.has(key)) this.generations.delete(key)
+          }
         })
 
       this.inflight.set(key, task)
@@ -456,7 +463,6 @@ export class QwenworkMaasSessionBroker {
 
     return {
       mintedAtMs: nowMs,
-      t1Fingerprint: sha256Hex(t1Token).slice(0, 16),
       credential: {
         accessToken,
         baseUrl,
@@ -511,8 +517,14 @@ export class QwenworkMaasSessionBroker {
     // 传入 accessToken 时，若缓存里没有或 token 不匹配，但当前在途请求可能代表已刷新 token，也不应打断在途。
     for (const key of new Set([...this.cache.keys(), ...this.inflight.keys()])) {
       if (!matches(key, this.cache.get(key))) continue
-      this.generations.set(key, (this.generations.get(key) ?? 0) + 1)
       this.cache.delete(key)
+      if (this.inflight.has(key)) {
+        // 在途任务仍在跑：递增代次阻止迟到结果写回共享缓存，代次由任务 finally 回收。
+        this.generations.set(key, (this.generations.get(key) ?? 0) + 1)
+      } else {
+        // 无在途任务：没有迟到结果需要拦截，直接删除代次条目避免只增不删。
+        this.generations.delete(key)
+      }
     }
   }
 }

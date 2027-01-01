@@ -8,7 +8,8 @@
  * - 逐钱包明细完整、非分页截断、到期时刻齐全且有效金额之和与三档之和在容差内时，
  *   且有效余额之和与三档之和（或三档扣除已过期钱包后的差额）在容差内对账一致时，
  *   才用明细生成带精确 `deductionEndTime` 的活跃包分布（`total` 取活跃明细之和 `activeSum`）；
- *   否则回退三档虚拟包并扣除已知的已过期金额（`total` 取扣减后金额，满足守恒不变量）。
+ *   否则回退三档虚拟包：若三档已扣过过期余额（`|activeSum - tierTotal| <= 容差`）则不再重复扣减，
+ *   否则按已过期金额保守扣减并夹紧到三档之和（`total` 取扣减后金额，满足守恒不变量）。
  * - 上游只给当前余额、不给初始总额 ⇒ 所有包一律 `totalKnown: false`。
  * - 辅助接口 `account-context` 仅在需要回退三档包时懒加载，用于取月度刷新参考日，
  *   失败静默降级；主路径（明细直接可用）只请求 `wallets`，不发任何辅助请求。
@@ -287,9 +288,9 @@ interface WalletScanResult {
  * - `detailTrusted === false` 的**回退路径**：只把 `expiredSum` 作为扣减项，
  *   不进 packages。
  *
- * ⚠️ 已知保守偏差（未改，留待真机定口径）：回退路径固定 `usableTotal = tierTotal - expiredSum`，
- * 而 `directHit` 同时接受「三档已扣过期」与「三档含过期」两种上游口径 ⇒ 若三档本身已扣过，
- * 回退会**重复扣减**（低估可用额度）。方向是保守（不会把过期算成可用），故先登记不修。
+ * 口径对齐（C-L1）：`directHit` 同时接受「三档已扣过期」与「三档含过期」两种上游口径；
+ * 回退路径与之同口径——三档已扣过期（`|activeSum - tierTotal| <= tolerance`）时不再扣 `expiredSum`，
+ * 否则按「三档含过期/未对账」保守扣减并把扣减量夹紧到 `tierTotal`，避免重复扣减。
  */
 function scanWallets(data: Record<string, unknown>, now: number): WalletScanResult | null {
   const dailyRaw = asRecord(data.daily_credits)?.total_balance
@@ -367,12 +368,16 @@ function buildFallbackBalance(
   monthlyRefreshMs: number | undefined,
   now: number,
 ): CreditBalance {
-  const { tiers, tierTotal, expiredSum, tierMaxEnds } = scan
+  const { tiers, tierTotal, expiredSum, activeSum, tierMaxEnds } = scan
   const packages = buildTierFallbackPackages(tiers, monthlyRefreshMs, now, tierMaxEnds)
-  const usableTotal = expiredSum > 0
+  // C-L1：与 directHit 同口径。三档本身已扣除过期钱包（|activeSum - tierTotal| <= tolerance）时
+  // 不能再扣一次 expiredSum；仅当三档含过期或对账不成立时才按 expiredSum 保守扣减（夹紧到 tierTotal）。
+  const tolerance = Math.max(0.01, tierTotal * 1e-4)
+  const tierExcludesExpired = Math.abs(activeSum - tierTotal) <= tolerance
+  const usableTotal = expiredSum > 0 && !tierExcludesExpired
     ? Math.max(0, tierTotal - Math.min(expiredSum, tierTotal))
     : tierTotal
-  if (expiredSum > 0 && packages.length > 0) {
+  if (expiredSum > 0 && usableTotal < tierTotal && packages.length > 0) {
     const originalSum = packages.reduce((s, p) => s + p.remaining, 0)
     let running = 0
     packages.forEach((p, i) => {
