@@ -100,7 +100,7 @@ import { fetchAgnescodeBalanceDetailed } from './agnescode-credits.js'
 import { AGNESCODE, AGNESCODE_INTL } from './agnescode-product.js'
 import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
 import { fetchQwenworkBalanceDetailed, fetchQwenworkDailyGrantNote } from './qwenwork-credits.js'
-import { createQwenworkTaskCheckin } from './qwenwork-tasks.js'
+import { createQwenworkTaskCheckin, qwenworkTodayStartMs } from './qwenwork-tasks.js'
 import type { QwenworkCredential } from './qwenwork.js'
 import { fetchTodayBalanceDetailed } from './today-credits.js'
 import { TODAY, TODAY_INTL } from './today-product.js'
@@ -396,6 +396,43 @@ async function runTraeLotteryForUi(credential: TraeCredential): Promise<string |
   } catch {
     // 抽奖的任何异常都不得上抛（见纪律 1）。
     return undefined
+  }
+}
+
+/**
+ * D2：千问办公 fetchStatus 短 TTL 缓存（仅缓存 fetchStatus 返回值，不缓存 claim）。
+ * 键：accountId + '|' + 东八区日期（零点戳派生，跨日自动失效）；
+ * TTL 28s（拍板区间 25–30s）；上限 200 键淘汰最旧；inflight 去重；返回 null 或异常不写缓存。
+ */
+const QWENWORK_STATUS_CACHE_TTL_MS = 28_000
+const QWENWORK_STATUS_CACHE_MAX_KEYS = 200
+const qwenworkStatusCache = new Map<string, { value: CheckinStatus; expiresAt: number; dayKey: string }>()
+const qwenworkStatusInflight = new Map<string, Promise<CheckinStatus | null>>()
+
+function qwenworkDayKey(nowMs: number): string {
+  return String(qwenworkTodayStartMs(nowMs))
+}
+
+function readQwenworkStatusCache(key: string, dayKey: string, nowMs: number): CheckinStatus | undefined {
+  const hit = qwenworkStatusCache.get(key)
+  if (hit === undefined) return undefined
+  if (hit.dayKey !== dayKey || nowMs >= hit.expiresAt) {
+    qwenworkStatusCache.delete(key)
+    return undefined
+  }
+  // 续到末尾保持 Map 插入序即「最近写入」序，供容量淘汰最旧使用
+  qwenworkStatusCache.delete(key)
+  qwenworkStatusCache.set(key, hit)
+  return hit.value
+}
+
+function writeQwenworkStatusCache(key: string, dayKey: string, value: CheckinStatus, nowMs: number): void {
+  if (qwenworkStatusCache.has(key)) qwenworkStatusCache.delete(key)
+  qwenworkStatusCache.set(key, { value, expiresAt: nowMs + QWENWORK_STATUS_CACHE_TTL_MS, dayKey })
+  while (qwenworkStatusCache.size > QWENWORK_STATUS_CACHE_MAX_KEYS) {
+    const oldestKey = qwenworkStatusCache.keys().next().value as string | undefined
+    if (oldestKey === undefined) break
+    qwenworkStatusCache.delete(oldestKey)
   }
 }
 
@@ -1514,30 +1551,57 @@ export function createProviderCredits(
       // 已提供只读 `fetchStatus` 预检今日额度（内部走 `status()`，绝不发 POST）；
       // 预检失败返回 null 时骨架自动回退内部 claim 判断。
       fetchStatus: async (credential, call) => {
-        try {
-          const prog = await createQwenworkTaskCheckin(
-            QWENWORK,
-            getChannelFetcher(QWENWORK.id, call?.accountId ?? ''),
-          ).status(credential as QwenworkCredential, { accountId: call?.accountId })
-          return {
-            active: prog.active,
-            todayCheckedIn: prog.coversToday,
-            streakDays: 0,
-            dailyCredit: 0,
-            todayCredit: 0,
-            isStreakDay: false,
-            totalCredits: 0,
-            checkinDates: [],
-            activityName: '千问办公每日任务',
-            themeName: '',
-            endTime: '',
-            ...(prog.taskProgress ? { taskProgress: prog.taskProgress } : {}),
-          }
-        } catch {
-          // 预检是只读增强，失败必须返回 null 让骨架继续走 claim 兜底；
-          // 若让 fetchStatus 抛错，外层 catch 会把账号直接判为 failed 而不签到。
-          return null
+        const nowMs = Date.now()
+        const accountId = typeof call?.accountId === 'string' ? call.accountId.trim() : ''
+        // 防御：调用方未传 accountId 时不读写缓存（否则所有匿名调用共享 '' 键会跨账号串 todayCheckedIn）。
+        if (accountId === '') {
+          try {
+            const prog = await createQwenworkTaskCheckin(QWENWORK, getChannelFetcher(QWENWORK.id, ''))
+              .status(credential as QwenworkCredential, { accountId: undefined })
+            return {
+              active: prog.active, todayCheckedIn: prog.coversToday, streakDays: 0, dailyCredit: 0, todayCredit: 0,
+              isStreakDay: false, totalCredits: 0, checkinDates: [], activityName: '千问办公每日任务', themeName: '', endTime: '',
+              ...(prog.taskProgress ? { taskProgress: prog.taskProgress } : {}),
+            }
+          } catch { return null }
         }
+        const dayKey = qwenworkDayKey(nowMs)
+        const cacheKey = accountId + '|' + dayKey
+        const cached = readQwenworkStatusCache(cacheKey, dayKey, nowMs)
+        if (cached !== undefined) return cached
+        const pending = qwenworkStatusInflight.get(cacheKey)
+        if (pending !== undefined) return pending
+        const task = (async (): Promise<CheckinStatus | null> => {
+          try {
+            const prog = await createQwenworkTaskCheckin(
+              QWENWORK,
+              getChannelFetcher(QWENWORK.id, call?.accountId ?? ''),
+            ).status(credential as QwenworkCredential, { accountId: call?.accountId })
+            const value: CheckinStatus = {
+              active: prog.active,
+              todayCheckedIn: prog.coversToday,
+              streakDays: 0,
+              dailyCredit: 0,
+              todayCredit: 0,
+              isStreakDay: false,
+              totalCredits: 0,
+              checkinDates: [],
+              activityName: '千问办公每日任务',
+              themeName: '',
+              endTime: '',
+              ...(prog.taskProgress ? { taskProgress: prog.taskProgress } : {}),
+            }
+            writeQwenworkStatusCache(cacheKey, dayKey, value, nowMs)
+            return value
+          } catch {
+            // 预检是只读增强，失败返回 null 让骨架回退 claim 兜底，且绝不写入缓存。
+            return null
+          } finally {
+            qwenworkStatusInflight.delete(cacheKey)
+          }
+        })()
+        qwenworkStatusInflight.set(cacheKey, task)
+        return task
       },
       claim: (credential, entry) =>
         createQwenworkTaskCheckin(QWENWORK, getChannelFetcher(QWENWORK.id, entry.id)).claim(

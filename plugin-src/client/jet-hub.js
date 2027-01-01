@@ -6293,7 +6293,8 @@ function ProviderPanel({
            */
           const serverFull = outcome.taskProgress.serverQuotaFull === true ? '（服务端确认满额）' : '';
           const action = outcome.actionRequired === true ? '（需去官方客户端完成）' : '';
-          details.push(`${item.nickname || item.accountId}：今日任务 ${shownDone}/3${serverFull}${action}`);
+          const quota = typeof outcome.taskProgress.dailyQuota === 'number' && Number.isInteger(outcome.taskProgress.dailyQuota) && outcome.taskProgress.dailyQuota > 0 ? outcome.taskProgress.dailyQuota : 3;
+          details.push(`${item.nickname || item.accountId}：今日任务 ${shownDone}/${quota}${serverFull}${action}`);
         }
       }
       // 成长中心任务明细（仅 supportsGrowthTasks 时后端才返回 growth）。
@@ -7299,11 +7300,6 @@ function ProviderPanel({
       const res = await rpcCall('account.create',
         // ⚠ 各 provider 的专属参数各占独立位置参数，不可合并 —— 载荷字段不同，合并会静默串台。
         buildCreateAccountPayload(provider, zcodeProvider, accioRegion, astudioLoginMethod, autoclawMode, qwenworkMode, qwenworkPat));
-      // 千问办公弹窗无论成败都已关闭，重置本次选择避免下次打开残留。
-      if (qwenworkDialog) {
-        setQwenworkMode('web');
-        setQwenworkPat('');
-      }
       accountId = res.accountId;
       loginUrl = res.loginUrl;
       console.log('[jet-hub] account.create ok, provider =', provider, ', accountId =', accountId);
@@ -7403,14 +7399,23 @@ function ProviderPanel({
         //    改为展示「已打开浏览器 + 可点击重开授权页」兜底链接，并照常走下方轮询。
         if (qwenworkDialog) {
           setLoginUrlForManual(loginUrl);
-          setLoginManualMode(false);
           setLoginLinkCopied(null);
           skipClientOpen = true;
-          setProbeNotice({
-            tone: 'ok',
-            text: '已为你打开浏览器授权页；若未自动打开或窗口被拦截，可点下方链接重开授权页。',
-            details: [],
-          });
+          if (res.browserOpened === false) {
+            setLoginManualMode(true);
+            setProbeNotice({
+              tone: 'warn',
+              text: '浏览器未自动打开（已关闭自动打开或未唤起成功），请手动点击或复制下方链接完成授权。',
+              details: [],
+            });
+          } else {
+            setLoginManualMode(false);
+            setProbeNotice({
+              tone: 'ok',
+              text: '已为你打开浏览器授权页；若未自动打开或窗口被拦截，可点下方链接重开授权页。',
+              details: [],
+            });
+          }
         } else if (!loginAutoOpenEnabled()) {
           const manualUrl = typeof res.forcedLoginUrl === 'string' && res.forcedLoginUrl.length > 0
             ? res.forcedLoginUrl
@@ -7553,6 +7558,11 @@ function ProviderPanel({
       setError('新建账号失败：' + (caught?.message || '未知错误'));
       setPhase('error');
     } finally {
+      // 千问办公无论 RPC 成败都在此清理本次选择，避免失败路径残留 PAT / mode。
+      if (qwenworkDialog) {
+        setQwenworkMode('web');
+        setQwenworkPat('');
+      }
       // ⚠ 只在**没有**轮询在跑时释放「新建中」。登录未完成期间按钮必须保持禁用，
       // 否则用户再点一次就是「叠加第二个轮询 + 宿主再插一条占位账号」的缺陷。
       if (pollRef.current === 0) setCreating(false);

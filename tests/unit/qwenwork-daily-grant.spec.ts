@@ -5,7 +5,8 @@ import { collectClaimResults, JET_HUB_API_PATH, registerJetHubRpc } from '../../
 import { createProviderCredits } from '../../src/provider-credits.js'
 import { QWENWORK } from '../../src/qwenwork-product.js'
 import * as channelHttpClient from '../../src/channel-http-client.js'
-import type { ClaimOutcome } from '../../src/credits.js'
+import type { CheckinStatus, ClaimOutcome } from '../../src/credits.js'
+import type { RpcCreditsClaimAccountResult } from '../../src/types.js'
 
 // React 替身：捕获元素树以便提取可见文本节点（照抄 credit-balance-row-render.spec.ts 思路）
 const reactStub = {
@@ -341,4 +342,170 @@ describe('千问每日赠送积分双出口（issue #363）', () => {
       }
     })
   })
+
+  describe('D2 短 TTL 缓存与 D5 契约字段（簇 E）', () => {
+    const listUrlPart = '/api/marketing/v1/campaigns/task-center/tasks'
+    // 东八区 2027-01-02 12:00:00（避开午夜边界，用 fake timers 精确推进）
+    const dayStartUtcMs = Date.UTC(2027, 0, 2, 4, 0, 0)
+    const quotaFullBody = { daily_limit_reached: true, tasks: [] }
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    function mockListFetch(impl?: (accountHint: string, callIdx: number) => Response) {
+      let count = 0
+      const fn = vi.fn(async (input: unknown, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input)
+        if (!url.includes(listUrlPart)) throw new Error('unexpected non-list URL: ' + url)
+        count += 1
+        const headers = new Headers(init?.headers as HeadersInit)
+        const auth = headers.get('Authorization') ?? ''
+        if (impl) return impl(auth, count)
+        return jsonResponse(quotaFullBody)
+      })
+      vi.stubGlobal('fetch', fn)
+      return { fn, count: () => count }
+    }
+
+    it('D2 防御：fetchStatus 未传 accountId 时不读写共享缓存（两次调用各自发列表请求）', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(dayStartUtcMs + 1_000)
+      const { count } = mockListFetch()
+      const impl = createProviderCredits()['qwenwork'] as any
+      const cred = { access_token: 'tok' }
+      const r1 = await impl.fetchStatus(cred, {})
+      const r2 = await impl.fetchStatus(cred, {})
+      expect(r1).not.toBeNull()
+      expect(r2).not.toBeNull()
+      expect(count()).toBe(2)
+    })
+
+    it('D2: 同账号同日内 TTL 内重复 fetchStatus 只发一次列表 GET，返回非 null 带 dailyQuota', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(dayStartUtcMs)
+      const { count } = mockListFetch()
+      const impl = createProviderCredits()['qwenwork']
+      const acct = 'qw-cache-acct-same-' + Date.now()
+      const cred = { access_token: 't-cache-same' }
+
+      const r1 = await impl.fetchStatus!(cred, { accountId: acct } as never)
+      const r2 = await impl.fetchStatus!(cred, { accountId: acct } as never)
+      expect(r1).not.toBeNull()
+      expect(r1!.taskProgress?.dailyQuota).toBe(3)
+      expect(r2).toEqual(r1)
+      expect(count()).toBe(1)
+    })
+
+    it('D2: 同键并发 fetchStatus 共享一次 inflight 请求', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(dayStartUtcMs)
+      const { count } = mockListFetch()
+      const impl = createProviderCredits()['qwenwork']
+      const acct = 'qw-cache-acct-concurrent'
+      const results = await Promise.all([
+        impl.fetchStatus!({ access_token: 't-conc' }, { accountId: acct } as never),
+        impl.fetchStatus!({ access_token: 't-conc' }, { accountId: acct } as never),
+      ])
+      expect(results[0]).not.toBeNull()
+      expect(results[1]).toEqual(results[0])
+      expect(count()).toBe(1)
+    })
+
+    it('D2: 跨账号隔离，不同 accountId 不共享缓存', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(dayStartUtcMs)
+      const { count } = mockListFetch((auth) => {
+        const isA = auth === 'Bearer t-cache-A'
+        return jsonResponse({ ...quotaFullBody, marker: isA ? 'A' : 'B' })
+      })
+      const impl = createProviderCredits()['qwenwork']
+      await impl.fetchStatus!({ access_token: 't-cache-A' }, { accountId: 'qw-cache-cross-A' } as never)
+      await impl.fetchStatus!({ access_token: 't-cache-B' }, { accountId: 'qw-cache-cross-B' } as never)
+      expect(count()).toBe(2)
+    })
+
+    it('D2: 东八区跨日（零点前缓存、零点后重查）不命中缓存', async () => {
+      // 东八区 2027-01-02 23:59:50 UTC 为 15:59:50Z
+      vi.useFakeTimers({ toFake: ['Date'] })
+      const utcDay = Date.UTC(2027, 0, 2)
+      vi.setSystemTime(utcDay - 8 * 3600_000 + 23 * 3600_000 + 59 * 60_000 + 50_000)
+      const { count } = mockListFetch()
+      const impl = createProviderCredits()['qwenwork']
+      const cred = { access_token: 't-cross-day' }
+      const acct = 'qw-cache-cross-day'
+      await impl.fetchStatus!(cred, { accountId: acct } as never)
+      // 10 秒后已过东八区零点 23:59:50 + 10s = 次日 00:00:00（TTL 28s 内，故唯一失效原因是跨日）
+      vi.setSystemTime(Date.now() + 10_000)
+      await impl.fetchStatus!(cred, { accountId: acct } as never)
+      expect(count()).toBe(2)
+    })
+
+    it('D2: TTL 过期后重新查询列表', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(dayStartUtcMs)
+      const { count } = mockListFetch()
+      const impl = createProviderCredits()['qwenwork']
+      const cred = { access_token: 't-ttl' }
+      const acct = 'qw-cache-ttl-expire'
+      await impl.fetchStatus!(cred, { accountId: acct } as never)
+      await impl.fetchStatus!(cred, { accountId: acct } as never)
+      expect(count()).toBe(1)
+      vi.advanceTimersByTime(31_000)
+      await impl.fetchStatus!(cred, { accountId: acct } as never)
+      expect(count()).toBe(2)
+    })
+
+    it('D2: 预检失败（返回 null）不写入缓存，下次立即重试', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(dayStartUtcMs)
+      const { fn, count } = mockListFetch()
+      fn.mockImplementationOnce(async () => { throw new Error('network down') })
+      const impl = createProviderCredits()['qwenwork']
+      const cred = { access_token: 't-fail' }
+      const acct = 'qw-cache-fail'
+      expect(await impl.fetchStatus!(cred, { accountId: acct } as never)).toBeNull()
+      expect(await impl.fetchStatus!(cred, { accountId: acct } as never)).not.toBeNull()
+      expect(fn.mock.calls.length).toBe(2)
+    })
+
+    it('D2: 返回 null 缓存为对象不缓存（只缓存非空结果）且容量上限不抛错', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(dayStartUtcMs)
+      const { count } = mockListFetch()
+      const impl = createProviderCredits()['qwenwork']
+      for (let i = 0; i < 210; i += 1) {
+        const r = await impl.fetchStatus!({ access_token: 't-cap' }, { accountId: 'qw-cache-cap-' + i } as never)
+        expect(r).not.toBeNull()
+      }
+      expect(count()).toBe(210)
+    })
+
+    it('D2: claim 的 ClaimOutcome 与 afterClaimNote 的 outcome 门控不受缓存改变', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(dayStartUtcMs)
+      mockListFetch()
+      const impl = createProviderCredits()['qwenwork']
+      const outcome = await impl.claim!({ access_token: 't-claim-shape' }, { id: 'qw-claim-shape' } as never, { accountId: 'qw-claim-shape' } as never)
+      expect(outcome.kind).toBe('already-claimed')
+      expect('taskProgress' in outcome).toBe(true)
+    })
+
+    it('D5: collectClaimResults 产出的结果行带 provider，兼容老宿主 undefined 类型', async () => {
+      const impl: NonNullable<ReturnType<typeof createProviderCredits>[string]> = {
+        fetchStatus: async (): Promise<CheckinStatus> => ({
+          active: true, todayCheckedIn: true, streakDays: 0, dailyCredit: 0, todayCredit: 0,
+          isStreakDay: false, totalCredits: 0, checkinDates: [], activityName: '', themeName: '', endTime: '',
+        }),
+        claim: async () => ({ kind: 'already-claimed', message: '已领' }),
+        precheckStatus: true,
+      }
+      const res = await collectClaimResults([accountEntry], { id: 'qwenwork' } as never, claimDepsWith(impl) as never)
+      const row: RpcCreditsClaimAccountResult = res.results[0]!
+      expect(row.provider).toBe('qwenwork')
+      const legacyRow: RpcCreditsClaimAccountResult = { accountId: 'a', nickname: 'n', outcome: { kind: 'claimed' } }
+      expect(legacyRow.provider).toBeUndefined()
+    })
+  })
+
 })

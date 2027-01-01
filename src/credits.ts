@@ -120,6 +120,8 @@ export interface TaskProgressInfo {
    * 服务端显式满额信号为 true；仅本地计数达参考上限时 quotaFull 为 true 而 serverQuotaFull 不为 true。
    */
   readonly serverQuotaFull?: boolean
+  /** 参考每日上限（缺省由前端回落到 3，兼容老宿主未下发该字段）。 */
+  readonly dailyQuota?: number
 }
 
 /** 签到活动状态（字段名已转为 camelCase）。 */

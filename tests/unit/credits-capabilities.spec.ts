@@ -1017,4 +1017,31 @@ describe('qwenworkintl 能力位（issue #363）', () => {
     expect(supportsDailyCheckin('qwenworkintl')).toBe(false)
     expect(supportsCreditBalance('qwenworkintl')).toBe(true)
   })
+
+  it('E-L8: qwenwork / qwenworkintl 成对同构——能力表与宿主实现（余额 / 签到 / 预检 / afterClaimNote）成对', () => {
+    const table = createProviderCredits()
+    // 双站余额能力成对：两站能力位均为 balance:true，且宿主两站都注册 fetchBalanceDetailed
+    for (const id of ['qwenwork', 'qwenworkintl'] as const) {
+      expect(CREDITS_CAPABILITIES[id]).toEqual({ balance: true, dailyCheckin: id === 'qwenwork' })
+      expect(table[id]?.fetchBalanceDetailed).toBeTypeOf('function')
+    }
+    // 国内站成对：dailyCheckin:true ⟺ claim + fetchStatus + precheckStatus + afterClaimNote 全部就位
+    const cn = table.qwenwork
+    expect(supportsDailyCheckin('qwenwork')).toBe(true)
+    expect(cn?.claim).toBeTypeOf('function')
+    expect(cn?.fetchStatus).toBeTypeOf('function')
+    expect(cn?.precheckStatus).toBe(true)
+    expect(cn?.afterClaimNote).toBeTypeOf('function')
+    // 国际站成对：dailyCheckin:false ⟺ claim / fetchStatus / precheckStatus / afterClaimNote 全部缺席
+    const intl = table.qwenworkintl
+    expect(supportsDailyCheckin('qwenworkintl')).toBe(false)
+    expect(intl?.claim).toBeUndefined()
+    expect(intl?.fetchStatus).toBeUndefined()
+    expect(intl?.precheckStatus).toBeUndefined()
+    expect(intl?.afterClaimNote).toBeUndefined()
+    // checkinProviders 与国内站能力表一致：含 qwenwork、不含 qwenworkintl
+    const list = checkinProviders()
+    expect(list.includes('qwenwork')).toBe(true)
+    expect(list.includes('qwenworkintl')).toBe(false)
+  })
 })

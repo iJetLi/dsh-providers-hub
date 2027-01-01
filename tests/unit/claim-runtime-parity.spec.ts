@@ -1306,7 +1306,7 @@ describe('★ 千问国内站 qwenwork precheckStatus 为 true 时具备 fetchSt
     }))
     for (const id of ['qwenwork']) {
       const credits = runtimeOf(id)?.credits
-      const result = await credits!.fetchStatus!({ access_token: 't-' + id }, { accountId: id } as never)
+      const result = await credits!.fetchStatus!({ access_token: 't-' + id }, { accountId: id + '-srv-full' } as never)
       expect(result, id + ' fetchStatus 不应为 null').not.toBeNull()
       expect(result!.todayCheckedIn, id).toBe(true)
       expect(result!.taskProgress?.quotaFull, id).toBe(true)
@@ -1344,7 +1344,7 @@ describe('★ 千问国内站 qwenwork precheckStatus 为 true 时具备 fetchSt
     })
     for (const id of ['qwenwork']) {
       const credits = runtimeOf(id)?.credits
-      const result = await credits!.fetchStatus!({ access_token: 't-' + id }, { accountId: id } as never)
+      const result = await credits!.fetchStatus!({ access_token: 't-' + id }, { accountId: id + '-local-3' } as never)
       expect(result, id + ' fetchStatus 不应为 null').not.toBeNull()
       expect(result!.todayCheckedIn, id + ' 本地兜底：达阈值且无可执行任务 ⇒ 应拦截（避免每轮白跑 claim）').toBe(true)
       expect(result!.taskProgress?.doneToday, id).toBe(3)
@@ -1423,6 +1423,40 @@ describe('★ 千问国内站 qwenwork precheckStatus 为 true 时具备 fetchSt
     const outcome = res.results[0]?.outcome
     expect(outcome?.kind).toBe('already-claimed')
     expect(outcome?.actionRequired).toBe(true)
+  })
+
+  it('D5: credits.claimAll 通用查表分支结果行带 provider 字段', async () => {
+    const { call, pool, credentials } = makeRpc({
+      buddy: {
+        claim: async () => ({ kind: 'claimed', credit: 50, streakDays: 1, isStreakDay: false }),
+      } as never,
+    })
+    await seed(pool, 'buddy', 'buddy-d5-1', 'BUDDY_ACCOUNT_D5SPEC')
+    await credentials.set('BUDDY_ACCOUNT_D5SPEC', JSON.stringify({ access_token: 'at-buddy-d5' }))
+    vi.stubGlobal('fetch', async () => { throw new Error('哨兵替身不该发网络请求') })
+    const result = await call('credits.claimAll', { provider: 'buddy' })
+    expect(result.ok).toBe(true)
+    expect(result.value.results).toHaveLength(1)
+    expect(result.value.results[0].provider).toBe('buddy')
+  })
+
+  it('D5: credits.claimAll 的 ZCode 特例展开分支结果行也带 provider 字段', async () => {
+    const { call, pool, credentials } = makeRpc(undefined, {
+      ...emptyAuths(),
+      zcode: {
+        claimDailyFor: async () => [
+          { kind: 'claimed', credit: 11, streakDays: 0, isStreakDay: false },
+        ],
+        mintCaptcha: async () => 'param-sentinel',
+      },
+    })
+    await seed(pool, 'zcode', 'z-d5-1', 'ZCODE_ACCOUNT_D5SPEC')
+    await credentials.set('ZCODE_ACCOUNT_D5SPEC', JSON.stringify({ zcode_jwt: 'jwt-d5', user_id: 'uid-d5', device_mid: 'mid-d5' }))
+    vi.stubGlobal('fetch', async () => { throw new Error('哨兵替身不该发网络请求') })
+    const result = await call('credits.claimAll', { provider: 'zcode' })
+    expect(result.ok).toBe(true)
+    expect(result.value.results).toHaveLength(1)
+    expect(result.value.results[0].provider).toBe('zcode')
   })
 
   it('★ qwenworkintl 不声明签到也不注册 claim/fetchStatus（issue #363）', async () => {

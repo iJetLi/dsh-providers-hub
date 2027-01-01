@@ -253,4 +253,32 @@ describe('★ 千问 account.create / login.poll / account.delete 接线', () =>
     expect(creds.store.has(ref)).toBe(false)
     expect(pool.findAccount('qwen-del')).toBeUndefined()
   })
+
+  it('E-L4/E-L5: qwenworkMode 未知或死别名（local-browser/desktop/magpie-import/bogus）且无 PAT 时统一回落 web', async () => {
+    for (const badMode of ['local-browser', 'desktop', 'magpie-import', 'bogus']) {
+      const { call, flows, auth } = setup()
+      const localSpy = vi.spyOn(auth, 'importDesktopLogin')
+      const res = await call('account.create', { provider: 'qwenwork', qwenworkMode: badMode })
+      expect(res.ok).toBe(true)
+      // 走网页授权分支：启动 startLogin（flows 增加 1），绝不进 importDesktopLogin（local）
+      expect(flows, badMode + ' 应走网页授权 startLogin').toHaveLength(1)
+      expect(localSpy).not.toHaveBeenCalled()
+      expect(res.value).toHaveProperty('browserOpened')
+      localSpy.mockRestore()
+    }
+  })
+
+  it('E-L4: 标准 local 走 importDesktopLogin，pat 或显式 patValue 优先走 PAT', async () => {
+    const { call, flows, auth } = setup()
+    vi.spyOn(auth, 'importDesktopLogin').mockResolvedValue(makeCred({ user_id: 'u-local-std' }))
+    const localRes = await call('account.create', { provider: 'qwenwork', qwenworkMode: 'local' })
+    expect(localRes.ok).toBe(true)
+    expect(auth.importDesktopLogin).toHaveBeenCalledTimes(1)
+    expect(flows).toHaveLength(0)
+
+    const patRes = await call('account.create', { provider: 'qwenwork', qwenworkMode: 'local', pat: 'pat-override-1' })
+    expect(patRes.ok).toBe(false) // mock fetch 抛错 ⇒ 证明进入了 loginWithPat 而非 local
+    expect(auth.importDesktopLogin).toHaveBeenCalledTimes(1)
+    expect(flows).toHaveLength(0)
+  })
 })
