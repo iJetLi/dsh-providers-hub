@@ -1758,6 +1758,12 @@ function CreditBalanceRow({ balance, error, loading, windowDays, imminentDays, p
         hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
       }).format(balance.dailyGrantExpiresAt) + ' 到期'
     : null;
+  // 每日登录赠送积分到账附注（issue #363）：必须在 lineText 之前声明，严防 const TDZ。
+  // 按字段非空判断、不按 provider 硬编码（Spec 4.2：与 balance.usage 等通用附注字段同处理方式）；
+  // 空/undefined 不产生任何分隔符；子元素不挂 title，由父级 hoverTitle 统一承载。
+  const qwenworkGrantNote = typeof balance.dailyGrantNote === 'string' && balance.dailyGrantNote !== ''
+    ? balance.dailyGrantNote
+    : undefined;
   const lineText = [
     mainText,
     dailyGrantExpiry,
@@ -1765,6 +1771,7 @@ function CreditBalanceRow({ balance, error, loading, windowDays, imminentDays, p
     poolSplitText,
     namedPoolText,
     accioResetNote,
+    qwenworkGrantNote,
     !poolSplitText && expiryParts.length > 0
       ? expiryParts
         .map((part) => (part.countdown === undefined ? part.text : `${part.text}（${part.countdown}）`))
@@ -1881,6 +1888,9 @@ function CreditBalanceRow({ balance, error, loading, windowDays, imminentDays, p
           // ⚠️ **不能**在这里再挂 title（见 hoverTitle 上方「子元素 title 会抢走
           //    父级 title」的注释）。说明文字已并入 hoverTitle。
         }, accioResetNote)
+      : null,
+    qwenworkGrantNote !== undefined
+      ? React.createElement('span', { className: 'dim-jh-creditPools' }, qwenworkGrantNote)
       : null,
     // 两个 buddy + TRAE + LobsterAI：按「会不会近期作废」分桶，与选号判据同一套规则。
     // 这条也解释了「锁定永久积分后为什么没有可用账号」——临时桶是 0。

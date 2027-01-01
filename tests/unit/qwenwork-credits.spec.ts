@@ -4,6 +4,11 @@ import { describe, expect, it, vi } from 'vitest'
 import type { CreditBalance } from '../../src/credits.js'
 import {
   fetchQwenworkBalanceDetailed,
+  fetchQwenworkDailyGrantNote,
+  QWENWORK_DAILY_GRANT_CREDITED_NOTE,
+  QWENWORK_DAILY_GRANT_MIN,
+  QWENWORK_DAILY_GRANT_PENDING_NOTE,
+  qwenworkDailyGrantNoteOf,
   type QwenworkCreditsProductLike,
   type QwenworkTokenCredentialLike,
 } from '../../src/qwenwork-credits.js'
@@ -637,5 +642,153 @@ describe('★ ⑥ expiryUnknown 包的折算口径（已接受取舍的锁定）
     )
     expect(expiry).toBe(Date.parse('2027-01-01T00:00:00+08:00'))
     expect(Number.isFinite(expiry)).toBe(true)
+  })
+})
+
+describe('每日登录赠送积分判据（issue #363，按主理人拍板原文）', () => {
+  it('QWENWORK_DAILY_GRANT_MIN 为 100，阈值 >= 100 走已到账、< 100 走未到账', () => {
+    expect(QWENWORK_DAILY_GRANT_MIN).toBe(100)
+    expect(QWENWORK_DAILY_GRANT_CREDITED_NOTE).toBe('今日登录赠送已到账 ✓')
+    expect(QWENWORK_DAILY_GRANT_PENDING_NOTE).toBe('今日登录赠送未到账（登录或 00:00 服务端补发）')
+    expect(qwenworkDailyGrantNoteOf(100)).toBe(QWENWORK_DAILY_GRANT_CREDITED_NOTE)
+    expect(qwenworkDailyGrantNoteOf(135.2)).toBe(QWENWORK_DAILY_GRANT_CREDITED_NOTE)
+    for (const v of [99.9, 0, -5, 10]) {
+      expect(qwenworkDailyGrantNoteOf(v)).toBe(QWENWORK_DAILY_GRANT_PENDING_NOTE)
+    }
+    // 200 轮 [0, 200) 随机属性：< 100 一律未到账文案，>= 100 一律已到账文案
+    for (let i = 0; i < 200; i++) {
+      const n = Math.random() * 200
+      expect(qwenworkDailyGrantNoteOf(n)).toBe(
+        n >= QWENWORK_DAILY_GRANT_MIN ? QWENWORK_DAILY_GRANT_CREDITED_NOTE : QWENWORK_DAILY_GRANT_PENDING_NOTE,
+      )
+    }
+  })
+
+  it('fetchQwenworkDailyGrantNote 只发 1 次 GET wallets，余额达标返回已到账文案、不足返回未到账文案', async () => {
+    const fetcher = makeFetcher((url, init) => {
+      expect(url).toContain('/api/v1/adapter/user/wallets')
+      expect(init?.method).toBe('GET')
+      return jsonResponse({ code: 'ok', data: { daily_credits: { total_balance: 120 } } })
+    })
+    const note = await fetchQwenworkDailyGrantNote(product, credential, fetcher)
+    expect(note).toBe(QWENWORK_DAILY_GRANT_CREDITED_NOTE)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    const calledUrl = String((fetcher as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] ?? '')
+    expect(calledUrl).toBe(product.gatewayBaseUrl.replace(/\/+$/, '') + '/api/v1/adapter/user/wallets')
+
+    const low = await fetchQwenworkDailyGrantNote(
+      product,
+      credential,
+      makeFetcher(() => jsonResponse({ code: 'ok', data: { daily_credits: { total_balance: 30 } } })),
+    )
+    expect(low).toBe(QWENWORK_DAILY_GRANT_PENDING_NOTE)
+  })
+
+  it('fetchQwenworkDailyGrantNote 缺失/非法/HTTP 500/业务码非 ok/网络抛错/无 token 一律 undefined 不抛', async () => {
+    const missing = await fetchQwenworkDailyGrantNote(
+      product,
+      credential,
+      makeFetcher(() => jsonResponse({ code: 'ok', data: { daily_credits: { total_balance: '100' } } })),
+    )
+    expect(missing).toBeUndefined()
+
+    const http500 = await fetchQwenworkDailyGrantNote(
+      product,
+      credential,
+      makeFetcher(() => jsonResponse({ code: 'ok', data: { daily_credits: { total_balance: 200 } } }, 500)),
+    )
+    expect(http500).toBeUndefined()
+
+    const badCode = await fetchQwenworkDailyGrantNote(
+      product,
+      credential,
+      makeFetcher(() => jsonResponse({ code: 'quota_service_unavailable', data: { daily_credits: { total_balance: 200 } } })),
+    )
+    expect(badCode).toBeUndefined()
+
+    const rejected = await fetchQwenworkDailyGrantNote(
+      product,
+      credential,
+      makeFetcher(() => { throw new Error('network down') }),
+    )
+    expect(rejected).toBeUndefined()
+
+    const fetcher = makeFetcher(() => jsonResponse({ code: 'ok' }))
+    expect(await fetchQwenworkDailyGrantNote(product, { access_token: '' }, fetcher)).toBeUndefined()
+    expect(fetcher).not.toHaveBeenCalled()
+  })
+
+  // 构造可稳定命中 directHit 的三档钱包：逐钱包明细只有 1 个未来到期的包，金额等于三档之和
+  function directHitWallets(dailyBalance: number): Record<string, unknown> {
+    return {
+      code: 'ok',
+      data: {
+        daily_credits: { total_balance: dailyBalance },
+        monthly_credits: { total_balance: 0 },
+        longterm_credits: { total_balance: 0 },
+        active_wallets: {
+          total: 1,
+          wallets: [{ balance: dailyBalance, valid_to: new Date(Date.now() + 5 * 86400_000).toISOString() }],
+        },
+      },
+    }
+  }
+
+  // 清空逐钱包明细迫使走末尾回退三档分支（tierTotal > 0 且无活跃包 ⇒ nonEmptyOk=false）
+  function fallbackWallets(dailyBalance: number): Record<string, unknown> {
+    const w = clone(walletsFixture) as any
+    w.data.daily_credits.total_balance = dailyBalance
+    w.data.active_wallets = { total: 0, wallets: [], page_size: 20, page_number: 1 }
+    return w
+  }
+
+  it('fetchQwenworkBalanceDetailed 在 directHit 分支填 dailyGrantNote（达标已到账、不足未到账）', async () => {
+    const hit = await fetchQwenworkBalanceDetailed(product, credential, defaultFetcherFor(directHitWallets(150)))
+    expect(hit.error).toBeUndefined()
+    // 单包明细直返（包名非三档虚拟包）证明确实走了 directHit
+    expect(hit.balance?.packages).toHaveLength(1)
+    expect(hit.balance?.packages[0]?.name).toContain('积分钱包')
+    expect(hit.balance?.dailyGrantNote).toBe(QWENWORK_DAILY_GRANT_CREDITED_NOTE)
+
+    const miss = await fetchQwenworkBalanceDetailed(product, credential, defaultFetcherFor(directHitWallets(10)))
+    expect(miss.balance).not.toBeNull()
+    expect(miss.balance?.dailyGrantNote).toBe(QWENWORK_DAILY_GRANT_PENDING_NOTE)
+  })
+
+  it('fetchQwenworkBalanceDetailed 在回退分支及真机 fixture 上也填 dailyGrantNote', async () => {
+    const fb = await fetchQwenworkBalanceDetailed(product, credential, defaultFetcherFor(fallbackWallets(150)))
+    expect(fb.error).toBeUndefined()
+    expect(fb.balance?.dailyGrantNote).toBe(QWENWORK_DAILY_GRANT_CREDITED_NOTE)
+
+    const fbLow = await fetchQwenworkBalanceDetailed(product, credential, defaultFetcherFor(fallbackWallets(10)))
+    expect(fbLow.balance).not.toBeNull()
+    expect(fbLow.balance?.dailyGrantNote).toBe(QWENWORK_DAILY_GRANT_PENDING_NOTE)
+
+    // 直接照抄现有 walletsFixture 只改 daily_credits.total_balance
+    const fx150 = clone(walletsFixture) as any
+    fx150.data.daily_credits.total_balance = 150
+    const r150 = await fetchQwenworkBalanceDetailed(product, credential, defaultFetcherFor(fx150))
+    expect(r150.balance).not.toBeNull()
+    expect(r150.balance?.dailyGrantNote).toBe(QWENWORK_DAILY_GRANT_CREDITED_NOTE)
+
+    const fx10 = clone(walletsFixture) as any
+    fx10.data.daily_credits.total_balance = 10
+    const r10 = await fetchQwenworkBalanceDetailed(product, credential, defaultFetcherFor(fx10))
+    expect(r10.balance).not.toBeNull()
+    expect(r10.balance?.dailyGrantNote).toBe(QWENWORK_DAILY_GRANT_PENDING_NOTE)
+  })
+
+  it('M-3c 非数值防御：daily_credits.total_balance 为字符串 100 时 dailyGrantNote 为 undefined（缺失按 0 处理）', async () => {
+    const fxStr = clone(walletsFixture) as any
+    fxStr.data.daily_credits.total_balance = '100'
+    const rStr = await fetchQwenworkBalanceDetailed(product, credential, defaultFetcherFor(fxStr))
+    expect(rStr.balance).not.toBeNull()
+    expect(rStr.balance?.dailyGrantNote).toBe(QWENWORK_DAILY_GRANT_PENDING_NOTE)
+    // 缺失 daily_credits 也按 0 处理
+    const fxAbsent = clone(walletsFixture) as any
+    delete fxAbsent.data.daily_credits
+    const rAbsent = await fetchQwenworkBalanceDetailed(product, credential, defaultFetcherFor(fxAbsent))
+    expect(rAbsent.balance).not.toBeNull()
+    expect(rAbsent.balance?.dailyGrantNote).toBe(QWENWORK_DAILY_GRANT_PENDING_NOTE)
   })
 })

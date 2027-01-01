@@ -476,6 +476,8 @@ export interface CreditBalance {
   expiredTotal: number
   /** 日奖励发放记录中最近的到期时刻（毫秒），仅用于展示，不表示该批魔粒仍有余额。 */
   dailyGrantExpiresAt?: number
+  /** 每日登录赠送积分到账附注（纯展示字段，无额外请求）。 */
+  dailyGrantNote?: string
   /**
    * `total` 中**即将到期**的额度（可选；`undefined` = 上游未下发该口径）。
    *

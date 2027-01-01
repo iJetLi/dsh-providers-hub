@@ -36,6 +36,45 @@ export interface QwenworkTokenCredentialLike {
 const WALLETS_PATH = '/api/v1/adapter/user/wallets'
 const ACCOUNT_CONTEXT_PATH = '/api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing'
 
+/** 每日登录赠送积分「已到账」判据门槛（issue #363 主理人拍板：每日赠送池余额 >= 100）。 */
+export const QWENWORK_DAILY_GRANT_MIN = 100
+
+/** 每日登录赠送已到账文案（issue #363 主理人拍板原文）。 */
+export const QWENWORK_DAILY_GRANT_CREDITED_NOTE = '今日登录赠送已到账 ✓'
+
+/** 每日登录赠送未到账文案（issue #363 主理人拍板原文）。 */
+export const QWENWORK_DAILY_GRANT_PENDING_NOTE = '今日登录赠送未到账（登录或 00:00 服务端补发）'
+
+/** 纯判据：每日赠送池余额 >= 门槛返回已到账文案，否则返回未到账文案。 */
+export function qwenworkDailyGrantNoteOf(dailyBalance: number): string {
+  return dailyBalance >= QWENWORK_DAILY_GRANT_MIN ? QWENWORK_DAILY_GRANT_CREDITED_NOTE : QWENWORK_DAILY_GRANT_PENDING_NOTE
+}
+
+/**
+ * 只读查询每日赠送积分池余额并给出到账判据（供签到收尾 afterClaimNote 复用）。
+ * 只发 1 次 GET wallets（超时 8s），任何异常或非 ok 一律返回 undefined，绝不抛错。
+ * 签名：product 在前、credential 在后（对齐 fetchQwenworkBalanceDetailed）。
+ */
+export async function fetchQwenworkDailyGrantNote(
+  product: QwenworkCreditsProductLike,
+  credential: QwenworkTokenCredentialLike,
+  fetcher?: typeof fetch,
+): Promise<string | undefined> {
+  try {
+    const doFetch = fetcher ?? getChannelFetcher(product.id, '')
+    if (typeof credential?.access_token !== 'string' || credential.access_token.length === 0) return undefined
+    const baseUrl = product.gatewayBaseUrl.replace(/\/+$/, '')
+    const result = await requestJson(baseUrl + WALLETS_PATH, product, credential, doFetch, 8000)
+    const parsed = readWalletsEnvelope(result)
+    if (parsed.error !== undefined || !parsed.data) return undefined
+    const dailyRaw = asRecord(parsed.data.daily_credits)?.total_balance
+    if (!isFiniteNumber(dailyRaw)) return undefined
+    return qwenworkDailyGrantNoteOf(dailyRaw)
+  } catch {
+    return undefined
+  }
+}
+
 /** 请求超时（毫秒），与上游积分查询 30s 口径一致。 */
 const REQUEST_TIMEOUT_MS = 30_000
  /** 辅助接口（account-context）超时（毫秒）。 */
@@ -228,6 +267,8 @@ interface WalletScanResult {
   readonly packages: CreditPackage[]
   readonly activeSum: number
   readonly expiredSum: number
+  /** 每日赠送档（daily_credits）余额原值（有限数值时才有），供赠送到账附注判据使用。 */
+  readonly dailyBalance?: number
   /** 各档位非过期钱包的最大 deductionEndTime（仅当钱包记录带可识别档位字段时可得）。 */
   readonly tierMaxEnds: TierEnds
   /** 明细可信且对账在容差内（直接路径命中）；否则回退三档包。 */
@@ -318,7 +359,7 @@ function scanWallets(data: Record<string, unknown>, now: number): WalletScanResu
     && nonEmptyOk
     && (Math.abs(activeSum - tierTotal) <= tolerance
       || Math.abs(activeSum + expiredSum - tierTotal) <= tolerance)
-  return { tiers, tierTotal, activePackages, packages: allPackages, activeSum, expiredSum, tierMaxEnds, directHit, detailTrusted, truncated, nonEmptyOk }
+  return { tiers, tierTotal, activePackages, packages: allPackages, activeSum, expiredSum, dailyBalance: isFiniteNumber(dailyRaw) ? dailyRaw : undefined, tierMaxEnds, directHit, detailTrusted, truncated, nonEmptyOk }
 }
 
 function buildFallbackBalance(
@@ -387,12 +428,17 @@ export async function fetchQwenworkBalanceDetailed(
     return { balance: null, error: '查询 QwenWork 积分失败：响应缺少三档积分余额字段' }
   }
 
+  // 每日赠送池余额缺失/非法按 0 处理（< 100 走未到账文案，与按主理人原文的判据一致）。
+  const dailyGrantNote = qwenworkDailyGrantNoteOf(scan.dailyBalance ?? 0)
+  const grantExtra = { dailyGrantNote }
+
   if (scan.directHit) {
     return {
       balance: {
         total: scan.activeSum,
         packages: scan.packages,
         expiredTotal: scan.expiredSum,
+        ...grantExtra,
       },
     }
   }
@@ -410,5 +456,5 @@ export async function fetchQwenworkBalanceDetailed(
     }
   }
   const monthlyRefreshMs = await fetchMonthlyRefreshMs()
-  return { balance: buildFallbackBalance(scan, monthlyRefreshMs, now) }
+  return { balance: { ...buildFallbackBalance(scan, monthlyRefreshMs, now), ...grantExtra } }
 }

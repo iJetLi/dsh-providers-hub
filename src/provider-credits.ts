@@ -99,7 +99,7 @@ import { fetchAccioBalanceDetailed } from './accio-credits.js'
 import { fetchAgnescodeBalanceDetailed } from './agnescode-credits.js'
 import { AGNESCODE, AGNESCODE_INTL } from './agnescode-product.js'
 import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
-import { fetchQwenworkBalanceDetailed } from './qwenwork-credits.js'
+import { fetchQwenworkBalanceDetailed, fetchQwenworkDailyGrantNote } from './qwenwork-credits.js'
 import { createQwenworkTaskCheckin } from './qwenwork-tasks.js'
 import type { QwenworkCredential } from './qwenwork.js'
 import { fetchTodayBalanceDetailed } from './today-credits.js'
@@ -1544,6 +1544,14 @@ export function createProviderCredits(
           credential as QwenworkCredential,
         ),
       precheckStatus: true,
+      // ProviderCredits.afterClaimNote 第 2 参是 entry（与骨架 deps.afterClaimNote 的第 3 参不同），
+      // 端点层 jet-hub-rpc.ts 已做参数序转换，这里按账号取渠道 fetcher 读每日赠送池。
+      // PR #87 契约：inactive 不做副作用（inactive 不进 proven，自动签到 proven.size===0 会按退避重试到下一时段，
+      // 否则每轮多打 1 次 /wallets）；failed 同样零请求。只在 claimed / already-claimed 查 /wallets 附注。
+      afterClaimNote: async (credential, entry, _call, outcome) =>
+        outcome.kind === 'claimed' || outcome.kind === 'already-claimed'
+          ? fetchQwenworkDailyGrantNote(QWENWORK, credential as QwenworkCredential, getChannelFetcher(QWENWORK.id, entry?.id ?? ''))
+          : undefined,
     },
     /** 千问办公国际站：无任务中心接口（404），仅查积分余额，不注册签到（issue #363）。 */
     qwenworkintl: {

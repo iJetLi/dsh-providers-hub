@@ -25,6 +25,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AccountPool } from '../../src/account-pool.js'
 import { collectClaimResults, JET_HUB_API_PATH, registerJetHubRpc } from '../../src/jet-hub-rpc.js'
+import { isUnsupportedCheckin } from '../../src/auto-checkin.js'
 import { apply } from '../../src/index.js'
 import { PROVIDER_REGISTRY, descriptorOf } from '../../src/provider-registry.js'
 import { clearProviderRuntimes, registerProviderRuntime, runtimeOf } from '../../src/provider-runtime.js'
@@ -1433,6 +1434,7 @@ describe('★ 千问国内站 qwenwork precheckStatus 为 true 时具备 fetchSt
     expect(credits?.fetchBalanceDetailed).toBeTypeOf('function')
     expect('claim' in (credits ?? {})).toBe(false)
     expect(credits?.fetchStatus).toBeUndefined()
+    expect(credits?.precheckStatus).toBeUndefined()
   })
 
   it('★ 端点级哨兵：对 qwenworkintl 调 credits.claimAll 返回不支持且零上游请求（issue #363）', async () => {
@@ -1444,7 +1446,8 @@ describe('★ 千问国内站 qwenwork precheckStatus 为 true 时具备 fetchSt
 
     const result = await call('credits.claimAll', { provider: 'qwenworkintl' })
     expect(result.ok).toBe(false)
-    expect(result.error?.message).toMatch(/unsupported provider|不支持|无签到/)
+    expect(result.error?.message).toBe('unsupported provider: qwenworkintl')
+    expect(isUnsupportedCheckin(result.error?.message ?? '')).toBe(true)
     expect(spy).not.toHaveBeenCalled()
   })
 })
