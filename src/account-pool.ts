@@ -1355,21 +1355,17 @@ export class AccountPool {
       nextOrder = copy
     }
     const nextModels = migrateDisabledModelKey(previousModels, provider, from, to)
-    const migratesTeleagent = provider === TELEAGENT.id && nextModels !== previousModels
-    const previousMigrated = this.teleagentCatalogMigratedCache
     // ⚠️ 两份都没变 ⇒ 不写盘（一次「仅改展示名」或「本就空表」的改名不该触发整体替换）。
     if (nextOrder === previousOrder && nextModels === previousModels) return commit()
     this.migratingOrder = true
     this.aggregateOrderCache = nextOrder
     this.modelCache = nextModels
-    if (migratesTeleagent) this.teleagentCatalogMigratedCache = true
     try {
       await this.writeAggregateRouting('迁移聚合模型 ID')
       commit()
     } catch (error) {
       this.aggregateOrderCache = previousOrder
       this.modelCache = previousModels
-      if (migratesTeleagent) this.teleagentCatalogMigratedCache = previousMigrated
       await this.writeAggregateRouting('恢复聚合模型 ID 迁移')
       throw error
     } finally {
@@ -4699,6 +4695,16 @@ export class AccountPool {
      */
     this.providerClosedCache = {}
     this.teleagentCatalogMigratedCache = false
+    const teleagentMigration = migrateLegacyTeleagentClosedState(
+      this.modelCache,
+      this.providerClosedCache,
+      this.teleagentCatalogMigratedCache,
+    )
+    if (teleagentMigration.changed) {
+      this.modelCache = teleagentMigration.disabledModels
+      this.providerClosedCache = teleagentMigration.providerClosed
+      this.teleagentCatalogMigratedCache = true
+    }
     // 备份文件可能来自不含该字段的旧版本：`undefined` 时**保持当前值**，
     // 而不是重置为空表 —— 否则导入一份老备份会静默解锁用户的永久积分。
     // 给出表时**整体替换**（备份就是完整状态快照），并同样过滤脏值。

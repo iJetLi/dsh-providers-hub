@@ -110,12 +110,20 @@ describeGate('TeleAgent 只读模型目录探针（不消耗积分）', () => {
     for (const option of models) {
       expect(typeof option.model === 'string' && option.model.trim() !== '').toBe(true)
       expect(typeof option.display_name === 'string' && option.display_name.trim() !== '').toBe(true)
+      const entry = TELEAGENT_MODELS.find(({ id }) => id === option.model)
+      expect(entry, option.model).toBeDefined()
+      const rawRate = typeof option.points_multiplier === 'string' ? option.points_multiplier.trim() : ''
+      const parsedRate = rawRate === '' ? 0 : Number(rawRate)
+      expect(parsedRate, option.model).toBe(entry!.rate)
+      if (option.context_limit !== null) {
+        expect(option.context_limit.context, option.model).toBe(entry!.contextWindow)
+        expect(option.context_limit.output, option.model).toBe(entry!.maxTokens)
+      }
       console.log('[teleagent]', {
         id: option.model,
         rate: option.points_multiplier,
         context: option.context_limit?.context ?? null,
         output: option.context_limit?.output ?? null,
-        matched: TELEAGENT_MODELS.some(({ id }) => id === option.model),
       })
     }
   })

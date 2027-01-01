@@ -334,7 +334,7 @@
 
 ### `docs/agent-notes/providers-teleagent.md`
 
-- **TeleAgent（天翼 AI，`teleagent`，2026-12）**：v1 两轮 HMAC-SHA256 签名（JWT 第三段为密钥、`/` 与 `\n` 分隔、秒级时间戳、请求体只序列化一次）、业务接口只要 `X-Token`；静态**九档**快照（来源：官方 `GET /api/v1/model-options?language=zh-CN` 目录）—— `chat-pro`（智能 · x0.3，**已对齐官方重映射**：旧版是「旗舰 100K/16384」）、`chat-flagship`（旗舰 · x1.0）、`chat-flash`（极速 · x0.1）、`xing4.1-preview`（免费）、`qwen4-max`（x1.7）、`kimi-k3.1-pro-a`（x2.3）、`deepseek-v4.1-flash-1214-53zmyk`（x0.4）与两个**兼容档** `chat-lite`（经典轻量 (Lite) · x0.5）、`chat-nano`（经典极简 (Nano) · x0.1）；展示名末尾的 `· x{n}` / `· 免费` 与 `priceFactorFromName()` 对齐并参与聚合排序；仅文本 + 工具、无图片无思考档位
+- **TeleAgent（天翼 AI，`teleagent`，2026-12）**：v1 两轮 HMAC-SHA256 签名（JWT 第三段为密钥、`/` 与 `\n` 分隔、秒级时间戳、请求体只序列化一次）、业务接口只要 `X-Token`；静态**九档**快照（来源：官方 `GET /api/v1/model-options?language=zh-CN` 目录）—— `chat-pro`（智能 · x0.3，**已对齐官方重映射**：旧版是「旗舰 100K/16384」）、`chat-flagship`（旗舰 · x1.0）、`chat-flash`（极速 · x0.1）、`xing4.1-preview`（免费）、`qwen4-max`（x1.7）、`kimi-k3.1-pro-a`（x2.3）、`deepseek-v4.1-flash-1214-53zmyk`（x0.4）与两个**兼容档** `chat-lite`（经典轻量 (Lite) · x0.5）、`chat-nano`（经典极简 (Nano) · x0.1）；展示名末尾的 `· x{n}` / `· 免费` 与 `priceFactorFromName()` 对齐并参与聚合排序；仅文本 + 工具、无思考档位；**图片**：官方目录里 `qwen4-max` / `kimi-k3.1-pro-a` / `deepseek-v4.1-flash-1214-53zmyk` 三档官方支持图片，但本插件首版未对接天翼多模态图片上传协议 ⇒ 九档一律保守声明纯文本，发图明确报错（`UNSUPPORTED_CONTENT`，不静默丢图）
 - 登录：导入本机旧连接器 `TELEAGENT_ACCESS_TOKEN`（只读、沿用设备 id）或粘贴 token / `teleai-cowork://` 深链 / 旧凭据 JSON；授权 `code` 明确不是 token；按 `account_id` 判重；写入新 ref 失败撤卡；无 refresh 端点（约 30 天过期）
 - 余额 `current_points_balance` 是字符串、`plan_display_name` 显示套餐；签到 `checkDayTask` 的 `daily_task` 映射 `CheckinStatus`，领取走 `GET checkTask?type=daily_login` 后重查确认（`precheckStatus:false` 因为 claim 自带预检）；已接自动签到与聚合（有余额即 NEVER）
 - 与旧连接器同 provider id，不能同时启用；详见笔记正文与 `tests/unit/teleagent*.spec.ts`

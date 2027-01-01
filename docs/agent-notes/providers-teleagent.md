@@ -18,7 +18,7 @@
 | 登录 / 导入 | ✅ | 导入本机旧连接器 `TELEAGENT_ACCESS_TOKEN`，或粘贴 token / `teleai-cowork://auth?token=…` / 旧凭据 JSON |
 | 模型对话 | ✅ | 静态九档快照：`chat-pro`（智能 · x0.3）、`chat-flagship`（旗舰 · x1.0）、`chat-flash`（极速 · x0.1）、`xing4.1-preview`（免费）、`qwen4-max`（x1.7）、`kimi-k3.1-pro-a`（x2.3）、`deepseek-v4.1-flash-1214-53zmyk`（x0.4）、`chat-lite`（经典轻量 Lite · x0.5）、`chat-nano`（经典极简 Nano · x0.1）；上下文 100K / 400K / 1M 三档，输出上限 16K / 64K / 128K |
 | 工具调用 | ✅ | OpenAI Chat Completions `tools`（`type:'function'`）原样透传 |
-| 图片输入 | ❌ | 模型仅文本 + 工具；适配器检测到图片直接抛 `UNSUPPORTED_CONTENT`，**不静默丢弃** |
+| 图片输入 | ❌（**保守声明**） | 官方 `model-options` 快照里 `qwen4-max`、`kimi-k3.1-pro-a`、`deepseek-v4.1-flash-1214-53zmyk` 三档的 `capabilities.input.image = true` ⇒ **官方支持图片**；但本插件首版**尚未对接天翼多模态图片上传协议**（上传端点 / 附件 id / 鉴权均未实测）⇒ 九档**一律保守声明** `inputModalities: ['text']`，适配器检测到图片块（DSH 附件块与 `image_url` / `input_image` / `image` 内联块）直接抛 `UNSUPPORTED_CONTENT`，**不静默丢弃**。⚠️ 这**不是**断言官方不支持图片，而是「未核验 ⇒ 不放行」；后续单独核验上传协议后再按档放开 |
 | 思考档位 | ❌ | 九档均无 reasoning 声明；`PROVIDERS_WITHOUT_REASONING` 已登记 `teleagent`。⚠️ 已知风险：2026-12 实测 9 档中 **7 档**的响应带 `reasoning_content`，**尚未逐档核验**是否可配置 ⇒ 本次仍**保持**在名单里、**保持** `inputModalities: ['text']`，待后续单独核验后再决定是否放开 |
 | 余额 | ✅ | `current_points_balance`（字符串）+ `plan_display_name` 套餐显示 |
 | 每日签到 / 领取 | ✅ | 每账号每日 100 积分；默认参与 Jet Hub 自动签到 |
@@ -50,12 +50,28 @@
 版本为 `a141eff125578414f7295a80d80f84f42c2bee5bcf478bb06effd5593f2f37d4`。
 运行时使用 `src/teleagent-product.ts` 的静态九档表。离线单测逐档核对快照中七个模型的名称、倍率和已声明的上限。
 
+**离线快照覆盖范围（如实登记）**：快照只含**现役 7 档**（`chat-pro` / `chat-flagship` /
+`chat-flash` / `xing4.1-preview` / `qwen4-max` / `kimi-k3.1-pro-a` /
+`deepseek-v4.1-flash-1214-53zmyk`），其中**4 档有非 `null` 上限**（`xing4.1-preview` /
+`qwen4-max` / `kimi-k3.1-pro-a` / `deepseek-v4.1-flash-1214-53zmyk`）、**3 档 `preset`
+的 `context_limit` 为 `null`**（`chat-pro` / `chat-flagship` / `chat-flash`，表中
+400K / 65536 来自桌面端实测）。`chat-lite` / `chat-nano` **不在快照里** ⇒ 它们是
+**额外保留的兼容档**（老用户 id 兼容），其 100K / 16384 来自实测而非官方快照。
+
 - 运行 `pnpm test:e2e:teleagent` 可开启 `DSH_TELEAGENT_E2E=1`，只读复核当前目录，零计费。
   直接运行测试且未设闸门时默认跳过。探针优先读取 `DSH_TELEAGENT_CREDENTIAL_JSON`，否则读取本机 `.credentials.yaml`。
 - 目录接口使用独立安全头，包括 `X-Timestamp`、`X-Nonce` 和 `X-SuperAgent-Device-Id`（A 大写）。
   签名路径包含查询串，探针默认使用应用版本 `3.0.1`，可通过 `DSH_TELEAGENT_PROBE_APP_VERSION` 覆盖。
 - 三个 `preset` 档的 `context_limit` 均为 `null`，表中 400K / 65536 来自桌面端实测。
   `xing4.1-preview` 的 `points_multiplier` 为空字符串，静态表按 0 处理。`chat-lite` 和 `chat-nano` 为额外保留的兼容档。
+- ⚠️ **图片能力声明口径（官方支持 ≠ 本插件已对接）**：快照里 `qwen4-max`、
+  `kimi-k3.1-pro-a`、`deepseek-v4.1-flash-1214-53zmyk` 三档的
+  `capabilities.input.image = true` ⇒ **官方支持图片输入**；其余四档为 `false`。
+  但本插件首版**尚未对接天翼多模态图片上传协议**（上传端点、附件 id 形态、鉴权方式
+  均未实测）⇒ 九档**一律保守声明** `inputModalities: ['text']`，适配器见到任何图片块
+  就抛 `UNSUPPORTED_CONTENT`（**不静默丢弃**，也不把图片原样发给纯文本模型）。
+  ⇒ 这是「未核验 ⇒ 不放行」的**保守口径**，**不是**「官方不支持图片」的断言；
+  后续单独核验上传协议后再**按档**放开。
 
 | `model` | 裸名（`name`） | 展示名（`formatTeleagentModelName`） | 来源 / 分类 | `rate`（倍率） | `contextWindow` / `maxTokens` |
 |---|---|---|---|---|---|
@@ -171,6 +187,16 @@ sig2     = hex(HMAC-SHA256(sig1, m2))   → X-Superagent-Signature
   （`listAllModels` 必须同步且冷缓存非空）。已知九档声明 `inputModalities: ['text']`、
   `contextWindow` 100000 / 400000 / 1000000 / 1024000、`maxTokens` 16384 / 65536 / 128000；
   未知 id 不声明模态/上下文/思考档位。
+- ⚠️ **图片输入：官方支持 ≠ 本插件已对接**。官方 `model-options` 快照里
+  `qwen4-max`、`kimi-k3.1-pro-a`、`deepseek-v4.1-flash-1214-53zmyk` 三档的
+  `capabilities.input.image = true`（其余四档为 `false`）⇒ **官方这三档支持图片输入**。
+  但本插件首版**尚未对接天翼多模态图片上传协议**（上传端点、附件 id 形态、鉴权方式
+  均未实测）⇒ 九档**一律保守声明** `inputModalities: ['text']`；`streamVia` 检测到
+  任何图片块（DSH 附件块 `{type:'image', attachment:{attachmentId}}` 与内联
+  `image_url` / `input_image` / `image` 块）就抛 `UNSUPPORTED_CONTENT`
+  ——**不静默丢弃**，也**不把图片原样发给纯文本模型**，且**不发任何请求**。
+  ⇒ 这是「未核验 ⇒ 不放行」的**保守口径**，**不是**断言官方不支持图片；
+  后续单独核验上传协议后再**按档**放开（而不是整体放开）。
 - ⚠️ **`chat-pro` 的语义已重映射**：旧版（base `1ba0f5ed`）它是「旗舰 100K/16384」，
   现按官方目录它是「**智能 · x0.3 400K/65536**」；旗舰档改由 `chat-flagship`
   （旗舰 · x1.0）承载，`chat-flash`（极速 · x0.1）为第三档。

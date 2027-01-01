@@ -493,7 +493,6 @@ describe('TeleAgent 旧三档关闭状态迁移', () => {
     for (const [models, closed, migrated] of [
       [legacy, {}, true],
       [legacy, { teleagent: true }, false],
-      [{ ...legacy, 'chat-flash': false }, {}, false],
       [{ ...legacy, 'chat-flash': true }, {}, false],
     ] as const) {
       const disabled = { teleagent: models }
@@ -510,6 +509,16 @@ describe('TeleAgent 旧三档关闭状态迁移', () => {
     expect(result.disabledModels.teleagent.unknown).toBe(true)
     expect(result.providerClosed).toEqual({ buddy: true, teleagent: true })
     expect(disabled.teleagent).toEqual({ ...legacy, unknown: true })
+  })
+
+  it('新档的 false 不是显式关闭记录（与 sanitizeDisabledModels 只保留 true 同口径）', () => {
+    const disabled = { teleagent: { ...legacy, 'chat-flash': false } }
+    const result = migrateLegacyTeleagentClosedState(disabled, {}, false)
+    expect(result.changed).toBe(true)
+    expect(result.migrated).toBe(true)
+    expect(result.providerClosed).toEqual({ teleagent: true })
+    expect(result.disabledModels.teleagent['chat-flash']).toBe(true)
+    expect(result.disabledModels.teleagent['xing4.1-preview']).toBe(true)
   })
 
   describe.each(['FileStore', 'SettingsStore'])('%s', (backend) => {
@@ -641,6 +650,31 @@ describe('TeleAgent 旧三档关闭状态迁移', () => {
       const { pool, visible } = load()
       expect(pool.providerClosedFor('teleagent')).toBe(false)
       expect(await visible()).toEqual(['chat-pro', ...newIds])
+      expect(saved()).not.toHaveProperty('teleagentCatalogMigrated')
+    })
+
+    it('导入旧备份后同实例立即迁移九档全关并落盘标记，导入未全关备份则清标记', async () => {
+      seed(legacy)
+      const { pool, visible } = load()
+      expect(pool.providerClosedFor('teleagent')).toBe(true)
+      await vi.waitFor(() => expect(saved().teleagentCatalogMigrated).toBe(true))
+      const accounts = [{
+        id: 'teleagent-test',
+        provider: 'teleagent',
+        credentialRef: 'TELEAGENT_ACCOUNT_TEST',
+        nickname: 'test',
+        enabled: true,
+        refreshable: false,
+        createdAt: 0,
+      }]
+      await pool.replaceAll(accounts, { teleagent: { 'chat-nano': true, 'chat-lite': true, 'chat-pro': true } })
+      expect(pool.providerClosedFor('teleagent')).toBe(true)
+      expect(await visible()).toEqual([])
+      expect(saved().teleagentCatalogMigrated).toBe(true)
+      expect(saved().providerClosed.teleagent).toBe(true)
+      expect(saved().disabledModels.teleagent).toEqual(Object.fromEntries(allIds.map((id) => [id, true])))
+      await pool.replaceAll(accounts, {})
+      expect(pool.providerClosedFor('teleagent')).toBe(false)
       expect(saved()).not.toHaveProperty('teleagentCatalogMigrated')
     })
   })

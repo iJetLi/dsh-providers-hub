@@ -1312,7 +1312,7 @@ export function migrateLegacyTeleagentClosedState(
   const perProvider = disabledModels[TELEAGENT.id]
   if (!perProvider || !LEGACY_TELEAGENT_MODEL_IDS.every((id) => perProvider[id] === true)) return unchanged
   if (TELEAGENT_MODELS.some(({ id }) =>
-    !LEGACY_TELEAGENT_MODEL_IDS.includes(id) && Object.hasOwn(perProvider, id)
+    !LEGACY_TELEAGENT_MODEL_IDS.includes(id) && perProvider[id] === true
   )) return unchanged
 
   const closed = { ...perProvider }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { buildVirtualModels } from '../../src/aggregate-catalog.js'
-import { formatTeleagentModelName, isTeleagentFreeModel, TELEAGENT_MODELS } from '../../src/teleagent-product.js'
+import { TELEAGENT_MODELS } from '../../src/teleagent-product.js'
+import { TeleagentAdapter } from '../../src/teleagent-adapter.js'
 import {
   EXCLUDED_ALIASES,
   canonicalDisplayName,
@@ -346,14 +347,15 @@ describe('规范展示名', () => {
       'chat-nano': { key: 'chat-nano', display: '经典极简 (Nano · TeleAgent)' },
     }
     expect(TELEAGENT_MODELS).toHaveLength(9)
-    for (const model of TELEAGENT_MODELS) {
-      const displayName = formatTeleagentModelName(model)
-      const isFree = isTeleagentFreeModel(model)
-      const result = canonicalKeyFor('teleagent', model.id, displayName, isFree ? { isFree: true } : undefined)
-      expect(result, model.id).toBeDefined()
+    const items = new TeleagentAdapter({ slots: async () => [] }).listAllModels()
+    expect(items).toHaveLength(9)
+    expect(items.map((item) => item.id)).toEqual(TELEAGENT_MODELS.map((model) => model.id))
+    for (const item of items) {
+      const result = canonicalKeyFor('teleagent', item.id, item.name, item.isFree ? { isFree: true } : undefined)
+      expect(result, item.id).toBeDefined()
       const key = result!.key
       const display = canonicalDisplayName(key)
-      expect({ key, display }, model.id).toEqual(expected[model.id])
+      expect({ key, display }, item.id).toEqual(expected[item.id])
       expect(display).not.toBe(key)
     }
   })
