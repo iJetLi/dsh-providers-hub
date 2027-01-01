@@ -239,6 +239,8 @@ describe('老契约后端（SettingsStore）', () => {
       providerClosed: {},
       // 请求间隔缺省空表（全部渠道关闭，本功能不预置任何默认值）：读回同值。
       requestIntervals: {},
+      // buddy 账号守护缺省：从未配置（关闭 + 默认间隔 + 空表）。
+      buddyGuard: { mode: 'off', gapMs: 60000, manualHold: {} },
     })
     // ⚠️ 锁定表**不进**这份文档：它是同机多 profile 共享的，旧版本代码全量重写
     // 时不会携带自己不认识的键 —— 表放这儿会被静默抹掉（详见
@@ -422,6 +424,8 @@ describe('文件后端（FileStore）', () => {
       providerClosed: {},
       // 请求间隔缺省空表（全部渠道关闭，本功能不预置任何默认值）：读回同值。
       requestIntervals: {},
+      // buddy 账号守护缺省：从未配置（关闭 + 默认间隔 + 空表）。
+      buddyGuard: { mode: 'off', gapMs: 60000, manualHold: {} },
     })
     // 落盘文本里也不该出现锁定表（它属于 permanent-locks.json）
     expect(readFileSync(statePath, 'utf-8')).not.toContain('permanentLocks')
@@ -987,6 +991,8 @@ describe('文件后端（FileStore）', () => {
       providerClosed: {},
       // 请求间隔缺省空表（全部渠道关闭，本功能不预置任何默认值）：读回同值。
       requestIntervals: {},
+      // buddy 账号守护缺省：从未配置（关闭 + 默认间隔 + 空表）。
+      buddyGuard: { mode: 'off', gapMs: 60000, manualHold: {} },
     })
   })
 })
@@ -1470,3 +1476,95 @@ describe('★ sanitizeAccounts：非法代理字符串必须被挡下（不是�
     }
   })
 })
+
+/**
+ * buddy 账号守护的持久化契约（`src/buddy-account-guard.ts` / `state.json` → `buddyGuard`）。
+ * - 读侧（两个后端）统一经 `sanitizeBuddyGuardState`：备份/手改文档里的脏值不会变成事实；
+ * - 写侧 SettingsStore 整体替换必须携带清洗后的 `buddyGuard`，别的开关写入不得抹掉它；
+ * - 账号条目的 `rotatable` 只认显式 true（稀疏：false/脏值不写键）。
+ */
+describe('buddy 账号守护状态持久化（两个后端）', () => {
+  it('FileStore：脏 buddyGuard 读回被清洗成安全默认；合法内容逐键保留', () => {
+    mkdirSync(join(dir, 'jet-hub'), { recursive: true })
+    writeFileSync(join(dir, 'jet-hub', 'state.json'), JSON.stringify({
+      accounts: [],
+      buddyGuard: {
+        mode: 'turbo', gapMs: 12, manualHold: { a: true, b: false, '': true }, lastAutoEnableAtMs: -1,
+        riskLock: { atMs: 'yesterday', reason: 'x' }, pending: { atMs: 1 },
+      },
+    }), 'utf-8')
+    const dirty = createJetHubStore(makeCtx(undefined)).load()
+    expect(dirty?.buddyGuard).toEqual({ mode: 'off', gapMs: 60_000, manualHold: { a: true } })
+
+    writeFileSync(join(dir, 'jet-hub', 'state.json'), JSON.stringify({
+      accounts: [],
+      buddyGuard: {
+        mode: 'passion', gapMs: 30_000, manualHold: { a: true },
+        riskLock: { atMs: 1_700_000_000_000, reason: '限流/频率控制（6004）', accountId: 'a', model: 'hy4.1-flash', extra: 'ignored' },
+        pending: { atMs: 1_700_000_060_000, baseMs: 1_700_000_000_000, targetCount: 2, modelId: 'hy4.1-flash' },
+        lastAutoEnableAtMs: 1_700_000_000_000, lastDisableAtMs: 1_700_000_000_000, junk: true,
+      },
+    }), 'utf-8')
+    const clean = createJetHubStore(makeCtx(undefined)).load()
+    expect(clean?.buddyGuard).toEqual({
+      mode: 'passion', gapMs: 30_000, manualHold: { a: true },
+      riskLock: { atMs: 1_700_000_000_000, reason: '限流/频率控制（6004）', accountId: 'a', model: 'hy4.1-flash' },
+      pending: { atMs: 1_700_000_060_000, baseMs: 1_700_000_000_000, targetCount: 2, modelId: 'hy4.1-flash' },
+      lastAutoEnableAtMs: 1_700_000_000_000, lastDisableAtMs: 1_700_000_000_000,
+    })
+    // 越界 targetCount / 非对象 pending 被丢弃
+    writeFileSync(join(dir, 'jet-hub', 'state.json'), JSON.stringify({ accounts: [], buddyGuard: { mode: 'conservative', pending: { atMs: 5, baseMs: 1, targetCount: 9 } } }), 'utf-8')
+    expect(createJetHubStore(makeCtx(undefined)).load()?.buddyGuard).toEqual({ mode: 'conservative', gapMs: 60_000, manualHold: {} })
+  })
+
+  it('FileStore：buddyGuard + accounts[].rotatable 往返；sanitizeAccounts 对 rotatable 稀疏只认显式 true', async () => {
+    // 写入前先经 sanitizeAccounts（真实池的写入来源）：清洗后 rotatable 只保留显式 true。
+    const accounts = sanitizeAccounts([
+      { ...ACCOUNT, id: 'b1', rotatable: true },
+      { ...ACCOUNT, id: 'b2', rotatable: false },
+      { ...ACCOUNT, id: 'w1', provider: 'workbuddy', rotatable: 'yes' },
+    ])
+    expect(accounts.find((a) => a.id === 'b1')?.rotatable).toBe(true)
+    expect(accounts.find((a) => a.id === 'b2')).not.toHaveProperty('rotatable')
+    expect(accounts.find((a) => a.id === 'w1')).not.toHaveProperty('rotatable')
+    expect(Object.keys(accounts.find((a) => a.id === 'b2')!)).not.toContain('rotatable')
+    const store = createJetHubStore(makeCtx(undefined))
+    await store.save({
+      accounts,
+      buddyGuard: { mode: 'conservative', gapMs: 30_000, manualHold: { b2: true }, lastDisableAtMs: 1_700_000_000_000 },
+    })
+    const loaded = createJetHubStore(makeCtx(undefined)).load()
+    expect(loaded?.buddyGuard).toEqual({ mode: 'conservative', gapMs: 30_000, manualHold: { b2: true }, lastDisableAtMs: 1_700_000_000_000 })
+    const byId = new Map((loaded?.accounts ?? []).map((a) => [a.id, a]))
+    expect(byId.get('b1')?.rotatable).toBe(true)
+    expect(byId.get('b2')).not.toHaveProperty('rotatable')
+    // 落盘文档里只有勾选的那一条带 rotatable:true
+    const raw = JSON.parse(readFileSync(join(dir, 'jet-hub', 'state.json'), 'utf-8')) as { accounts: Array<Record<string, unknown>>; buddyGuard: Record<string, unknown> }
+    expect(raw.accounts.find((a) => a.id === 'b1')).toHaveProperty('rotatable', true)
+    expect(raw.accounts.find((a) => a.id === 'b2')).not.toHaveProperty('rotatable')
+    expect(raw.accounts.find((a) => a.id === 'w1')).not.toHaveProperty('rotatable')
+    expect(raw.buddyGuard).toMatchObject({ mode: 'conservative', gapMs: 30_000, manualHold: { b2: true } })
+  })
+
+  it('SettingsStore（老契约）：save 携带清洗后的 buddyGuard 并落盘到 settings 文档，可由新实例读回', async () => {
+    let document: Record<string, unknown> = {}
+    const scope = { get: () => document, replace: async (value: Record<string, unknown>) => { document = value } }
+    const store = createJetHubStore(makeCtx({ register: () => scope, describe: () => [] }))
+    expect(store.kind).toBe('settings')
+    // 脏间隔（低于下限）在写侧被清洗回默认；其它字段保留。
+    await store.save({
+      accounts: [ACCOUNT],
+      buddyGuard: { mode: 'passion', gapMs: 1, manualHold: { ghost: true }, riskLock: { atMs: 1_700_000_000_000, reason: '限流/频率控制（6004）' } },
+      gatewayEnabled: false,
+    })
+    expect(document.buddyGuard).toMatchObject({ mode: 'passion', gapMs: 60_000, manualHold: { ghost: true }, riskLock: { reason: '限流/频率控制（6004）' } })
+    // 同一份整体替换文档里其它设置照常写入，未丢键。
+    expect(document.gatewayEnabled).toBe(false)
+    const reloaded = createJetHubStore(makeCtx({ register: () => scope, describe: () => [] })).load()
+    expect(reloaded?.buddyGuard).toMatchObject({ mode: 'passion', gapMs: 60_000, manualHold: { ghost: true }, riskLock: { reason: '限流/频率控制（6004）' } })
+    // save 未携带 buddyGuard ⇒ 写侧归一为安全默认（从未配置），不会把 undefined 原样落盘。
+    await store.save({ accounts: [ACCOUNT], gatewayEnabled: true })
+    expect(document.buddyGuard).toEqual({ mode: 'off', gapMs: 60_000, manualHold: {} })
+  })
+})
+

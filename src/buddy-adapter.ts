@@ -18,7 +18,7 @@ import {
   isContextWindowExceededError,
   LlmAdapter, ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm'
-import { AccountPool } from './account-pool.js'
+import type { AccountPool, BuddyGuardHandle } from './account-pool.js'
 import { createModelCatalog, isCatalogFreshFor, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { RemoteCatalogGate, REMOTE_CATALOG_COOLDOWN_MS } from './remote-catalog-gate.js'
 import { broadcastCatalogChanged } from './catalog-broadcast.js'
@@ -248,6 +248,14 @@ const EFFORT_NAMES: Readonly<Record<string, string>> = {
   max: 'Max',
 }
 
+/** 内部信号：流内免费额度耗尽且尚未产出任何内容，外层用同一个请求体换号重发。 */
+class BuddyStreamGuardRetry extends Error {
+  constructor() {
+    super('buddy-guard-stream-retry')
+    this.name = 'BuddyStreamGuardRetry'
+  }
+}
+
 export interface BuddyAdapterOptions {
   credentialRef: CredentialRef
   /** 前缀缓存会话标识（prompt_cache_key）；未提供时随机生成一个。 */
@@ -337,7 +345,17 @@ export interface BuddyAdapterOptions {
    * 缓存的**兜底表**会永久留在对话框里，远端目录真的落地也不重读。
    */
   onCatalogLoaded?: () => void
+  /**
+   * buddy 账号守护（仅国内版；`index.ts` 只给 buddy 适配器注入 `pool.buddyGuard`）。
+   * workbuddy / 单测替身不传 ⇒ 行为与接入守护前逐字相同。
+   *
+   * 由 `pool.reportBuddyFailure(...)` 做分类与状态变更，适配器只负责在限流/风控
+   * 失败处调用并按其结果等待或重发；**任何自动启用前都先确认停用已落盘**。
+   */
+  accountGuard?: BuddyGuardHandle
 }
+
+
 
 /** 将消息内容载荷展平为纯文本字符串。 */
 function contentToText(content: unknown): string {
@@ -3213,7 +3231,98 @@ export class BuddyAdapter extends LlmAdapter {
     }
   }
 
+  /**
+   * 本次 stream 的 buddy 守护句柄：只有国内 buddy 适配器且注入了 guard 时存在。
+   * workbuddy 是另一个产品面，永不启用（即使误传 guard 也忽略）。
+   */
+  private activeGuard(): BuddyGuardHandle | undefined {
+    if (this.product.id !== CODEBUDDY.id) return undefined
+    return this.options.accountGuard
+  }
+
+  /**
+   * 把一次限流/风控失败交给守护，并据结果决定下一步：
+   * - 守护关闭 → `{kind:'off'}`，调用方走原有逻辑（行为零变化）。
+   * - 免费模型额度耗尽且轮换成功 → `{kind:'switch'}`，附带当前应使用的启用账号凭据；
+   *   调用方**重发同一个请求体**（不重新序列化、不计入用户重试）。
+   * - 其它限流/风控信号 → 整渠道已锁定停用 → `{kind:'locked'}`，调用方报错。
+   * - 没有可轮换账号 → `{kind:'exhausted'}`，附带可读原因。
+   */
+  private async consultGuard(
+    guard: BuddyGuardHandle,
+    options: GenerateOptions,
+    accountId: string,
+    errorText: string,
+    status: number | undefined,
+    abortSignal?: AbortSignal,
+  ): Promise<
+    | { kind: 'off' }
+    | { kind: 'locked'; label?: string }
+    | { kind: 'exhausted'; message: string }
+    | { kind: 'switch'; credential: BuddyCredential; accountId: string }
+  > {
+    let modelIsFree = false
+    try {
+      modelIsFree = await this.isFreeModel(options.model)
+    } catch {
+      // 目录判定失败：无法确认是免费模型额度耗尽 ⇒ 交给守护按风险处理（保守）。
+      modelIsFree = false
+    }
+    // 只发送已截断的报文给分类器/记录（避免整段 SSE 或超长堆栈进状态）。
+    const outcome = await this.options.accountPool!.reportBuddyFailure({
+      accountId,
+      modelId: options.model,
+      ...(status === undefined ? {} : { status }),
+      body: errorText.slice(0, 1200),
+      modelIsFree,
+    })
+    if (outcome.kind === 'off') return { kind: 'off' }
+    if (outcome.kind === 'locked') return { kind: 'locked', ...(outcome.label === undefined ? {} : { label: outcome.label }) }
+    if (outcome.kind === 'exhausted') return { kind: 'exhausted', message: outcome.message }
+    // outcome.kind === 'retry'：当前可能已有刚启用/仍在启用的账号；重新解析凭据与账号 id。
+    for (;;) {
+      if (abortSignal?.aborted === true) throw new DOMException('Aborted', 'AbortError')
+      let nextCredential: BuddyCredential | undefined
+      try {
+        nextCredential = await this.options.resolveCredential(options.model, options.sessionId)
+      } catch (error) {
+        console.warn(`[${this.product.id}] 守护轮换后重新解析凭据失败：${String(error)}`)
+        nextCredential = undefined
+      }
+      if (nextCredential !== undefined && nextCredential.access_token.length > 0 && !isCredentialExpired(nextCredential)) {
+        let nextId = ''
+        try {
+          nextId = await this.options.accountPool!.findAccountIdByCredential(this.product.id, nextCredential.access_token)
+        } catch {
+          nextId = ''
+        }
+        return { kind: 'switch', credential: nextCredential, accountId: nextId }
+      }
+      // 凭据尚未就绪（例如自动启用刚完成、解析竞态）：短暂退避后重试，不超过守护剩余的间隔。
+      await sleepMs(50)
+    }
+  }
+
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    const guard = this.activeGuard()
+    if (guard !== undefined && guard.isArmed()) {
+      // buddy 守护开启：请求循环由 guardedStream 接管（只对限流/风控信号改变行为）。
+      yield* this.guardedStream(guard, options)
+      return
+    }
+    yield* this.legacyStream(options)
+  }
+
+  /**
+   * 解析当前凭据/账号并把请求体序列化好（stream 的准备阶段）。
+   * 守护重试时**复用同一个请求体**，不重新读图/重新序列化，也不增加上游可见的请求轮次。
+   */
+  private async prepareGuardedRequest(options: GenerateOptions): Promise<{
+    credential: BuddyCredential
+    currentAccountId: string
+    body: string
+    maxTokens: number | undefined
+  }> {
     // 1. 获取凭据（过期则先静默续期）
     let credential = await this.options.resolveCredential(options.model, options.sessionId)
     if (credential === undefined || isCredentialExpired(credential)) {
@@ -3484,7 +3593,12 @@ export class BuddyAdapter extends LlmAdapter {
     const maxTokens = plan.maxTokens
     if (maxTokens !== undefined) bodyObj.max_tokens = maxTokens
     const body = JSON.stringify(bodyObj)
+    return { credential, currentAccountId, body, maxTokens }
+  }
 
+  /** 未接入守护（或守护关闭/workbuddy）时的原有完整流程；与接入守护前逐字相同。 */
+  private async *legacyStream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    let { credential, currentAccountId, body, maxTokens } = await this.prepareGuardedRequest(options)
     // 4. 发送请求（401/403 时刷新当前账号一次，仍失败则换号重试）
     let response = await this.send(credential, body, options, currentAccountId)
     if (!response.ok && (response.status === 401 || response.status === 403)) {
@@ -4323,6 +4437,119 @@ export class BuddyAdapter extends LlmAdapter {
   }
 
   /** 发起一次 chat 请求；网络失败映射为可重试的 TRANSPORT 错误。 */
+  /**
+   * buddy 守护模式下的请求循环。
+   *
+   * 守护只在限流/风控信号处改变行为；其它失败（401/403 认证、400 参数…）按既有语义报错。
+   * - 免费模型额度耗尽：守护先落盘停用当前账号、等间隔、再落盘启用下一个可轮换账号；
+   *   随后用**同一个请求体**再发一次（会话不中断）。
+   * - 其它限流/风控信号：守护落盘锁定并停用全部 buddy 账号，本次请求报错且不再换号。
+   * - 请求开始前 / 轮换间隙中：若当前没有启用账号且有待执行的自动启用，先等待其完成。
+   */
+  private async *guardedStream(guard: BuddyGuardHandle, options: GenerateOptions): AsyncIterable<StreamChunk> {
+    for (;;) {
+      // 轮换间隙（0 个启用账号）在这里等下一个账号落盘启用；用户取消则立刻醒并抛 AbortError。
+      await guard.waitReady(options.signal)
+      if (options.signal?.aborted === true) throw new DOMException('Aborted', 'AbortError')
+      const prepared = await this.prepareGuardedRequest(options)
+      let { credential, currentAccountId: accountId } = prepared
+      let response = await this.send(credential, prepared.body, options, accountId)
+      for (;;) {
+        if (response.ok) {
+          const outcome = yield* this.consumeGuardedSse(response, options, accountId)
+          if (outcome === 'retry') break // 未产出任何内容的流内额度信号：回到外层重取账号重发
+          return
+        }
+        const errorText = await response.text().catch(() => '')
+        const status = response.status
+        const policyRejected = isContentRejection(errorText)
+        const channelRejected = isChannelVerificationRejection(errorText, status)
+        // 限流/风控类信号：频率限流（429/6004/…）、封禁/内容策略（11140）、渠道校验（11128）、
+        // 模型饱和（14003）、以及任何 429。**只有这些**交给守护分类；其它错误按既有语义处理。
+        const riskLike = policyRejected || channelRejected || status === 429
+          || isAccountLevelPolicyBlock(errorText)
+          || isModelSaturationError(status, errorText)
+          || isRateLimited(errorText, status)
+        if (status === 401 || status === 403) {
+          if (!policyRejected && !channelRejected) {
+            // 普通认证失败：不是免费额度耗尽，也不是风控信号 ⇒ 不自动轮换，沿用既有文案。
+            throw new LlmError(`${this.product.id}: credential expired and refresh failed`, 'AUTH', { status })
+          }
+        }
+        if (riskLike) {
+          if (policyRejected) {
+            console.warn(
+              `[${this.product.id}] 账号 ${accountId || '(current)'} 被安全策略拦截`
+              + `（HTTP ${status}），触发 buddy 渠道风控锁定：${errorDetail(errorText).slice(0, 200)}`,
+            )
+            await markPolicyBlockedAccount(this.options.accountPool, this.product.id, accountId, options.model, errorText)
+          }
+          const outcome = await this.consultGuard(guard, options, accountId, errorText, status, options.signal)
+          if (outcome.kind === 'switch') {
+            credential = outcome.credential
+            accountId = outcome.accountId
+            response = await this.send(credential, prepared.body, options, accountId)
+            continue
+          }
+          if (outcome.kind === 'exhausted') throw new LlmError(outcome.message, 'QUOTA_EXCEEDED', { status })
+          if (outcome.kind === 'locked') throw this.guardLockedError(outcome.label, options, status)
+          // outcome.kind === 'off'：守护在处理期间被关闭 ⇒ 按既有单发错误语义抛出（不自动重试）。
+        }
+        // 非守护接管的失败（参数/上下文/5xx…）：不自动重试，按既有单发错误语义抛出。
+        const corrupt = historyCorruptFailure(this.product.id, status, errorText, {
+          messages: options.messages,
+          maxTokens: prepared.maxTokens,
+          windowTokens: this.declaredContextWindow(options.model),
+        })
+        if (corrupt !== undefined) throw corrupt
+        const offload = imageOffloadFailure(this.product.id, status, errorText, options.messages)
+        if (offload !== undefined) throw offload
+        throw new LlmError(`${this.product.id}: ${errorDetail(errorText)}`, httpErrorCode(status, errorText), { status })
+      }
+    }
+  }
+
+  private guardLockedError(label: string | undefined, options: GenerateOptions, status?: number): LlmError {
+    return new LlmError(
+      `${this.product.id}: buddy 渠道已触发账号守护的风控锁定`
+      + `${label === undefined ? '' : `（${label}）`}：全部 buddy 账号已停用，`
+      + `本次请求（模型 ${options.model}）已终止。请先确认风险已解除，再在 Jet Hub 的 buddy 面板`
+      + '手动点击「解除风控锁定」并手动启用账号；守护不会自动解锁或自动启用。',
+      'RATE_LIMIT',
+      ...(status === undefined ? [] : [{ status }]),
+    )
+  }
+
+  /**
+   * 读取成功响应并在**尚未向调用方产出任何内容**前处理流内限流/额度信号：
+   * - 流内免费额度耗尽：守护轮换到下一个账号后，外层用同一个请求体重发（调用方无感）；
+   * - 流内其它限流/风控：守护锁定渠道并抛出锁定错误；
+   * - 一旦已经产出过内容，不再换号（避免重复输出），只抛出错误。
+   *
+   * 返回值 `'retry'` 仅在上面的「流内免费额度耗尽且未产出任何内容」时出现。
+   */
+  private async *consumeGuardedSse(
+    response: Response,
+    options: GenerateOptions,
+    accountId: string,
+  ): AsyncGenerator<StreamChunk, 'done' | 'retry', void> {
+    const inner = this.consumeSse(response, options, accountId)
+    let yieldedAny = false
+    try {
+      for await (const chunk of inner) {
+        yieldedAny = true
+        yield chunk
+      }
+      return 'done'
+    } catch (error) {
+      if (error instanceof BuddyStreamGuardRetry) {
+        if (!yieldedAny) return 'retry'
+        throw new LlmError(`${this.product.id}: 模型 ${options.model} 的免费额度在输出过程中耗尽，请稍后重试`, 'QUOTA_EXCEEDED')
+      }
+      throw error
+    }
+  }
+
   private async send(
     credential: BuddyCredential,
     body: string,
@@ -4691,6 +4918,17 @@ export class BuddyAdapter extends LlmAdapter {
               this.options.accountPool, this.product.id, policyBlockedAccountId, options.model,
               payload,
             )
+            {
+              const guard = this.activeGuard()
+              if (guard !== undefined && guard.isArmed()) {
+                const outcome = await this.options.accountPool!.reportBuddyFailure({
+                  accountId: policyBlockedAccountId, modelId: options.model, status: 200, body: payload.slice(0, 1200), modelIsFree: false,
+                })
+                throw outcome.kind === 'locked'
+                  ? this.guardLockedError(outcome.label, options, 200)
+                  : contentRejectionError(this.product.id, 200, payload, false)
+              }
+            }
             throw contentRejectionError(this.product.id, 200, payload, false)
           }
           // ⚠️⚠️ **流内的「渠道校验」拒绝**（HTTP 200 + SSE 内嵌 11128
@@ -4727,7 +4965,28 @@ export class BuddyAdapter extends LlmAdapter {
           // 闸门正好挡住腿②的误命中。
           if (data.choices === undefined
             && isChannelVerificationRejection(payload, response.status)) {
+            {
+              const guard = this.activeGuard()
+              if (guard !== undefined && guard.isArmed()) {
+                const outcome = await this.options.accountPool!.reportBuddyFailure({
+                  accountId: policyBlockedAccountId, modelId: options.model, status: 200, body: payload.slice(0, 1200), modelIsFree: false,
+                })
+                throw outcome.kind === 'locked'
+                  ? this.guardLockedError(outcome.label, options, 200)
+                  : channelVerificationError(this.product.id, 200, payload, false)
+              }
+            }
             throw channelVerificationError(this.product.id, 200, payload, false)
+          }
+          if (data.error !== undefined || (data.choices === undefined && isRateLimited(payload, 200))) {
+            const guard = this.activeGuard()
+            if (guard !== undefined && guard.isArmed()) {
+              const outcome = await this.consultGuard(guard, options, policyBlockedAccountId, payload, 200, options.signal)
+              if (outcome.kind === 'switch') throw new BuddyStreamGuardRetry()
+              if (outcome.kind === 'exhausted') throw new LlmError(outcome.message, 'QUOTA_EXCEEDED')
+              if (outcome.kind === 'locked') throw this.guardLockedError(outcome.label, options, 200)
+              // 非限流类流内错误（off）：落到原有错误分支，报文保持原样。
+            }
           }
           if (data.error !== undefined) {
             throw new LlmError(`${this.product.id}: ${data.error.message ?? 'unknown error'}`, 'SERVER')

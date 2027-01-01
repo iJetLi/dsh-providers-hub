@@ -3171,7 +3171,12 @@ export function apply(ctx: Context): void {
     readImageRequest: makeReadImageRequest(ctx),
     accountPool: pool,
     product: CODEBUDDY,
+    // buddy 账号守护（仅国内版 buddy）：模式/间隔/可轮换勾选都由面板持久化在 state.json。
+    // workbuddy 不注入 ⇒ 面板无任何变化、行为与从前逐字相同。
+    accountGuard: pool.buddyGuard,
   })
+  // 守护的轮换间隙定时器随插件卸载回收（落盘的 pending 下次启动会续上；不会触发新的网络探测）。
+  ctx.effect(() => () => { pool.disposeBuddyGuard() })
 
   // ===== WorkBuddy (腾讯 WorkBuddy) 服务 =====
   // 与 CodeBuddy 同源（同后端、同协议），差异全部由 product 配置承载。

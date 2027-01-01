@@ -2415,3 +2415,133 @@ tool_calls 的正常形态，删掉会破坏 assistant/tool 配对。
 
 ⚠️ 这条是**为什么不能只改序列化层**的活例子：删一条消息会改变**下游**对「轮次」的推断，
 凡是按「assistant = 边界」写的逻辑（trae 的图片 flatten）都要一起审。
+
+---
+
+## buddy 账号守护（多账号防连坐；`src/buddy-account-guard.ts`，2027-01-01）
+
+> 仅 **`buddy`（CodeBuddy 国内版）**。`workbuddy` 适配器不注入守护句柄（`activeGuard()` 还按 `product.id` 拒绝），
+> 面板不渲染守护区/「可轮换」勾选，状态视图也只统计 `buddy` 条目 —— 国际版行为与升级前逐字节相同。
+
+### 为什么做（背景，不是官方文档）
+
+- 社区报障与上游 issue #124 / #234 / #341 指向同一类风险：多个 buddy 账号**同时启用**时，上游极易把它们判成
+  异常流量（实测两个账号启用即吃到 HTTP 403 `code 11140 账号存在异常行为，已被限制使用`）；同时大量账号在
+  04:24 集体报 `credential expired and refresh failed`。
+- 上游**没有公开**「免费模型额度耗尽」的稳定错误码/报文，本仓库也没有真实抓包样本。守护因此**只依赖本地已落盘的
+  信号与失败当时已经拿到的响应**：不探测、不刷新、不向上游发任何「试探请求」。
+- 设计取向：**拿不准就保守**。只有确定是「免费模型额度耗尽」才轮换；其它任何限流/风控信号立刻整个 buddy 渠道
+  停用并锁定，等人来解。
+
+### 模式（落盘在 `state.json` 的 `buddyGuard.mode`）
+
+| 模式 | 同时启用上限 | 行为 |
+|---|---|---|
+| `off`（默认） | 不限制 | 与升级前完全一致；不启用任何守护逻辑，不写守护状态 |
+| `conservative` 保守 | **1** | 当前启用账号的免费模型额度耗尽 → 先落盘停用它 → 等一个 `gapMs` → 按面板顺序自动启用下一个「可轮换」账号并落盘 → 重发同一个请求 |
+| `passion` 激情 | **2** | 一个耗尽 → 停用它，**另一个保持启用**并立即续上；再隔一个 `gapMs` 才补一个新的（每补一个都要再隔满一个 `gapMs`，绝不连续快速自动启用） |
+
+- 模式是**用户显式设置**，持久化保存；全部账号停用、关闭守护、重启进程都不会把它悄悄改回 `off`。
+- `gapMs` 默认 **60 秒**（上游没有给出风控窗口，60s × 2 冗余），范围 **1000–600000 ms（1–600 秒整数）**；面板里
+  可改，保存时本地 + 宿主各校验一次。`pending` 排期后改间隔会按最新间隔重算到期时刻。
+- **只有免费模型额度耗尽会轮换**；模型是否为免费只看本地 `remoteMeta` 的倍率（`isFreeModel`，x0/免费）。目录读不到
+  ⇒ 视为付费模型 ⇒ 按风险锁定（保守）。付费模型的额度耗尽不会自动换号（同一账号付费余额不足不代表另一个账号也有余额）。
+
+### 触发分类（`src/buddy-guard-signals.ts`；纯函数，单测覆盖）
+
+输入：`status`、已截断的响应/帧文本、`modelIsFree`、当前 `modelId`。输出只有两类：
+`free-quota-exhausted`（额度耗尽，安全轮换）或 `risk`（其它一切，锁定）。
+
+- **先判风控/限流**（永远 `risk`，即使模型免费、报文里带「额度」字样）：
+  - 频率/并发/饱和类业务码：`6004`（现有 `RATE_LIMIT_BUSINESS_CODE`）、`14003`（模型饱和）、`6020/6021/6022`、`6000/6005/6006/6007/6008`；
+  - 封禁/限制类文案：`账号存在异常行为`、`已被限制使用`、`account ... restricted`（`11140` 常伴随）；
+  - 渠道校验：`11128` / `conversation id missing`；
+  - 通用限流：HTTP `429`（无明确免费额度语义时）、`isRateLimited()` 命中的频率/速率/重置文案。
+- **再判额度**：
+  - 余额/额度类业务码：`14001/14002/14012/14013/14014/14018`（第三方逆向整理的参考表，**未经官方确认**）；
+  - 文案：credits/balance/quota/积分/余额/额度/免费次数 + exhausted/used up/run out/insufficient/depleted 或中文 不足/耗尽/用尽/已用尽/用完/已达上限；
+  - 只有 `modelIsFree === true` 才归一为 `free-quota-exhausted`，否则 `risk`（`非免费模型的额度耗尽`）。
+- **其余一律 `risk`**（未知限流信号、空报文 429、5xx 等）。
+- 已知取舍：`14002` 在不同报文里既可表示频率限制也可表示额度用尽；本仓库既有测试把 `429 {code:14002,"rate limited"}` 当限流
+  ⇒ `FREQUENCY_PATTERN` 优先命中即判 `risk`。拿不准的码/文案宁可锁渠道也不自动换号。
+- 若维护者拿到官方/真实的「免费模型每日额度耗尽」错误码或报文，只需改 `buddy-guard-signals.ts` 的判据与对应表单测。
+
+### 哪些操作会做什么
+
+| 场景 | 行为 |
+|---|---|
+| 当前启用账号触发免费额度耗尽 | 记录该账号该模型的冷却（沿用 `modelRateLimits`，到次日 UTC+8 零点；已失效则不写）+ **先落盘停用**该账号（确认持久化后才排下一步）→ 排一个 `gapMs` 后的自动启用槽 → 发出请求的那一路**等到新账号落盘启用**后用**完全相同的请求体**重发一次；间隙中到达的新请求也在这里等，不抢发、不报错 |
+| 当前账号**没有**勾选「可轮换」 | 同样先停用它并落盘，然后从「可轮换」的账号里按面板顺序选下一个自动启用；它自己**永远不会**被自动重新启用 |
+| 没有可轮换账号 / 都处于冷却或 `policyBlocked` | 不停留任何启用账号、不排空转定时器；请求得到 `QUOTA_EXCEEDED` 的清晰中文错误（提示勾选可轮换账号） |
+| 同一账号被并发请求同时报耗尽 | 只停用一次；后到的请求**加入正在进行的轮换**等同一个结果，不重复排期、不放大并发 |
+| 非免费模型额度耗尽、`14018` 但模型判定非免费 | 不走轮换，按 `risk` 锁渠道 |
+| 任何其它限流/风控信号（`6004`、`14003`、`429 rate limited`、`11140`、`11128`、空 429…） | **立即锁整个 buddy 渠道**：先落盘 `riskLock`（fail-closed）→ 停用**全部**已启用 buddy 账号并确认落盘 → 清除 pending → 本次请求报 `RATE_LIMIT` 错误（说明已锁、如何人工解锁） |
+| 风控锁定后 | 守护关闭/reload/重启都不会自动解锁；`account.update(enabled:true)`、`provider.setEnabled(buddy,true)` 一律拒绝并说明「风控锁定…请手动解除」；其它渠道不受影响 |
+| 「解除风控锁定」（面板按钮 → `buddyGuard.unlockRisk`） | **只清锁**：不自动启用任何账号、不恢复任何轮换；之后由用户手动启用账号，守护继续按当前模式管上限与轮换 |
+| 手动关闭当前启用账号 | **不**自动启用其它账号、**不**排补位；该账号记入 `manualHold`，之后轮换/激活补位都不会自动启用它（直到用户手动重新启用它）；模式保持；若正在轮换则取消 pending |
+| 手动启用（单个或 `provider.setEnabled(buddy,true)`） | 风控锁定 ⇒ 拒绝；守护开启时当前启用数 + 拟启用数 > 上限 ⇒ **拒绝并说明原因**，绝不踢掉现有账号；不超上限则成功，并从 `manualHold` 移除 |
+| 激活/切模（`off→conservative/passion` 或 `conservative↔passion`） | ① 已启用数 > 新上限：只保留池顺序（= 面板拖拽顺序）最高的前 cap 个，多余**停用落盘**；刚踢过账号 ⇒ 第一次补位从停用时刻起等满一个 `gapMs`。② 未到上限：按顺序从可轮换账号里补到上限；距上次守护动作（自动启用/守护停用）已满一个 `gapMs` 时第一格立即补，否则从那个时刻起等满；第二格（激情模式）永远再隔一个完整 `gapMs`。③ 风控锁定期间只改模式，不启用任何账号。④ `off`：只取消待执行自动启用，不动现有账号 |
+| 切回/重复点当前模式 | 不改任何东西（无副作用） |
+| 手动停用全部（`provider.setEnabled(buddy,false)`） | 停用全部并记为 `manualHold`、取消 pending；即使当前已经没有启用账号也会取消 pending；模式不变 |
+
+「可轮换」是**每账号独立的显式勾选**（`ProviderAccountEntry.rotatable === true` 才可被自动启用；面板账号卡片上的
+「可轮换」复选框，默认未勾选）。顺序复用**账号在池里的顺序 = 面板拖拽顺序**（`account.reorder` 重写），没有新的排序/评分机制。
+
+### 持久化（`jet-hub-store.ts` / `buddy-account-guard.ts`）
+
+`state.json` → `buddyGuard`（`jetHubSchema` 中 `Schema.dict(Schema.any()).default({})`；经 `sanitizeBuddyGuardState` 读侧清洗）：
+
+```jsonc
+{
+  "mode": "conservative",          // off | conservative | passion；非法值读侧退回 off
+  "gapMs": 60000,                  // 1000–600000 整数，越界/非法退回默认 60000
+  "manualHold": { "buddy-…": true }, // 被手动停用的账号（不自动启用）
+  "riskLock": { "atMs": 0, "reason": "限流/频率控制（6004）（HTTP 429）", "accountId": "…", "model": "hy4.1-flash" }, // 仅锁定时有
+  "lastAutoEnableAtMs": 0,         // 最近一次自动启用（等间隔基准）
+  "lastDisableAtMs": 0,            // 最近一次守护停用（轮换/超限/锁定）
+  "pending": { "atMs": 0, "baseMs": 0, "targetCount": 1, "modelId": "hy4.1-flash" } // 仅有待执行自动启用时
+}
+```
+
+- `rotatable` 的**唯一权威**是账号条目上的 `ProviderAccountEntry.rotatable?: boolean`（落盘为 `true`；未勾选不写键），
+  守护视图的 `rotatable: string[]` 从账号条目派生、不另存一份，避免两处不一致。
+- `manualHold`/`last*` 只是加速/安全栅栏：确定性状态（是否启用、是否可轮换、模式、pending、lock）全部在 `state.json`。
+- 所有守护写操作都经同一串行队列并整文档落盘；`pending` 缺键用 `delete`（不写 `undefined` 自有关键字）。
+- **恢复**：进程重启后首次访问守护（首个请求、面板 `buddyGuard.get`、任何 guard 写操作）会做一次启动对账：
+  有锁 ⇒ 停用任何仍启用的 buddy 账号；超上限 ⇒ 保留前 cap 个、停用多余；`pending` ⇒ 重建定时器（**已过期也不会
+  提前于等间隔保护**，到期即推进）。定时器 `.unref()`，不阻止进程退出；`dispose()` 清定时器并唤醒等待者。
+- 其它写入（改昵称、切别的 provider、改模型黑名单、改间隔…）都整份快照带 `buddyGuard`，不会把它冲掉。
+
+### RPC（`src/jet-hub-rpc.ts`，仅本地回环，无上游请求）
+
+| 方法 | 载荷 | 返回 |
+|---|---|---|
+| `buddyGuard.get` | `{}` | `{ guard }`（`mode/gapMs/rotatable/manualHold/riskLock/pending/lastAutoEnableAtMs/lastDisableAtMs`） |
+| `buddyGuard.setMode` | `{ mode }` | `{ guard }`；非法 mode 返回 `bad-request` |
+| `buddyGuard.setGapMs` | `{ gapMs }` | `{ guard }`；非整数/越界返回 `bad-request` 并说明 1–600 秒 |
+| `buddyGuard.setRotatable` | `{ accountId, rotatable }` | `{ guard, accountId, rotatable }`；账号不存在/不属于 buddy/类型不对 ⇒ 错误 |
+| `buddyGuard.unlockRisk` | `{}` | `{ guard }`；只清锁 |
+
+- 手动启停走既有 `account.update`（`{ accountId, patch: { enabled } }`）与 `provider.setEnabled`（buddy 分支被替换成
+  守护校验/落盘）；被拒绝时 `ok:false, error.message` 是完整中文原因，面板用 `setProbeNotice({ tone:'error', text })` 显示。
+- `account.list` 的 buddy 条目新增布尔字段 `rotatable`（只有 buddy 条目有）；其它 provider 不出现该字段。
+
+### 客户端（`plugin-src/client/buddy-guard-ui.js` + `jet-hub.js` 的 `BuddyGuardPanel`）
+
+- 仅 `provider === 'buddy'` 的账号面板渲染：模式按钮（`关闭守护` / `保守模式` / `激情模式`）、轮换间隔输入框（秒）+ 保存、
+  风控锁定横幅 + 「解除风控锁定」（需 `confirm`，文案明确只清锁不自动启用）、待执行补位倒计时、错误提示。
+- 账号卡片上仅 buddy 渲染「可轮换」复选框（`onToggleRotatable` prop 存在性驱动）；勾选变化后静默重读 `account.list` 让
+  勾选态跟随后端。
+- 纯逻辑（视图归一化、间隔校验、摘要/倒计时/提示文案）在 `buddy-guard-ui.js`，单测见 `tests/unit/buddy-guard-ui.spec.ts`
+  （含替身 React 真实渲染面板与卡片勾选）。未知/缺字段的视图被拒绝显示读取失败，绝不显示成「关闭」。
+
+### 验证与未决
+
+- 单测（全部本地替身/假定时器，**零上游请求**）：
+  - `tests/unit/buddy-account-guard.spec.ts`（模式/切模/上限/手动关闭/manualHold/轮换/激情逐格间隔/重启续 pending/风控锁/并发）；
+  - `tests/unit/buddy-account-guard-adapter.spec.ts`（真实 `AccountPool` + 真实 `BuddyAdapter` + 假 `fetch`：免费 14018 轮换重发、
+    间隙中请求等待、流内 14018 前/后行为、6004/11140/14002/14003/付费 14018 锁定、off 零回归、workbuddy 不受影响）；
+  - `tests/unit/buddy-guard-rpc.spec.ts`（RPC 校验/落盘/`account.update`/`provider.setEnabled`/解锁）；
+  - `tests/unit/buddy-guard-ui.spec.ts`（纯逻辑 + 面板/卡片行为级渲染）。
+- 未做/未验证：真实上游不会在本次 PR 中被请求；免费额度耗尽的真实错误码/文案仍属**未证实**（见上）；多进程同时改同一份
+  `state.json` 与既有其它设置一样是最后写入者赢（无跨进程锁），守护只保证本进程内串行与落盘顺序。

@@ -234,6 +234,15 @@ export interface ProviderAccountEntry {
    * 「未设置」混为一谈 —— 那会让面板上的「清除代理」点了没反应。
    */
   minimaxIntlProxy?: string
+  /**
+   * 是否允许 buddy 账号守护把它当作「可轮换」账号自动启用（仅 `buddy` 使用）。
+   *
+   * 缺省/`false` = **绝不**被守护自动启用；只有 `true` 才进入轮换候选。
+   * 显式勾选状态只存在这一处（不再有第二张 rotatable 表），删除账号即自然消失。
+   * 写侧只由 `AccountPool.setBuddyRotatable` 修改；`sanitizeAccounts` 只认严格的
+   * `true`，脏值一律降级为 `false`。
+   */
+  rotatable?: boolean
 }
 
 /** 账号详细状态（返回给 Client 展示） */
@@ -2498,6 +2507,52 @@ export interface RpcStrictManualOrderSetRequest {
  */
 export interface RpcStrictManualOrderSetResponse {
   enabled: boolean
+}
+
+// ── buddy 账号守护（仅国内版 buddy 面板；见 src/buddy-account-guard.ts）──
+
+/** RPC: `buddyGuard.*` 读写的守护状态视图（落盘后重读的值，客户端不做乐观更新）。 */
+export interface RpcBuddyGuardView {
+  mode: 'off' | 'conservative' | 'passion'
+  gapMs: number
+  /** 显式标了「可轮换」的账号 id。 */
+  rotatable: string[]
+  /** 被手动停用、在手动重新启用前不参与自动启用的账号 id。 */
+  manualHold: string[]
+  riskLock: { atMs: number; reason: string; accountId?: string; model?: string } | null
+  /** 已排期但尚未执行的自动补位（`atMs` 为计划启用时刻）。 */
+  pending: { atMs: number; targetCount: number; modelId?: string } | null
+  lastAutoEnableAtMs: number | null
+  lastDisableAtMs: number | null
+}
+
+/** RPC: `buddyGuard.get` 响应。 */
+export interface RpcBuddyGuardResponse {
+  guard: RpcBuddyGuardView
+  accountId?: string
+  rotatable?: boolean
+}
+
+/** RPC: `buddyGuard.setMode` 请求。激活/切换模式会收敛到上限并按顺序补齐。 */
+export interface RpcBuddyGuardSetModeRequest {
+  mode: 'off' | 'conservative' | 'passion'
+}
+
+/** RPC: `buddyGuard.setGapMs` 请求（毫秒，1–600 秒之间整数；默认 60000）。 */
+export interface RpcBuddyGuardSetGapRequest {
+  gapMs: number
+}
+
+/** RPC: `buddyGuard.setRotatable` 请求（单个 buddy 账号是否允许被守护自动启用）。 */
+export interface RpcBuddyGuardSetRotatableRequest {
+  accountId: string
+  rotatable: boolean
+}
+
+/** RPC: `buddyGuard.setRotatable` 响应。 */
+export interface RpcBuddyGuardSetRotatableResponse extends RpcBuddyGuardResponse {
+  accountId: string
+  rotatable: boolean
 }
 
 /**

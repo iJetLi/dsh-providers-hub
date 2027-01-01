@@ -19,6 +19,17 @@ import {
 import { orderAfterDrop, dropPositionFromPointer } from './account-order.js';
 import { checkinCommitPlan, formatNextRunAt, needsHostRestartNotice } from './checkin-panel-logic.js';
 import { accountLimitActionState, policyBlockedHint, policyBlockedInfo } from './account-status.js';
+import {
+  BUDDY_GUARD_MODE_OPTIONS,
+  buddyGuardActionError,
+  buddyGuardModeOption,
+  buddyGuardPendingSeconds,
+  buddyGuardRotatableTitle,
+  buddyGuardSummaryLines,
+  gapMsToSeconds,
+  normalizeBuddyGuardView,
+  parseGapSecondsInput,
+} from './buddy-guard-ui.js';
 import { providerSwitchState } from './provider-toggle.js';
 // ⚠️ 冲突解法（PR !144 × origin/master × 本 fork 的 qoder 代理）：
 //    - HEAD（PR !144）：删掉了旧侧栏入口 store（那个 `sidebar-entry` 前缀的
@@ -1993,6 +2004,8 @@ function proxyModalComponent(provider) {
 }
 
 function AccountCard({ account, index, order, provider, onToggle, onDelete, onRetest, onReset, onTest, onClaimOnboarding, onboardingBusy, busy, credits, creditsLoading, showCredits, showPackageList, windowDays, imminentDays, showRateLimitActions, drag,
+  // buddy 账号守护专属（仅 provider==='buddy' 时传入）：可轮换勾选与当前守护模式/锁定状态。
+  buddyGuardMode, buddyGuardRiskLocked, onToggleRotatable,
   // ⚠️ opencode 专属：传了才渲染「代理」「指纹」两个按钮（见按钮区注释）。
   // 前者额外需要 current 代理串，故签名与 onRetest 略有不同。
   // ⚠️ **本 fork 独有**：modelscope 的「令牌」按钮同理（传了才渲染），
@@ -2398,6 +2411,23 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
           onToggle(account.id, !account.enabled);
         },
       }, account.enabled ? '已启用' : '已停用'),
+      // 「可轮换」勾选：只有显式勾选的账号才允许被 buddy 守护自动启用（仅 buddy 卡片渲染）。
+      typeof onToggleRotatable === 'function'
+        ? React.createElement('label', {
+            className: 'dim-jh-buddyRotatable',
+            'data-checked': account.rotatable === true ? 'true' : 'false',
+            'data-rotatable': account.rotatable === true ? 'true' : 'false',
+            title: buddyGuardRotatableTitle(account.rotatable === true)
+              + (buddyGuardRiskLocked === true ? '\n当前渠道处于风控锁定：解锁前手动启用也会被拒绝。' : ''),
+          },
+          React.createElement('input', {
+            type: 'checkbox',
+            checked: account.rotatable === true,
+            'aria-label': `${account.nickname || account.id} 是否可轮换`,
+            onChange: (event) => onToggleRotatable(account.id, event.target.checked),
+          }),
+          '可轮换')
+        : null,
       // 受限标记：这张卡片被自动沉到了列表末尾，标出来才说得清「为什么它在下面」。
       // 判据与下方「限额重置」行同源（都是未到期的 modelRateLimits）。
       rateLimits.length > 0
@@ -4829,6 +4859,192 @@ function QoderTrafficGuardToggle({ provider, rpcCall }) {
 }
 
 /**
+ * buddy 账号守护面板（仅国内版 buddy；宿主见 `src/buddy-account-guard.ts`）。
+ *
+ * - 模式：关闭 / 保守（同时最多 1 个启用）/ 激情（最多 2 个）；切换即落盘并做激活/切模对账。
+ * - 轮换间隔（默认 60 秒，1–600 秒整数秒；写前本地校验、后端再校验一次）。
+ * - 风控锁定横幅 + 「解除风控锁定」按钮（只清锁，不自动启用任何账号）。
+ * - 所有写操作以后端返回的视图为准，不做乐观更新；失败原因直接显示在面板里。
+ */
+function BuddyGuardPanel({ rpcCall, onGuardChanged, onAccountsStale, externalError }) {
+  const [guard, setGuard] = React.useState(null);
+  const [phase, setPhase] = React.useState('loading');
+  const [error, setError] = React.useState('');
+  const [actionError, setActionError] = React.useState('');
+  const [actionNote, setActionNote] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  const [gapText, setGapText] = React.useState(String(60));
+  const [loadAttempt, setLoadAttempt] = React.useState(0);
+  const [nowMs, setNowMs] = React.useState(() => Date.now());
+  const mounted = React.useRef(true);
+
+  const load = React.useCallback(async (quiet) => {
+    if (!quiet) { setPhase('loading'); setError(''); }
+    try {
+      const raw = await rpcCall('buddyGuard.get', {});
+      const view = normalizeBuddyGuardView(raw);
+      if (view === null) throw new Error('服务端返回的守护状态格式不正确');
+      if (!mounted.current) return;
+      setGuard(view);
+      setGapText(String(gapMsToSeconds(view.gapMs)));
+      setPhase('ready');
+      setError('');
+    } catch (caught) {
+      if (!mounted.current) return;
+      const message = buddyGuardActionError('读取 buddy 账号守护状态', caught);
+      if (quiet) setActionError(message);
+      else { setError(message); setPhase('error'); }
+    }
+  }, [rpcCall]);
+
+  React.useEffect(() => {
+    mounted.current = true;
+    void load(false);
+    return () => { mounted.current = false; };
+  }, [load, loadAttempt]);
+
+  // 有待执行的自动补位时每秒刷新倒计时；到点（后端应已自动启用下一个账号）后
+  // 静默重读一次守护态与账号列表，让面板的「已启用」与倒计时跟随后端真实状态。
+  React.useEffect(() => {
+    if (!guard || !guard.pending) return undefined;
+    const atMs = guard.pending.atMs;
+    let refreshed = false;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+      if (!refreshed && now >= atMs) {
+        refreshed = true;
+        clearInterval(timer);
+        void load(true);
+        if (typeof onAccountsStale === 'function') void onAccountsStale();
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [guard, load, onAccountsStale]);
+
+  const applyView = (raw) => {
+    const view = normalizeBuddyGuardView(raw);
+    if (view === null) throw new Error('服务端返回的守护状态格式不正确');
+    if (!mounted.current) return;
+    setGuard(view);
+    setGapText(String(gapMsToSeconds(view.gapMs)));
+    if (typeof onGuardChanged === 'function') onGuardChanged(view);
+  };
+
+  const runAction = async (label, method, payload, note) => {
+    if (busy) return;
+    setBusy(true);
+    setActionError('');
+    setActionNote('');
+    try {
+      applyView(await rpcCall(method, payload));
+      if (mounted.current && note) setActionNote(note);
+      // 激活/切模会停用超限账号、从可轮换账号补位；解锁后账号仍停用 —— 让账号列表跟随后端。
+      if (typeof onAccountsStale === 'function') void onAccountsStale();
+    } catch (caught) {
+      if (mounted.current) setActionError(buddyGuardActionError(label, caught));
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  };
+
+  const switchMode = (mode) => {
+    if (!guard || mode === guard.mode) return;
+    const option = buddyGuardModeOption(mode);
+    void runAction('切换守护模式', 'buddyGuard.setMode', { mode }, `已切换为${option.label}。`);
+  };
+
+  const saveGap = async () => {
+    if (!guard || busy) return;
+    const parsed = parseGapSecondsInput(gapText);
+    if (parsed.error) { setActionError(parsed.error); return; }
+    if (parsed.gapMs === guard.gapMs) { setActionNote('轮换间隔未变化。'); return; }
+    await runAction('保存轮换间隔', 'buddyGuard.setGapMs', { gapMs: parsed.gapMs }, `已保存轮换间隔：${parsed.seconds} 秒。`);
+  };
+
+  const unlock = () => {
+    if (!guard || !guard.riskLock || busy) return;
+    if (typeof confirm === 'function' && !confirm('解除风控锁定只清除锁定状态；不会自动启用任何账号，也不会恢复自动轮换。\n\n确认已经查明上游风控原因、并准备手动启用账号后再解除。')) return;
+    void runAction('解除风控锁定', 'buddyGuard.unlockRisk', {}, '已解除风控锁定；所有账号保持停用，请在需要的账号上手动点击「已停用」启用。');
+  };
+
+  if (phase === 'loading') {
+    return React.createElement('div', { className: 'dim-jh-buddyGuard', 'data-buddy-guard': 'loading' },
+      React.createElement('div', { className: 'dim-jh-buddyGuardHint' }, '正在读取 buddy 账号守护状态…'));
+  }
+  if (phase === 'error' || guard === null) {
+    return React.createElement('div', { className: 'dim-jh-buddyGuard', 'data-buddy-guard': 'error' },
+      React.createElement('div', { className: 'dim-jh-settingsInlineFail', role: 'alert' }, error || '读取 buddy 账号守护状态失败'),
+      React.createElement('button', {
+        type: 'button', className: 'dim-jh-btn',
+        onClick: () => setLoadAttempt((n) => n + 1),
+      }, '重试读取'));
+  }
+
+  const locked = guard.riskLock !== null;
+  const pendingSeconds = guard.pending ? buddyGuardPendingSeconds(guard.pending, nowMs) : 0;
+  const summaries = buddyGuardSummaryLines(guard, nowMs);
+  return React.createElement('div', {
+    className: 'dim-jh-buddyGuard',
+    'data-buddy-guard': guard.mode,
+    'data-locked': locked ? 'true' : 'false',
+  },
+    React.createElement('div', { className: 'dim-jh-buddyGuardHead' },
+      React.createElement('span', { className: 'dim-jh-buddyGuardTitle' }, '账号守护（buddy）'),
+      React.createElement('div', { className: 'dim-jh-buddyGuardModes', role: 'group', 'aria-label': 'buddy 账号守护模式' },
+        BUDDY_GUARD_MODE_OPTIONS.map((option) => React.createElement('button', {
+          key: option.value,
+          type: 'button',
+          className: 'dim-jh-btn',
+          'data-guard-mode': option.value,
+          'data-kind': guard.mode === option.value ? 'primary' : undefined,
+          'aria-pressed': guard.mode === option.value ? 'true' : 'false',
+          disabled: busy,
+          title: option.hint,
+          onClick: () => switchMode(option.value),
+        }, option.label))),
+      React.createElement('label', { className: 'dim-jh-buddyGuardGap' },
+        React.createElement('span', null, '轮换间隔（秒）'),
+        React.createElement('input', {
+          type: 'number',
+          min: 1, max: 600, step: 1,
+          value: gapText,
+          disabled: busy,
+          'aria-label': '轮换间隔（秒）',
+          title: '自动停用后到下一次自动启用之间的等待时间（1–600 秒）。默认 60 秒（双倍冗余）。',
+          onChange: (event) => setGapText(event.target.value),
+          onKeyDown: (event) => { if (event.key === 'Enter') void saveGap(); },
+        }),
+        React.createElement('button', {
+          type: 'button', className: 'dim-jh-btn', disabled: busy, onClick: () => void saveGap(),
+        }, busy ? '保存中…' : '保存间隔')),
+      locked
+        ? React.createElement('button', {
+            type: 'button', className: 'dim-jh-btn dim-jh-buddyGuardLocked', 'data-kind': 'primary',
+            disabled: busy,
+            title: '只解除风控锁定，不自动启用任何 buddy 账号；解锁后需手动启用账号。',
+            onClick: unlock,
+          }, '解除风控锁定')
+        : null),
+    React.createElement('div', { className: 'dim-jh-buddyGuardHint' }, buddyGuardModeOption(guard.mode).hint),
+    summaries.slice(1).map((line, i) => React.createElement('div', {
+      key: i,
+      className: line.startsWith('buddy 渠道已触发') ? 'dim-jh-buddyGuardLock' : (line.startsWith('等待间隔') ? 'dim-jh-buddyGuardPending' : 'dim-jh-buddyGuardHint'),
+      role: line.startsWith('buddy 渠道已触发') ? 'alert' : undefined,
+    }, line)),
+    guard.pending
+      ? React.createElement('div', { className: 'dim-jh-buddyGuardPending', 'data-pending': 'true' },
+          `自动启用倒计时：${pendingSeconds}s（将在满间隔后启用下一个「可轮换」账号）`)
+      : null,
+    actionError ? React.createElement('div', { className: 'dim-jh-settingsInlineFail', role: 'alert' }, actionError) : null,
+    (typeof externalError === 'string' && externalError.length > 0 && externalError !== actionError)
+      ? React.createElement('div', { className: 'dim-jh-settingsInlineFail', role: 'alert' }, externalError)
+      : null,
+    actionNote ? React.createElement('div', { className: 'dim-jh-buddyGuardHint', role: 'status' }, actionNote) : null,
+  );
+}
+
+/**
  * 「请求间隔」：渠道级 / 模型级**主动最小请求间隔**（GitHub issue #230）。
  *
  * 入口位置与 Qoder 的「单账号限流」开关相同（渠道页工具栏）。两者的区别：
@@ -5964,6 +6180,41 @@ function ProviderPanel({
     }
   };
 
+  /**
+   * buddy 账号守护（仅国内版 buddy）：状态由 BuddyGuardPanel 自己读写；
+   * 这里只保存最新视图，供账号卡片的「可轮换」勾选与启停拒绝提示使用。
+   */
+  const [buddyGuard, setBuddyGuard] = React.useState(null);
+  const [buddyGuardNotice, setBuddyGuardNotice] = React.useState('');
+  // 只接受对象视图（拒绝裸字符串/空值）：状态槽里永远是 null 或 BuddyGuard 视图。
+  const onBuddyGuardChanged = React.useCallback((next) => { setBuddyGuard(next !== null && typeof next === 'object' ? next : null); }, []);
+  // 守护操作成功后清掉旧的「可轮换保存失败」提示（新视图到达即代表刚完成一次成功操作）。
+  React.useEffect(() => { if (buddyGuard !== null) setBuddyGuardNotice(''); }, [buddyGuard]);
+  const reloadBuddyGuardQuietly = React.useCallback(async () => {
+    if (provider !== 'buddy') return;
+    try {
+      const view = normalizeBuddyGuardView(await rpcCall('buddyGuard.get', {}));
+      if (mounted.current && view !== null) setBuddyGuard(view);
+    } catch (caught) {
+      console.error('[jet-hub] reload buddy guard failed:', caught);
+    }
+  }, [provider, rpcCall]);
+
+  const toggleBuddyRotatable = React.useCallback(async (accountId, rotatable) => {
+    if (provider !== 'buddy') return;
+    setBuddyGuardNotice('');
+    try {
+      const raw = await rpcCall('buddyGuard.setRotatable', { accountId, rotatable });
+      const view = normalizeBuddyGuardView(raw);
+      if (view !== null && mounted.current) setBuddyGuard(view);
+      // 勾选本体落在账号条目上（account.list 的 rotatable 字段）：重读列表让勾选框跟随后端。
+      await reloadAccountsQuietly();
+    } catch (caught) {
+      console.error('[jet-hub] toggle buddy rotatable failed:', caught);
+      if (mounted.current) setBuddyGuardNotice(buddyGuardActionError('保存「可轮换」勾选', caught));
+    }
+  }, [provider, rpcCall, reloadAccountsQuietly]);
+
   React.useEffect(() => {
     mounted.current = true;
     void loadAccounts();
@@ -5973,6 +6224,8 @@ function ProviderPanel({
     // 只有支持余额查询的 provider 才在挂载时拉积分（loadCredits 内部也有一道
     // 门控，这里提前判掉是为了连 loading 状态都不翻）。
     if (canLoadCredits) void loadCredits();
+    // buddy 账号守护（仅国内版 buddy）：重置并异步读取最新守护态；不阻塞其它挂载请求。
+    if (provider === 'buddy') { setBuddyGuard(null); setBuddyGuardNotice(''); void reloadBuddyGuardQuietly(); }
     return () => {
       mounted.current = false;
       creditLoadRef.current = null;
@@ -7897,7 +8150,14 @@ function ProviderPanel({
       }
     } catch (caught) {
       console.error('[jet-hub] toggle failed:', caught);
+      if (mounted.current) {
+        // 不再静默吞掉：buddy 守护的拒绝（风控锁定 / 超上限）必须让用户看见原因。
+        const message = buddyGuardActionError(enabled ? '启用账号' : '停用账号', caught);
+        setProbeNotice({ tone: 'error', text: message, details: [] });
+        if (provider === 'buddy') setBuddyGuardNotice(message);
+      }
     }
+    if (provider === 'buddy') await reloadBuddyGuardQuietly();
   };
 
   const deleteAccount = async (accountId) => {
@@ -8170,6 +8430,17 @@ function ProviderPanel({
     className: 'dim-jh-accountSection',
     'aria-label': `${provider} 账号管理`,
   },
+    // buddy 账号守护面板（仅国内版 buddy；workbuddy 面板与从前逐字相同）。
+    // 放在 panelHead 之前：模式/间隔/风控锁定是整块账号区的首要状态。
+    provider === 'buddy'
+      ? React.createElement(BuddyGuardPanel, {
+          key: 'buddy-guard',
+          rpcCall,
+          onGuardChanged: onBuddyGuardChanged,
+          onAccountsStale: reloadAccountsQuietly,
+          externalError: buddyGuardNotice,
+        })
+      : null,
     // ⚠️ 2026-10-26 用户要求「将按钮行合并到文案行最右侧」：原先标题 / 按钮组 /
     //    排序提示是三行，按钮组独占一行很浪费。现在改成：
     //      第一行：标题（flex-basis: 100% 独占）
@@ -9410,6 +9681,14 @@ function ProviderPanel({
                 onboardingBusy: onboardingLoading,
                 // 提交顺序期间禁用拖拽，避免并发提交互相覆盖。
                 drag: reordering ? { enabled: false } : dragPropsFor(account, index),
+                // buddy 账号守护：每张卡片的「可轮换」勾选（仅国内版 buddy 传入）。
+                ...(provider === 'buddy'
+                  ? {
+                      buddyGuardMode: buddyGuard ? buddyGuard.mode : null,
+                      buddyGuardRiskLocked: buddyGuard !== null && buddyGuard.riskLock !== null,
+                      onToggleRotatable: toggleBuddyRotatable,
+                    }
+                  : {}),
               }))),
     // 模型列表以 modal 渲染：它是覆盖层，放在账号区之后只是组件树的书写顺序，
     // 实际靠 fixed 定位浮在整个面板之上，不再挤占账号池的版面。
@@ -13056,6 +13335,12 @@ export const __creditBalanceRowForTest = CreditBalanceRow;
  * （PR #286 双审 F5 / 变异 M19）。不是公共 API：客户端 bundle 内部使用。
  */
 export const __accountCardForTest = AccountCard;
+
+/**
+ * buddy 账号守护面板，供测试真正渲染（RPC 交互、模式/间隔/解锁按钮、锁定横幅）。
+ * 不是公共 API：客户端 bundle 内部使用。
+ */
+export const __buddyGuardPanelForTest = BuddyGuardPanel;
 
 /**
  * 「Token 用量」面板，供测试真正渲染。

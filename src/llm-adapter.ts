@@ -4272,7 +4272,7 @@ export function registerCodeArtsLlm(ctx: Context, options: CodeArtsAdapterOption
  * 判据优先用结构化业务码而非文案：**它与语言无关**，且不受服务端改文案影响。
  * 国际版与国内版用的是同一个码（实测均为 6004），只有 msg 文案分中英文。
  */
-const RATE_LIMIT_BUSINESS_CODE = 6004
+export const RATE_LIMIT_BUSINESS_CODE = 6004
 
 /**
  * 限流文案的**自然语言兜底**判据。

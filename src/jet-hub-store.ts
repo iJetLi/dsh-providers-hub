@@ -43,6 +43,7 @@ import type { ProviderAccountEntry } from './types.js'
 import { sanitizeNetworkPanelSettings, type NetworkPanelSettings } from './network-config.js'
 import type { QoderTrafficProvider } from './qoder-traffic-guard.js'
 import { sanitizeRequestIntervals, type RequestIntervalConfigMap } from './rate-limit.js'
+import { sanitizeBuddyGuardState, type BuddyGuardState } from './buddy-account-guard.js'
 import { hasLegacyNamespaceRegistration, readService, settingsOf } from './settings-compat.js'
 
 /** Jet Hub schema namespace（老契约的 settings 命名空间名）。 */
@@ -797,6 +798,14 @@ export interface JetHubState {
    * ⚠️ 缺键 = 全部渠道关闭（本功能默认关闭，不预置任何渠道的默认值）。
    */
   requestIntervals?: RequestIntervalConfigMap
+  /**
+   * buddy 账号守护（`src/buddy-account-guard.ts`）：模式、轮换间隔、可轮换/手动停用
+   * 名单、风控锁定与待执行的自动补位。空对象/缺键 = 从未配置（`off` + 默认间隔）。
+   *
+   * ⚠️ 必须与账号、`disabledModels` 取自同一份整体替换快照（见 `queueStoreSave`）：
+   * 漏键会让模式/风控锁定在任何一次其它写入时被抹掉 —— 锁定丢失等于自动风控保险失效。
+   */
+  buddyGuard?: Partial<BuddyGuardState>
 }
 
 /**
@@ -855,6 +864,8 @@ export const jetHubSchema = Schema.object({
   loomyPermanentLocked: Schema.boolean().default(false),
   gatewayEnabled: Schema.boolean().default(true),
   qoderTrafficGuard: Schema.dict(Schema.any()).default({}),
+  // buddy 账号守护：取值合法性全部由 sanitizeBuddyGuardState 在读写两侧统一判。
+  buddyGuard: Schema.dict(Schema.any()).default({}),
   // 「允许局域网访问」：默认关闭（暴露面变大必须是显式选择）。
   gatewayAllowLan: Schema.boolean().default(false),
   nativeWebSearchEnabled: Schema.boolean().default(true),
@@ -1600,7 +1611,7 @@ export function sanitizeAccounts(raw: unknown): ProviderAccountEntry[] {
      * 用例当场抓红）。故这里显式写键名并置于展开之后。
      */
     const limits = sanitizeModelRateLimits(candidate.modelRateLimits)
-    accounts.push({
+    const sanitized = {
       ...candidate,
       enabled: candidate.enabled !== false,
       refreshable: candidate.refreshable !== false,
@@ -1627,7 +1638,13 @@ export function sanitizeAccounts(raw: unknown): ProviderAccountEntry[] {
       // 与 `modelRateLimits` 同款：**显式写键名并置于展开之后**，否则
       // `candidate` 里的脏值会把清理结果整个覆盖回去（本文件第一版正是如此）。
       ...sanitizeProxyFields(candidate),
-    } as ProviderAccountEntry)
+    } as ProviderAccountEntry
+    // buddy 守护的「可轮换」勾选：只认显式 true；false/脏值不写自有键（稀疏、可逆）。
+    // ⚠️ 不能写成 `{ rotatable: undefined }`：展开后它仍是自有键（Object.keys /
+    //    toHaveProperty 都看得见），与「未勾选」的传输/落盘形态不一致。
+    if (candidate.rotatable === true) sanitized.rotatable = true
+    else delete sanitized.rotatable
+    accounts.push(sanitized)
   }
   return accounts
 }
@@ -1796,6 +1813,7 @@ class SettingsStore implements JetHubStore {
         loomyPermanentLocked?: unknown
         gatewayEnabled?: unknown
         qoderTrafficGuard?: unknown
+        buddyGuard?: unknown
         gatewayAllowLan?: unknown
         nativeWebSearchEnabled?: unknown
         sessionBalanceEnabled?: unknown
@@ -1853,6 +1871,7 @@ class SettingsStore implements JetHubStore {
       providerClosed: sanitizeProviderClosed(value.providerClosed),
       // 老文档没这个键 → 空表（全部渠道关闭，与升级前行为一致）。
       requestIntervals: sanitizeRequestIntervals(value.requestIntervals),
+      buddyGuard: sanitizeBuddyGuardState(value.buddyGuard),
     }
   }
 
@@ -1885,6 +1904,8 @@ class SettingsStore implements JetHubStore {
       // 开关丢失只会让网关回到默认启用（可逆），故接受老版本重写时丢掉本键。
       gatewayEnabled: state.gatewayEnabled !== false,
       qoderTrafficGuard: sanitizeQoderTrafficGuard(state.qoderTrafficGuard),
+      // buddy 账号守护：与账号同一份整体替换快照，漏键会抹掉模式/风控锁定。
+      buddyGuard: sanitizeBuddyGuardState(state.buddyGuard),
       // ⚠️ **必须带上本键**（与上一行同因）：`replace` 是整体替换语义 —— 漏键会让
       // 用户打开的「允许局域网访问」在任何一次其它写入时被抹掉，重启后**静默
       // 回到只绑回环**（可逆但用户会以为坏了）。缺键语义为关闭（安全默认）。
@@ -2320,6 +2341,7 @@ class FileStore implements JetHubStore {
         loomyPermanentLocked?: unknown
         gatewayEnabled?: unknown
         qoderTrafficGuard?: unknown
+        buddyGuard?: unknown
         gatewayAllowLan?: unknown
         nativeWebSearchEnabled?: unknown
         sessionBalanceEnabled?: unknown
@@ -2360,6 +2382,7 @@ class FileStore implements JetHubStore {
         // 老文档没这个键 → 启用，与升级前行为一致。
         gatewayEnabled: sanitizeGatewayEnabled(value.gatewayEnabled),
         qoderTrafficGuard: sanitizeQoderTrafficGuard(value.qoderTrafficGuard),
+        buddyGuard: sanitizeBuddyGuardState(value.buddyGuard),
         // 老文档没这个键 → 关闭（安全默认，与读站点 A 同判据）。
         gatewayAllowLan: sanitizeGatewayAllowLan(value.gatewayAllowLan),
         // 老文档没这个键 → 启用，与升级前行为一致。

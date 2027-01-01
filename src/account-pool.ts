@@ -16,6 +16,22 @@ import { maskProxyPassword } from './proxy-mask.js'
 import { sanitizeNetworkPanelSettings, type NetworkPanelSettings } from './network-config.js'
 import { qoderWebRefName } from './qoder-web-usage.js'
 import { qoderTrafficGuardEnabled, type QoderTrafficProvider } from './qoder-traffic-guard.js'
+import {
+  BUDDY_GUARD_PROVIDER,
+  BUDDY_GUARD_DEFAULT_GAP_MS,
+  BuddyAccountGuard,
+  BuddyGuardRejected,
+  emptyBuddyGuardState,
+  type BuddyAccountGuardHost,
+  type BuddyGuardAccount,
+  type BuddyGuardFailureInput,
+  type BuddyGuardFailureOutcome,
+  type BuddyGuardHandle,
+  type BuddyGuardMode,
+  type BuddyGuardState,
+  type BuddyGuardView,
+} from './buddy-account-guard.js'
+export type { BuddyGuardFailureInput, BuddyGuardFailureOutcome, BuddyGuardHandle }
 import { sanitizeRequestIntervalConfig, sanitizeRequestIntervals, type RequestIntervalConfig, type RequestIntervalConfigMap } from './rate-limit.js'
 // ⚠️ `model-queue.ts` **零 import**（纯函数模块，见其模块头）⇒ 不引入环。
 import { nextUtc8DayStartMs } from './model-queue.js'
@@ -466,6 +482,14 @@ export class AccountPool {
   private gatewayEnabledCache = true
   private qoderTrafficGuard: NonNullable<JetHubState['qoderTrafficGuard']> = {}
   /**
+   * buddy 账号守护状态（`src/buddy-account-guard.ts`）。缺省 = 从未配置。
+   * ⚠️ 与其它缓存一样只在 `ensureLoaded()` 里从 `state.buddyGuard` 赋值一次，
+   * 并在 `queueStoreSave()` 里随快照整体写回（漏键会被任何一次其它写入抹掉）。
+   */
+  private buddyGuardCache: BuddyGuardState = emptyBuddyGuardState()
+  /** 懒创建的守护引擎（构造期不碰 store；首次需要时才建）。 */
+  private buddyAccountGuardInstance: BuddyAccountGuard | undefined
+  /**
    * 「允许局域网访问」开关的进程内副本（2026-10-20）。
    *
    * 缺键语义为**关闭**（与 {@link gatewayEnabledCache} 的「缺键即启用」刻意
@@ -718,6 +742,7 @@ export class AccountPool {
       // 网关开关同理：老文档没有该键 → 保持默认启用。
       this.gatewayEnabledCache = state.gatewayEnabled !== false
       this.qoderTrafficGuard = state.qoderTrafficGuard ?? {}
+      this.buddyGuardCache = state.buddyGuard === undefined ? emptyBuddyGuardState() : { ...emptyBuddyGuardState(), ...state.buddyGuard }
       // 局域网开关同理：老文档没有该键 → 保持默认关闭（安全默认，暴露面变大
       // 必须是显式选择）。与 store 侧 `sanitizeGatewayAllowLan` 同一判据。
       this.gatewayAllowLanCache = state.gatewayAllowLan === true
@@ -914,6 +939,8 @@ export class AccountPool {
         //    其它写入时被抹掉，重启后静默回到「全部关闭」。
         //    ⚠️ 只写**配置**；运行时 lastSentAt 只活在内存里（`src/rate-limit.ts`）。
         requestIntervals: this.requestIntervalCache,
+        // buddy 账号守护：与账号同一份快照；漏键 ⇒ 模式/风控锁定/待执行轮换被抹掉。
+        buddyGuard: this.buddyGuardCache,
       })
       this.qoderTrafficGuard = qoderTrafficGuard
       if (networkUpdate !== undefined) {
@@ -2475,6 +2502,8 @@ export class AccountPool {
     // provider 的账号全部抹掉（与 setModelsDisabled 的教训同型，后果更严重）。
     this.ensureLoaded()
     const accounts = this.cache
+    // 守护从未配置过（旧文档的默认态）⇒ buddy 走既有通用路径，保持零额外落盘/逐字节旧行为。
+    if (provider === BUDDY_GUARD_PROVIDER && this.isBuddyGuardEngaged()) return this.setBuddyAccountsEnabled(enabled)
     let changed = 0
     const next = accounts.map((entry) => {
       if (entry.provider !== provider) return entry
@@ -2833,6 +2862,10 @@ export class AccountPool {
     const results: ProviderAccountStatus[] = []
     for (const entry of filtered) {
       const status: ProviderAccountStatus = { ...entry }
+      if (provider === BUDDY_GUARD_PROVIDER) {
+        // 可轮换勾选是 buddy 守护的权威字段（缺省 false）；显式回传布尔避免客户端猜缺键语义。
+        status.rotatable = entry.rotatable === true
+      }
       try {
         const info = await this.ctx.credentials.describe(credentialRef(entry.credentialRef))
         status.source = info.source
@@ -3130,6 +3163,25 @@ export class AccountPool {
     const accounts = this.readAccounts()
     const idx = accounts.findIndex(a => a.id === id)
     if (idx === -1) throw new Error(`Account ${id} not found`)
+    const target = accounts[idx]!
+    /**
+     * buddy 账号的 `enabled` 变更统一经过守护（见 `src/buddy-account-guard.ts`）：
+     * 手动启用受模式上限/风控锁定约束，手动停用记 manualHold 且不触发补位。
+     * 其它字段（昵称/有效期/refreshable）与其它 provider 完全不受影响。
+     */
+    if (target.provider === BUDDY_GUARD_PROVIDER && patch.enabled !== undefined) {
+      // ⚠️ 守护关闭且未锁定时「懒建守护」会立即做一次启动对账并可能落盘（写 buddyGuard 默认键）。
+      //   旧文档没有任何守护键、用户也从没启用守护时，账号启停必须保持升级前的逐字节行为
+      //   （无变更不写盘、不产生额外文档重写）。只有守护真正参与（已建实例或内存/磁盘显示
+      //   已配置过守护）时才经过守护；否则走既有批量写路径。
+      const guardStateLoaded = this.ensureLoadedBuddyGuardForWrite()
+      if (guardStateLoaded) {
+        await this.manualSetBuddyEnabled(id, patch.enabled)
+        const rest = { ...patch }
+        delete rest.enabled
+        if (Object.keys(rest).length === 0) return
+      }
+    }
     const next = [...accounts]
     next[idx] = { ...next[idx], ...patch }
     await this.writeAccounts(next)
@@ -3986,6 +4038,279 @@ export class AccountPool {
    * ⇒ 这里取「更长者」。真值被丢掉的风险不用担心：所有调用方写入的都是**未来**
    * 时刻，而过期的标记由 {@link sweepExpiredRateLimits} 清理。
    */
+  // ───────────────────────── buddy 账号守护（src/buddy-account-guard.ts） ─────────────────────────
+  //
+  // 守护状态与账号同处 state.json（`buddyGuard`），写入一律走 `writeBuddyGuardState`
+  // → 同一条 `storeChain`：先更新缓存再 `queueStoreSave` 并 await 落盘；
+  // 任何自动启用/停用都确认落盘后才进入下一步（先停用落盘 → 等间隔 → 再启用下一个）。
+
+  /**
+   * 账号启停写入时是否需要经过 buddy 守护：
+   * - 守护实例已建（本次进程里用过）⇒ 是；
+   * - 否则读一次磁盘上的 buddyGuard（不建实例、不落盘）：有 mode/gap/riskLock/pending
+   *   任一非默认配置才需要（例如上一个进程配置过守护、本进程首次操作 buddy 账号）；
+   * - 纯默认（老文档/从未配置）⇒ 否，保持旧路径的零额外写入语义。
+   * 需要时顺手建实例并启动对账；不需要时把载入到的默认状态冻结为初始空态，后续首次真正启用守护时再对账。
+   */
+  private isBuddyGuardConfigured(): boolean {
+    this.ensureLoaded()
+    const state = this.buddyGuardCache
+    return state.mode !== 'off' || state.gapMs !== BUDDY_GUARD_DEFAULT_GAP_MS
+      || state.riskLock !== undefined || state.pending !== undefined
+      || Object.keys(state.manualHold).length > 0 || state.lastAutoEnableAtMs !== undefined || state.lastDisableAtMs !== undefined
+  }
+
+  private ensureLoadedBuddyGuardForWrite(): boolean {
+    if (!this.isBuddyGuardEngaged()) return false
+    // 已配置守护（模式非 off / 有锁定 / 有待执行轮换）：确保真引擎存在并已排入启动对账。
+    if (this.buddyAccountGuardInstance === undefined) void this.buddyGuard.view()
+    return true
+  }
+
+  private buddyGuardHost(): BuddyAccountGuardHost {
+    const pool = this
+    return {
+      now: () => Date.now(),
+      log: (message: string) => { pool.ctx.logger?.info?.(`[jet-hub] ${message}`) },
+      buddyAccounts: (): readonly BuddyGuardAccount[] =>
+        pool.readAccounts().filter((a) => a.provider === BUDDY_GUARD_PROVIDER) as unknown as BuddyGuardAccount[],
+      readBuddyGuardState: (): BuddyGuardState => {
+        pool.ensureLoaded()
+        return pool.buddyGuardCache
+      },
+      writeBuddyGuardState: async (next: BuddyGuardState): Promise<void> => {
+        pool.ensureLoaded()
+        pool.buddyGuardCache = next
+        pool.loaded = true
+        if (pool.store.kind === 'memory') return
+        await pool.queueStoreSave()
+      },
+      setBuddyAccountEnabledRaw: async (accountId: string, enabled: boolean): Promise<void> => {
+        const accounts = pool.readAccounts()
+        const idx = accounts.findIndex((a) => a.id === accountId)
+        if (idx === -1) throw new Error(`Account ${accountId} not found`)
+        if ((accounts[idx]!.enabled !== false) === enabled) return
+        const next = [...accounts]
+        next[idx] = { ...next[idx]!, enabled }
+        await pool.writeAccounts(next)
+      },
+      recordBuddyModelLimit: async (accountId: string, modelId: string, resetAtMs: number): Promise<void> => {
+        if (!isValidResetAtMs(resetAtMs)) return
+        await pool.updateModelRateLimit(accountId, modelId, resetAtMs)
+      },
+      writeBuddyRotatable: async (accountId: string, rotatable: boolean): Promise<void> => {
+        const accounts = pool.readAccounts()
+        const idx = accounts.findIndex((a) => a.id === accountId && a.provider === BUDDY_GUARD_PROVIDER)
+        if (idx === -1) throw new BuddyGuardRejected(`未找到 buddy 账号 ${accountId}`)
+        if ((accounts[idx]!.rotatable === true) === rotatable) return
+        const copy = { ...accounts[idx]! }
+        if (rotatable) copy.rotatable = true
+        else delete copy.rotatable
+        const next = [...accounts]
+        next[idx] = copy
+        // 写账号条目（重新读缓存拿到的就是新值）；buddyGuard 镜像随同一次 save 落盘。
+        await pool.writeAccounts(next)
+      },
+    }
+  }
+
+  /**
+   * buddy 账号守护引擎（懒创建；所有改动都经它的串行队列）。
+   * ⚠️ 只有真正要读写守护态时才创建（会触发一次启动对账）。`index.ts` 在注册适配器时
+   * 不能直接读这个 getter：测试/降级环境里 `AccountPool` 可能挂在没有 settings 后端的
+   * 上下文上，懒创建会对账读盘并抛错。故对外先给一个**惰性门面**（见 `buddyGuard` 属性），
+   * 直到守护真正被启用/被读写才实例化引擎。
+   */
+  private ensureBuddyAccountGuard(): BuddyAccountGuard {
+    if (this.buddyAccountGuardInstance === undefined) {
+      this.buddyAccountGuardInstance = new BuddyAccountGuard(this.buddyGuardHost())
+      // 懒创建后立即对账一次：停机期间已到时刻的自动启用/遗留的超限账号/风控锁定
+      // 不能等下一次请求才处理（`ensureStarted` 内部走守护串行队列，此处不阻塞）。
+      void this.buddyAccountGuardInstance.view()
+    }
+    return this.buddyAccountGuardInstance
+  }
+
+  /** 惰性守护门面：适配器/路由只持有它；直到守护真正参与（模式开启/有锁）才创建引擎。 */
+  private lazyBuddyGuard: BuddyAccountGuard | undefined
+
+  private buddyGuardFacade(): BuddyAccountGuard {
+    if (this.lazyBuddyGuard !== undefined) return this.lazyBuddyGuard
+    const pool = this
+    const inactiveView = (): BuddyGuardView => ({
+      mode: 'off',
+      gapMs: BUDDY_GUARD_DEFAULT_GAP_MS,
+      rotatable: pool.readAccounts().filter((a) => a.provider === BUDDY_GUARD_PROVIDER && a.rotatable === true).map((a) => a.id),
+      manualHold: [],
+      riskLock: null,
+      pending: null,
+      lastAutoEnableAtMs: null,
+      lastDisableAtMs: null,
+    })
+    // 读方法先确保账号池已载入，这样上一进程落盘的模式/锁定/待执行轮换不会因「尚未载入」
+    // 被误判成默认关闭。未配置守护的旧文档仍然不创建引擎、不落盘。
+    const resolveConfigured = (): BuddyAccountGuard | undefined => {
+      if (pool.buddyAccountGuardInstance !== undefined) return pool.buddyAccountGuardInstance
+      pool.ensureLoaded()
+      return pool.isBuddyGuardConfigured() ? pool.ensureBuddyAccountGuard() : undefined
+    }
+    const facade: BuddyGuardHandle = {
+      waitReady: async (signal?: AbortSignal) => {
+        const active = resolveConfigured()
+        if (active === undefined) return
+        await active.waitReady(signal)
+      },
+      isArmed: () => resolveConfigured()?.isArmed() === true,
+      riskLocked: () => resolveConfigured()?.riskLocked() === true,
+      isRotatable: (id: string) => pool.readAccounts().some((a) => a.id === id && a.provider === BUDDY_GUARD_PROVIDER && a.rotatable === true),
+      hasEnabledAccount: () => resolveConfigured()?.hasEnabledAccount() === true,
+      view: () => {
+        const active = resolveConfigured()
+        if (active === undefined) return inactiveView()
+        return active.view()
+      },
+      // 写/校验入口：创建真引擎（读盘、可能落盘）。未启用守护时这些调用也必须走真引擎，
+      // 才能读回上一进程落盘的模式/锁定并执行对账。
+      checkManualEnable: async (ids: readonly string[]) => await pool.ensureBuddyAccountGuard().checkManualEnable(ids),
+      noteManualBulk: async (enabled: boolean, ids: readonly string[]) => await pool.ensureBuddyAccountGuard().noteManualBulk(enabled, ids),
+      setMode: async (mode: BuddyGuardMode) => await pool.ensureBuddyAccountGuard().setMode(mode),
+      setGapMs: async (gapMs: number) => await pool.ensureBuddyAccountGuard().setGapMs(gapMs),
+      setRotatable: async (id: string, rotatable: boolean) => await pool.ensureBuddyAccountGuard().setRotatable(id, rotatable),
+      unlockRisk: async () => await pool.ensureBuddyAccountGuard().unlockRisk(),
+      reportFailure: async (input: BuddyGuardFailureInput) => await pool.ensureBuddyAccountGuard().reportFailure(input),
+    } as unknown as BuddyGuardHandle
+    this.lazyBuddyGuard = facade as unknown as BuddyAccountGuard
+    return this.lazyBuddyGuard
+  }
+
+  /**
+   * 供适配器/RPC/面板持有的守护句柄（**惰性**：仅构造适配器/路由时不创建引擎、不读盘）。
+   * - 首次读/写守卫态（`isArmed()`/`view()`/`waitReady()`/…）时若账号池尚未载入，先载入一次；
+   *   磁盘上是默认关闭且无锁/无 pending（升级前老文档）⇒ 读路径返回关闭态视图、**不**实例化引擎、不落盘
+   *   （适配器据此走升级前旧路径，逐字节无回归）；
+   * - 任一写操作（setMode/reportFailure/…）或磁盘上已配置守护（mode/gap/riskLock/pending/manualHold…）
+   *   ⇒ 实例化真引擎并启动对账；此后全部方法都转给真引擎（返回值为落盘后重读的视图）。
+   */
+  get buddyGuard(): BuddyAccountGuard {
+    if (this.buddyAccountGuardInstance !== undefined) return this.buddyAccountGuardInstance
+    // 已从磁盘载入到非默认守护态（如沿用上一进程的 mode/riskLock）：需要实例并对账。
+    if (this.loaded && this.isBuddyGuardConfigured()) return this.ensureBuddyAccountGuard()
+    return this.buddyGuardFacade()
+  }
+
+  /** 插件卸载：清掉守护尚未触发的间隙定时器（幂等）。 */
+  disposeBuddyGuard(): void {
+    this.buddyAccountGuardInstance?.dispose()
+  }
+
+  /** 读 buddy 守护状态（不触发任何自动行为；供面板。首次读会做一次启动对账）。 */
+  getBuddyGuard(): BuddyGuardView {
+    this.ensureLoaded()
+    return this.buddyGuard.view()
+  }
+
+  private async setBuddyAccountsEnabled(enabled: boolean): Promise<number> {
+    this.ensureLoaded()
+    // 先创建/取得真引擎（读回持久化的模式/锁定；未配置时也是关闭态）。
+    const guard = this.ensureBuddyAccountGuard()
+    const buddyIds = this.cache.filter((a) => a.provider === BUDDY_GUARD_PROVIDER).map((a) => a.id)
+    if (enabled) {
+      const ids = this.cache
+        .filter((a) => a.provider === BUDDY_GUARD_PROVIDER && a.enabled === false)
+        .map((a) => a.id)
+      // 校验所有目标账号（含已是启用态的，防止「全部启用」在锁定期间被当成无操作返回成功）。
+      const rejection = await guard.checkManualEnable(ids.length > 0 ? ids : buddyIds)
+      if (rejection !== undefined) throw new BuddyGuardRejected(rejection)
+      if (ids.length === 0) return 0
+      const next = this.cache.map((entry) =>
+        entry.provider === BUDDY_GUARD_PROVIDER && entry.enabled === false ? { ...entry, enabled: true } : entry)
+      const changed = next.filter((entry, i) => entry !== this.cache[i]).length
+      await this.writeAccounts(next)
+      // 先落盘启用，再让 guard 登记（清 manualHold、撤掉已满的空槽）。
+      await guard.noteManualBulk(true, ids)
+      this.ctx.logger?.info?.(`[jet-hub] 已启用 ${BUDDY_GUARD_PROVIDER} 的 ${changed} 个账号`)
+      return changed
+    }
+    // 停用 = 手动关闭全部 buddy：无论当前是否有启用账号，都要取消待执行的自动轮换/补位
+    // 并记为 manualHold（否则下一次自动启用的定时器会醒来）。这不会绕过风控锁定，
+    // 也不会自动重新启用任何账号；模式保持不变。
+    const next = this.cache.map((entry) =>
+      entry.provider === BUDDY_GUARD_PROVIDER && entry.enabled !== false ? { ...entry, enabled: false } : entry)
+    const changed = next.filter((entry, i) => entry !== this.cache[i]).length
+    if (changed === 0) {
+      // 与既有约定一致：已全是停用态时**不写账号文档**（默认关闭守护时不产生任何文档重写）。
+      // 但守护已参与（模式非 off / 有锁 / 有 pending）时「全部停用」仍是一次明确的手动关闭：
+      // 取消待执行的轮换并记 manualHold（否则定时器醒来会重新启用账号）。
+      if (this.isBuddyGuardEngaged()) await guard.noteManualBulk(false, buddyIds)
+      return 0
+    }
+    await this.writeAccounts(next)
+    await guard.noteManualBulk(false, buddyIds)
+    this.ctx.logger?.info?.(`[jet-hub] 已停用 ${BUDDY_GUARD_PROVIDER} 的 ${changed} 个账号`)
+    return changed
+  }
+
+  /** 守护是否已真正参与（模式非 off / 锁定 / 有待执行轮换）。 */
+  /**
+   * 守护是否已真正参与（模式非 off / 已锁定 / 有待执行轮换）。
+   * ⚠️ 这里用**已载入的缓存**直接判，不调用 `view()`：`view()` 会实例化引擎并启动对账，
+   * 对「升级前老文档 + 全部停用」的零变更路径会产生不必要的落盘。
+   */
+  private isBuddyGuardEngaged(): boolean {
+    this.ensureLoaded()
+    const state = this.buddyGuardCache
+    return state.mode !== 'off' || state.riskLock !== undefined || state.pending !== undefined
+  }
+
+  /** 手动启用/停用单个 buddy 账号（违规抛 BuddyGuardRejected，RPC 转成可见错误）。 */
+  private async manualSetBuddyEnabled(accountId: string, enabled: boolean): Promise<void> {
+    const changed = await this.buddyGuard.manualSetEnabled(accountId, enabled)
+    if (changed) {
+      this.ctx.logger?.info?.(`[jet-hub] 已${enabled ? '启用' : '停用'} buddy 账号 ${accountId}`)
+    }
+  }
+
+  /**
+   * 兼容入口：`account.update` 以前对 buddy 的 enabled 补丁直接写池；
+   * 现在统一走守护。RPC/旧调用仍可用 `updateAccount`，这里只是给测试留一个显式名。
+   */
+  async setBuddyAccountEnabledManually(accountId: string, enabled: boolean): Promise<void> {
+    await this.manualSetBuddyEnabled(accountId, enabled)
+  }
+
+  /** RPC: buddy 守护 `get`。 */
+  getBuddyGuardView(): BuddyGuardView {
+    return this.getBuddyGuard()
+  }
+
+  async setBuddyGuardMode(mode: BuddyGuardMode): Promise<BuddyGuardView> {
+    return this.buddyGuard.setMode(mode)
+  }
+
+  async setBuddyGuardGapMs(gapMs: number): Promise<BuddyGuardView> {
+    return this.buddyGuard.setGapMs(gapMs)
+  }
+
+  async setBuddyRotatable(accountId: string, rotatable: boolean): Promise<BuddyGuardView> {
+    this.ensureLoaded()
+    // 存在性校验 + 写回账号条目（经 host.writeBuddyRotatable 落盘）都在守护队列里，
+    // 返回的视图从落盘后的账号条目派生，响应与 account.list 始终一致。
+    return this.buddyGuard.setRotatable(accountId, rotatable)
+  }
+
+  async unlockBuddyGuardRisk(): Promise<BuddyGuardView> {
+    return this.buddyGuard.unlockRisk()
+  }
+
+  /**
+   * 适配器报告的限流/风控失败统一入口（buddy 专用）。实现在 `BuddyAccountGuard.reportFailure`；
+   * 这里保证已载入并转调（保留在池上是为了适配器只依赖 `AccountPool` 一个对象）。
+   */
+  async reportBuddyFailure(input: BuddyGuardFailureInput): Promise<BuddyGuardFailureOutcome> {
+    this.ensureLoaded()
+    return this.buddyGuard.reportFailure(input)
+  }
+
   async updateModelRateLimit(accountId: string, modelId: string, resetAtMs: number): Promise<void> {
     /**
      * ⚠️⚠️ **模型 id 必须归一化（trim）后再落库**（真实缺陷，真机 state.json 实测）。

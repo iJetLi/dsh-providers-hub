@@ -1,3 +1,4 @@
+import { BUDDY_GUARD_MODES, validateBuddyGuardGapMs, type BuddyGuardHandle, type BuddyGuardMode } from './buddy-account-guard.js'
 /**
  * Jet Hub 多账号管理的 RPC 端点注册。
  *
@@ -514,6 +515,10 @@ import type {
   RpcStrictManualOrderGetResponse,
   RpcStrictManualOrderSetRequest,
   RpcStrictManualOrderSetResponse,
+  RpcBuddyGuardResponse,
+  RpcBuddyGuardSetModeRequest,
+  RpcBuddyGuardSetGapRequest,
+  RpcBuddyGuardSetRotatableRequest,
   RpcRequestIntervalGetRequest,
   RpcRequestIntervalSetRequest,
   RpcRequestIntervalResponse,
@@ -2546,9 +2551,14 @@ export function registerJetHubRpc(
    * 省略时退化为只用 `ctx.llm.listModels()` 的历史行为。
    */
   modelAdapters?: Readonly<Record<string, ModelCatalogSource>>,
+  /**
+   * buddy 账号守护句柄（`pool.buddyGuard`）。省略时 RPC 层直接从 `pool` 取，
+   * 保留第三/四参调用方（测试替身池没有该属性时守护端点报 `handler-failed`，其余端点不受影响）。
+   */
+  buddyGuard?: BuddyGuardHandle,
 ): void {
   ctx.inject(['connection'], (connectionCtx) => {
-    registerJetHubEndpoints(connectionCtx as Context, pool, auths, modelAdapters)
+    registerJetHubEndpoints(connectionCtx as Context, pool, auths, modelAdapters, buddyGuard)
   })
 }
 
@@ -3184,6 +3194,7 @@ function registerJetHubEndpoints(
   pool: AccountPool,
   auths: JetHubAuths,
   modelAdapters?: Readonly<Record<string, ModelCatalogSource>>,
+  buddyGuard?: BuddyGuardHandle,
 ): void {
   // ⚠️ 解构一次，函数体其余部分**逐字不动** —— 这样本次改动的 diff 面最小，
   //    评审能一眼看出「只是换了个入口」。
@@ -5643,7 +5654,19 @@ function registerJetHubEndpoints(
    * 的方法返回 `undefined` —— 否则 opencode 的方法名永远落不到这里，
    * 反过来（switch 先匹配）又会被别的 provider 的 case 误吞。
    */
+  /**
+   * buddy 守护句柄：路由注入优先，否则落到池上懒建的同一个实例。
+   * ⚠️ 只在 `buddyGuard.*` 分支里解析 —— 若在每个 RPC 入口都读 `pool.buddyGuard`，
+   * 懒建会触发启动对账/写盘，让无关端点（如只读校验拒绝路径）也产生落盘副作用。
+   */
+  const resolveBuddyGuard = (): BuddyGuardHandle =>
+    buddyGuard ?? (pool as unknown as { buddyGuard: BuddyGuardHandle }).buddyGuard
+
   async function handleMethod(method: string, payload: unknown, _signal?: AbortSignal): Promise<unknown> {
+    /**
+     * buddy 守护句柄：优先用显式注入的（测试替身），否则用池上的 `buddyGuard`。
+     * 端点只对 buddy 生效；其它 provider 行为零变化。
+     */
     if (method.startsWith('opencode.')) {
       const handled = await handleOpencodeRpc(ctx, pool, method, payload)
       if (handled !== undefined) return handled
@@ -14282,6 +14305,50 @@ function registerJetHubEndpoints(
         const models = current?.models ?? {}
         const maxMs = Math.max(channelMs, ...Object.values(models))
         const value: RpcRequestIntervalResponse = { channelMs, models, maxMs }
+        return { ok: true, value }
+      }
+
+      // ── buddy 账号守护（仅国内版 buddy；面板「账号保护」区）──
+      //
+      // 状态全部持久化在 state.json 的 buddyGuard 键。所有写操作都返回**落盘后重读的完整视图**，
+      // 客户端不做乐观更新。
+      case 'buddyGuard.get': {
+        const value: RpcBuddyGuardResponse = { guard: resolveBuddyGuard().view() }
+        return { ok: true, value }
+      }
+
+      case 'buddyGuard.setMode': {
+        const req = payload as RpcBuddyGuardSetModeRequest
+        if (!BUDDY_GUARD_MODES.includes(req?.mode)) {
+          return { ok: false, error: { code: 'bad-request', message: 'mode 必须是 off / conservative / passion' } }
+        }
+        await resolveBuddyGuard().setMode(req.mode)
+        const value: RpcBuddyGuardResponse = { guard: resolveBuddyGuard().view() }
+        return { ok: true, value }
+      }
+
+      case 'buddyGuard.setGapMs': {
+        const req = payload as RpcBuddyGuardSetGapRequest
+        const invalid = validateBuddyGuardGapMs(req?.gapMs)
+        if (invalid !== undefined) return { ok: false, error: { code: 'bad-request', message: invalid } }
+        await resolveBuddyGuard().setGapMs(req.gapMs)
+        const value: RpcBuddyGuardResponse = { guard: resolveBuddyGuard().view() }
+        return { ok: true, value }
+      }
+
+      case 'buddyGuard.setRotatable': {
+        const req = payload as RpcBuddyGuardSetRotatableRequest
+        if (typeof req?.accountId !== 'string' || req.accountId.length === 0 || typeof req.rotatable !== 'boolean') {
+          return { ok: false, error: { code: 'bad-request', message: 'accountId 与非空布尔 rotatable 必填' } }
+        }
+        await resolveBuddyGuard().setRotatable(req.accountId, req.rotatable)
+        const value: RpcBuddyGuardResponse = { guard: resolveBuddyGuard().view(), accountId: req.accountId, rotatable: req.rotatable }
+        return { ok: true, value }
+      }
+
+      case 'buddyGuard.unlockRisk': {
+        await resolveBuddyGuard().unlockRisk()
+        const value: RpcBuddyGuardResponse = { guard: resolveBuddyGuard().view() }
         return { ok: true, value }
       }
 
