@@ -43,12 +43,19 @@
 
 业务接口只需 `X-Token`，**不需要签名**。
 
-### 2.1 `model-options` 快照（2026-12，脱敏精简）
+### 2.1 `model-options` 快照（2026-12-24）
 
-官方目录端点（`GET /superCowork/sapi/api/v1/model-options?language=zh-CN`）返回**动态**模型目录：
-本插件不拉它（拉了也不能注册成远端目录），而是把 2026-12 的**一次性快照**写进
-`src/teleagent-product.ts` 的静态九档表。**脱敏**后的字段形状如下（只保留字段名与
-倍率 / 上下文上限，无账号 id、无 token、无内网地址）：
+`GET /superCowork/sapi/api/v1/model-options?language=zh-CN` 的脱敏响应保存在
+[`tests/fixtures/teleagent/model-options-zh-cn.json`](../../tests/fixtures/teleagent/model-options-zh-cn.json)，
+版本为 `a141eff125578414f7295a80d80f84f42c2bee5bcf478bb06effd5593f2f37d4`。
+运行时使用 `src/teleagent-product.ts` 的静态九档表。离线单测逐档核对快照中七个模型的名称、倍率和已声明的上限。
+
+- 运行 `pnpm test:e2e:teleagent` 可开启 `DSH_TELEAGENT_E2E=1`，只读复核当前目录，零计费。
+  直接运行测试且未设闸门时默认跳过。探针优先读取 `DSH_TELEAGENT_CREDENTIAL_JSON`，否则读取本机 `.credentials.yaml`。
+- 目录接口使用独立安全头，包括 `X-Timestamp`、`X-Nonce` 和 `X-SuperAgent-Device-Id`（A 大写）。
+  签名路径包含查询串，探针默认使用应用版本 `3.0.1`，可通过 `DSH_TELEAGENT_PROBE_APP_VERSION` 覆盖。
+- 三个 `preset` 档的 `context_limit` 均为 `null`，表中 400K / 65536 来自桌面端实测。
+  `xing4.1-preview` 的 `points_multiplier` 为空字符串，静态表按 0 处理。`chat-lite` 和 `chat-nano` 为额外保留的兼容档。
 
 | `model` | 裸名（`name`） | 展示名（`formatTeleagentModelName`） | 来源 / 分类 | `rate`（倍率） | `contextWindow` / `maxTokens` |
 |---|---|---|---|---|---|
@@ -75,8 +82,10 @@
 （`经典轻量 (Lite)` / `经典极简 (Nano)`，倍率 x0.5 / x0.1），而 `chat-pro` 这个 id
 **保留但语义随官方改写**（旗舰 → 智能），不再是旧语义。
 
-⚠️ `deepseek-v4.1-flash-1214-53zmyk` 是**跨账号固定**的模型 ID（不是每账号随机串）：
-已在真实账号与公开实测目录上**交叉验证**（多个账号取到同一 id）。
+多个账号取到相同的 `deepseek-v4.1-flash-1214-53zmyk`，可对照公开仓库的
+[协议记录](https://github.com/silverwolf-lv9999/magpie-teleagent-login/blob/25ba46a7cfa8f233e707ce1a67fde1754506a84f/docs/PROTOCOL.md)
+与[模型表](https://github.com/silverwolf-lv9999/magpie-teleagent-login/blob/25ba46a7cfa8f233e707ce1a67fde1754506a84f/lib/models.mjs)
+交叉验证该跨账号固定 ID。
 
 ## 3. v1 签名（`teleagent-sign.ts`）
 
@@ -170,9 +179,11 @@ sig2     = hex(HMAC-SHA256(sig1, m2))   → X-Superagent-Signature
 - 展示名末尾的倍率 `· x{n}` / `· 免费` 与 `priceFactorFromName()` **对齐**（同一套正则口径），
   因而**参与聚合的候选排序 / auto 排序**（倍率升序 = 同档里挑便宜的）；凭据依据即上文
   `model-options` 快照与 **10/10 真机 HTTP 200 实测**。
-- ⚠️ **老用户可见性变化**：若此前**逐条关闭**过旧 3 档（`chat-nano` / `chat-lite` / `chat-pro`
-  的模型级开关，**不是**关闭供应商开关），升级后新增的 6 档**默认可见** ⇒ release note
-  需提示用户核对。
+- **旧三档全关的一次性迁移**。载入时，若 `LEGACY_TELEAGENT_MODEL_IDS` 中的 `chat-nano`、`chat-lite`、
+  `chat-pro` 都已逐条关闭，新增六档均无显式记录，且供应商未整体关闭、尚无迁移标记，
+  账号池会关闭九档和供应商，写入 `teleagentCatalogMigrated: true`。只关一档或两档的用户保留原选择。
+  在设置页单独打开任一档即可清除供应商整体关闭状态。升级后主动修改模型或供应商开关也会写入标记，
+  因此重启后不会再次迁移，用户可以只关闭旧三档并保留新增六档。
 - 槽制（接线层 `index.ts` 从账号池解析 `parseTeleagentCredential`，过滤停用、策略封禁、
   模型级限流窗口）；适配器按序换号重试。
 - 分类动作：
@@ -212,7 +223,7 @@ sig2     = hex(HMAC-SHA256(sig1, m2))   → X-Superagent-Signature
 - 额度单位为积分；续期/临期折算没有更细的信息，不臆造到期日。
 - 自动签到依赖 Jet Hub 自动签到调度（默认开启），具体开关与其他渠道同一处。
 
-## 9. 验收记录（2026-12，本机只读）
+## 9. 验收记录（2026-12）
 
 - 旧连接器登录态：`TELEAGENT_ACCESS_TOKEN` / `TELEAGENT_DEVICE_ID` / `TELEAGENT_INSTALL_ID` 存在，
   `user_info` 返回有效账号；
@@ -220,9 +231,11 @@ sig2     = hex(HMAC-SHA256(sig1, m2))   → X-Superagent-Signature
 - 签到状态接口返回 `claimed_today: true`、`daily_claimable_points: 100`、
   `total_claim_days: 2`、`total_claimed_points: 200`、`button_text: "今日已领"`、
   `activity.activity_title: "邀请共享积分礼"`；
-- **九档实测（脱敏）**：9 档**非流式**请求 + `xing4.1-preview` 的 **SSE** 流式请求，
-  共 **10/10 HTTP 200**；其中 4 个前沿模型（`xing4.1-preview` / `qwen4-max` /
-  `kimi-k3.1-pro-a` / `deepseek-v4.1-flash-1214-53zmyk`）均**命中对应底座**，
-  **无静默回落**（不返回别的模型的答案）。
+- **2026-12-31 九档串行实测（脱敏）**。并发为 1，间隔 3 秒，九档各一次非流式请求，另测一次
+  `xing4.1-preview` 流式请求，共 **10/10 HTTP 200**，未触发风控。SSE 收到 6 帧，含完整的 `[DONE]`。
+  - 返回 `reasoning_content` 的 7 档为 `xing4.1-preview`、`chat-pro`、`chat-flash`、`qwen4-max`、
+    `kimi-k3.1-pro-a`、`deepseek-v4.1-flash-1214-53zmyk`、`chat-nano`。
+  - 短提示下 `chat-flagship` 和 `chat-lite` 两档未返回该字段。此次未验证思考档位是否可配置。
+  - 四个前沿模型分别自报 Xing、Qwen、Kimi、DeepSeek，与所选底座一致，未观察到静默回落。
 - 领取动作因当日已领：`claimTeleagentDaily` 只查一次状态即回 `already-claimed`，不会重复调用领取接口；
-- 部署后验证项：Jet Hub TeleAgent 面板「导入本机已有登录」→ 余额 6200、今日已领、三档模型可对话、自动签到状态正常。
+- 部署后验证项：Jet Hub TeleAgent 面板「导入本机已有登录」→ 余额 6200、今日已领、九档模型可对话、自动签到状态正常。

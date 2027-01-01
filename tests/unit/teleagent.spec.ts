@@ -5,7 +5,12 @@
  * 全部使用固定假 token / 假响应，不触网。
  */
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AccountPool } from '../../src/account-pool.js'
+import { jetHubSchema, migrateLegacyTeleagentClosedState } from '../../src/jet-hub-store.js'
 import {
   buildTeleagentBusinessHeaders,
   buildTeleagentInferHeaders,
@@ -381,6 +386,34 @@ describe('TeleAgent 模型目录与积分倍率', () => {
     })
   }
 
+  it('脱敏 model-options 快照的七档名称、倍率和已声明上限逐条对齐静态目录', () => {
+    const url = new URL('../fixtures/teleagent/model-options-zh-cn.json', import.meta.url)
+    const { data } = JSON.parse(readFileSync(url, 'utf8'))
+    expect(data.models).toHaveLength(7)
+    expect(new Set(data.models.map((item: { model: string }) => item.model)).size).toBe(7)
+    for (const { model: id, display_name, points_multiplier, context_limit } of data.models) {
+      const model = TELEAGENT_MODELS.find((entry) => entry.id === id)
+      expect(model, id).toBeDefined()
+      expect(model!.name, id).toBe(display_name)
+      expect(model!.rate, id).toBe(points_multiplier === '' ? 0 : Number(points_multiplier))
+      if (context_limit !== null) {
+        expect(model!.contextWindow, id).toBe(context_limit.context)
+        expect(model!.maxTokens, id).toBe(context_limit.output)
+      }
+    }
+  })
+
+  it.each([-0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+    '倍率 %s 不标免费、不展示倍率且聚合价格未知',
+    (rate) => {
+      const model = { id: 'x', name: 'Test', rate, contextWindow: 100_000, maxTokens: 16_384 }
+      expect(isTeleagentFreeModel(model)).toBe(false)
+      const name = formatTeleagentModelName(model)
+      expect(name).toBe('Test')
+      expect(priceFactorFromName(name)).toBe(Infinity)
+    },
+  )
+
   it('listAllModels 输出精确展示名，且仅 xing4.1-preview 标记 isFree', () => {
     const all = makeAdapter().listAllModels()
     expect(all.map((m) => m.id)).toEqual(EXPECTED.map((m) => m.id))
@@ -448,6 +481,168 @@ describe('TeleAgent 模型目录与积分倍率', () => {
     const all = makeAdapter().listAllModels()
     const parsed = all.map((m) => priceFactorFromName(m.name))
     expect(parsed).toEqual(EXPECTED.map((m) => m.price))
+  })
+})
+
+describe('TeleAgent 旧三档关闭状态迁移', () => {
+  const legacy = { 'chat-nano': true, 'chat-lite': true, 'chat-pro': true }
+  const allIds = TELEAGENT_MODELS.map(({ id }) => id)
+  const newIds = allIds.filter((id) => !Object.hasOwn(legacy, id))
+
+  it('遇到已迁移、整家关闭或显式新档时原样返回，迁移保留未知键且不改输入', () => {
+    for (const [models, closed, migrated] of [
+      [legacy, {}, true],
+      [legacy, { teleagent: true }, false],
+      [{ ...legacy, 'chat-flash': false }, {}, false],
+      [{ ...legacy, 'chat-flash': true }, {}, false],
+    ] as const) {
+      const disabled = { teleagent: models }
+      const result = migrateLegacyTeleagentClosedState(disabled, closed, migrated)
+      expect(result.changed).toBe(false)
+      expect(result.migrated).toBe(migrated)
+      expect(result.disabledModels).toBe(disabled)
+      expect(result.providerClosed).toBe(closed)
+    }
+    const disabled = { teleagent: Object.freeze({ ...legacy, unknown: true }) }
+    const result = migrateLegacyTeleagentClosedState(disabled, { buddy: true }, undefined)
+    expect(result.changed).toBe(true)
+    expect(result.migrated).toBe(true)
+    expect(result.disabledModels.teleagent.unknown).toBe(true)
+    expect(result.providerClosed).toEqual({ buddy: true, teleagent: true })
+    expect(disabled.teleagent).toEqual({ ...legacy, unknown: true })
+  })
+
+  describe.each(['FileStore', 'SettingsStore'])('%s', (backend) => {
+    let home: string
+    let path: string
+    let document: Record<string, unknown>
+
+    beforeEach(() => {
+      home = mkdtempSync(join(tmpdir(), 'teleagent-store-'))
+      vi.stubEnv('DSH_JET_HUB_STATE_DIR', home)
+      mkdirSync(join(home, 'jet-hub'))
+      path = join(home, 'jet-hub', 'state.json')
+    })
+
+    afterEach(() => {
+      vi.unstubAllEnvs()
+      rmSync(home, { recursive: true, force: true })
+    })
+
+    function seed(
+      models: Record<string, boolean>,
+      providerClosed = {},
+      extra: Record<string, unknown> = {},
+    ) {
+      document = {
+        accounts: [{ id: 'teleagent-test', provider: 'teleagent', credentialRef: 'TELEAGENT_ACCOUNT_TEST' }],
+        disabledModels: { teleagent: models },
+        providerClosed,
+        ...extra,
+      }
+      if (backend === 'FileStore') writeFileSync(path, JSON.stringify(document))
+    }
+
+    function saved() {
+      return backend === 'FileStore' ? JSON.parse(readFileSync(path, 'utf8')) : document
+    }
+
+    function load() {
+      const settings = {
+        describe: () => [],
+        register: () => ({
+          get: () => jetHubSchema(structuredClone(document)),
+          replace: async (value: Record<string, unknown>) => { document = structuredClone(value) },
+        }),
+      }
+      const pool = new AccountPool({
+        get: (key: string) => key === 'settings' && backend === 'SettingsStore' ? settings : undefined,
+        credentials: { resolve: async () => ({ value: JSON.stringify(FIXED_CREDENTIAL) }) },
+      } as never)
+      const adapter = new TeleagentAdapter({
+        accountPool: pool,
+        slots: async () => [{ id: 'teleagent-test', credential: FIXED_CREDENTIAL }],
+      })
+      const visible = async () => (await adapter.listModels('teleagent')).map(({ id }) => id)
+      return { pool, visible }
+    }
+
+    it('逐条关光旧三档后升级保持九档关闭，单独打开 Xing 后重启仍仅它可见', async () => {
+      const requestIntervals = { raccoon: { channelMs: 2000 } }
+      seed(legacy, {}, { requestIntervals })
+      const { pool, visible } = load()
+      expect(pool.providerClosedFor('teleagent')).toBe(true)
+      expect(pool.disabledModelsFor('teleagent')).toEqual(new Set(allIds))
+      expect(await visible()).toEqual([])
+      await vi.waitFor(() => expect(saved().teleagentCatalogMigrated).toBe(true))
+      expect(saved().providerClosed.teleagent).toBe(true)
+      expect(saved().disabledModels.teleagent).toEqual(Object.fromEntries(allIds.map((id) => [id, true])))
+      expect(saved().requestIntervals).toEqual(requestIntervals)
+      await pool.setModelDisabled('teleagent', 'xing4.1-preview', false)
+      expect(pool.providerClosedFor('teleagent')).toBe(false)
+      expect(await visible()).toEqual(['xing4.1-preview'])
+      const restarted = load()
+      expect(restarted.pool.providerClosedFor('teleagent')).toBe(false)
+      expect(await restarted.visible()).toEqual(['xing4.1-preview'])
+    })
+
+    it('升级后主动只关旧三档，重启及后续无关写入后仍保留新六档', async () => {
+      seed({})
+      const { pool } = load()
+      for (const id of Object.keys(legacy)) await pool.setModelDisabled('teleagent', id, true)
+      expect(saved().teleagentCatalogMigrated).toBe(true)
+      const restarted = load()
+      expect(restarted.pool.providerClosedFor('teleagent')).toBe(false)
+      expect(newIds).toHaveLength(6)
+      expect(await restarted.visible()).toEqual(newIds)
+      await restarted.pool.setProviderClosed('buddy', true)
+      expect(saved().teleagentCatalogMigrated).toBe(true)
+      expect(await load().visible()).toEqual(newIds)
+    })
+
+    it('批量和供应商写入会标记新目录，替换备份时清除标记', async () => {
+      const ids = Object.keys(legacy)
+      for (const write of [
+        (pool: AccountPool) => pool.setModelsDisabled('teleagent', ids),
+        (pool: AccountPool) => pool.writeModelsWithProviderClosed('teleagent', ids, 'keep'),
+        (pool: AccountPool) => pool.clearModelsDisabled('teleagent', ['chat-lite']),
+        (pool: AccountPool) => pool.clearDisabledModels('teleagent'),
+        (pool: AccountPool) => pool.clearModelsWithProviderClosed('teleagent'),
+        (pool: AccountPool) => pool.setProviderClosed('teleagent', true),
+      ]) {
+        seed({ 'chat-lite': true })
+        const { pool } = load()
+        await write(pool)
+        expect(saved().teleagentCatalogMigrated).toBe(true)
+        await pool.replaceAll([], {})
+        expect(saved()).not.toHaveProperty('teleagentCatalogMigrated')
+      }
+    })
+
+    it('空列表、未命中和幂等操作不写标记，清除整体关闭意图时写入', async () => {
+      seed({ 'chat-lite': true })
+      const { pool } = load()
+      await pool.setModelsDisabled('teleagent', [])
+      await pool.clearModelsDisabled('teleagent', ['chat-pro'])
+      await pool.setProviderClosed('teleagent', false)
+      await pool.setProviderClosed('buddy', true)
+      expect(saved()).not.toHaveProperty('teleagentCatalogMigrated')
+      seed(legacy, { teleagent: true })
+      const closed = load().pool
+      expect(closed.providerClosedFor('teleagent')).toBe(true)
+      expect(closed.disabledModelsFor('teleagent')).toEqual(new Set(Object.keys(legacy)))
+      await closed.clearModelsDisabled('teleagent', newIds)
+      expect(saved().teleagentCatalogMigrated).toBe(true)
+      expect(await load().visible()).toEqual(newIds)
+    })
+
+    it('原先只关两档，升级保留智能档及新增六档', async () => {
+      seed({ 'chat-nano': true, 'chat-lite': true })
+      const { pool, visible } = load()
+      expect(pool.providerClosedFor('teleagent')).toBe(false)
+      expect(await visible()).toEqual(['chat-pro', ...newIds])
+      expect(saved()).not.toHaveProperty('teleagentCatalogMigrated')
+    })
   })
 })
 

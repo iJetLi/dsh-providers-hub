@@ -44,6 +44,7 @@ import { sanitizeNetworkPanelSettings, type NetworkPanelSettings } from './netwo
 import type { QoderTrafficProvider } from './qoder-traffic-guard.js'
 import { sanitizeRequestIntervals, type RequestIntervalConfigMap } from './rate-limit.js'
 import { hasLegacyNamespaceRegistration, readService, settingsOf } from './settings-compat.js'
+import { LEGACY_TELEAGENT_MODEL_IDS, TELEAGENT, TELEAGENT_MODELS } from './teleagent-product.js'
 
 /** Jet Hub schema namespace（老契约的 settings 命名空间名）。 */
 export const JET_HUB_NS = 'jet-hub'
@@ -784,6 +785,7 @@ export interface JetHubState {
    * 缺键语义 = **没有任何供应商被关闭**，与升级前行为一致。
    */
   providerClosed?: ProviderClosedMap
+  teleagentCatalogMigrated?: boolean
   /**
    * 渠道级 / 模型级**主动最小请求间隔**配置（GitHub issue #230）。
    *
@@ -903,6 +905,7 @@ export const jetHubSchema = Schema.object({
   // `sanitizeProviderClosed` 在**读写两侧**统一判（老契约后端不经过 schema）。
   // 缺键 = 没有任何供应商被关闭（与升级前行为一致）。
   providerClosed: Schema.dict(Schema.any()).default({}),
+  teleagentCatalogMigrated: Schema.boolean(),
   // 渠道级 / 模型级主动请求间隔（GitHub issue #230）：**默认空表** = 全部关闭。
   // ⚠️ 与 `providerClosed` 同款：schema 只保证「是个 dict」，取值合法性由
   // `sanitizeRequestIntervals`（`src/rate-limit.ts`）在读写两侧统一判。
@@ -1292,6 +1295,34 @@ export function sanitizeDisabledModels(raw: unknown): ModelDisableMap {
     if (Object.keys(perProvider).length > 0) result[provider] = perProvider
   }
   return result
+}
+
+export function migrateLegacyTeleagentClosedState(
+  disabledModels: ModelDisableMap,
+  providerClosed: ProviderClosedMap,
+  migrated: unknown,
+): {
+  disabledModels: ModelDisableMap
+  providerClosed: ProviderClosedMap
+  migrated: boolean
+  changed: boolean
+} {
+  const unchanged = { disabledModels, providerClosed, migrated: migrated === true, changed: false }
+  if (migrated === true || providerClosed[TELEAGENT.id] === true) return unchanged
+  const perProvider = disabledModels[TELEAGENT.id]
+  if (!perProvider || !LEGACY_TELEAGENT_MODEL_IDS.every((id) => perProvider[id] === true)) return unchanged
+  if (TELEAGENT_MODELS.some(({ id }) =>
+    !LEGACY_TELEAGENT_MODEL_IDS.includes(id) && Object.hasOwn(perProvider, id)
+  )) return unchanged
+
+  const closed = { ...perProvider }
+  for (const { id } of TELEAGENT_MODELS) closed[id] = true
+  return {
+    disabledModels: { ...disabledModels, [TELEAGENT.id]: closed },
+    providerClosed: { ...providerClosed, [TELEAGENT.id]: true },
+    migrated: true,
+    changed: true,
+  }
 }
 
 /**
@@ -1810,6 +1841,7 @@ class SettingsStore implements JetHubStore {
         providerOrder?: unknown
         closedProviderFollowsOrder?: unknown
         providerClosed?: unknown
+        teleagentCatalogMigrated?: unknown
         requestIntervals?: unknown
       }
       | undefined
@@ -1851,6 +1883,7 @@ class SettingsStore implements JetHubStore {
       closedProviderFollowsOrder: sanitizeClosedProviderFollowsOrder(value.closedProviderFollowsOrder),
       // 老文档没这个键 → 空表（没有任何供应商被关闭），与升级前行为一致。
       providerClosed: sanitizeProviderClosed(value.providerClosed),
+      ...(value.teleagentCatalogMigrated === true ? { teleagentCatalogMigrated: true } : {}),
       // 老文档没这个键 → 空表（全部渠道关闭，与升级前行为一致）。
       requestIntervals: sanitizeRequestIntervals(value.requestIntervals),
     }
@@ -1933,6 +1966,7 @@ class SettingsStore implements JetHubStore {
       //    （Gitee issue IKP8OF 原样复发，且用户无从察觉自己「又打开过」它）。
       //    缺键 / 脏值一律写 `{}`，不会写出 `undefined` 空洞。
       providerClosed: sanitizeProviderClosed(state.providerClosed),
+      ...(state.teleagentCatalogMigrated === true ? { teleagentCatalogMigrated: true } : {}),
       // ⚠️ 必须带上本键（同一个 `replace` 整体替换陷阱）：漏键会让用户设的
       //    请求间隔在**任何**一次其它写入时被抹掉，重启后静默回到「全部关闭」。
       //    只写**配置**，不写运行时 lastSentAt（见 JetHubState 字段注释）。
@@ -2334,6 +2368,7 @@ class FileStore implements JetHubStore {
         providerOrder?: unknown
         closedProviderFollowsOrder?: unknown
         providerClosed?: unknown
+        teleagentCatalogMigrated?: unknown
         requestIntervals?: unknown
       }
       const droppedFields = new Set<string>()
@@ -2383,6 +2418,7 @@ class FileStore implements JetHubStore {
         closedProviderFollowsOrder: sanitizeClosedProviderFollowsOrder(value.closedProviderFollowsOrder),
         // 老文档没这个键 → 空表（没有任何供应商被关闭），与升级前行为一致。
         providerClosed: sanitizeProviderClosed(value.providerClosed),
+        ...(value.teleagentCatalogMigrated === true ? { teleagentCatalogMigrated: true } : {}),
         // 老文档没这个键 → 空表（全部渠道关闭，与升级前行为一致）。
         requestIntervals: sanitizeRequestIntervals(value.requestIntervals),
       }
@@ -2430,7 +2466,12 @@ class FileStore implements JetHubStore {
     //
     // ⚠️ 只归一**本键**：其余键的归一化各有自己的守卫与事故史（见
     // `SettingsStore.save` 的逐键注释），在这里顺手全做会越过那些判据。
-    this.write({ ...state, panelEntry: sanitizePanelEntry(state.panelEntry) })
+    const { teleagentCatalogMigrated, ...rest } = state
+    this.write({
+      ...rest,
+      panelEntry: sanitizePanelEntry(state.panelEntry),
+      ...(teleagentCatalogMigrated === true ? { teleagentCatalogMigrated: true } : {}),
+    })
   }
 
   private write(state: JetHubState): void {

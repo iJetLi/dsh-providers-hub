@@ -97,6 +97,12 @@ export interface TeleagentModel {
   readonly rate?: number
 }
 
+export const LEGACY_TELEAGENT_MODEL_IDS: readonly string[] = Object.freeze([
+  'chat-nano',
+  'chat-lite',
+  'chat-pro',
+])
+
 export const TELEAGENT_MODELS: readonly TeleagentModel[] = Object.freeze([
   { id: 'chat-pro', name: '智能', rate: 0.3, contextWindow: 400_000, maxTokens: 65_536 },
   { id: 'chat-flagship', name: '旗舰', rate: 1.0, contextWindow: 400_000, maxTokens: 65_536 },
