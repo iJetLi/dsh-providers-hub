@@ -8,6 +8,7 @@ export const OPTIONAL_UPLOAD = Symbol('buddy-optional-upload')
 type InputMessage = {role:string, content?:unknown, source?:unknown, id?:unknown}
 
 function humanInput(message: InputMessage): boolean {
+  // 旧版真实上传也可能没有 source，不能凭缺失字段判定为注入并静默裁掉。
   const kind = (message.source as {kind?:unknown} | undefined)?.kind
   return message.role === 'user' && (kind === undefined || kind === 'user') &&
     (!Array.isArray(message.content) || message.content.some(p => p?.type !== 'tool-result'))
@@ -36,6 +37,7 @@ export async function currentTurnIds(messages: readonly InputMessage[], sessionI
   // 最多 8192 个事件，所有页共享等待预算。卡住的异步读取不应拖住模型请求。
   let stop!: () => void
   const stopped = new Promise<undefined>(resolve => { stop = () => resolve(undefined) })
+  const deadline = performance.now() + 250
   const timer = setTimeout(stop, 250)
   signal?.addEventListener('abort', stop, {once:true})
   try {
@@ -44,6 +46,9 @@ export async function currentTurnIds(messages: readonly InputMessage[], sessionI
     let end = session.seq
     if (!Number.isSafeInteger(end)) return
     const ids = new Set<string>()
+    // 投影可能丢失 source。只接受同一消息 ID 的会话事件作证，不靠正文猜测来源。
+    const unknown = new Set(messages.filter(m => humanInput(m) && !(m.source as {kind?:string})?.kind).map(m=>m.id))
+    const injected = new Set<string>()
     let restarted = false
     let to = end
     for (let page = 0; to > 0 && page < 64; ++page) {
@@ -52,26 +57,39 @@ export async function currentTurnIds(messages: readonly InputMessage[], sessionI
         ? await Promise.race([session.readEvents(from, to), stopped])
         : session.snapshotEvents?.(from, to)
       signal?.throwIfAborted()
+      if ((!events && typeof session.readEvents === 'function') || performance.now() >= deadline) {
+        console.warn('[buddy] 读取轮次超过 250 ms，改按最近连续输入保护上传')
+        return
+      }
       if (!events || events.length !== to - from) return
       if (session.seq !== end) {
         // 标题等并发写入会增长 seq。只允许在同一读取预算内重新取一次完整快照。
         if (restarted || !Number.isSafeInteger(session.seq) || session.seq < end) return
         restarted = true
         ids.clear()
+        injected.clear()
         to = end = session.seq
         continue
       }
       for (let i = events.length - 1; i >= 0; --i) {
         const {type, data} = events[i]
         if (type === 'turn/end') return
-        if (type === 'turn/start') return ids.has(last) ? ids : undefined
+        if (type === 'turn/start') {
+          const anchor = injected.size
+            ? messages.findLast(m => humanInput(m) && !injected.has(String(m.id)))?.id
+            : last
+          return typeof anchor === 'string' && ids.has(anchor) ? ids : undefined
+        }
         if (type === 'user/message') {
           if (typeof data?.id !== 'string' || !data.id) return
-          ids.add(data.id)
+          const kind = (data.source as {kind?:unknown} | undefined)?.kind
+          if (unknown.has(data.id) && typeof kind === 'string' && kind && kind !== 'user') injected.add(data.id)
+          else ids.add(data.id)
         }
       }
       to = from
     }
+    if (to > 0) console.warn('[buddy] 读取轮次达到 8192 个事件的扫描上限，改按最近连续输入保护上传')
   } catch {
     signal?.throwIfAborted()
     // 会话不可用时保护最近连续输入中的所有上传。
@@ -84,12 +102,12 @@ export async function currentTurnIds(messages: readonly InputMessage[], sessionI
 export function protectedUploads(messages: readonly InputMessage[], ids?: ReadonlySet<string>) {
   if (ids) return (message: InputMessage) =>
     humanInput(message) && typeof message.id === 'string' && ids.has(message.id)
-  // 从最后一条人类带图消息向前保护整组连续输入。尾随 steer、通知和工具调用不分组。
+  // 无可靠轮次时只保最近一次上传所在的连续输入组。尾随工具调用或纯文本
+  // steer 不会移除该组，向前遇到任何 assistant（包括工具调用）则停止。
   const keep = new Set<InputMessage>()
   for (let i = messages.findLastIndex(humanUpload); i >= 0; --i) {
     const message = messages[i]
-    if (message.role === 'assistant' &&
-        !(Array.isArray(message.content) && message.content.some(p => p?.type === 'tool-call'))) break
+    if (message.role === 'assistant') break
     if (humanUpload(message)) keep.add(message)
   }
   return (message: InputMessage) => keep.has(message)
@@ -250,7 +268,8 @@ export async function inspectBuddy413(response: Response, signal?: AbortSignal, 
         text += decoder.decode(value.subarray(0, cap - bytes), {stream:true})
         bytes += value.byteLength
       }
-      text += decoder.decode()
+      // 到达截断点时不补半个多字节字符，避免替换字符把诊断撑过上限。
+      if (complete) text += decoder.decode()
     } catch {
       complete = false
     } finally {

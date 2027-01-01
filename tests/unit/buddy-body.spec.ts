@@ -1,5 +1,3 @@
-import {createRequire} from 'node:module'
-import {pathToFileURL} from 'node:url'
 import {createUserMessage} from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
@@ -271,15 +269,12 @@ describe('CodeBuddy 人类上传与 DSH 注入',()=>{
     }
     expect(send).not.toHaveBeenCalled()
   })
-  it('仓库开发依赖中的 DSH 0.2 Session 实际投影可区分中断前后的输入',async t=>{
-    const resolver=createRequire(import.meta.url)
-    const agent=createRequire(resolver.resolve('@deepseek-ai/dsh-agent'))
-    const {Session}=await import(pathToFileURL(agent.resolve('@deepseek-ai/dsh-session')).href)
-    if (!Session?.create) return t.skip()
-    const live=Session.create('s')
+  it('直接使用开发依赖 DSH 0.2 Session 区分中断前后的输入',async()=>{
+    const {Session,SessionId}=await import('@deepseek-ai/dsh-session')
+    const live=Session.create(SessionId('s'))
     live.append('turn/start',{turn:1})
     live.append('user/message',createUserMessage({source:{kind:'user'},content:[image('upload')]} as never),{surfaceOp:'append'})
-    live.append('turn/end',{turn:1,reason:{kind:'aborted'}})
+    live.append('turn/end',{turn:1,reason:{kind:'aborted',reason:{kind:'legacy'}}})
     live.append('turn/start',{turn:2})
     live.append('user/message',createUserMessage({source:{kind:'user'},content:[{type:'text',text:'下一轮'}]}),{surfaceOp:'append'})
     const send=vi.fn<typeof fetch>(async()=>success())
@@ -305,9 +300,50 @@ describe('CodeBuddy 人类上传与 DSH 注入',()=>{
     expect(messages.map(protectedUploads(messages,ids))).toEqual([true,false])
     expect(snapshotEvents).not.toHaveBeenCalled()
   })
+  it.each(['missing','limit','slow'])('轮次不可用时不跨工具调用保护旧上传 %s',async mode=>{
+    const send=vi.fn<typeof fetch>(async()=>success())
+    const live=session([start,event(latest),...Array(9000).fill({type:'other'})])
+    if(mode==='slow') live.readEvents.mockImplementation(()=>new Promise(()=>{}))
+    const log=vi.spyOn(console,'warn').mockImplementation(()=>{})
+    try {
+      await collect(adapter(send,CODEBUDDY,mode==='missing'?undefined:()=>live),[first,...shot(0),latest],'x'.repeat(6300000))
+      expect(send).toHaveBeenCalledOnce()
+      const body=String(send.mock.calls[0][1]?.body)
+      expect(body).toContain(url)
+      expect(body.match(/data:image/g)).toHaveLength(1)
+      if(mode!=='missing') expect(log.mock.calls.flat().join(' ')).toContain(mode==='slow'?'250 ms':'8192')
+    } finally { log.mockRestore() }
+  })
+  it('真实同轮跨工具调用时仍保护全部上传',async()=>{
+    const send=vi.fn<typeof fetch>(async()=>success())
+    const live=session([start,event(first),{type:'assistant/message'},event(latest)])
+    await expect(collect(adapter(send,CODEBUDDY,()=>live),[first,...shot(0),latest],'x'.repeat(6300000)))
+      .rejects.toMatchObject({code:'INVALID_REQUEST'})
+    expect(send).not.toHaveBeenCalled()
+  })
+  it('消息投影丢失来源时，以会话原始事件确认注入图',async()=>{
+    const projected={...user,id:'auto',content:[image('auto')]}
+    const injected={...projected,source:{kind:'runtime-context'}}
+    const live=session([start,event(latest),event(injected)])
+    const send=vi.fn<typeof fetch>(async()=>success())
+    await collect(adapter(send,CODEBUDDY,()=>live),[latest,projected],'x'.repeat(6500000))
+    expect(send).toHaveBeenCalledOnce()
+    expect(String(send.mock.calls[0][1]?.body)).toContain(url)
+    const real=session([start,event(latest),event({...projected,source:{kind:'user'}})])
+    await expect(collect(adapter(send,CODEBUDDY,()=>real),[latest,projected],'x'.repeat(6500000)))
+      .rejects.toMatchObject({code:'INVALID_REQUEST'})
+    expect(send).toHaveBeenCalledOnce()
+  })
+  it('缺来源的旧版图片不能被无依据地识别为自动注入',()=>{
+    const unknown={...user,id:'unknown'}
+    const protect=protectedUploads([first,unknown])
+    expect([first,unknown].map(protect)).toEqual([true,true])
+    const injected={...unknown,source:{kind:'runtime-context'}}
+    expect(protectedUploads([first,injected])(injected)).toBe(false)
+  })
   it('无会话时连续两次上传均不可丢失',async()=>{
     const send=vi.fn<typeof fetch>(async()=>success())
-    await expect(collect(adapter(send),[first,latest],'x'.repeat(6500000))).rejects.toThrow(/8 MiB/)
+    await expect(collect(adapter(send),[first,latest],'x'.repeat(6500000))).rejects.toMatchObject({code:'INVALID_REQUEST',message:expect.stringMatching(/8 MiB/)})
     expect(send).not.toHaveBeenCalled()
   })
   it('消息无 id、快照截断或读取期间会话变化时不信任轮次',async()=>{
@@ -385,12 +421,25 @@ describe('CodeBuddy 网络故障分类与有界读取',()=>{
     const cancel=vi.fn()
     const body=new ReadableStream({start(c){c.enqueue(new TextEncoder().encode('diagnostic detail'))},cancel})
     const response=new Response(body,{status:413,headers:retried?undefined:{'Retry-After':'30'}})
+    const before=performance.now()
     const result=await inspectBuddy413(response,undefined,retried)
+    expect(performance.now()-before).toBeLessThan(750)
     expect(result.retry).toBe(false)
     expect(result.response.status).toBe(413)
     expect(result.response.headers.get('Retry-After')).toBe(retried?null:'30')
     expect(await result.response.text()).toBe('diagnostic detail')
     expect(cancel).toHaveBeenCalledOnce()
+  })
+  it.each([true,false])('413 诊断读取恰好 4096 字节并取消剩余流 %s',async retried=>{
+    const cancel=vi.fn()
+    const body=new ReadableStream({start(c){c.enqueue(new Uint8Array(10000).fill(65))},cancel})
+    const result=await inspectBuddy413(new Response(body,{status:413,headers:retried?undefined:{'Retry-After':'1'}}),undefined,retried)
+    expect(await result.response.text()).toBe('A'.repeat(4096))
+    expect(cancel).toHaveBeenCalledOnce()
+  })
+  it('诊断不在 UTF-8 截断处补替换符',async()=>{
+    const result=await inspectBuddy413(new Response('图'.repeat(2000),{status:413}),undefined,true)
+    expect(await result.response.text()).toBe('图'.repeat(1365))
   })
   it('413 未结束的响应不会卡住后续错误处理',async()=>{
     const cancel=vi.fn()
