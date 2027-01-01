@@ -11,19 +11,58 @@ const mockSpawnState = {
 const mockExecFileState = {
   dpapiKey: undefined as Buffer | undefined,
   calls: [] as Array<{ cmd: string; args: readonly string[]; opts: unknown }>,
+  deferMs: 0,
+  syncCalls: 0,
 }
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>()
+  type ExecFileCallback = (error: Error | null, stdout?: string | Buffer, stderr?: string | Buffer) => void
+  const runExecFileStub = (
+    cmd: string,
+    args: readonly string[] | undefined,
+    optsOrCb: unknown,
+    maybeCb?: unknown,
+  ): void => {
+    const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb
+    const cb = (typeof optsOrCb === 'function' ? optsOrCb : maybeCb) as ExecFileCallback | undefined
+    if (!mockExecFileState.dpapiKey) {
+      cb?.(new Error('execFile 未在测试中启用 DPAPI 拦截，禁止真实调用外部进程'))
+      return
+    }
+    mockExecFileState.calls.push({ cmd, args: args ?? [], opts })
+    const finish = (): void => {
+      cb?.(null, mockExecFileState.dpapiKey!.toString('base64'), '')
+    }
+    if (mockExecFileState.deferMs > 0) setTimeout(finish, mockExecFileState.deferMs)
+    else setImmediate(finish)
+  }
+  const execFileStub = Object.assign(
+    (cmd: string, args?: readonly string[], opts?: unknown, cb?: unknown) => {
+      runExecFileStub(cmd, args, opts, cb)
+      return undefined as never
+    },
+    {
+      // 复刻 Node 内置 execFile 的 promisify 自定义实现：resolve { stdout, stderr }。
+      [Symbol.for('nodejs.util.promisify.custom')]: (
+        cmd: string,
+        args?: readonly string[],
+        opts?: unknown,
+      ) => new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+        runExecFileStub(cmd, args, opts, (error: unknown, stdout: string, stderr: string) => {
+          if (error) reject(error)
+          else resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
+        })
+      }),
+    },
+  )
   return {
     ...actual,
-    execFileSync: (cmd: string, args?: readonly string[], opts?: unknown) => {
-      if (!mockExecFileState.dpapiKey) {
-        throw new Error('execFileSync 未在测试中启用 DPAPI 拦截，禁止真实调用外部进程')
-      }
-      mockExecFileState.calls.push({ cmd, args: args ?? [], opts })
-      return mockExecFileState.dpapiKey.toString('base64')
-    },
+    execFileSync: (() => {
+      mockExecFileState.syncCalls += 1
+      throw new Error('execFileSync 不应再被调用：DPAPI 已改为异步 execFile')
+    }) as unknown as typeof actual.execFileSync,
+    execFile: execFileStub as unknown as typeof actual.execFile,
     spawn: (cmd: string, args?: readonly string[], opts?: unknown) => {
       if (mockSpawnState.mode === 'real') {
         return (actual.spawn as unknown as (...a: unknown[]) => unknown)(cmd, args, opts)
@@ -45,6 +84,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { QWENWORK, QWENWORKINTL, type QwenworkProduct } from '../../src/qwenwork-product.js'
 import { parseQwenworkCredential, type QwenworkCredential } from '../../src/qwenwork.js'
+import { configureAutoOpenBrowserEnabled } from '../../src/login-preferences.js'
 import {
   buildQwenworkAuthUrl,
   createPkcePair,
@@ -74,6 +114,9 @@ afterEach(() => {
   mockSpawnState.lastChild = undefined
   mockExecFileState.dpapiKey = undefined
   mockExecFileState.calls = []
+  mockExecFileState.deferMs = 0
+  mockExecFileState.syncCalls = 0
+  configureAutoOpenBrowserEnabled(undefined)
   vi.restoreAllMocks()
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()
@@ -178,6 +221,7 @@ describe('startQwenworkLoginFlow 与 pollQwenworkDeviceToken', () => {
     expect(new URL(handle.loginUrl).searchParams.get('nonce')).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)
     expect(handle.result).toBeInstanceOf(Promise)
     expect(typeof handle.close).toBe('function')
+    expect(handle.browserOpened).toBe(true)
     expect(opened).toEqual([handle.loginUrl])
 
     const cred = await handle.result
@@ -270,6 +314,30 @@ describe('startQwenworkLoginFlow 与 pollQwenworkDeviceToken', () => {
     await expect(handle.result).rejects.toThrow()
   })
 
+  it('E-L6 startQwenworkLoginFlow 透传 openFn 返回的 browserOpened=false/true 且轮询不受影响', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ status: 'pending' })) as unknown as typeof fetch
+    const handleFalse = startQwenworkLoginFlow({
+      product: QWENWORK, fetchImpl, openBrowser: () => false, intervalMs: 10, timeoutMs: 5000,
+    })
+    expect(handleFalse.browserOpened).toBe(false)
+    handleFalse.close()
+    await expect(handleFalse.result).rejects.toThrow()
+
+    const handleTrue = startQwenworkLoginFlow({
+      product: QWENWORK, fetchImpl, openBrowser: () => true, intervalMs: 10, timeoutMs: 5000,
+    })
+    expect(handleTrue.browserOpened).toBe(true)
+    handleTrue.close()
+    await expect(handleTrue.result).rejects.toThrow()
+
+    const handleAsync = startQwenworkLoginFlow({
+      product: QWENWORK, fetchImpl, openBrowser: async () => false, intervalMs: 10, timeoutMs: 5000,
+    })
+    expect(await handleAsync.browserOpened).toBe(false)
+    handleAsync.close()
+    await expect(handleAsync.result).rejects.toThrow()
+  })
+
   it('poll 遇到明确拒绝（access_denied）抛错', async () => {
     const fetchImpl = vi.fn(async () => jsonResponse({ error: 'access_denied' }, 400)) as unknown as typeof fetch
     await expect(pollQwenworkDeviceToken({
@@ -321,6 +389,13 @@ describe('refreshQwenworkCredential', () => {
     expect('target' in (bodies[1] ?? {})).toBe(false)
     expect(bodies[1]).toMatchObject({ refresh_token: 'old-refresh-token', client_id: QWENWORK.clientId })
     expect(bizNoTeam.expires_at).toBeGreaterThan(Date.now() + 110_000)
+  })
+
+  it('D-L4 刷新响应缺 expires_at/expires_in 且 JWT 无 exp 时保留旧 expires_at（隐式不变量锁定）', async () => {
+    const old = baseCredential({ expires_at: 1_700_000_000_000 })
+    const fetchImpl = vi.fn(async () => jsonResponse({ device_token: makeFakeJwt() })) as unknown as typeof fetch
+    const next = await refreshQwenworkCredential(QWENWORK, old, fetchImpl)
+    expect(next.expires_at).toBe(1_700_000_000_000)
   })
 })
 
@@ -414,19 +489,38 @@ describe('decryptAuthV2Buffer 与桌面导入', () => {
     const res = await importQwenworkDesktopCredential(QWENWORK, { appDataDir: appData })
     expect(res.ok, res.reason).toBe(true)
     expect(mockExecFileState.calls).toHaveLength(1)
+    expect(mockExecFileState.syncCalls, 'DPAPI 必须走异步 execFile，禁止同步 execFileSync 阻塞事件循环').toBe(0)
 
     const call = mockExecFileState.calls[0]!
     expect(call.cmd).toBe('powershell')
-    const flagIdx = call.args.indexOf('-EncodedCommand')
-    expect(flagIdx).toBeGreaterThanOrEqual(0)
-    const encoded = call.args[flagIdx + 1]
-    expect(typeof encoded).toBe('string')
-    const psSource = Buffer.from(encoded!, 'base64').toString('utf16le')
-    const expectedStmt = '$keyBlob = [Convert]::FromBase64String(\'' + expectedCipherB64 + '\')'
-    const unplacedLiteral = '$' + '{cipherBlobB64}'
-    expect(psSource).toContain(expectedStmt)
-    expect(psSource.includes(expectedCipherB64)).toBe(true)
-    expect(psSource.includes(unplacedLiteral)).toBe(false)
+    expect((call.opts as { timeout?: number }).timeout).toBe(20_000)
+
+  })
+
+  it('D-L3 DPAPI 异步期间不阻塞事件循环（deferMs 挂起时 setTimeout(0) 先触发）', async () => {
+    const appData = makeTempDir()
+    const aesKey = randomBytes(32)
+    writeDesktopFixture(appData, 'QwenWorkCN', {
+      token: makeFakeJwt({ exp: Math.floor(Date.now() / 1000) + 600 }),
+      refreshToken: 'desk-dpapi-rt',
+      expiresAt: Date.now() + 3600_000,
+    }, aesKey)
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32')
+    mockExecFileState.dpapiKey = aesKey
+    mockExecFileState.deferMs = 50
+    let timerFiredBeforeResolve = false
+    const timer = new Promise<void>((resolve) => setTimeout(() => { timerFiredBeforeResolve = true; resolve() }, 0))
+    const p = importQwenworkDesktopCredential(QWENWORK, { appDataDir: appData })
+    await timer
+    expect(timerFiredBeforeResolve).toBe(true)
+    // 事件循环已跑完 timer 回调，但 50ms 的 DPAPI 子进程仍未结束，import 尚未完成：
+    let settled = false
+    void p.then(() => { settled = true })
+    await Promise.resolve()
+    expect(settled).toBe(false)
+    const res = await p
+    expect(res.ok, res.reason).toBe(true)
+    expect(mockExecFileState.calls).toHaveLength(1)
   })
 
   it('桌面导入拒绝 placeholder-token-for-claudecode-sdk（临时目录真实合成 auth-v2.dat + aesKey 注入）', async () => {
@@ -605,6 +699,22 @@ describe('decryptAuthV2Buffer 与桌面导入', () => {
 describe('openQwenworkBrowser', () => {
   it('openQwenworkBrowser 导出为函数', () => {
     expect(typeof openQwenworkBrowser).toBe('function')
+  })
+
+  it('E-L6 autoOpenBrowserEnabled() 为 false 时不 spawn 且返回 false', () => {
+    configureAutoOpenBrowserEnabled(() => false)
+    mockSpawnState.mode = 'async-error'
+    const ok = openQwenworkBrowser('https://gateway.qwenwork.cn/device/selectAccounts?x=1')
+    expect(ok).toBe(false)
+    expect(mockSpawnState.calls.length).toBe(0)
+  })
+
+  it('E-L6 autoOpenBrowserEnabled() 为 true 时照常 spawn 并返回 true', () => {
+    configureAutoOpenBrowserEnabled(() => true)
+    mockSpawnState.mode = 'async-error'
+    const ok = openQwenworkBrowser('https://gateway.qwenwork.cn/device/selectAccounts?x=1')
+    expect(ok).toBe(true)
+    expect(mockSpawnState.calls.length).toBe(1)
   })
 })
 

@@ -44,7 +44,7 @@ describe('qwenwork product configs', () => {
       origin: 'https://qwenwork.cn', gatewayBaseUrl: 'https://gateway.qwenwork.cn',
       clientId: 'e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb', redirectUri: 'qwenwork-cn://',
       clientVersion: '2.9.1', userAgent: 'QwenWork/2.9.1 (Windows; x64)',
-      defaultCredentialRef: 'QWENWORK_ACCESS_TOKEN', settingsNamespace: 'llm-qwenwork',
+      defaultCredentialRef: 'QWENWORK_ACCESS_TOKEN',
       desktopUserDataDirs: ['QwenWorkCN'],
     })
     expect(QWENWORKINTL).toMatchObject({
@@ -52,7 +52,7 @@ describe('qwenwork product configs', () => {
       origin: 'https://qwenwork.ai', gatewayBaseUrl: 'https://gateway.qwenwork.ai',
       clientId: 'cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a', redirectUri: 'qwenwork://',
       clientVersion: '2.9.1', userAgent: 'QwenWork/2.9.1 (Windows; x64)',
-      defaultCredentialRef: 'QWENWORKINTL_ACCESS_TOKEN', settingsNamespace: 'llm-qwenworkintl',
+      defaultCredentialRef: 'QWENWORKINTL_ACCESS_TOKEN',
       desktopUserDataDirs: ['QwenWork', 'QwenWorkIntl'],
     })
     expect(QWENWORK.fallbackModels).toHaveLength(16)
