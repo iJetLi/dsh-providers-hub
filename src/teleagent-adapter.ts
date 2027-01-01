@@ -94,6 +94,67 @@ export function teleagentErrorHint(text: string): string {
   return ''
 }
 
+function isErrorFinish(reason: string | { kind: string }): boolean {
+  return typeof reason === 'string' ? reason === 'error' : reason.kind === 'error'
+}
+
+const NON_SSE_BUFFER_LIMIT = 16 * 1024
+
+function inspectRiskStream(body: ReadableStream<Uint8Array>, check: (payload: string) => void): ReadableStream<Uint8Array> {
+  const decoder = new TextDecoder()
+  let pending = ''
+  let sawAnySseLine = false
+  let nonSseBuffer = ''
+
+  function inspectLine(raw: string): void {
+    const line = raw.trim()
+    if (line === '') return
+    if (/^(?:data|event|id|retry)?:/.test(line)) {
+      sawAnySseLine = true
+      if (line.startsWith('data:')) {
+        const payload = line.slice(5).trim()
+        if (payload !== '' && payload !== '[DONE]') check(payload)
+      }
+    } else if (!sawAnySseLine) {
+      const available = NON_SSE_BUFFER_LIMIT - Buffer.byteLength(nonSseBuffer)
+      if (available <= 0) return
+      const part = (nonSseBuffer === '' ? '' : '\n') + line
+      if (Buffer.byteLength(part) <= available) {
+        nonSseBuffer += part
+      } else {
+        const bytes = Buffer.alloc(available)
+        const written = bytes.write(part)
+        nonSseBuffer += bytes.toString('utf8', 0, written)
+      }
+      check(nonSseBuffer)
+    }
+  }
+
+  return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      const lines = (pending + decoder.decode(chunk, { stream: true })).split(/[\r\n]/)
+      pending = lines.pop() ?? ''
+      if (pending.length > NON_SSE_BUFFER_LIMIT && !pending.trimStart().startsWith('data:')) {
+        pending = pending.slice(0, NON_SSE_BUFFER_LIMIT)
+      }
+      try {
+        for (const line of lines) inspectLine(line)
+        controller.enqueue(chunk)
+      } catch (error) {
+        controller.error(error)
+      }
+    },
+    flush(controller) {
+      try {
+        inspectLine(pending + decoder.decode())
+        if (!sawAnySseLine && nonSseBuffer.trim() !== '') check(nonSseBuffer)
+      } catch (error) {
+        controller.error(error)
+      }
+    },
+  }))
+}
+
 /** TeleAgent 适配器。 */
 export class TeleagentAdapter extends LlmAdapter {
   private readonly product: TeleagentProduct
@@ -183,49 +244,41 @@ export class TeleagentAdapter extends LlmAdapter {
     }
 
     let lastError: unknown
-    const busySlots: TeleagentSlot[] = []
-    for (const slot of slots) {
-      let delivered = false
-      try {
-        for await (const chunk of this.streamVia(slot, options)) {
-          delivered = true
-          yield chunk
-        }
-        return
-      } catch (error) {
-        if (delivered) throw error
-        if (isAbortLike(error, options.signal)) throw error
-        const status = failureStatus(error)
-        if (status === 400 || status === 404 || status === 422) throw error
-        if (isTeleagentSlotBusy(error)) busySlots.push(slot)
-        lastError = error
-        const detail = error instanceof Error ? error.message : String(error)
-        this.options.warn?.(`teleagent: 账号 ${slot.id} 请求失败，换下一个账号：${detail.slice(0, 300)}`)
-      }
-    }
-    if (busySlots.length > 0 && busySlots.length === slots.length) {
-      const busyKeys = busySlots.map((slot) => teleagentGuardKeyOf(slot.id, slot.credential))
-      const woke = await this.trafficGuard.waitForAnyRelease(busyKeys, options.signal)
-      if (woke) {
-        for (const slot of busySlots) {
-          let delivered = false
-          try {
-            for await (const chunk of this.streamVia(slot, options)) {
-              delivered = true
-              yield chunk
-            }
-            return
-          } catch (error) {
-            if (delivered) throw error
-            if (isAbortLike(error, options.signal)) throw error
-            const status = failureStatus(error)
-            if (status === 400 || status === 404 || status === 422) throw error
-            lastError = error
-            const detail = error instanceof Error ? error.message : String(error)
-            this.options.warn?.(`teleagent: 账号 ${slot.id} 短等重试失败，换下一个账号：${detail.slice(0, 300)}`)
+    let pendingSlots = slots
+    let deadlineMs: number | undefined
+    while (pendingSlots.length > 0) {
+      const busySlots: TeleagentSlot[] = []
+      for (const slot of pendingSlots) {
+        let delivered = false
+        try {
+          for await (const chunk of this.streamVia(slot, options)) {
+            delivered = true
+            yield chunk
           }
+          return
+        } catch (error) {
+          if (delivered) throw error
+          if (isAbortLike(error, options.signal)) throw error
+          const status = failureStatus(error)
+          if (status === 400 || status === 404 || status === 422) throw error
+          if (isTeleagentSlotBusy(error)) busySlots.push(slot)
+          lastError = error
+          const detail = error instanceof Error ? error.message : String(error)
+          const action = deadlineMs === undefined ? '请求' : '短等重试'
+          this.options.warn?.(`teleagent: 账号 ${slot.id} ${action}失败，换下一个账号：${detail.slice(0, 300)}`)
         }
       }
+      if (busySlots.length === 0 || this.trafficGuard.busyWaitMs <= 0) break
+      if (deadlineMs === undefined) {
+        if (busySlots.length !== slots.length) break
+        deadlineMs = this.trafficGuard.nowMs() + this.trafficGuard.busyWaitMs
+      }
+      const remainingMs = deadlineMs - this.trafficGuard.nowMs()
+      if (remainingMs <= 0) break
+      const busyKeys = busySlots.map((slot) => teleagentGuardKeyOf(slot.id, slot.credential))
+      const woke = await this.trafficGuard.waitForAnyRelease(busyKeys, options.signal, remainingMs)
+      if (!woke) break
+      pendingSlots = busySlots
     }
     throw lastError instanceof Error ? lastError : new LlmError(String(lastError), 'SERVER')
   }
@@ -342,7 +395,7 @@ export class TeleagentAdapter extends LlmAdapter {
           { status: response.status },
         )
       }
-      const contentType = response.headers.get('content-type') ?? ''
+      const contentType = response.headers.get('content-type')?.trim().toLowerCase() ?? ''
       if (contentType !== '' && !contentType.includes('text/event-stream') && !contentType.includes('text/plain')) {
         const peek = await response.text().catch(() => '')
         const riskPrefix = `teleagent: 上游返回风控/封禁响应（HTTP ${response.status}）${peek === '' ? '' : ` — ${errorDetail(peek).slice(0, 500)}`}`
@@ -354,17 +407,57 @@ export class TeleagentAdapter extends LlmAdapter {
           { status: response.status },
         )
       }
-      lease.markSuccess()
-      yield* consumeOpenAiSse(
-        response,
-        options.signal !== undefined ? { signal: options.signal } : {},
-        {
-          label: 'teleagent',
-          firstTokenTimeoutMs: this.product.requestTimeoutMs,
-          chunkTimeoutMs: this.product.requestTimeoutMs,
-          ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
-        },
-      )
+      let detectedRiskError: LlmError | undefined
+      const checkPayload = (payload: string): void => {
+        try {
+          this.throwIfRiskPayload(
+            payload, response.status, guardKey, credential.access_token,
+            `teleagent: 上游返回风控/封禁响应（HTTP ${response.status}）`,
+          )
+        } catch (error) {
+          if (error instanceof LlmError) detectedRiskError = error
+          throw error
+        }
+      }
+      let wrappedResponse = response
+      if (response.body === null) {
+        checkPayload(await response.text().catch(() => ''))
+      } else {
+        wrappedResponse = new Response(inspectRiskStream(response.body, checkPayload), {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers,
+        })
+      }
+      let sawValidContent = false
+      let sawFinishError = false
+      try {
+        for await (const chunk of consumeOpenAiSse(
+          wrappedResponse,
+          options.signal !== undefined ? { signal: options.signal } : {},
+          {
+            label: 'teleagent',
+            firstTokenTimeoutMs: this.product.requestTimeoutMs,
+            chunkTimeoutMs: this.product.requestTimeoutMs,
+            ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+          },
+        )) {
+          if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type === 'tool-call-delta'
+            || chunk.type === 'block-start' || chunk.type === 'block-end') sawValidContent = true
+          if (chunk.type === 'finish' && isErrorFinish(chunk.reason)) sawFinishError = true
+          yield chunk
+        }
+        if (detectedRiskError !== undefined) throw detectedRiskError
+        options.signal?.throwIfAborted()
+        if (sawValidContent && !sawFinishError) lease.markSuccess()
+        else lease.markStreamFailure()
+      } catch (error) {
+        if (detectedRiskError !== undefined) throw detectedRiskError
+        if (!isAbortLike(error, options.signal)) lease.markStreamFailure()
+        throw error
+      } finally {
+        void wrappedResponse.body?.cancel().catch(() => {})
+      }
     } finally {
       lease.release()
     }

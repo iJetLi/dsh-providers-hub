@@ -63,6 +63,8 @@ function controlledSseResponse(): {
   response: Response
   push: (text: string) => void
   close: () => void
+  fail: (error: Error) => void
+  cancelled: () => boolean
 } {
   let controllerRef: ReadableStreamDefaultController<Uint8Array> | undefined
   const encoder = new TextEncoder()
@@ -70,12 +72,17 @@ function controlledSseResponse(): {
     start(controller) {
       controllerRef = controller
     },
+    cancel() {
+      controllerRef = undefined
+    },
   })
   return {
     response: new Response(stream, {
       status: 200,
       headers: { 'content-type': 'text/event-stream' },
     }),
+    fail: (error) => controllerRef?.error(error),
+    cancelled: () => controllerRef === undefined,
     push(text: string) {
       const line = `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: text }, finish_reason: null }] })}\n\n`
       controllerRef?.enqueue(encoder.encode(line))
@@ -330,6 +337,7 @@ describe('TeleAgent 并发互斥、release 幂等(M8)、早停与多号零等切
       }
     }
     expect(gotFirst).toBe(true)
+    expect(s1.cancelled()).toBe(true)
     s1.close()
 
     const out = await drain(adapter.stream({ provider: 'teleagent', model: 'chat-pro', messages: [] } as never) as never)
@@ -776,5 +784,407 @@ describe('TeleAgent 40109 仅内存指纹熔断与前置校验顺序', () => {
     } as never) as never)).rejects.toMatchObject({ code: 'AUTH' })
     expect(sleepSpy).not.toHaveBeenCalled()
     expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+})
+
+const streamOptions = { provider: 'teleagent', model: 'chat-pro', messages: [] }
+
+function singleSlotAdapter(
+  guard: ReturnType<typeof createTeleagentTrafficGuard>,
+  fetchImpl: typeof fetch,
+  credential = makeCred(),
+): TeleagentAdapter {
+  return new TeleagentAdapter({
+    slots: async () => [{ id: 'single', credential }],
+    fetchImpl,
+    guard,
+  })
+}
+
+describe('TeleAgent 2xx 流式风控预检', () => {
+  it.each([
+    ['text/plain', '{"code":40105}', 'RATE_LIMIT'],
+    ['', '{"code":40105}', 'RATE_LIMIT'],
+    ['text/event-stream', '{"code":40105}', 'RATE_LIMIT'],
+    ['text/event-stream', 'data: {"code":40105,"message":"疑似攻击"}\n\n', 'RATE_LIMIT'],
+    ['text/event-stream', 'data: {"code":40109,"message":"current user is banned"}\n\n', 'PERMISSION_DENIED'],
+    ['text/event-stream', 'event: error\ndata: {"code":40105,"message":"疑似攻击"}\n\n', 'RATE_LIMIT'],
+    ['text/event-stream', 'data: {"code":40105,"msg":"疑似攻击"}\n\n', 'RATE_LIMIT'],
+    ['text/event-stream', 'data: {"code":40105}\n\n', 'RATE_LIMIT'],
+    ['text/event-stream', 'data: {"code":40109}', 'PERMISSION_DENIED'],
+    ['text/plain', '{\n"detail": {\n"codes": [\n40105\n]\n}\n}', 'RATE_LIMIT'],
+  ])('拦截 %s 的 %s 并短路后续请求', async (contentType, body, code) => {
+    const fetchImpl = vi.fn(async () => new Response(new TextEncoder().encode(body), {
+      headers: contentType === '' ? {} : { 'content-type': contentType },
+    }))
+    const adapter = singleSlotAdapter(createTeleagentTrafficGuard({ minRequestGapMs: 0 }), fetchImpl)
+    await expect(drain(adapter.stream(streamOptions))).rejects.toMatchObject({ code, failure: { status: 200 } })
+    await expect(drain(adapter.stream(streamOptions))).rejects.toMatchObject({ code })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('按字节拆分 UTF-8 文案且上游不关闭时也在行结束立即拦截', async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of new TextEncoder().encode(': ok\r\nid: 1\r\ndata: {"detail":"疑似攻击"}\r\n')) {
+          controller.enqueue(Uint8Array.of(byte))
+        }
+      },
+    })
+    const fetchImpl = vi.fn(async () => new Response(body))
+    const adapter = singleSlotAdapter(createTeleagentTrafficGuard({ minRequestGapMs: 0 }), fetchImpl)
+    await expect(drain(adapter.stream(streamOptions))).rejects.toMatchObject({ code: 'RATE_LIMIT' })
+    await expect(drain(adapter.stream(streamOptions))).rejects.toMatchObject({ code: 'RATE_LIMIT' })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('聊天正文包含风控码和封禁文案仍可正常连续返回', async () => {
+    const content = '{"code":40105} 疑似攻击 current user is banned'
+    const frame = JSON.stringify({ choices: [{ delta: { content } }], id: 'c1' })
+    const fetchImpl = vi.fn(async () => new Response('data: ' + frame + '\n\ndata: [DONE]\n\n', {
+      headers: { 'content-type': 'text/event-stream' },
+    }))
+    const adapter = singleSlotAdapter(createTeleagentTrafficGuard({ minRequestGapMs: 0 }), fetchImpl)
+    expect(await drain(adapter.stream(streamOptions))).toBe(content)
+    expect(await drain(adapter.stream(streamOptions))).toBe(content)
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
+  it('递归解析包装、数组和文案，跳过聊天字段、超深对象与 HTML 错误页', () => {
+    for (const payload of [
+      { result: { code: 40105 } }, { detail: { code: 40105 } }, { body: { code: 40105 } },
+      { error: { meta: { code: 40105 } } }, { codes: [40105] }, [{ result: [{ err_code: ' 40105 ' }] }],
+      { detail: [{ msg: '疑似攻击' }] },
+    ]) expect(isTeleagentRiskControl40105(JSON.stringify(payload))).toBe(true)
+    expect(isTeleagentAccountBanned40109('[{"meta":{"codes":[" 40109 "]}}]')).toBe(true)
+    expect(isTeleagentAccountBanned40109('{"detail":[{"msg":"Current user is banned"}]}')).toBe(true)
+    for (const key of ['messages', 'choices', 'delta', 'usage']) {
+      const text = JSON.stringify({ [key]: { codes: [40105, 40109], text: '疑似攻击 current user is banned' } })
+      expect(isTeleagentRiskControl40105(text)).toBe(false)
+      expect(isTeleagentAccountBanned40109(text)).toBe(false)
+    }
+    const nested = (depth: number) => '['.repeat(depth) + '{"code":40105}' + ']'.repeat(depth)
+    expect(isTeleagentRiskControl40105(nested(8))).toBe(true)
+    expect(isTeleagentRiskControl40105(nested(9))).toBe(false)
+    expect(isTeleagentRiskControl40105('<html><body>upstream code:40105 refused</body></html>')).toBe(false)
+    expect(isTeleagentAccountBanned40109('  <!doctype html><html>current user is banned</html>')).toBe(false)
+  })
+})
+
+describe('TeleAgent 半开探针完整消费', () => {
+  it.each(['空体', '空流', '仅 DONE', '中途断流', '风控帧'])('%s 不闭合，完整成功后才解除冷却', async (mode) => {
+    let now = 100
+    const guard = createTeleagentTrafficGuard({ now: () => now, minRequestGapMs: 0, cooldown40105Ms: 100 })
+    const credential = makeCred()
+    guard.recordRiskControl40105(teleagentGuardKeyOf('single', credential))
+    now += 100
+    const probe = controlledSseResponse()
+    const fetchImpl = vi.fn(async () => sseResponse(['ok']))
+    if (mode === '空体') fetchImpl.mockResolvedValueOnce(new Response(null))
+    if (mode === '空流') fetchImpl.mockResolvedValueOnce(new Response(''))
+    if (mode === '仅 DONE') fetchImpl.mockResolvedValueOnce(new Response('data: [DONE]\n\n'))
+    if (mode === '风控帧') fetchImpl.mockResolvedValueOnce(new Response('data: {"code":40105}\n\n'))
+    if (mode === '中途断流') fetchImpl.mockResolvedValueOnce(probe.response)
+    const adapter = singleSlotAdapter(guard, fetchImpl, credential)
+    const request = () => drain(adapter.stream(streamOptions))
+    if (mode === '中途断流') {
+      probe.push('first')
+      let received = false
+      const consume = async () => {
+        for await (const chunk of adapter.stream(streamOptions)) {
+          if (chunk.type === 'text-delta') {
+            received = true
+            await expect(request()).rejects.toMatchObject({ code: 'RATE_LIMIT' })
+            probe.fail(new Error('stream interrupted'))
+          }
+        }
+      }
+      await expect(consume()).rejects.toThrow('stream interrupted')
+      expect(received).toBe(true)
+    } else if (mode === '风控帧') {
+      await expect(request()).rejects.toMatchObject({ code: 'RATE_LIMIT' })
+    } else if (mode === '空体') {
+      await expect(request()).rejects.toMatchObject({ code: 'EMPTY_RESPONSE' })
+    } else {
+      expect(await request()).toBe('')
+    }
+    await expect(request()).rejects.toMatchObject({ code: 'RATE_LIMIT' })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    now += 100
+    const success = controlledSseResponse()
+    fetchImpl.mockResolvedValueOnce(success.response)
+    success.push('recovered')
+    let text = ''
+    for await (const chunk of adapter.stream(streamOptions)) {
+      if (chunk.type === 'text-delta') {
+        text += chunk.text
+        await expect(request()).rejects.toMatchObject({ code: 'RATE_LIMIT' })
+        success.close()
+      }
+    }
+    expect(text).toBe('recovered')
+    expect(await request()).toBe('ok')
+    expect(fetchImpl).toHaveBeenCalledTimes(3)
+  })
+})
+
+describe('TeleAgent 多等待者共享槽位', () => {
+  function setupQueue() {
+    vi.useFakeTimers()
+    const credential = makeCred()
+    const guard = createTeleagentTrafficGuard({
+      now: () => Date.now(),
+      minRequestGapMs: 0,
+      defaultMaxConcurrency: 1,
+      maxBusyWaitMs: 300,
+      sleep: (ms, signal) => new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, ms)
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          reject(abortError())
+        }, { once: true })
+      }),
+    })
+    const wait = vi.spyOn(guard, 'waitForAnyRelease')
+    const fetchImpl = vi.fn(async () => sseResponse(['B']))
+    const adapter = singleSlotAdapter(guard, fetchImpl, credential)
+    return { guard, wait, fetchImpl, credential, request: () => drain(adapter.stream(streamOptions)) }
+  }
+
+  it('释放时按 FIFO 只唤醒队首，两个请求依次拿到唯一槽位', async () => {
+    const { guard, wait, fetchImpl, credential, request } = setupQueue()
+    const held = await guard.acquire({ credential })
+    const first = deferred<Response>()
+    fetchImpl.mockImplementationOnce(() => first.promise)
+    const a = request()
+    const b = request()
+    await vi.advanceTimersByTimeAsync(40)
+    expect(wait).toHaveBeenCalledTimes(2)
+    expect(fetchImpl).not.toHaveBeenCalled()
+    held.release()
+    await vi.advanceTimersByTimeAsync(50)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(wait).toHaveBeenCalledTimes(2)
+    first.resolve(sseResponse(['A']))
+    expect(await Promise.all([a, b])).toEqual(['A', 'B'])
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
+  it('一直满并发时两个等待者按各自的截止时间返回 QUEUE', async () => {
+    const { guard, credential, fetchImpl, request } = setupQueue()
+    const held = await guard.acquire({ credential })
+    const start = Date.now()
+    const expired: number[] = []
+    const run = () => request().catch((error) => {
+      expired.push(Date.now() - start)
+      throw error
+    })
+    const a = expect(run()).rejects.toMatchObject({ code: 'QUEUE' })
+    await vi.advanceTimersByTimeAsync(40)
+    const b = expect(run()).rejects.toMatchObject({ code: 'QUEUE' })
+    await vi.advanceTimersByTimeAsync(259)
+    expect(expired).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    await a
+    expect(expired).toEqual([300])
+    await vi.advanceTimersByTimeAsync(40)
+    await b
+    expect(expired).toEqual([300, 340])
+    expect(fetchImpl).not.toHaveBeenCalled()
+    held.release()
+  })
+
+  it('唤醒后被抢占只再等剩余时间，重试不会重置截止时间', async () => {
+    const { guard, wait, credential, fetchImpl, request } = setupQueue()
+    const held = await guard.acquire({ credential })
+    const result = expect(request()).rejects.toMatchObject({ code: 'QUEUE' })
+    await vi.advanceTimersByTimeAsync(120)
+    held.release()
+    const next = await guard.acquire({ credential })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(wait.mock.calls.map((call) => call[2])).toEqual([300, 180])
+    await vi.advanceTimersByTimeAsync(180)
+    await result
+    expect(fetchImpl).not.toHaveBeenCalled()
+    next.release()
+  })
+
+  it.each(['RATE_LIMIT', 'PERMISSION_DENIED'])('%s 立即唤醒全部等待者', async (code) => {
+    const { guard, wait, credential, fetchImpl, request } = setupQueue()
+    const held = await guard.acquire({ credential })
+    const both = Promise.all([expect(request()).rejects.toMatchObject({ code }), expect(request()).rejects.toMatchObject({ code })])
+    await vi.advanceTimersByTimeAsync(40)
+    const key = teleagentGuardKeyOf('single', credential)
+    if (code === 'RATE_LIMIT') guard.recordRiskControl40105(key)
+    else guard.recordAccountBanned40109(key, credential.access_token)
+    await both
+    expect(wait).toHaveBeenCalledTimes(2)
+    expect(fetchImpl).not.toHaveBeenCalled()
+    held.release()
+  })
+})
+
+describe('TeleAgent 活跃预约与单调时钟', () => {
+  it('并发预约先取消 A 再取消 B 连续 20 轮无净延迟，随后仍按 0/500/1000 发包', async () => {
+    vi.useFakeTimers()
+    const start = Date.now()
+    const delays: number[] = []
+    const guard = createTeleagentTrafficGuard({
+      now: () => Date.now(),
+      sleep: async (ms, signal) => {
+        delays.push(ms)
+        if (signal !== undefined) return await waitOnSignal(signal)
+        await new Promise<void>((resolve) => setTimeout(resolve, ms))
+      },
+      minRequestGapMs: 500,
+      defaultMaxConcurrency: 3,
+    })
+    const credential = makeCred()
+    const held = await guard.acquire({ credential })
+    for (let round = 0; round < 20; round += 1) {
+      const a = new AbortController()
+      const b = new AbortController()
+      const first = guard.acquire({ credential, signal: a.signal })
+      const second = guard.acquire({ credential, signal: b.signal })
+      a.abort(abortError())
+      await expect(first).rejects.toMatchObject({ name: 'AbortError' })
+      b.abort(abortError())
+      await expect(second).rejects.toMatchObject({ name: 'AbortError' })
+      expect(delays.slice(-2)).toEqual([500, 1000])
+    }
+    const next = guard.acquire({ credential })
+    expect(delays[40]).toBe(500)
+    await vi.advanceTimersByTimeAsync(500)
+    const afterAbort = await next
+    afterAbort.release()
+    held.release()
+    await vi.advanceTimersByTimeAsync(500)
+    const times: number[] = []
+    const dispatch = async () => {
+      const lease = await guard.acquire({ credential })
+      times.push(Date.now() - start - 1000)
+      lease.release()
+    }
+    const all = Promise.all([dispatch(), dispatch(), dispatch()])
+    await vi.advanceTimersByTimeAsync(1000)
+    await all
+    expect(times).toEqual([0, 500, 1000])
+  })
+
+  it('默认时钟抵抗墙钟回拨一小时，第二条的延迟不超过一个间隔', async () => {
+    const delays: number[] = []
+    const guard = createTeleagentTrafficGuard({
+      minRequestGapMs: 500,
+      defaultMaxConcurrency: 3,
+      sleep: async (ms) => { delays.push(ms) },
+    })
+    const credential = makeCred()
+    const wallTime = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(wallTime)
+    try {
+      const first = await guard.acquire({ credential })
+      clock.mockReturnValue(wallTime - 3_600_000)
+      const second = await guard.acquire({ credential })
+      expect(delays).toHaveLength(1)
+      expect(delays[0]).toBeLessThanOrEqual(500)
+      first.release()
+      second.release()
+    } finally {
+      clock.mockRestore()
+    }
+  })
+})
+
+describe('TeleAgent 封禁指纹跨账号缓存', () => {
+  it('换新凭据后切回旧凭据或改用其他账号标识仍零请求拦截', async () => {
+    const original = makeCred('acc-old', 'old')
+    let credential = original
+    const fetchImpl = vi.fn(async () => sseResponse(['new']))
+    fetchImpl.mockResolvedValueOnce(jsonResponse({ code: 40109 }, 403))
+    const adapter = new TeleagentAdapter({
+      slots: async () => [{ id: 'slot', credential }],
+      fetchImpl,
+      guard: createTeleagentTrafficGuard({ minRequestGapMs: 0 }),
+    })
+    const request = () => drain(adapter.stream(streamOptions))
+    await expect(request()).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+    credential = makeCred('acc-old', 'new')
+    expect(await request()).toBe('new')
+    credential = original
+    await expect(request()).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+    credential = { ...original, account_id: 'another' }
+    await expect(request()).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
+  it('预约睡眠中跨账号封禁同一凭据，醒来拦截并退还并发槽', async () => {
+    const gate = deferred()
+    const guard = createTeleagentTrafficGuard({
+      defaultMaxConcurrency: 2, minRequestGapMs: 500, now: () => 100, sleep: () => gate.promise,
+    })
+    const credential = makeCred()
+    const first = await guard.acquire({ credential })
+    const pending = guard.acquire({ credential })
+    guard.recordAccountBanned40109('another', credential.access_token)
+    gate.resolve()
+    await expect(pending).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+    const next = await guard.acquire({ credential: makeCred('acc-1', 'new') })
+    next.release()
+    first.release()
+  })
+
+  it('上限 256 项，重复封禁更新顺序，超限只淘汰最旧指纹', async () => {
+    const guard = createTeleagentTrafficGuard({ minRequestGapMs: 0 })
+    const ban = (index: number) => guard.recordAccountBanned40109('single', makeCred('single', String(index)).access_token)
+    for (let i = 0; i < 256; i += 1) ban(i)
+    ban(0)
+    ban(256)
+    const acquire = (index: number) => guard.acquire({ credential: makeCred('single', String(index)) })
+    await expect(acquire(0)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+    const evicted = await acquire(1)
+    evicted.release()
+    await expect(acquire(2)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+    await expect(acquire(256)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+  })
+})
+
+describe('TeleAgent 半开探针归属', () => {
+  it('旧试探跨过新冷却到期后才完成，不会关闭或释放新试探', async () => {
+    let now = 100
+    const guard = createTeleagentTrafficGuard({ now: () => now, cooldown40105Ms: 100, minRequestGapMs: 0 })
+    const credential = makeCred()
+    const key = teleagentGuardKeyOf('single', credential)
+    guard.recordRiskControl40105(key)
+    now += 100
+    const old = await guard.acquire({ credential })
+    guard.recordRiskControl40105(key)
+    now += 100
+    const probe = await guard.acquire({ credential })
+    old.markSuccess()
+    old.release()
+    await expect(guard.acquire({ credential })).rejects.toMatchObject({ code: 'RATE_LIMIT' })
+    probe.markSuccess()
+    probe.release()
+    const after = await guard.acquire({ credential })
+    after.release()
+  })
+
+  it('收到有效内容后取消也不标记成功，后续仍只允许单个试探', async () => {
+    let now = 100
+    const guard = createTeleagentTrafficGuard({ now: () => now, cooldown40105Ms: 100, minRequestGapMs: 0 })
+    const credential = makeCred()
+    guard.recordRiskControl40105(teleagentGuardKeyOf('single', credential))
+    now += 100
+    const controller = new AbortController()
+    const adapter = singleSlotAdapter(guard, async () => sseResponse(), credential)
+    const consume = async () => {
+      for await (const chunk of adapter.stream({ ...streamOptions, signal: controller.signal })) {
+        if (chunk.type === 'text-delta') controller.abort(abortError())
+      }
+    }
+    await expect(consume()).rejects.toMatchObject({ name: 'AbortError' })
+    const retry = await guard.acquire({ credential })
+    await expect(guard.acquire({ credential })).rejects.toMatchObject({ code: 'RATE_LIMIT' })
+    retry.release()
   })
 })

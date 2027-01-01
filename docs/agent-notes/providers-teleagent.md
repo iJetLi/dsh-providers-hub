@@ -178,8 +178,9 @@ sig2     = hex(HMAC-SHA256(sig1, m2))   → X-Superagent-Signature
 
 - **官方并发上限**：优先读取既有 `userCenter` 响应里的 `max_concurrent_tasks` / `maxConcurrentTasks`（仅接受纯十进制正整数 `1..100`）；缺失或非法时按 `plan_display_name` 映射（高级版 `10`、标准版 `7`、基础版 `5`、体验版/免费版 `3`），默认兜底 `3`。缓存上限 `256` 条，超限淘汰最早键；零额外 HTTP 请求。
 - **统一归桶键**：`teleagentGuardKeyOf()` 优先使用 `account_id` / JWT 身份键，缺失时才回退 `slot.id`，避免同一账号两条池条目拿到双倍并发。
-- **预约制最小请求间隔**：默认采用单调时钟 `performance.now()` 与 `500ms` 预约错峰（`delayMs` 做防御性上限夹紧）；等待期间 `AbortSignal` 取消或抛错时回滚本次预约的 `nextDispatchAtMs` 并立即释放槽位，避免连续取消堆积空等；`buildTeleagentInferHeaders()` 在 `acquire()` 之后调用，确保签名时间戳对齐真实发包时刻。
-- **多号零等换号与全槽忙短等**：`stream()` 第一轮零等待尝试全部账号，满并发抛带 `SLOT_BUSY` 标记的 `QUEUE` 秒切空闲号；若全部槽均因满并发失败，通过 `waitForAnyRelease()` 订阅释放事件做有界短等（默认 `TELEAGENT_BUSY_WAIT_MS = 2_000`），任一槽释放立即唤醒重探一次，超时再抛 `QUEUE`。
-- **双路径风控判据**：`isTeleagentRiskControl40105()` 与 `isTeleagentAccountBanned40109()` 同时覆盖 `!response.ok` 与 HTTP 200 非 SSE JSON 信封；优先结构化 `JSON.parse` 查 `code` / `errCode` / `err_code` / `subCode` / `sub_code`，回退正则补齐右边界 `(?![0-9])`（杜绝 `401050` / `401090` 误判）。`teleagentErrorHint()` 直接复用同一判据。
-- **40105 冷却与半开单试探**：触发后冷却 `10` 分钟（`600_000ms`），期间直接短路抛 `RATE_LIMIT`；到期进入半开状态仅放行 `1` 条试探请求；**只有半开试探成功**才调用 `markSuccess()` 闭合冷却（并发在飞旧请求成功绝不冲掉新冷却）；试探异常或取消在 `release()` 清理 `halfOpenProbeInFlight` 不锁死。
-- **40109 仅内存指纹熔断**：仅在内存中记录 `access_token` 的 SHA-256 指纹并短路抛 `PERMISSION_DENIED`，**不调用 `accountPool.markAccountPolicyBlocked`**（因 `teleagent` 为 `rateLimit: false` 且无 probe 适配器，写池会导致账号永久不可恢复）；用户重登更换新 `access_token` 后指纹变化自动解除。
+- 默认用单调时钟 `performance.now()`，同账号请求按 `500ms` 错峰。下一次发包时间取决于上次实际发包时间和当前活跃预约。并发等待者各自撤销预约，取消顺序不会累积额外延迟。拿到槽位后才生成签名时间戳。
+- 首轮遇到满并发的账号立即尝试下一个。只有全部槽都忙时才排队，单槽满时默认最多等约 `2s`。每次释放按 FIFO 唤醒一个等待者，抢占失败可在同一截止时间前重试仍忙的槽。发生风控或封禁时唤醒该账号的所有等待者，让它们立即复查。
+- 非 2xx 与 2xx 都检查风控。显式 JSON 等非流响应直接检查原文。对 SSE、纯文本和未标明类型的响应，逐行预检 `data:` 帧并透传字节。若实际返回普通文本或 JSON，最多缓存 `16 KiB`，流结束时补检无换行的尾行。
+- 结构化 JSON 最多递归到第 8 层，识别嵌套对象和数组中的错误文案、`code`、`errCode`、`err_code`、`subCode`、`sub_code` 及 `codes` 数组。跳过 `choices`、`messages`、`delta` 和 `usage`，避免把聊天正文当作错误。非 JSON 文本按带数字右边界的错误码或文案匹配，跳过 HTML 错误页。
+- `40105` 触发账号冷却，10 分钟内直接返回 `RATE_LIMIT`。到期只允许一次半开试探。只有完整消费有效内容且未收到错误结束标记，才调用 `markSuccess()` 闭合。空流、仅 `[DONE]`、流读取失败或再次命中风控会重新冷却，取消不会标记成功。
+- `40109` 仅在当前 guard 的内存 `Set` 中保存已封凭据的 SHA-256 指纹，最多 256 项，超限淘汰最早记录。换新凭据可用，换回旧凭据或用不同账号标识复用已封凭据仍会直接返回 `PERMISSION_DENIED`。不写账号池。

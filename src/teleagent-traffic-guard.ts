@@ -12,7 +12,8 @@ export const TELEAGENT_MAX_CONCURRENCY_UPPER_BOUND = 100
 
 const CONCURRENCY_CACHE_LIMIT = 256
 const CODE_KEYS = ['code', 'errCode', 'err_code', 'subCode', 'sub_code'] as const
-const NESTED_KEYS = ['error', 'data'] as const
+const SKIP_JSON_KEYS = new Set(['choices', 'messages', 'delta', 'usage'])
+const BANNED_TOKEN_CACHE_LIMIT = 256
 
 const concurrencyCache = new Map<string, number>()
 
@@ -109,25 +110,32 @@ export function clearTeleagentConcurrencyCache(): void {
   concurrencyCache.clear()
 }
 
-function collectJsonErrorCodes(value: unknown, out: Set<string>, depth: number): void {
-  if (depth > 3 || typeof value !== 'object' || value === null || Array.isArray(value)) return
-  const record = value as Record<string, unknown>
-  for (const key of CODE_KEYS) {
-    const raw = record[key]
-    if (typeof raw === 'number' && Number.isFinite(raw)) out.add(String(raw))
-    else if (typeof raw === 'string') {
-      const trimmed = raw.trim()
-      if (trimmed !== '') out.add(trimmed)
-    }
-  }
-  for (const nestedKey of NESTED_KEYS) {
-    collectJsonErrorCodes(record[nestedKey], out, depth + 1)
-  }
+function addJsonCode(value: unknown, out: Set<string>): void {
+  if (typeof value === 'number' && Number.isFinite(value)) out.add(String(value))
+  if (typeof value === 'string' && value.trim() !== '') out.add(value.trim())
 }
 
-function hasJsonCode(text: string, target: string): boolean | undefined {
+function collectJsonErrorCodes(value: unknown, out: Set<string>, depth: number, messageRegex: RegExp): boolean {
+  if (depth > 8) return false
+  if (typeof value === 'string') return messageRegex.test(value)
+  if (typeof value !== 'object' || value === null) return false
+  if (Array.isArray(value)) {
+    return value.some((item) => collectJsonErrorCodes(item, out, depth + 1, messageRegex))
+  }
+  const record = value as Record<string, unknown>
+  for (const key of CODE_KEYS) addJsonCode(record[key], out)
+  if (Array.isArray(record.codes)) {
+    for (const item of record.codes) addJsonCode(item, out)
+  }
+  for (const [key, child] of Object.entries(record)) {
+    if (!SKIP_JSON_KEYS.has(key) && collectJsonErrorCodes(child, out, depth + 1, messageRegex)) return true
+  }
+  return false
+}
+
+function hasJsonMatch(text: string, target: string, messageRegex: RegExp): boolean | undefined {
   const trimmed = text.trim()
-  if (!trimmed.startsWith('{')) return undefined
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return undefined
   let parsed: unknown
   try {
     parsed = JSON.parse(trimmed)
@@ -135,25 +143,23 @@ function hasJsonCode(text: string, target: string): boolean | undefined {
     return undefined
   }
   const codes = new Set<string>()
-  collectJsonErrorCodes(parsed, codes, 0)
-  return codes.has(target)
+  return collectJsonErrorCodes(parsed, codes, 0, messageRegex) || codes.has(target)
 }
 
 const RISK_40105_REGEX = /(?:"?(?:code|errCode|err_code|subCode|sub_code)"?\s*[:=]\s*"?40105(?![0-9])"?|\bcode=40105(?![0-9]))/i
 const BANNED_40109_REGEX = /(?:"?(?:code|errCode|err_code|subCode|sub_code)"?\s*[:=]\s*"?40109(?![0-9])"?|\bcode=40109(?![0-9]))/i
 
+function matchesRiskPayload(text: string, target: string, codeRegex: RegExp, messageRegex: RegExp): boolean {
+  if (/^\s*<(?:!doctype|html|head|body)\b/i.test(text)) return false
+  return hasJsonMatch(text, target, messageRegex) ?? (codeRegex.test(text) || messageRegex.test(text))
+}
+
 export function isTeleagentRiskControl40105(text: string): boolean {
-  const jsonHit = hasJsonCode(text, '40105')
-  if (jsonHit === true) return true
-  if (jsonHit === false) return /疑似攻击/.test(text)
-  return RISK_40105_REGEX.test(text) || /疑似攻击/.test(text)
+  return matchesRiskPayload(text, '40105', RISK_40105_REGEX, /疑似攻击/)
 }
 
 export function isTeleagentAccountBanned40109(text: string): boolean {
-  const jsonHit = hasJsonCode(text, '40109')
-  if (jsonHit === true) return true
-  if (jsonHit === false) return /current user is banned/i.test(text)
-  return BANNED_40109_REGEX.test(text) || /current user is banned/i.test(text)
+  return matchesRiskPayload(text, '40109', BANNED_40109_REGEX, /current user is banned/i)
 }
 
 const SLOT_BUSY = Symbol.for('dsh.teleagent.traffic.slot-busy')
@@ -166,6 +172,7 @@ export function isTeleagentSlotBusy(error: unknown): boolean {
 export interface TeleagentTrafficLease {
   release(): void
   markSuccess(): void
+  markStreamFailure(): void
 }
 
 export interface TeleagentTrafficGuardOptions {
@@ -188,8 +195,8 @@ interface TeleagentTrafficState {
   active: number
   cooldownUntilMs: number
   halfOpenProbeInFlight: boolean
-  bannedTokenHash: string | undefined
-  nextDispatchAtMs: number
+  lastDispatchedAtMs: number | undefined
+  pendingReservations: Set<{ reservedUntilMs: number }>
   waiters: Set<() => void>
 }
 
@@ -217,6 +224,7 @@ export class TeleagentTrafficGuard {
   private readonly now: () => number
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>
   private readonly resolveMaxConcurrency: (credential: TeleagentCredential) => number | undefined
+  private readonly bannedTokenHashes = new Set<string>()
   private readonly states = new Map<string, TeleagentTrafficState>()
 
   constructor(options: TeleagentTrafficGuardOptions = {}) {
@@ -246,15 +254,37 @@ export class TeleagentTrafficGuard {
       active: 0,
       cooldownUntilMs: 0,
       halfOpenProbeInFlight: false,
-      bannedTokenHash: undefined,
-      nextDispatchAtMs: 0,
+      lastDispatchedAtMs: undefined,
+      pendingReservations: new Set(),
       waiters: new Set<() => void>(),
     }
     this.states.set(accountKey, created)
     return created
   }
 
-  private notifyWaiters(state: TeleagentTrafficState): void {
+  get busyWaitMs(): number {
+    return this.maxBusyWaitMs
+  }
+
+  nowMs(): number {
+    return this.now()
+  }
+
+  private computeNextDispatchAtMs(state: TeleagentTrafficState): number {
+    let next = state.lastDispatchedAtMs === undefined ? 0 : state.lastDispatchedAtMs + this.minRequestGapMs
+    for (const reservation of state.pendingReservations) next = Math.max(next, reservation.reservedUntilMs)
+    return next
+  }
+
+  private notifyOneWaiter(state: TeleagentTrafficState): void {
+    const first = state.waiters.values().next()
+    if (!first.done) {
+      state.waiters.delete(first.value)
+      first.value()
+    }
+  }
+
+  private notifyAllWaiters(state: TeleagentTrafficState): void {
     if (state.waiters.size === 0) return
     const list = [...state.waiters]
     state.waiters.clear()
@@ -265,20 +295,27 @@ export class TeleagentTrafficGuard {
     const state = this.stateOf(accountKey)
     state.cooldownUntilMs = this.now() + this.cooldown40105Ms
     state.halfOpenProbeInFlight = false
-    this.notifyWaiters(state)
+    this.notifyAllWaiters(state)
   }
 
   recordAccountBanned40109(accountKey: string, accessToken: string): void {
     const state = this.stateOf(accountKey)
-    state.bannedTokenHash = tokenFingerprint(accessToken)
+    const fingerprint = tokenFingerprint(accessToken)
+    this.bannedTokenHashes.delete(fingerprint)
+    this.bannedTokenHashes.add(fingerprint)
+    if (this.bannedTokenHashes.size > BANNED_TOKEN_CACHE_LIMIT) {
+      const oldest = this.bannedTokenHashes.values().next()
+      if (!oldest.done) this.bannedTokenHashes.delete(oldest.value)
+    }
     state.cooldownUntilMs = 0
     state.halfOpenProbeInFlight = false
-    this.notifyWaiters(state)
+    this.notifyAllWaiters(state)
   }
 
-  async waitForAnyRelease(accountKeys: readonly string[], signal?: AbortSignal): Promise<boolean> {
+  async waitForAnyRelease(accountKeys: readonly string[], signal?: AbortSignal, timeoutMs?: number): Promise<boolean> {
     signal?.throwIfAborted()
-    if (this.maxBusyWaitMs <= 0 || accountKeys.length === 0) return false
+    const waitMs = timeoutMs === undefined ? this.maxBusyWaitMs : Math.min(this.maxBusyWaitMs, Math.max(0, timeoutMs))
+    if (waitMs <= 0 || accountKeys.length === 0) return false
     const uniqueKeys = [...new Set(accountKeys)]
     const states = uniqueKeys.map((key) => this.stateOf(key))
     const timerController = new AbortController()
@@ -323,7 +360,7 @@ export class TeleagentTrafficGuard {
         }
       }
       Promise.resolve()
-        .then(() => this.sleep(this.maxBusyWaitMs, timerController.signal))
+        .then(() => this.sleep(waitMs, timerController.signal))
         .then(
           () => finish(false),
           (error: unknown) => {
@@ -348,16 +385,11 @@ export class TeleagentTrafficGuard {
     const state = this.stateOf(accountKey)
     const nowMs = this.now()
 
-    if (state.bannedTokenHash !== undefined) {
-      if (state.bannedTokenHash === tokenFingerprint(input.credential.access_token)) {
-        throw new LlmError(
-          'teleagent: 账号已被风控封禁（40109），请等待解封或重新登录更换凭据',
-          'PERMISSION_DENIED',
-        )
-      }
-      state.bannedTokenHash = undefined
-      state.cooldownUntilMs = 0
-      state.halfOpenProbeInFlight = false
+    if (this.bannedTokenHashes.has(tokenFingerprint(input.credential.access_token))) {
+      throw new LlmError(
+        'teleagent: 账号已被风控封禁（40109），请等待解封或重新登录更换凭据',
+        'PERMISSION_DENIED',
+      )
     }
 
     let isHalfOpenProbe = false
@@ -392,52 +424,56 @@ export class TeleagentTrafficGuard {
     state.active += 1
     if (isHalfOpenProbe) state.halfOpenProbeInFlight = true
 
-    const scheduledAt = Math.max(nowMs, state.nextDispatchAtMs)
-    const reservedNextDispatchAtMs = scheduledAt + this.minRequestGapMs
-    state.nextDispatchAtMs = reservedNextDispatchAtMs
+    const probeDeadline = state.cooldownUntilMs
+    const ownsProbe = (): boolean =>
+      isHalfOpenProbe && state.halfOpenProbeInFlight && state.cooldownUntilMs === probeDeadline
+
+    const scheduledAt = Math.max(nowMs, this.computeNextDispatchAtMs(state))
     const maxDelay = Math.max(this.minRequestGapMs, limit * this.minRequestGapMs)
-    const rawDelay = Math.max(0, scheduledAt - nowMs)
-    const delayMs = Math.min(rawDelay, maxDelay)
+    const delayMs = Math.min(Math.max(0, scheduledAt - nowMs), maxDelay)
 
     let released = false
     const release = (): void => {
       if (released) return
       released = true
       state.active = Math.max(0, state.active - 1)
-      if (isHalfOpenProbe) state.halfOpenProbeInFlight = false
-      this.notifyWaiters(state)
+      if (ownsProbe()) state.halfOpenProbeInFlight = false
+      this.notifyOneWaiter(state)
     }
     const lease: TeleagentTrafficLease = {
       release,
       markSuccess: (): void => {
-        if (isHalfOpenProbe) {
+        if (!released && ownsProbe()) {
           state.cooldownUntilMs = 0
           state.halfOpenProbeInFlight = false
         }
       },
+      markStreamFailure: (): void => {
+        if (!released && ownsProbe()) this.recordRiskControl40105(accountKey)
+      },
     }
 
     if (delayMs > 0) {
+      const reservation = { reservedUntilMs: scheduledAt + this.minRequestGapMs }
+      state.pendingReservations.add(reservation)
       try {
         await this.sleep(delayMs, input.signal)
         input.signal?.throwIfAborted()
       } catch (error) {
-        if (state.nextDispatchAtMs === reservedNextDispatchAtMs) {
-          state.nextDispatchAtMs = scheduledAt
-        }
         release()
         throw error
+      } finally {
+        state.pendingReservations.delete(reservation)
       }
       const afterSleepMs = this.now()
-      if (state.bannedTokenHash !== undefined
-        && state.bannedTokenHash === tokenFingerprint(input.credential.access_token)) {
+      if (this.bannedTokenHashes.has(tokenFingerprint(input.credential.access_token))) {
         release()
         throw new LlmError(
           'teleagent: 账号已被风控封禁（40109），请等待解封或重新登录更换凭据',
           'PERMISSION_DENIED',
         )
       }
-      if (!isHalfOpenProbe && state.cooldownUntilMs > 0 && afterSleepMs < state.cooldownUntilMs) {
+      if (afterSleepMs < state.cooldownUntilMs) {
         const remainSec = Math.max(1, Math.ceil((state.cooldownUntilMs - afterSleepMs) / 1000))
         release()
         throw new LlmError(
@@ -446,6 +482,8 @@ export class TeleagentTrafficGuard {
         )
       }
     }
+    const dispatchNowMs = delayMs > 0 ? this.now() : nowMs
+    state.lastDispatchedAtMs = Math.max(state.lastDispatchedAtMs ?? Number.NEGATIVE_INFINITY, dispatchNowMs)
     return lease
   }
 }
