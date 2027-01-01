@@ -1386,7 +1386,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     displayName: '千问办公 (国际版)',
     logoClass: 'qwenwork',
     // settingsNamespace 刻意不写：新渠道不进 ≤0.1.6 老契约 20 家清单（provider-registry.spec.ts 硬断言）
-    credits: { balance: true, dailyCheckin: true },
+    // 国际站无国内站任务中心（端点 404），仅查余额，不声明每日签到（issue #363）。
+    credits: { balance: true, dailyCheckin: false },
     creditPackages: true,
     rateLimit: true,
     channel: true,

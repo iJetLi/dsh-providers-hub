@@ -1499,8 +1499,7 @@ export function createProviderCredits(
         ),
     },
     /**
-     * 千问办公（国内站 qwenwork + 国际站 qwenworkintl，两条独立 entry）。
-     * 余额走三档钱包折算，每日签到走任务中心 EXECUTION 任务（只读预检 + claim）。
+     * 千问办公（国内站 qwenwork）：余额走三档钱包折算，每日签到走任务中心 EXECUTION 任务（只读预检 + claim）。国际站 qwenworkintl 无任务中心，仅查余额（见下方 qwenworkintl 条目）。
      */
     qwenwork: {
       fetchBalanceDetailed: async (credential, call) => {
@@ -1546,6 +1545,7 @@ export function createProviderCredits(
         ),
       precheckStatus: true,
     },
+    /** 千问办公国际站：无任务中心接口（404），仅查积分余额，不注册签到（issue #363）。 */
     qwenworkintl: {
       fetchBalanceDetailed: async (credential, call) => {
         const r = await fetchQwenworkBalanceDetailed(
@@ -1556,37 +1556,6 @@ export function createProviderCredits(
         )
         return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
       },
-      // 同国内站：只读 `fetchStatus` 预检今日额度；失败返回 null 时骨架回退内部 claim 判断。
-      fetchStatus: async (credential, call) => {
-        try {
-          const prog = await createQwenworkTaskCheckin(
-            QWENWORKINTL,
-            getChannelFetcher(QWENWORKINTL.id, call?.accountId ?? ''),
-          ).status(credential as QwenworkCredential, { accountId: call?.accountId })
-          return {
-            active: prog.active,
-            todayCheckedIn: prog.coversToday,
-            streakDays: 0,
-            dailyCredit: 0,
-            todayCredit: 0,
-            isStreakDay: false,
-            totalCredits: 0,
-            checkinDates: [],
-            activityName: '千问办公每日任务',
-            themeName: '',
-            endTime: '',
-            ...(prog.taskProgress ? { taskProgress: prog.taskProgress } : {}),
-          }
-        } catch {
-          // 预检失败返回 null（绝不抛出），让骨架继续走 claim 兜底。
-          return null
-        }
-      },
-      claim: (credential, entry) =>
-        createQwenworkTaskCheckin(QWENWORKINTL, getChannelFetcher(QWENWORKINTL.id, entry.id)).claim(
-          credential as QwenworkCredential,
-        ),
-      precheckStatus: true,
     },
     agnescode: {
       fetchBalanceDetailed: async (credential, call) =>
