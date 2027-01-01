@@ -169,8 +169,7 @@ export function shouldConsultBuddyGuard(input: { status?: number; body: string; 
   if (code !== undefined && (RISK_CODES.has(code) || BALANCE_CODES.has(code))) return true
   if (BAN_PATTERN.test(text) || CHANNEL_PATTERN.test(text) || REVOKED_PATTERN.test(text)) return true
   if (isModelSaturationError(input.status, text)) return true
-  if (FREQUENCY_PATTERN.test(text) || isCreditExhausted(text) || BALANCE_PATTERN.test(text)) return true
-  return isRateLimited(text, input.status)
+  return isRateLimited(text, input.status) || FREQUENCY_PATTERN.test(text) || isCreditExhausted(text)
 }
 
 /** 是否属于「额度耗尽」语义（不看模型是否免费）；用于测试与日志。 */
