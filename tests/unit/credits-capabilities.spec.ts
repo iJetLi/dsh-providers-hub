@@ -1011,3 +1011,10 @@ describe('客户端源码静态检查（防未声明变量崩页面）', () => {
     ).toEqual([])
   }, 120_000)
 })
+
+describe('qwenworkintl 能力位（issue #363）', () => {
+  it('国际站无签到（dailyCheckin=false）但保留积分余额能力', () => {
+    expect(supportsDailyCheckin('qwenworkintl')).toBe(false)
+    expect(supportsCreditBalance('qwenworkintl')).toBe(true)
+  })
+})

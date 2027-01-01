@@ -635,6 +635,25 @@ describe('自动签到：常驻状态文字与手动关闭', () => {
     expect(store.current().channels).toHaveLength(3)
   })
 
+  it('池中含国际站 qwenworkintl ⇒ 行文本 无签到接口、不重试、零上游请求（Spec 4.4 / issue #363 缺口 1）', async () => {
+    const calls: string[] = []
+    const { runner } = makeRunner({
+      providers: ['qwenworkintl', 'buddy'],
+      claim: async (provider) => {
+        calls.push(provider)
+        if (provider === 'qwenworkintl') return unsupported('unsupported provider: qwenworkintl')
+        return ok({ claimed: 1, totalCredit: 30 })
+      },
+    })
+    await runner.runIfDue()
+    const state = runner.state()
+    expect(state.channels.find((c) => c.provider === 'qwenworkintl')?.text).toBe('无签到接口')
+    expect(calls).toContain('qwenworkintl')
+    // 再跑一轮：已记入 unretryable，不会再调该渠道（不重试）
+    calls.length = 0
+    await runner.runIfDue()
+    expect(calls).not.toContain('qwenworkintl')
+  })
   it('dismiss() 只关掉**当前这一轮**：下一轮结果会重新出现', async () => {
     const time = clock(NOON_UTC8)
     const { runner } = makeRunner({ now: time.now, providers: ['buddy'] })
@@ -668,6 +687,93 @@ describe('自动签到：常驻状态文字与手动关闭', () => {
       .toBe('1 个领取成功，1 个今天已领，1 个失败')
     expect(describeChannel({ claimed: 0, totalCredit: 0, alreadyClaimed: 0, inactive: 2, failed: 0 })).toBe('2 个未开启')
     expect(describeChannel({ claimed: 0, totalCredit: 0, alreadyClaimed: 0, inactive: 0, failed: 0 })).toBe('无可领')
+  })
+
+  it('actionRequired 拆分为「N 个需在官方客户端完成」，剩余普通 inactive 仍显示「N 个未开启」', () => {
+    const summary = { claimed: 1, totalCredit: 50, alreadyClaimed: 0, inactive: 5, failed: 0 }
+    const results = [
+      { outcome: { kind: 'claimed' } },
+      { outcome: { kind: 'inactive', actionRequired: true } },
+      { outcome: { kind: 'inactive', actionRequired: true } },
+      { outcome: { kind: 'inactive', actionRequired: true } },
+      { outcome: { kind: 'inactive' } },
+      { outcome: { kind: 'inactive' } },
+    ]
+    const text = describeChannel(summary, results)
+    expect(text).toContain('3 个需在官方客户端完成')
+    expect(text).toContain('2 个未开启')
+    expect(text).not.toContain('5 个未开启')
+  })
+
+  it('M-3a kind 门控：already-claimed 即使 actionRequired:true 也不计入「需在官方客户端完成」', () => {
+    const summary = { claimed: 0, totalCredit: 0, alreadyClaimed: 1, inactive: 0, failed: 0 }
+    const results = [{ outcome: { kind: 'already-claimed', actionRequired: true } }]
+    const text = describeChannel(summary, results)
+    expect(text).toBe('1 个今天已领')
+    expect(text).not.toContain('需在官方客户端完成')
+  })
+
+  it('run 级接线与顺序：createAutoCheckin 跑一轮后渠道文案精确为「2 个需在官方客户端完成，1 个未开启」', async () => {
+    const { runner } = makeRunner({
+      providers: ['qwenwork'],
+      claim: async () => ({
+        ok: true,
+        value: {
+          summary: { claimed: 0, totalCredit: 0, alreadyClaimed: 0, inactive: 3, failed: 0 },
+          results: [
+            { outcome: { kind: 'inactive', actionRequired: true } },
+            { outcome: { kind: 'inactive', actionRequired: true } },
+            { outcome: { kind: 'inactive' } },
+          ],
+        },
+      }) as unknown as BadgeRpcResult<RpcCreditsClaimAllResponse>,
+    })
+    await runner.runIfDue()
+    const row = runner.state().channels.find((c) => c.provider === 'qwenwork')
+    expect(row?.text).toBe('2 个需在官方客户端完成，1 个未开启')
+  })
+
+  it('仅有 actionRequired 时不显示「未开启」，只显示「N 个需在官方客户端完成」', () => {
+    const summary = { claimed: 0, totalCredit: 0, alreadyClaimed: 0, inactive: 2, failed: 0 }
+    const results = [
+      { outcome: { kind: 'inactive', actionRequired: true } },
+      { outcome: { kind: 'inactive', actionRequired: true } },
+    ]
+    const text = describeChannel(summary, results)
+    expect(text).toContain('2 个需在官方客户端完成')
+    expect(text).not.toContain('未开启')
+  })
+
+  it('异常输入 actionRequired 计数大于 inactive 时夹紧为 0 且不输出「0 个未开启」', () => {
+    const summary = { claimed: 0, totalCredit: 0, alreadyClaimed: 0, inactive: 1, failed: 0 }
+    const results = [
+      { outcome: { kind: 'inactive', actionRequired: true } },
+      { outcome: { kind: 'inactive', actionRequired: true } },
+      { outcome: { kind: 'inactive', actionRequired: true } },
+    ]
+    expect(describeChannel(summary, results)).toBe('3 个需在官方客户端完成')
+  })
+  it('单账号 actionRequired 且 doneToday 为有限数字时显示「1 个需在官方客户端完成（今日 X/3）」', () => {
+    const summary = { claimed: 0, totalCredit: 0, alreadyClaimed: 0, inactive: 1, failed: 0 }
+    const results = [{ outcome: { kind: 'inactive', actionRequired: true, taskProgress: { doneToday: 1 } } }]
+    expect(describeChannel(summary, results)).toBe('1 个需在官方客户端完成（今日 1/3）')
+    const zero = [{ outcome: { kind: 'inactive', actionRequired: true, taskProgress: { doneToday: 0 } } }]
+    expect(describeChannel(summary, zero)).toBe('1 个需在官方客户端完成（今日 0/3）')
+  })
+  it('多账号 actionRequired（或 doneToday 非有限）时不带进度数字', () => {
+    const summary = { claimed: 0, totalCredit: 0, alreadyClaimed: 0, inactive: 2, failed: 0 }
+    const two = [
+      { outcome: { kind: 'inactive', actionRequired: true, taskProgress: { doneToday: 1 } } },
+      { outcome: { kind: 'inactive', actionRequired: true, taskProgress: { doneToday: 2 } } },
+    ]
+    expect(describeChannel(summary, two)).toBe('2 个需在官方客户端完成')
+    const oneNoProgress = [{ outcome: { kind: 'inactive', actionRequired: true } }]
+    expect(describeChannel({ ...summary, inactive: 1 }, oneNoProgress)).toBe('1 个需在官方客户端完成')
+  })
+  it('不传第二参时保持旧行为（向后兼容）', () => {
+    const summary = { claimed: 0, totalCredit: 0, alreadyClaimed: 0, inactive: 3, failed: 1 }
+    expect(describeChannel(summary)).toBe(describeChannel(summary, undefined))
+    expect(describeChannel(summary)).toContain('3 个未开启')
   })
 
   /**
