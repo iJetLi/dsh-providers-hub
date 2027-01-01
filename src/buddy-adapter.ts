@@ -22,6 +22,8 @@ import type { AccountPool, BuddyGuardHandle } from './account-pool.js'
 import { createModelCatalog, isCatalogFreshFor, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { RemoteCatalogGate, REMOTE_CATALOG_COOLDOWN_MS } from './remote-catalog-gate.js'
 import { broadcastCatalogChanged } from './catalog-broadcast.js'
+import { readWwwAuthenticateErrorDescription } from './www-authenticate.js'
+import { isBuddySessionRevoked, shouldConsultBuddyGuard } from './buddy-guard-signals.js'
 import {
   RATE_LIMIT_FALLBACK_MS,
   creditExhaustedResetAtMs,
@@ -4460,8 +4462,10 @@ export class BuddyAdapter extends LlmAdapter {
           if (outcome === 'retry') break // 未产出任何内容的流内额度信号：回到外层重取账号重发
           return
         }
-        const errorText = await response.text().catch(() => '')
+        const rawErrorText = await response.text().catch(() => '')
         const status = response.status
+        // 网关的 revoked 说明只在 WWW-Authenticate 头里；先并入再判策略/渠道/撤销。
+        const errorText = this.errorTextWithHeaders(response, rawErrorText)
         const policyRejected = isContentRejection(errorText)
         const channelRejected = isChannelVerificationRejection(errorText, status)
         // 限流/风控类信号：频率限流（429/6004/…）、封禁/内容策略（11140）、渠道校验（11128）、
@@ -4470,13 +4474,15 @@ export class BuddyAdapter extends LlmAdapter {
           || isAccountLevelPolicyBlock(errorText)
           || isModelSaturationError(status, errorText)
           || isRateLimited(errorText, status)
-        if (status === 401 || status === 403) {
-          if (!policyRejected && !channelRejected) {
-            // 普通认证失败：不是免费额度耗尽，也不是风控信号 ⇒ 不自动轮换，沿用既有文案。
-            throw new LlmError(`${this.product.id}: credential expired and refresh failed`, 'AUTH', { status })
-          }
+        // 上游明确撤销该账号会话（401/403 + `Session has been revoked` / `会话已撤销`，含
+        // WWW-Authenticate 头）⇒ 账号级风控信号：交给守护锁定渠道，不能再当普通过期。
+        // 只认认证类状态码 + 撤销语义两者同时成立（避免把响应正文里的词当认证撤销）。
+        const revoked = (status === 401 || status === 403) && isBuddySessionRevoked(errorText)
+        if ((status === 401 || status === 403) && !revoked && !policyRejected && !channelRejected) {
+          // 普通认证失败（无撤销/风控/额度语义）：不是免费额度耗尽，也不是风控信号 ⇒ 不自动轮换，沿用既有文案。
+          throw new LlmError(`${this.product.id}: credential expired and refresh failed`, 'AUTH', { status })
         }
-        if (riskLike) {
+        if (riskLike || revoked) {
           if (policyRejected) {
             console.warn(
               `[${this.product.id}] 账号 ${accountId || '(current)'} 被安全策略拦截`
@@ -4518,6 +4524,17 @@ export class BuddyAdapter extends LlmAdapter {
       'RATE_LIMIT',
       ...(status === undefined ? [] : [{ status }]),
     )
+  }
+
+  /**
+   * 上游把「会话被撤销」的原因只放在 `WWW-Authenticate` 响应头里（响应体是 HTML 401
+   * 错误页，见 `src/www-authenticate.ts`；2026-12-25 本机两个 buddy 账号实际如此）。
+   * 把该头并进交给分类器的 errorText，让 `classifyBuddyFailure` 能看见。
+   */
+  private errorTextWithHeaders(response: Response, errorText: string): string {
+    const description = readWwwAuthenticateErrorDescription(response.headers)
+    if (description === undefined || errorText.includes(description)) return errorText
+    return `${errorText}\nWWW-Authenticate: ${description}`.slice(0, 1200)
   }
 
   /**
@@ -4978,9 +4995,28 @@ export class BuddyAdapter extends LlmAdapter {
             }
             throw channelVerificationError(this.product.id, 200, payload, false)
           }
-          if (data.error !== undefined || (data.choices === undefined && isRateLimited(payload, 200))) {
+          // 流内「会话已撤销」错误帧（HTTP 200 + `{error:{message:'Session has been revoked'}}`
+          // 或 `{code:401,msg:'会话已撤销'}`）：上游明确作废该账号会话的账号级风控信号。
+          // 前面两条已处理内容/渠道拒绝；这里只认无 choices 的撤销语义错误帧。
+          const streamRevoked = data.choices === undefined && isBuddySessionRevoked(payload)
+            && (data.error !== undefined || /"code"\s*:\s*401|"code"\s*:\s*"401"/.test(payload))
+          if (streamRevoked) {
             const guard = this.activeGuard()
             if (guard !== undefined && guard.isArmed()) {
+              // 走守护分类：revoked → risk → 锁整个 buddy 渠道并停用全部账号。
+              const outcome = await this.consultGuard(guard, options, policyBlockedAccountId, payload, 401, options.signal)
+              if (outcome.kind === 'switch') throw new BuddyStreamGuardRetry()
+              if (outcome.kind === 'exhausted') throw new LlmError(outcome.message, 'QUOTA_EXCEEDED')
+              if (outcome.kind === 'locked') throw this.guardLockedError(outcome.label, options, 401)
+            }
+            // 守护关闭：按认证失败如实报出（不再被吞成 SERVER / EMPTY_RESPONSE）。
+            throw new LlmError(`${this.product.id}: 上游已撤销当前账号的会话（HTTP 401，请重新登录该账号）；${errorDetail(payload)}`, 'AUTH', { status: 401 })
+          }
+          if (data.error !== undefined || (data.choices === undefined && isRateLimited(payload, 200))) {
+            const guard = this.activeGuard()
+            // ⚠️ 只把**带可识别限流/风控/额度信号**的帧交给守护；普通服务器错误帧
+            //   （如 `{error:{message:'internal error'}}`）仍按既有 SERVER 语义抛出、不锁渠道。
+            if (guard !== undefined && guard.isArmed() && shouldConsultBuddyGuard({ status: 200, body: payload, modelIsFree: false })) {
               const outcome = await this.consultGuard(guard, options, policyBlockedAccountId, payload, 200, options.signal)
               if (outcome.kind === 'switch') throw new BuddyStreamGuardRetry()
               if (outcome.kind === 'exhausted') throw new LlmError(outcome.message, 'QUOTA_EXCEEDED')

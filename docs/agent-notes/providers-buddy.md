@@ -2461,7 +2461,8 @@ tool_calls 的正常形态，删掉会破坏 assistant/tool 配对。
   - 余额/额度类业务码：`14001/14002/14012/14013/14014/14018`（第三方逆向整理的参考表，**未经官方确认**）；
   - 文案：credits/balance/quota/积分/余额/额度/免费次数 + exhausted/used up/run out/insufficient/depleted 或中文 不足/耗尽/用尽/已用尽/用完/已达上限；
   - 只有 `modelIsFree === true` 才归一为 `free-quota-exhausted`，否则 `risk`（`非免费模型的额度耗尽`）。
-- **其余一律 `risk`**（未知限流信号、空报文 429、5xx 等）。
+- **上游明确撤销会话**（`会话已撤销` / `Session has been revoked` 等，见 `REVOKED_PATTERN`）⇒ `risk`（标签「上游已撤销该账号的会话（需重新登录）」）。
+- **其余一律 `risk`**（未知限流信号、空报文 429、5xx 等）；但流内 `data.error` 只有 `shouldConsultBuddyGuard()` 为真（带可识别的限流/风控/额度/撤销信号）才交给守护，普通服务器错误帧仍按既有 `SERVER` 抛出、不锁渠道。
 - 已知取舍：`14002` 在不同报文里既可表示频率限制也可表示额度用尽；本仓库既有测试把 `429 {code:14002,"rate limited"}` 当限流
   ⇒ `FREQUENCY_PATTERN` 优先命中即判 `risk`。拿不准的码/文案宁可锁渠道也不自动换号。
 - 若维护者拿到官方/真实的「免费模型每日额度耗尽」错误码或报文，只需改 `buddy-guard-signals.ts` 的判据与对应表单测。
@@ -2475,6 +2476,7 @@ tool_calls 的正常形态，删掉会破坏 assistant/tool 配对。
 | 没有可轮换账号 / 都处于冷却或 `policyBlocked` | 不停留任何启用账号、不排空转定时器；请求得到 `QUOTA_EXCEEDED` 的清晰中文错误（提示勾选可轮换账号） |
 | 同一账号被并发请求同时报耗尽 | 只停用一次；后到的请求**加入正在进行的轮换**等同一个结果，不重复排期、不放大并发 |
 | 非免费模型额度耗尽、`14018` 但模型判定非免费 | 不走轮换，按 `risk` 锁渠道 |
+| **上游撤销该账号会话**（HTTP 401/403，响应体或 `WWW-Authenticate` 里出现 `会话已撤销` / `Session has been revoked` / `Session revoked`，或流内 `{error:{message:'Session has been revoked'}}` 错误帧） | **按风控信号处理**：不再当普通过期/换号，立即锁整个 buddy 渠道并停用全部账号；本次请求报 `RATE_LIMIT`（含「撤销」字样）。2026-12-25 实测：两个已启用 buddy 账号的余额查询 401 返回「会话已撤销…服务端说明：Session has been revoked, please login again」，`refresh_token` 仍在且未过期、`refreshable` 仍为 true，只能重新登录恢复。**说明**：单凭撤销这句话无法区分「上游风控强制下线/封号」与「卡主在别处重登/改密把会话挤掉」——两者都说明上游已对这个账号采取行动，按保守原则一律锁渠道；面板仍显示「解除风控锁定」需人工确认。普通过期（`invalid token`、无撤销语义的 401）仍按普通 `AUTH` 返回，不锁定 |
 | 任何其它限流/风控信号（`6004`、`14003`、`429 rate limited`、`11140`、`11128`、空 429…） | **立即锁整个 buddy 渠道**：先落盘 `riskLock`（fail-closed）→ 停用**全部**已启用 buddy 账号并确认落盘 → 清除 pending → 本次请求报 `RATE_LIMIT` 错误（说明已锁、如何人工解锁） |
 | 风控锁定后 | 守护关闭/reload/重启都不会自动解锁；`account.update(enabled:true)`、`provider.setEnabled(buddy,true)` 一律拒绝并说明「风控锁定…请手动解除」；其它渠道不受影响 |
 | 「解除风控锁定」（面板按钮 → `buddyGuard.unlockRisk`） | **只清锁**：不自动启用任何账号、不恢复任何轮换；之后由用户手动启用账号，守护继续按当前模式管上限与轮换 |

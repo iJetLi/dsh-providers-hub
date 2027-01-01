@@ -136,6 +136,21 @@ describe('buddy 失败信号分类（纯函数）', () => {
     }
   })
 
+  it('上游撤销会话（会话已撤销 / Session has been revoked / WWW-Authenticate 描述）⇒ risk；普通过期 invalid token 不是额度耗尽', () => {
+    for (const body of [
+      '{"code":401,"msg":"会话已撤销，请重新登录"}',
+      '{"error":"invalid_grant","error_description":"Session has been revoked, please login again"}',
+      'WWW-Authenticate: Session has been revoked, please login again',
+      '会话已被撤销',
+    ]) {
+      const signal = classifyBuddyFailure({ status: 401, body, modelIsFree: true })
+      expect(signal.kind, body).toBe('risk')
+      expect(signal.kind === 'risk' ? signal.label : '').toMatch(/撤销/)
+    }
+    // 没有撤销语义的无效令牌：不是额度耗尽（classifier 的 final fallback 是 risk，但适配器只对撤销语义走风控锁定）
+    expect(classifyBuddyFailure({ status: 401, body: 'invalid token', modelIsFree: true }).kind).toBe('risk')
+  })
+
   it('非额度类错误（400 参数错误 / 上下文超限 / 5xx）不会误判为额度耗尽', () => {
     expect(classifyBuddyFailure({ status: 400, body: '{"code":11115,"msg":"prompt is too long"}', modelIsFree: true }).kind).toBe('risk')
     expect(classifyBuddyFailure({ status: 500, body: 'internal error', modelIsFree: true }).kind).toBe('risk')
@@ -293,12 +308,93 @@ describe('BuddyAdapter × 守护：非额度信号锁渠道', () => {
     pool.disposeBuddyGuard()
   })
 
-  it('普通认证失败（401 无风控报文）不触发自动轮换、不锁定', async () => {
-    const { pool, adapter, calls } = await harness({ mode: 'conservative', responder: () => new Response('{"code":401,"msg":"会话已撤销"}', { status: 401 }) })
+  it('普通认证失败（401 仅 invalid token、无撤销/风控语义）不自动轮换、不锁定', async () => {
+    const { pool, adapter, calls } = await harness({ mode: 'conservative', responder: () => new Response('{"code":401,"msg":"invalid token"}', { status: 401 }) })
     await expect(collect(adapter, streamOptions())).rejects.toMatchObject({ code: 'AUTH' })
     expect(calls).toHaveLength(1)
     expect(pool.getBuddyGuard().riskLock).toBeNull()
     expect(pool.listAccountsByProvider('buddy').find((a) => a.id === 'a')?.enabled).toBe(true)
+    pool.disposeBuddyGuard()
+  })
+
+  it('上游撤销会话（401 会话已撤销）⇒ 当作风控信号：不换号、停用全部并落盘锁定；本次请求报 RATE_LIMIT 且错误里点出撤销', async () => {
+    const { pool, adapter, calls } = await harness({
+      mode: 'passion',
+      accounts: [buddy('a', { enabled: true, rotatable: true }), buddy('b', { enabled: true, rotatable: true }), buddy('c', { enabled: false, rotatable: true })],
+      responder: () => new Response('{"code":401,"msg":"会话已撤销，请重新登录"}', { status: 401 }),
+    })
+    const error = await collect(adapter, streamOptions()).catch((e: unknown) => e as { code?: string; message?: string })
+    expect(error).toMatchObject({ code: 'RATE_LIMIT' })
+    expect(error?.message).toMatch(/风控锁定/)
+    expect(error?.message).toMatch(/撤销/)
+    expect(calls).toHaveLength(1) // 绝不拿 b/c 继续发
+    expect(pool.listAccountsByProvider('buddy').filter((a) => a.enabled === true)).toEqual([])
+    const view = pool.getBuddyGuard()
+    expect(view.riskLock).not.toBeNull()
+    expect(view.riskLock?.reason).toMatch(/撤销/)
+    expect(view.pending).toBeNull()
+    // 锁定后拒绝手动启用、不自动解锁
+    await expect(pool.updateAccount('c', { enabled: true })).rejects.toThrow(/风控锁定/)
+    // 解除锁定只清锁，账号仍全部停用
+    const unlocked = await pool.unlockBuddyGuardRisk()
+    expect(unlocked.riskLock).toBeNull()
+    expect(pool.listAccountsByProvider('buddy').filter((a) => a.enabled === true)).toEqual([])
+    pool.disposeBuddyGuard()
+  })
+
+  it('网关 HTML 401：原因只在 WWW-Authenticate 响应头（Session has been revoked）也识别并锁定', async () => {
+    const { pool, adapter, calls } = await harness({
+      mode: 'conservative',
+      responder: () => new Response('<html><body><h1>401 Authorization Required</h1></body></html>', {
+        status: 401,
+        headers: { 'content-type': 'text/html', 'WWW-Authenticate': 'Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked, please login again"' },
+      }),
+    })
+    const error = await collect(adapter, streamOptions()).catch((e: unknown) => e as { code?: string; message?: string })
+    expect(error).toMatchObject({ code: 'RATE_LIMIT' })
+    expect(error?.message).toMatch(/风控锁定/)
+    expect(calls).toHaveLength(1)
+    expect(pool.getBuddyGuard().riskLock?.reason).toMatch(/撤销/)
+    expect(pool.listAccountsByProvider('buddy').filter((a) => a.enabled === true)).toEqual([])
+    pool.disposeBuddyGuard()
+  })
+
+  it('流内会话撤销错误帧（HTTP 200 SSE {error:{message:"Session has been revoked"}}）⇒ 锁定渠道并停用全部账号', async () => {
+    const revokedFrame = sse('data: ' + JSON.stringify({ error: { message: 'Session has been revoked, please login again', type: 'invalid_token' } }) + '\n\ndata: [DONE]\n\n')
+    const { pool, adapter, calls } = await harness({
+      mode: 'passion',
+      accounts: [buddy('a', { enabled: true, rotatable: true }), buddy('b', { enabled: true, rotatable: true })],
+      responder: () => revokedFrame,
+    })
+    const error = await collect(adapter, streamOptions()).catch((e: unknown) => e as { code?: string; message?: string })
+    expect(error).toMatchObject({ code: 'RATE_LIMIT' })
+    expect(error?.message).toMatch(/风控锁定/)
+    expect(calls).toHaveLength(1)
+    expect(pool.getBuddyGuard().riskLock?.reason).toMatch(/撤销/)
+    expect(pool.listAccountsByProvider('buddy').filter((a) => a.enabled === true)).toEqual([])
+    pool.disposeBuddyGuard()
+  })
+
+  it('流内普通 SERVER 错误帧（非限流/非撤销）仍按既有 SERVER 语义抛出，不误锁', async () => {
+    const serverFrame = sse('data: ' + JSON.stringify({ error: { message: 'internal error' } }) + '\n\ndata: [DONE]\n\n')
+    const { pool, adapter } = await harness({ mode: 'conservative', responder: () => serverFrame })
+    await expect(collect(adapter, streamOptions())).rejects.toMatchObject({ code: 'SERVER' })
+    expect(pool.getBuddyGuard().riskLock).toBeNull()
+    expect(pool.listAccountsByProvider('buddy').filter((a) => a.enabled === true).map((a) => a.id)).toEqual(['a'])
+    pool.disposeBuddyGuard()
+  })
+
+  it('works as before: 守护关闭时撤销会话走旧 AUTH 换号流程，不写守护锁定', async () => {
+    const { pool, adapter, calls } = await harness({
+      mode: 'off',
+      accounts: [buddy('a', { enabled: true }), buddy('b', { enabled: true })],
+      responder: () => new Response('{"code":401,"msg":"会话已撤销"}', { status: 401 }),
+    })
+    await expect(collect(adapter, streamOptions())).rejects.toMatchObject({ code: 'AUTH' })
+    expect(pool.getBuddyGuard().riskLock).toBeNull()
+    expect(pool.getBuddyGuard().mode).toBe('off')
+    expect(calls.length).toBeGreaterThanOrEqual(1)
+    expect(pool.listAccountsByProvider('buddy').every((a) => a.enabled === true)).toBe(true)
     pool.disposeBuddyGuard()
   })
 })

@@ -10,8 +10,10 @@
  *   只有这一类允许触发账号轮换。
  * - `risk`：其余一切限流/风控信号 —— 频率 429/6004/6000/6005-6008、排队/并发
  *   6020-6022、模型饱和 14003、封禁 11140、渠道校验 11128、付费模型的额度耗尽
- *   （14001/14002/14012-14014/14018，或任何非免费模型上的额度报错）、以及
- *   `isRateLimited` 认识但不属于上面的任何东西。⇒ 整渠道风控锁定。
+ *   （14001/14002/14012-14014/14018，或任何非免费模型上的额度报错）、
+ *   **上游明确撤销会话**（HTTP 401 `会话已撤销` / `Session has been revoked`，
+ *   见 `www-authenticate.ts` 与本节下方说明）、以及 `isRateLimited` 认识但
+ *   不属于上面的任何东西。⇒ 整渠道风控锁定。
  *
  * 设计取舍：无法确认是「免费模型额度耗尽」的限流一律按风险处理（保守）。
  * 上游未公开免费模型日额度的确切码值；`14002` 在仓库历史样本里是「额度限流」
@@ -35,6 +37,23 @@ const RISK_CODES: ReadonlySet<number> = new Set([6000, 6004, 6005, 6006, 6007, 6
 const BAN_PATTERN = /账号存在异常行为|已被限制使用|account\s+(?:has\s+been\s+)?restricted/i
 /** 渠道校验类拒绝（conversation id missing 等）。 */
 const CHANNEL_PATTERN = /(?:code|"code")\s*[:=]?\s*"?11128(?!\d)|conversation id missing/i
+/**
+ * 上游明确作废会话（而不是普通过期/无效令牌）。
+ *
+ * 2027-01-01 补：此前把 HTTP 401/403 一律当「普通认证失败」——不轮换也不锁定。
+ * 但 CodeBuddy 网关（APISIX）在会话被撤销时回的是 HTTP 401 **HTML 错误页**，
+ * 真正原因只在 `WWW-Authenticate: ... error_description="Session has been revoked,
+ * please login again"` 响应头里（`src/www-authenticate.ts` 的说明；2026-12-25
+ * 本机两个已启用 buddy 账号的余额查询也实际出现 `HTTP 401，会话已撤销…
+ * 服务端说明：Session has been revo…`）。它不是本地令牌自然到期：refresh_token
+ * 仍在、未过期，但服务端拒绝该会话，只能重新登录恢复。
+ *
+ * 单凭这句话无法区分「上游风控强制下线/封禁」与「卡主在别处重登、改密把会话挤掉」，
+ * 但两者都说明**上游已对这个账号采取了行动**；按守护的保守原则一律当风险信号：
+ * 立即停用全部 buddy 账号并锁定，等人确认并手动解锁，绝不继续拿别的账号并发。
+ * 普通过期/`invalid token`（没有撤销语义）仍走普通 AUTH，不锁定也不换号。
+ */
+const REVOKED_PATTERN = /会话(?:已被?|已经被)?撤销|会话已被作废|会话失效[^\n]{0,6}撤销|session\s+(?:has\s+been|was|is)\s+revoked|revoked\s+session|session\s+revoked/i
 /** 「额度/余额/积分」+「耗尽/用尽/不足」的余额语义（不含「频率/速率/并发/请求量」字样）。 */
 const BALANCE_PATTERN = /(?:credits?|balance|quota|积分|余额|额度|免费次数|次数)\s*.{0,12}?(?:exhausted|used up|run out|insufficient|depleted)|(?:credits?\s+exhausted|out of credits|no credits)|(?:积分|余额|额度|免费次数|免费额度|次数)\s*.{0,6}?(?:不足|耗尽|用尽|已用完?|用完|已用尽|已达上限|已达今日上限)/i
 /** 「免费额度/免费模型/今日免费」限定词。 */
@@ -108,6 +127,9 @@ export function classifyBuddyFailure(input: { status?: number; body: string; mod
   if (CHANNEL_PATTERN.test(text)) {
     return { kind: 'risk', label: code === undefined ? '渠道校验拒绝' : `渠道校验拒绝（${code}）`, ...(code === undefined ? {} : { code }), text }
   }
+  if (REVOKED_PATTERN.test(text)) {
+    return { kind: 'risk', label: code === undefined ? '上游已撤销该账号的会话（需重新登录）' : `上游已撤销该账号的会话（${code}，需重新登录）`, ...(code === undefined ? {} : { code }), text }
+  }
   if (isModelSaturationError(input.status, text)) {
     return { kind: 'risk', label: '模型繁忙/请求量饱和（14003）', ...(code === undefined ? {} : { code }), text }
   }
@@ -129,6 +151,26 @@ export function classifyBuddyFailure(input: { status?: number; body: string; mod
     return { kind: 'risk', label: code === undefined ? '限流/频率控制' : `限流/频率控制（${code}）`, ...(code === undefined ? {} : { code }), text }
   }
   return { kind: 'risk', label: code === undefined ? '未知限流信号' : `未知限流信号（${code}）`, ...(code === undefined ? {} : { code }), text }
+}
+
+/** 报文/响应头描述是否明确表示上游已撤销该账号的会话（不是普通过期）。 */
+export function isBuddySessionRevoked(text: string): boolean {
+  return REVOKED_PATTERN.test(text)
+}
+
+/**
+ * 这条报文是否真的带有可识别的限流/风控/额度信号（供流内 `data.error` 等未预先
+ * 过滤的入口决定要不要交给守护）。与 `classifyBuddyFailure` 的「最终兜底为 risk」
+ * 不同：这里的**未知/普通服务器错误返回 false**，仍按既有语义抛错、不锁渠道。
+ */
+export function shouldConsultBuddyGuard(input: { status?: number; body: string; modelIsFree: boolean }): boolean {
+  const text = textOf(input.body)
+  const code = buddyBusinessCode(text)
+  if (code !== undefined && (RISK_CODES.has(code) || BALANCE_CODES.has(code))) return true
+  if (BAN_PATTERN.test(text) || CHANNEL_PATTERN.test(text) || REVOKED_PATTERN.test(text)) return true
+  if (isModelSaturationError(input.status, text)) return true
+  if (FREQUENCY_PATTERN.test(text) || isCreditExhausted(text) || BALANCE_PATTERN.test(text)) return true
+  return isRateLimited(text, input.status)
 }
 
 /** 是否属于「额度耗尽」语义（不看模型是否免费）；用于测试与日志。 */
