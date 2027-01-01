@@ -19,7 +19,17 @@ try {
 const route = {provider:'test',model:'flash'}
 const rule = {...route,window:512000,percent:95,output:16384,retain:65536}
 
-for (const [window,rawDefault,settings,count,price,expected] of [
+const small={...rule,window:100000,percent:1,output:250,retain:400}
+for (const [window,rawDefault,settings,count,price,expected,options={}] of [
+  [100000,1000,small,4,[110,600,300,120],220,{roles:'ucru',cut:[1,2,3]}],
+  [100000,1000,{...small,output:100,retain:500},3,[400,400,200],300,{roles:'cru',cut:[1,2]}],
+  [100000,1000,small,4,[350,250,200,200],300,{roles:'drru',cut:[1,2,3]}],
+  [100000,1000,small,4,[110,600,300,120],null,{roles:'ucru',prune:100}],
+  [100000,1000,{...small,percent:50,retain:20000},4,[5000,15000,20000,12000],20100,{roles:'suuu',extra:3000,cut:[2,3]}],
+  [100000,1000,small,4,[150,150,550,230],880,{summaryCap:120,cut:[1,2]}],
+  [100000,1000,small,3,[500,300,450],null,{roles:'suu',blocked:true}],
+  [100000,1000,small,2,[10,990],null,{blocked:true}],
+  [100000,1000,{...small,retain:500},3,450,null,{oversize:true}],
   [100000,1000,{...rule,window:100000,percent:50,output:1000,retain:25000},3,24999,25099],
   [100000,1000,{...rule,window:100000,percent:1,output:1000,retain:600},3,450,550],
   // 非等长后缀恰好剩 1 token，固定比例再调低也不能覆盖所有消息粒度。
@@ -60,7 +70,7 @@ for (const [window,rawDefault,settings,count,price,expected] of [
   const header = {config:route}
   const session = {
     surface, get seq(){return events.length},eventAt:i=>events[i],
-    requestHeader:()=>header,deriveEventMessage:e=>e.data,
+    requestHeader:()=>header,deriveEventMessage:e=>e.data.message??e.data,
     append(type,data,{surfaceOp:op}={}) {
       const event = {seq:events.length,type,data}
       events.push(event)
@@ -69,38 +79,67 @@ for (const [window,rawDefault,settings,count,price,expected] of [
         const start = surface.nodes.indexOf(op.startSeq)
         surface.nodes.splice(start,surface.nodes.indexOf(op.endSeq)-start+1,event.seq)
         surface.replaceGeneration++
-      } else if (type==='user/message') surface.nodes.push(event.seq)
+      } else if (['user/message','system/message','assistant/message','tool/result'].includes(type)) surface.nodes.push(event.seq)
       return event
     },
   }
+  const summaryPrice=options.oversize?550:100
+  let pruned=false
+  if(options.prune) ctx.provide('toolResultPruner',{pruneSession(){pruned=true}})
   const meter = {
-    estimateMessage:()=>100,
+    estimateMessage:()=>summaryPrice,
     measure(){
       const nodes = surface.nodes.map(seq=>{
-        const tokens = events[seq].data.source ? 100 : Array.isArray(price) ? price[seq-1] : price
+        const tokens = events[seq].data.source ? summaryPrice
+          : pruned && events[seq].type==='tool/result' ? options.prune
+          : Array.isArray(price) ? price[seq-1] : price
         return {seq,tokens,heuristicTokens:tokens}
       })
-      return {nodes,totalTokens:nodes.reduce((n,node)=>n+node.tokens,0)}
+      return {nodes,totalTokens:nodes.reduce((n,node)=>n+node.tokens,options.extra??0)}
     },
   }
   ctx.provide('tokenMeter',meter)
-  const engine = new BasicCompactionEngine(ctx,{auto:true})
+  const engine = new BasicCompactionEngine(ctx,{auto:true,...options.summaryCap?{maxTokens:options.summaryCap}:{}})
   let calls = 0
   engine.summarize = async input=>{
     ++calls
-    assert.ok(input.messages.length>1)
+    assert.ok(input.messages.length>=1)
     return {...route,summary:'short summary'}
   }
   store.attach(engine)
   session.append('turn/start',{turn:1})
-  const add = ()=>session.append('user/message',{role:'user',content:'sample'})
-  const initial = Math.min(8,count-1)
+  let tool=0
+  const add = ()=>{
+    const role=options.roles?.[surface.nodes.length]
+    if(role==='s')return session.append('system/message',{role:'system',content:'system'})
+    if(role==='c'||role==='d')return session.append('assistant/message',{message:{role:'assistant',
+      content:Array.from({length:role==='d'?2:1},(_,i)=>({type:'tool-call',id:'t'+i,name:'read',arguments:'{}'}))}})
+    if(role==='r')return session.append('tool/result',{role:'tool',toolCallId:'t'+tool++,content:'result'})
+    return session.append('user/message',{role:'user',content:'sample'})
+  }
+  const initial = options.roles ? 1 : Math.min(8,count-1)
   for(let i=0;i<initial;i++) add()
   const check = ()=>engine.compactPressure({session},header,undefined,strict)
   assert.equal(await check(),null)
   for(let i=initial;i<count;i++) add()
   const before = meter.measure().totalTokens
+  if(options.blocked || options.oversize || options.prune) {
+    if(options.oversize || (strict && options.blocked)) await assert.rejects(check(),/摘要空间|安全切分/)
+    else assert.equal(await check(),null)
+    assert.equal(calls,options.oversize?1:0)
+    assert.equal(surface.replaceGeneration,calls)
+    if(options.prune)assert.ok(pruned)
+    store.dispose()
+    return
+  }
   const result = await check()
+  if(options.cut){
+    assert.deepEqual(result?.shadowedSeqs,options.cut)
+    const [stats]=store.observations
+    assert.equal(stats.tail,expected-summaryPrice-stats.fixed)
+    if(options.extra) assert.equal(stats.fixed,8000)
+    if(options.summaryCap) assert.equal(stats.margin,options.summaryCap)
+  }
   assert.ok(result?.shadowedSeqs.length>1)
   assert.deepEqual(events.slice(-4).map(e=>e.type),['compaction/start','compaction/summary','user/message','compaction/end'])
   assert.equal(calls,1)
@@ -112,3 +151,44 @@ for (const [window,rawDefault,settings,count,price,expected] of [
   store.dispose()
   assert.equal(Object.hasOwn(engine,'compactPressure'),false)
 })
+test('1,500 组确定性混合序列与真实宿主配对边界一致',
+  {skip:available ? false : '未安装 DSH 压缩引擎'},async t=>{
+    const {fitSuffix}=await import('../lib/context-settings.js')
+    const engine=createRequire(host.resolve('@deepseek-ai/dsh-compaction-basic'))
+    const {toolPairingBalancedAfter}=await import(pathToFileURL(engine.resolve('@deepseek-ai/dsh-compaction')))
+    let seed=353, feasible=0
+    const random=max=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return Math.floor(seed/4294967296*max)}
+    for(let run=0;run<1500;run++){
+      const events=[], nodes=[]
+      function add(type,calls=0){
+        const seq=events.length
+        events.push({type,seq,data:{message:{content:Array(calls).fill({type:'tool-call'})}}})
+        nodes.push({seq,tokens:1+random(600)})
+      }
+      const first=random(2)
+      if(first)add('system/message')
+      const groups=2+random(8)
+      for(let i=0;i<groups;i++){
+        const calls=random(4)
+        if(!calls)add('user/message')
+        else {
+          add('assistant/message',calls)
+          for(let j=0;j<calls;j++)add('tool/result')
+        }
+      }
+      const session={surface:{nodes:nodes.map(n=>n.seq),replaceGeneration:0},eventAt:i=>events[i]}
+      const extra=random(200), fixed=extra+(first?nodes[0].tokens:0)
+      const totalTokens=nodes.reduce((n,v)=>n+v.tokens,extra)
+      const threshold=Math.min(totalTokens,1000+random(2000)), goal=1+random(Math.floor(threshold/2))
+      const cap=100+random(600), margin=Math.min(cap,Math.floor(threshold/4))
+      const cuts=nodes.slice(first,-1).filter(n=>toolPairingBalancedAfter(session,n.seq))
+      const candidates=cuts.map(n=>({end:n.seq,tail:nodes.slice(n.seq+1).reduce((sum,m)=>sum+m.tokens,0)}))
+        .filter(c=>fixed+c.tail+margin<threshold)
+      const expected=candidates.findLast(c=>c.tail>=goal)??candidates[0]
+      if(expected)feasible++
+      assert.deepEqual(fitSuffix({nodes,totalTokens},session,nodes[first].seq,cuts.at(-1).seq,
+        threshold,goal,cap).cut,expected,'样本 '+run)
+    }
+    t.diagnostic('满足预算的切点样本 '+feasible+' / 1500')
+    assert.ok(feasible>0 && feasible<1500)
+  })

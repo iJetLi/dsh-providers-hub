@@ -4,7 +4,13 @@ import { mkdtempSync, rmSync, writeFileSync, readdirSync, readFileSync, statSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
-import { ContextSettings, installContextSettings, shareContextSettings, settingsFor, policyForRequest, validateBudget, withContextSettings } from '../../src/context-settings.js'
+import * as fs from 'node:fs'
+import { fitSuffix, ContextSettings, installContextSettings, shareContextSettings, settingsFor, policyForRequest, validateBudget, withContextSettings } from '../../src/context-settings.js'
+
+vi.mock('node:fs',async importOriginal=>{
+  const actual=await importOriginal<typeof import('node:fs')>()
+  return {...actual,writeFileSync:vi.fn(actual.writeFileSync),renameSync:vi.fn(actual.renameSync)}
+})
 
 const b = { provider:'test', model:'flash', window:512000, percent:95, output:16384, retain:65536 }
 describe('按路由设置上下文预算', () => {
@@ -192,6 +198,7 @@ it('交错保存不丢其他模型，写锁冲突不覆盖文件',()=>{
     a.save(b,false)
     read.mockRestore()
     other.save({...b,model:'second'},false)
+    expect(a.rules.map(r=>r.model)).toEqual(['flash','second'])
     expect(other.rules.map(r=>r.model)).toEqual(['flash','second'])
     a.save(b,true)
     expect(new ContextSettings(file).rules.map(r=>r.model)).toEqual(['second'])
@@ -214,6 +221,10 @@ it.each(['{broken',JSON.stringify([b,null])])('损坏的配置可以恢复且写
     const backup=readdirSync(dir).find(f=>f.endsWith('.bak'))!
     expect(readFileSync(join(dir,backup),'utf8')).toBe(raw)
     expect(store.backup).toBe(join(dir,backup))
+    expect(new ContextSettings(file).backup).toBe(store.backup)
+    store.save(b,false)
+    expect(store.backup).toBe(join(dir,backup))
+    store.save(b,true)
     if(process.platform!=='win32') expect(statSync(store.backup).mode & 0o077).toBe(0)
     expect(new ContextSettings(file).rules).toEqual([])
     expect(store.recovery).toBe('')
@@ -236,6 +247,7 @@ it('面板等待活锁释放，回收已退出进程的锁，仅清理旧临时�
     writeFileSync(old,'')
     utimesSync(old,0,0)
     writeFileSync(file+'.lock','999999')
+    writeFileSync(file+'.lock.reap','999999')
     store.save(b,false)
     expect(readdirSync(dir)).toEqual(['rules.json'])
     writeFileSync(file+'.lock',String(process.pid))
@@ -244,5 +256,59 @@ it('面板等待活锁释放，回收已退出进程的锁，仅清理旧临时�
     rmSync(file+'.lock')
     await saved
     expect(store.rules).toHaveLength(2)
+  } finally { rmSync(dir,{recursive:true,force:true}) }
+})
+
+describe('真实引擎未安装时也校验压缩切点',()=>{
+  function plan(roles:string,prices:number[],goal:number,cap=65536,extra=0,threshold=1000) {
+    // 模拟摘要替换后的非单调 surface 序号。
+    const nodes=prices.map((tokens,i)=>({seq:i===0?90:i,tokens}))
+    const session={eventAt(seq:number) {
+      const role=roles[seq===90?0:seq]
+      if(role==='c'||role==='d')return {type:'assistant/message',data:{message:{content:Array(role==='d'?2:1).fill({type:'tool-call'})}}}
+      if(role==='r')return {type:'tool/result'}
+      if(role==='s')return {type:'system/message'}
+      return {type:'user/message',data:{source:{kind:role==='k'?'compact-checkpoint':'user'}}}
+    }}
+    return fitSuffix({nodes,totalTokens:extra+prices.reduce((a,b)=>a+b,0)},session,
+      nodes[roles.startsWith('s')?1:0].seq,nodes[nodes.length-2].seq,threshold,goal,cap)
+  }
+  it('只能整体压缩工具调用和结果，含一次发起多个调用的情况',()=>{
+    expect(plan('ucru',[110,600,300,120],400).cut).toEqual({end:2,tail:120})
+    expect(plan('cru',[400,400,200],500).cut).toEqual({end:1,tail:200})
+    expect(plan('drru',[350,250,200,200],400).cut).toEqual({end:2,tail:200})
+    expect(plan('uucru',[300,300,200,100,100],300).cut).toEqual({end:1,tail:400})
+  })
+  it('保留系统头、工具开销和严格小于阈值所需的空间',()=>{
+    expect(plan('suuu',[5000,15000,20000,12000],20000,65536,3000,50000))
+      .toMatchObject({fixed:8000,margin:12500,cut:{end:2,tail:12000}})
+    expect(plan('uuu',[400,500,250],500).cut?.tail).toBe(250)
+    expect(plan('uuu',[450,450,450],500).cut?.tail).toBe(450)
+    expect(plan('uuu',[24999,24999,24999],25000,65536,0,50000).cut?.tail).toBe(24999)
+  })
+  it('摘要上限小于阈值四分之一时避免多压一条',()=>{
+    expect(plan('uuuu',[150,150,550,230],400,120)).toMatchObject({margin:120,cut:{end:1,tail:780}})
+    expect(plan('uuuu',[150,150,550,230],400).cut?.tail).toBe(230)
+  })
+  it('不重复压单条摘要，不压进不可行预算',()=>{
+    expect(plan('ku',[550,450],500).cut).toBeUndefined()
+    expect(plan('suu',[500,300,450],400).cut).toBeUndefined()
+    expect(plan('uu',[10,990],400).cut).toBeUndefined()
+  })
+})
+
+it.each(['EPERM','EBUSY'])('写锁与原子替换的 %s 冲突均可恢复',async code=>{
+  const dir=mkdtempSync(join(tmpdir(),'ctx-conflict-'))
+  try {
+    const file=join(dir,'rules.json')
+    const store=new ContextSettings(file)
+    const fail=()=>{throw Object.assign(Error('locked'),{code})}
+    vi.mocked(fs.writeFileSync).mockImplementationOnce(fail)
+    expect(()=>store.save(b,false)).toThrow(/锁文件位于/)
+    vi.mocked(fs.writeFileSync).mockImplementationOnce(fail)
+    vi.mocked(fs.renameSync).mockImplementationOnce(fail)
+    await store.saveWithRetry(b,false)
+    expect(new ContextSettings(file).rules).toEqual([b])
+    expect(readdirSync(dir)).toEqual(['rules.json'])
   } finally { rmSync(dir,{recursive:true,force:true}) }
 })

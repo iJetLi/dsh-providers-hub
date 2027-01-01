@@ -30,6 +30,7 @@ type Measurement = {totalTokens: number, nodes: readonly {seq: number, tokens: n
 type Meter = {measure(session: unknown, header: Header): Measurement}
 type Engine = {
   ctx: { llm: {resolveModelInfo: Resolve}, tokenMeter?: Meter }
+  compactRegion?(start:number, end:number, agent:unknown, signal?:AbortSignal): Promise<unknown>
   compactPressure?: Pressure
   config: Config
   compactIfNeeded: unknown
@@ -85,67 +86,118 @@ export function policyForRequest(base: Config, rule: Budget, window: number | un
   return {config: replacePolicy(base, row), usesRule: false}
 }
 
-// 宿主从尾部累加整条消息直到达到保留目标。若最后一次累加挤掉了摘要空间，
-// 将目标收至前一个完整后缀。工具调用配对、实际切分与摘要有效性仍由引擎检查。
-function fitSuffix(config: Config, route: Route, window: number, output: number,
-  measurement: Measurement, session: {eventAt?(seq: number): {type: string}}): Config {
-  const row = config.modelPolicies.find(r => same(r,route))
-  const defaults = config as Config & Record<string,unknown>
-  const threshold = Math.floor(Math.min(window * Number(row?.thresholdRatio ?? defaults.thresholdRatio),
-    window - output - Number(row?.headroomTokens ?? defaults.headroomTokens)))
-  const {nodes,totalTokens} = measurement
-  if (!Number.isSafeInteger(threshold) || threshold < 2 || totalTokens < threshold || !nodes?.length) return config
-  const goal = Number(row?.retainTokens ?? (row?.retainRatio === undefined ? defaults.retainTokens : undefined)
-    ?? Math.floor((window-output)*Number(row?.retainRatio ?? defaults.retainRatio)))
-  if (!Number.isSafeInteger(goal) || goal < 1) return config
-  const first = session.eventAt?.(nodes[0].seq)?.type === 'system/message' ? 1 : 0
-  const fixed = Math.max(0,totalTokens - nodes.reduce((sum,n,i)=>i < first ? sum : sum+n.tokens,0))
-  // 摘要长度事前未知。小窗口最多预留阈值的四分之一，不改写摘要模型的输出上限。
-  const margin = Math.min(Number(row?.maxTokens ?? config.maxTokens), Math.max(1,Math.floor(threshold/4)))
-  let tail = 0
-  for (let i=nodes.length-1; i>=first && tail<goal; --i) {
-    const next = tail + nodes[i].tokens
-    if (fixed + next + margin >= threshold && tail > 0) {
-      const adjusted: Row = {...row,provider:route.provider,model:route.model,retainTokens:tail}
-      delete adjusted.retainRatio
-      return replacePolicy(config,adjusted)
+type SurfaceEvent = {type:string, data?:{
+  message?:{content?:readonly {type:string}[]}, source?:{kind?:string}
+}}
+type Surface = {eventAt(seq:number): SurfaceEvent}
+type Cut = {end:number, tail:number}
+type Observed = Route & {threshold:number, goal:number, fixed:number, margin:number, tail:number|null, at:number}
+
+// 与 DSH 0.3 的 toolPairingBalancedBefore 一致，按当前 surface 顺序计未闭合调用，
+// 不把 step 边界当作配对边界。只在宿主已经验证过的最大范围内缩短压缩区间。
+export function fitSuffix(measurement: Measurement, session: Surface, start:number, end:number,
+  threshold:number, goal:number, summaryCap:number) {
+  const {nodes,totalTokens}=measurement
+  const first=nodes[0] && session.eventAt(nodes[0].seq).type==='system/message' ? 1 : 0
+  const fixed=Math.max(0,totalTokens-nodes.reduce((sum,n,i)=>i<first ? sum : sum+n.tokens,0))
+  const margin=Math.min(summaryCap,Math.max(1,Math.floor(threshold/4)))
+  const budget={fixed,margin,goal,threshold}
+  const last=nodes.findIndex(n=>n.seq===end)
+  if (last<first || last>=nodes.length-1) throw Error('压缩期间会话终点发生变化')
+  let pending=0, tail=totalTokens-fixed
+  let cut: Cut | undefined
+  if (nodes[first]?.seq!==start) throw Error('压缩期间会话起点发生变化')
+  for (let i=first;i<=last;++i) {
+    const {seq,tokens}=nodes[i]
+    const event=session.eventAt(seq)
+    if (event.type==='assistant/message') {
+      for (const block of event.data?.message?.content ?? []) if (block.type==='tool-call') ++pending
+    } else if (event.type==='tool/result') --pending
+    if (pending<0) throw Error('工具结果缺少配对的调用')
+    tail-=tokens
+    // 按前缀递增枚举。优先选达到原保留目标的最短安全尾部，否则保留目标以下最长的安全尾部。
+    // 上一次摘要是唯一可压内容时，不对它单独发起第二次摘要。
+    const checkpointOnly=i===first && event.data?.source?.kind==='compact-checkpoint'
+    if (!pending && !checkpointOnly && fixed+tail+margin<threshold) {
+      if (cut && tail<goal) break
+      cut={end:seq,tail}
+      if (tail<=goal) break
     }
-    tail = next
   }
-  return config
+  return {...budget,cut}
+}
+
+function pressureBudget(config:Config,route:Route,window:number,output:number) {
+  const row=config.modelPolicies.find(r=>same(r,route))
+  const defaults=config as Config & Record<string,unknown>
+  const threshold=Math.floor(Math.min(window*Number(row?.thresholdRatio ?? defaults.thresholdRatio),
+    window-output-Number(row?.headroomTokens ?? defaults.headroomTokens)))
+  const goal=Number(row?.retainTokens ?? (row?.retainRatio===undefined ? defaults.retainTokens : undefined)
+    ?? Math.floor((window-output)*Number(row?.retainRatio ?? defaults.retainRatio)))
+  const summaryCap=Number(row?.maxTokens ?? config.maxTokens)
+  if (![threshold,goal,summaryCap].every(Number.isSafeInteger) || threshold<2 || goal<0 || summaryCap<1) return
+  // 先让宿主找出保留最后一个完整组时允许压缩的最大范围。这里只修改单次压力检查的副本。
+  const maximum:Row={...row,provider:route.provider,model:route.model,retainTokens:1}
+  delete maximum.retainRatio
+  return {threshold,goal,summaryCap,config:replacePolicy(config,maximum)}
 }
 
 class BusyLock extends Error {}
 
-// 只有 OS 明确报告 PID 不存在时才回收。并发清理者通过独立的排他文件串行复核，
-// 防止误删另一进程刚取得的锁。无法确认所有者时保守等待。
-function reclaim(lock: string) {
-  const guard = lock + '.reap'
-  try { writeFileSync(guard,String(process.pid),{flag:'wx',mode:0o600}) } catch { return false }
-  try {
-    const pid = Number(readFileSync(lock,'utf8'))
-    if (!Number.isSafeInteger(pid) || pid <= 0) return false
-    try { process.kill(pid,0) } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
-        rmSync(lock)
-        return true
-      }
-    }
-    return false
-  } catch { return false }
-  finally { rmSync(guard,{force:true}) }
+function transient(error: unknown) {
+  const code=(error as NodeJS.ErrnoException)?.code
+  return code==='EPERM' || code==='EBUSY' || code==='EACCES'
 }
 
-function takeLock(lock: string) {
-  for (let attempt=0; attempt<2; ++attempt) {
-    try { writeFileSync(lock,String(process.pid),{mode:0o600,flag:'wx'}); return }
-    catch (err) {
-      const code = (err as NodeJS.ErrnoException).code
-      if (code !== 'EEXIST' && code !== 'EPERM' && code !== 'EBUSY') throw err
-      if (attempt===0 && code==='EEXIST' && reclaim(lock)) continue
-      throw new BusyLock('上下文设置正在写入或无写入权限，请稍后重试。锁文件位于 '+lock)
+function abandoned(lock:string) {
+  try {
+    const pid=Number(readFileSync(lock,'utf8'))
+    if (!Number.isSafeInteger(pid) || pid<=0) return false
+    try { process.kill(pid,0) }
+    catch (error) { return (error as NodeJS.ErrnoException).code==='ESRCH' }
+  } catch { /* 所有者未知，保留锁 */ }
+  return false
+}
+
+// 对回收锁也执行同一套 PID 检查。取得下一层独占权后先复核，避免并发删除新锁。
+// 限制层数防止损坏目录引起无限递归。
+function takeLock(lock:string,depth=0):void {
+  try { writeFileSync(lock,String(process.pid),{mode:0o600,flag:'wx'}); return }
+  catch (error) {
+    const exists=(error as NodeJS.ErrnoException).code==='EEXIST'
+    if (!exists && !transient(error)) throw error
+    if (exists && depth<4 && abandoned(lock)) {
+      const guard=lock+'.reap'
+      takeLock(guard,depth+1)
+      try {
+        if (abandoned(lock)) {
+          rmSync(lock)
+          try { writeFileSync(lock,String(process.pid),{mode:0o600,flag:'wx'}); return }
+          catch (retry) { if ((retry as NodeJS.ErrnoException).code!=='EEXIST') throw retry }
+        }
+      } finally { rmSync(guard,{force:true}) }
     }
+    throw new BusyLock('上下文设置正在写入或无写入权限，请稍后重试。锁文件位于 '+lock)
   }
+}
+
+function revision(file:string) {
+  const stat=statSync(file,{bigint:true,throwIfNoEntry:false})
+  return stat ? [stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join('/') : 'missing'
+}
+
+function latestBackup(file:string) {
+  const dir=dirname(file), prefix=basename(file)+'.'
+  let latest='', time=-1
+  try {
+    for (const name of readdirSync(dir,{withFileTypes:true})) {
+      if (!name.isFile() || !name.name.startsWith(prefix) || !/^[a-f0-9-]{36}\.bak$/.test(name.name.slice(prefix.length))) continue
+      const path=join(dir,name.name)
+      const mtime=statSync(path,{throwIfNoEntry:false})?.mtimeMs ?? -1
+      if (mtime>time) {latest=path; time=mtime}
+    }
+  } catch { /* 备份列表不可读不影响正常配置 */ }
+  return latest
 }
 
 function withValue<T extends object>(original: T, key: PropertyKey, value: unknown): T {
@@ -161,17 +213,32 @@ function withValue<T extends object>(original: T, key: PropertyKey, value: unkno
 const owners = new WeakMap<object, ContextSettings>()
 type Service = { ctx?: object }
 export class ContextSettings {
-  rules: Budget[] = []
+  private cached: Budget[] = []
+  private version = ''
+  get rules() {
+    // 跨进程原子替换后按文件身份刷新。短暂的共享冲突不应中止模型调用。
+    try {
+      const version=revision(this.file)
+      if (version!==this.version) this.reload(version)
+    } catch { /* 沿用上一次可读的快照，下次访问再试 */ }
+    return this.cached
+  }
   status = '等待会话启动后检测压缩后端'
+  private readonly latest = new Map<string,Observed>()
+  get observations() { return [...this.latest.values()] }
   private restores = new Map<Engine, () => void>()
   recovery = ''
   constructor(readonly file: string, private readonly warn = (_message: string) => {}) {
-    const loaded = this.readRules()
-    this.rules = loaded.rules
-    if (loaded.damaged) {
-      this.recovery = '部分配置损坏，已载入有效规则。下次保存或恢复默认时将备份原文件。'
-      warn(this.recovery)
-    }
+    this.reload(revision(file))
+  }
+  private reload(version:string) {
+    const loaded=this.readRules()
+    this.cached=loaded.rules
+    this.version=version
+    this.backup=latestBackup(this.file)
+    this.latest.clear()
+    this.recovery=loaded.damaged?'部分配置损坏，已载入有效规则。下次保存或恢复默认时将备份原文件。':''
+    if(this.recovery) this.warn(this.recovery)
   }
 
   private readRules() {
@@ -199,7 +266,11 @@ export class ContextSettings {
     for (let attempt=0; ; ++attempt) {
       try { return this.save(rule,remove) }
       catch (error) {
-        if (!(error instanceof BusyLock) || attempt>=24) throw error
+        if (!(error instanceof BusyLock) && !transient(error)) throw error
+        if (attempt>=24) {
+          if (error instanceof BusyLock) throw error
+          throw Error('无法写入上下文设置，文件被占用或权限不足，请检查 '+this.file)
+        }
         await wait(10+Math.floor(Math.random()*40))
       }
     }
@@ -230,8 +301,10 @@ export class ContextSettings {
       } catch { /* 清理失败不阻止正常保存 */ }
       writeFileSync(temp, JSON.stringify(next, null, 2), { mode: 0o600, flag: 'wx' })
       renameSync(temp, this.file)
-      this.backup = backup
-      this.rules = next
+      this.backup = backup || latestBackup(this.file)
+      this.cached = next
+      this.version = revision(this.file)
+      this.latest.clear()
       this.recovery = ''
     } finally {
       try { rmSync(temp,{force:true}) } finally { rmSync(lock,{force:true}) }
@@ -278,26 +351,45 @@ export class ContextSettings {
         provider === route.provider && model === route.model ? Promise.resolve(info) : llm.resolveModelInfo(provider, model, signal))
       let scopedCtx = withValue(ctx, 'llm', scopedLlm)
       const request = {...header,config}
-      const session = (agent as {session?: {eventAt?(seq:number): {type:string}}} | undefined)?.session
+      const session = (agent as {session?: Surface} | undefined)?.session
       const meter = ctx.tokenMeter
       const window = info.context?.contextWindow
-      let effective = policy.config
-      if (session && meter && window && output < window) {
-        const initial = meter.measure(session,request)
-        effective = fitSuffix(effective,route,window,output,initial,session)
-        // 只复用本次同步进入压力检查的首份计量，剪枝或摘要之后必须重新计量。
-        let unused = true
-        const measured = withValue(meter,'measure',(...params: Parameters<Meter['measure']>)=>{
-          if (unused && params[0] === session && params[1] === request) {
-            unused = false
-            return initial
-          }
-          return meter.measure(...params)
-        })
-        scopedCtx = withValue(scopedCtx,'tokenMeter',measured)
+      const region = this.compactRegion
+      const budget = window && output<window && pressureBudget(policy.config,route,window,output)
+      if (!session?.eventAt || !meter || !region || !budget) {
+        const scoped = withValue(withValue(this,'config',policy.config),'ctx',scopedCtx)
+        return pressure.call(scoped,agent,request,signal,...args)
       }
-      const scopedEngine = withValue(withValue(this, 'config', effective), 'ctx', scopedCtx)
-      return pressure.call(scopedEngine, agent, request, signal, ...args)
+      // 取宿主本次压力检查使用的计量。工具剪枝、摘要替换后都会重新计量，禁止沿用旧切点。
+      let latest: Measurement | undefined
+      const measured = withValue(meter,'measure',(...params: Parameters<Meter['measure']>)=>{
+        const value=meter.measure(...params)
+        if (params[0]===session && params[1]===request) latest=value
+        return value
+      })
+      scopedCtx=withValue(scopedCtx,'tokenMeter',measured)
+      const scoped=withValue(withValue(this,'config',budget.config),'ctx',scopedCtx)
+      const blocked=Error('压缩没有可用的安全切分点或摘要空间，请提高阈值、缩小工具结果或手动整理会话')
+      let committed=false
+      const compact = async (start:number,end:number,owner:unknown,cancel?:AbortSignal) => {
+        if (!latest || owner!==agent) throw Error('未取得当前会话的压缩计量')
+        const {cut,...stats}=fitSuffix(latest,session,start,end,budget.threshold,budget.goal,budget.summaryCap)
+        settings.latest.set(key,{...stats,provider:route.provider,model:route.model,tail:cut?.tail??null,at:Date.now()})
+        if (!cut) {
+          settings.warn(blocked.message)
+          throw blocked
+        }
+        const result=await region.call(this,start,cut.end,owner,cancel)
+        committed=true
+        return result
+      }
+      try {
+        return await pressure.call(withValue(scoped,'compactRegion',compact),agent,request,signal,...args)
+      } catch (error) {
+        // 与宿主无可用范围时一致。严格切换或已提交摘要后仍超限，必须向调用方报告失败。
+        if (error===blocked && !committed && args[0]===false) return null
+        throw error
+      }
     }
     engine.compactPressure = adjusted
     this.restores.set(engine, () => {

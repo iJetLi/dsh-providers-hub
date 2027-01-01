@@ -19,6 +19,15 @@ export function ContextSection({providers,rpcCall}) {
   const [busy,setBusy] = React.useState(false)
   const [error,setError] = React.useState('')
   const [loading,setLoading] = React.useState(false)
+  const observed = state.observations?.find(r=>r.provider===provider && r.model===model)
+  async function refreshStats(){
+    setBusy(true)
+    try {
+      const data=await rpcCall('context.list',{})
+      setState(data)
+      setError('')
+    }catch(e){setError(e.message)}finally{setBusy(false)}
+  }
   const saved = state.rules.find(r=>r.provider===provider && r.model===model)
   React.useEffect(()=>{
     let active=true
@@ -84,6 +93,13 @@ export function ContextSection({providers,rpcCall}) {
           ...[[trigger,'#398baf'],[draft.output,'#d9a044'],[margin,'#8999aa']].map(([n,color])=>h('span',{key:color,style:{flex:Math.max(0,n),background:color}}))),
         h('div',null,'默认输出 '+fmt(draft.output)+' · 安全余量 '+fmt(margin))),
       !invalid&&h('small',null,'按当前预算，近期原文保留目标为 '+fmt(Math.min(draft.retain,Math.floor(trigger/2)))+' tokens。实际切分会考虑整条消息和摘要空间。'),
+      model&&h('div',{style:{display:'grid',gap:6,justifyItems:'start'}},
+        h('small',null,observed
+          ? '最近一次切分（'+new Date(observed.at).toLocaleString()+'） · 触发值 '+fmt(observed.threshold)+' · 保留目标 '+fmt(observed.goal)+
+            (observed.tail===null?' · 没有满足预算的切分点':' · 配对后保留 '+fmt(observed.tail))+
+            ' · 固定开销 '+fmt(observed.fixed)+' · 摘要预留 '+fmt(observed.margin)
+          : '当前进程尚无该模型的切分记录。'),
+        h('button',{type:'button',className:'dim-jh-btn',onClick:refreshStats},'刷新运行数据')),
       state.backup&&h('p',{role:'status',style:{overflowWrap:'anywhere'}},'已备份原文件至 '+state.backup+'。恢复前请关闭 DSH，核对并修正备份内容，再替换同目录的 model-context.json。'),
       state.recovery&&h('p',{role:'alert'},state.recovery),
       h('small',null,state.status+'。按 1K = 1,000 计算。实际保留目标最多为当次触发值的一半。窗口缩小或输出增大时，若原保留量放不下，会按宿主策略重新分配。缩小窗口可能在下次请求时生成摘要。'),

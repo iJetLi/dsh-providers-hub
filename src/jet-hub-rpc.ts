@@ -5686,7 +5686,7 @@ function registerJetHubEndpoints(
           }
           await store.saveWithRetry(rule, method === 'context.reset')
         }
-        return { ok: true, value: { rules: store.rules, status: store.status, recovery: store.recovery, backup: store.backup } }
+        return { ok: true, value: { rules: store.rules, status: store.status, recovery: store.recovery, backup: store.backup, observations: store.observations } }
       } catch (e) {
         return { ok: false, error: { code: 'bad-request', message: e instanceof Error ? e.message : '设置失败' } }
       }
