@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createQwenworkTaskCheckin } from '../../src/qwenwork-tasks.js'
+import { readFileSync } from 'node:fs'
+import { QWENWORK_DAILY_QUOTA, createQwenworkTaskCheckin, isBrowserExecutableExec, qwenworkTodayStartMs } from '../../src/qwenwork-tasks.js'
 
 const product: Parameters<typeof createQwenworkTaskCheckin>[0] = {
   id: 'qwenwork',
@@ -29,6 +30,7 @@ function makeRewardTask(overrides: Record<string, unknown> = {}): Record<string,
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
   vi.restoreAllMocks()
 })
 
@@ -309,7 +311,7 @@ describe('createQwenworkTaskCheckin', () => {
     expect(res.kind).toBe('already-claimed')
     expect(res.coversToday).toBe(true)
     expect((res as { message?: string }).message).toBe('今日任务奖励额度已满（服务端已确认满额）')
-    expect(res.taskProgress).toEqual({ doneToday: 1, quotaFull: true, serverQuotaFull: true })
+    expect(res.taskProgress).toEqual({ dailyQuota: 3, doneToday: 1, quotaFull: true, serverQuotaFull: true })
     expect(h.posts()).toHaveLength(0)
   })
 
@@ -400,8 +402,8 @@ describe('createQwenworkTaskCheckin', () => {
     // ⚠️ 口径修订（2026-12-28 双审后）：达参考上限**且无可执行任务** ⇒ 本地兜底也判今日完结
     expect(s3.coversToday).toBe(true)
     expect(s3.doneToday).toBe(4)
-    expect(s3.taskProgress).toEqual({ doneToday: 4, quotaFull: true, serverQuotaFull: false })
-    expect(s2.taskProgress).toEqual({ doneToday: 0, quotaFull: true, serverQuotaFull: true })
+    expect(s3.taskProgress).toEqual({ dailyQuota: 3, doneToday: 4, quotaFull: true, serverQuotaFull: false })
+    expect(s2.taskProgress).toEqual({ dailyQuota: 3, doneToday: 0, quotaFull: true, serverQuotaFull: true })
 
     await expect(checkin.status({})).rejects.toThrow()
   })
@@ -581,7 +583,7 @@ describe('createQwenworkTaskCheckin', () => {
     expect(res.kind).toBe('inactive')
     expect((res as { actionRequired?: boolean }).actionRequired).toBe(true)
     expect(res.coversToday).toBe(false)
-    expect(res.taskProgress).toEqual({ doneToday: 3, quotaFull: true, serverQuotaFull: false })
+    expect(res.taskProgress).toEqual({ dailyQuota: 3, doneToday: 3, quotaFull: true, serverQuotaFull: false })
     expect(h.posts()).toHaveLength(0)
   })
 
@@ -631,11 +633,200 @@ describe('createQwenworkTaskCheckin', () => {
     expect(st.coversToday).toBe(true)
     expect(st.quotaFull).toBe(true)
     expect(st.doneToday).toBe(1)
-    expect(st.taskProgress).toEqual({ doneToday: 1, quotaFull: true, serverQuotaFull: true })
+    expect(st.taskProgress).toEqual({ dailyQuota: 3, doneToday: 1, quotaFull: true, serverQuotaFull: true })
 
     const cl = await h.checkin.claim(credential)
     expect(cl.kind).toBe('already-claimed')
     expect(cl.coversToday).toBe(true)
-    expect(cl.taskProgress).toEqual({ doneToday: 1, quotaFull: true, serverQuotaFull: true })
+    expect(cl.taskProgress).toEqual({ dailyQuota: 3, doneToday: 1, quotaFull: true, serverQuotaFull: true })
+  })
+
+  // ---- 簇 A 第二轮 optimization-audit：东八区零点 / origin 校验 / next_executable_at / 可执行短路 ----
+
+  it('27) qwenworkTodayStartMs：东八区零点在 00:30 与 23:30 均回到同日 00:00+08:00', () => {
+    const at0030 = Date.parse('2027-01-01T00:30:00+08:00')
+    const at2330 = Date.parse('2026-12-31T23:30:00+08:00')
+    expect(qwenworkTodayStartMs(at0030)).toBe(Date.parse('2027-01-01T00:00:00+08:00'))
+    expect(qwenworkTodayStartMs(at2330)).toBe(Date.parse('2026-12-31T00:00:00+08:00'))
+    expect(qwenworkTodayStartMs(at0030)).toBe(1798732800000)
+    expect(qwenworkTodayStartMs(at2330)).toBe(1798646400000)
+  })
+
+  it('28) qwenworkTodayStartMs 与宿主时区无关（TZ=UTC-5 / UTC+14 / IANA 名称结果不变）', () => {
+    const samples = [
+      Date.parse('2027-01-01T00:30:00+08:00'),
+      Date.parse('2026-12-31T23:30:00+08:00'),
+      Date.parse('2026-12-31T16:00:00Z'),
+    ]
+    const baseline = samples.map((ms) => qwenworkTodayStartMs(ms))
+    expect(baseline).toEqual([1798732800000, 1798646400000, 1798732800000])
+    for (const tz of ['UTC-5', 'UTC+14', 'America/New_York', 'Pacific/Kiritimati', 'Asia/Shanghai']) {
+      vi.stubEnv('TZ', tz)
+      expect(samples.map((ms) => qwenworkTodayStartMs(ms)), 'TZ=' + tz).toEqual(baseline)
+    }
+  })
+
+  it('29) isBrowserExecutableExec：next_executable_at 未来（数字/ISO/秒）→ false；空/过去/非法 → true', () => {
+    const nowMs = 1_700_000_000_000
+    const base = makeExecTask('e1')
+    expect(isBrowserExecutableExec(base, nowMs)).toBe(true)
+    expect(isBrowserExecutableExec({ ...base, next_executable_at: null }, nowMs)).toBe(true)
+    expect(isBrowserExecutableExec({ ...base, next_executable_at: undefined }, nowMs)).toBe(true)
+    expect(isBrowserExecutableExec({ ...base, next_executable_at: '' }, nowMs)).toBe(true)
+    expect(isBrowserExecutableExec({ ...base, next_executable_at: nowMs - 3600_000 }, nowMs)).toBe(true)
+    expect(isBrowserExecutableExec({ ...base, next_executable_at: new Date(nowMs - 3600_000).toISOString() }, nowMs)).toBe(true)
+    expect(isBrowserExecutableExec({ ...base, next_executable_at: nowMs + 3600_000 }, nowMs)).toBe(false)
+    expect(isBrowserExecutableExec({ ...base, next_executable_at: new Date(nowMs + 3600_000).toISOString() }, nowMs)).toBe(false)
+    expect(isBrowserExecutableExec({ ...base, next_executable_at: Math.floor((nowMs + 3600_000) / 1000) }, nowMs)).toBe(false)
+    expect(isBrowserExecutableExec({ ...base, next_executable_at: 'not-a-timestamp' }, nowMs)).toBe(true)
+  })
+
+  it('30) claim：next_executable_at 未来 → 不算可执行 → 不再提示 actionRequired', async () => {
+    const nowMs = Date.parse('2027-01-01T10:00:00+08:00')
+    const h = makeHarness({
+      tasks: [makeExecTask('future1', { next_executable_at: new Date(nowMs + 3600_000).toISOString() })],
+      optionsOverride: { now: () => nowMs },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('inactive')
+    if (res.kind === 'inactive') expect(res.actionRequired).toBeFalsy()
+  })
+
+  it('31) status() 存在可执行任务时短路：只发 1 次列表 GET，不查详情/会话，doneToday=0', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('done1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('t1'),
+      ],
+    })
+    const st = await h.checkin.status(credential)
+    expect(st.active).toBe(true)
+    expect(st.doneToday).toBe(0)
+    expect(st.quotaFull).toBe(false)
+    expect(st.coversToday).toBe(false)
+    expect(st.taskProgress).toEqual({ dailyQuota: 3, doneToday: 0, quotaFull: false, serverQuotaFull: false })
+    expect(h.calls).toHaveLength(1)
+    expect(h.calls[0].url).toBe(LIST_URL)
+    expect(h.calls.some((c) => c.url.includes('/api/marketing/tasks/'))).toBe(false)
+    expect(h.calls.some((c) => c.url.includes('/api/chat-sessions/'))).toBe(false)
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('32) 真机夹具 task-center-cn.json：30 个可执行任务、无满额信号，status 短路且 coversToday=false', async () => {
+    const fixture = JSON.parse(
+      readFileSync(new URL('../fixtures/qwenwork/task-center-cn.json', import.meta.url), 'utf8'),
+    ) as { tasks: Record<string, unknown>[] }
+    expect(fixture.tasks).toHaveLength(30)
+    for (const t of fixture.tasks) expect(isBrowserExecutableExec(t, 1_700_000_000_000)).toBe(true)
+    const h = makeHarness({ listBody: fixture })
+    const st = await h.checkin.status(credential)
+    expect(st.active).toBe(true)
+    expect(st.coversToday).toBe(false)
+    expect(st.quotaFull).toBe(false)
+    expect(st.doneToday).toBe(0)
+    expect(st.taskProgress).toEqual({ dailyQuota: 3, doneToday: 0, quotaFull: false, serverQuotaFull: false })
+    expect(h.calls).toHaveLength(1)
+    expect(h.calls[0].url).toBe(LIST_URL)
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('33) 真机夹具变体（详情无时间字段）→ countTodayCompleted 走 /api/chat-sessions 判断今日', async () => {
+    const fixture = JSON.parse(
+      readFileSync(new URL('../fixtures/qwenwork/task-center-cn.json', import.meta.url), 'utf8'),
+    ) as { tasks: Record<string, unknown>[] }
+    const nowMs = Date.parse('2027-01-01T10:00:00+08:00')
+    const doneTasks: Record<string, unknown>[] = fixture.tasks.slice(0, 2).map((t) => ({
+      ...t,
+      latest_execution_status: 'COMPLETED',
+      can_execute: false,
+    }))
+    const listBody = { ...fixture, tasks: doneTasks }
+    const sessionCalls: string[] = []
+    const spy = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      if ((init?.method ?? 'GET') !== 'GET') throw new Error('read-only')
+      if (url === LIST_URL) return jsonResponse(listBody)
+      if (url.includes('/api/marketing/tasks/')) {
+        const id = decodeURIComponent(url.split('/').pop()!)
+        return jsonResponse({ task_id: id, session_id: 'sess-' + id })
+      }
+      if (url.includes('/api/chat-sessions/')) {
+        const sid = decodeURIComponent(url.split('/').pop()!)
+        sessionCalls.push(sid)
+        return jsonResponse({ created_at: new Date(nowMs - 3600_000).toISOString() })
+      }
+      throw new Error('unexpected request: ' + url)
+    })
+    const checkin = createQwenworkTaskCheckin(product, spy as unknown as typeof fetch, { now: () => nowMs })
+    const st = await checkin.status(credential)
+    expect(st.doneToday).toBe(2)
+    expect(st.coversToday).toBe(false)
+    expect(sessionCalls.sort()).toEqual(doneTasks.map((t) => 'sess-' + String(t.task_id)).sort())
+  })
+
+  it('34) origin 缺失、空或非字符串时直接抛错', () => {
+    expect(() => createQwenworkTaskCheckin({ ...product, origin: '' })).toThrow(/origin/)
+    expect(() => createQwenworkTaskCheckin({ ...product, origin: '   ' })).toThrow(/origin/)
+    expect(() => createQwenworkTaskCheckin({ ...product, origin: undefined as unknown as string })).toThrow(/origin/)
+  })
+
+  it('35) claim() 合并后只调用一次 countTodayCompleted：满额 + 1 候选 = 列表 1 + 详情 1 + 会话 1 次 GET', async () => {
+    const h = makeHarness({
+      listBody: {
+        daily_limit_reached: true,
+        tasks: [makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } })],
+      },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('already-claimed')
+    expect(h.calls).toHaveLength(3)
+    expect(h.calls.filter((c) => c.url.includes('/api/marketing/tasks/'))).toHaveLength(1)
+    expect(h.calls.filter((c) => c.url.includes('/api/chat-sessions/'))).toHaveLength(1)
+  })
+
+  it('E-L3: 导出 DAILY_QUOTA 常量供契约与测试参考', () => {
+    expect(QWENWORK_DAILY_QUOTA).toBe(3)
+  })
+})
+
+
+describe('终审 I-1 回归：服务端满额短路外溢 taskProgress.doneToday', () => {
+  it('服务端满额信号 + 仍有可执行任务 + 详情含今日已完成 2 条时，status().taskProgress.doneToday 为真实完成数 2', async () => {
+    const nowMs = Date.UTC(2026, 11, 30, 4, 0, 0) // 2026-12-30 12:00:00 +08:00（东八区零点为 2026-12-30 00:00）
+    const done = (id: string) => ({ task_id: id, title: id, task_type: 'EXECUTION', task_status: 'ENABLED', latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 }, benefits: [{ benefit_type: 'POINTS', quantity: 30 }] })
+    const execTodo = { task_id: 'todo-1', title: '待做', task_type: 'EXECUTION', task_status: 'ENABLED', can_execute: true, sold_out: false, extra: null, benefits: [{ benefit_type: 'POINTS', quantity: 30 }] }
+    const calls: string[] = []
+    const fetchImpl = vi.fn(async (input: unknown) => {
+      const url = String(input)
+      calls.push(url)
+      if (url.includes('/campaigns/task-center/tasks')) {
+        return jsonResponse({ daily_limit_reached: true, tasks: [execTodo, done('d1'), done('d2')] })
+      }
+      if (url.includes('/api/marketing/tasks/d1')) return jsonResponse({ completed_at: new Date(nowMs - 3600_000).toISOString() })
+      if (url.includes('/api/marketing/tasks/d2')) return jsonResponse({ completed_at: new Date(nowMs - 1800_000).toISOString() })
+      return jsonResponse({})
+    }) as unknown as typeof fetch
+    const c = createQwenworkTaskCheckin(product, fetchImpl, { now: () => nowMs })
+    const prog = await c.status(credential)
+    expect(prog.coversToday).toBe(true)
+    expect(prog.taskProgress.serverQuotaFull).toBe(true)
+    expect(prog.taskProgress.doneToday).toBe(2)
+    expect(prog.doneToday).toBe(2)
+  })
+
+  it('无服务端满额信号 + 仍有可执行任务时 status() 仍走短路（不查详情 GET，coversToday=false）', async () => {
+    const nowMs = Date.UTC(2026, 11, 30, 4, 0, 0)
+    const execTodo = { task_id: 'todo-x', title: '待做', task_type: 'EXECUTION', task_status: 'ENABLED', can_execute: true, sold_out: false, extra: null, benefits: [{ benefit_type: 'POINTS', quantity: 30 }] }
+    const calls: string[] = []
+    const fetchImpl = vi.fn(async (input: unknown) => {
+      const url = String(input)
+      calls.push(url)
+      if (url.includes('/campaigns/task-center/tasks')) return jsonResponse({ tasks: [execTodo] })
+      return jsonResponse({})
+    }) as unknown as typeof fetch
+    const c = createQwenworkTaskCheckin(product, fetchImpl, { now: () => nowMs })
+    const prog = await c.status(credential)
+    expect(prog.coversToday).toBe(false)
+    expect(calls.length).toBe(1)
   })
 })
