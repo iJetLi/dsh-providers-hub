@@ -132,10 +132,7 @@ const RATE_LIMIT_JITTER_MS = 500
  * 实测一条 256 MiB 的 401 body 让 RSS 从 112MB 涨到 626MB（只为了留最后 560 字符），
  * 无边界的 body 在无 signal 时 800ms 仍挂起。这里统一改成带上限的流式读。
  */
-const ERROR_BODY_RETAIN_BYTES = 64 * 1024
-const ERROR_BODY_HEAD_BYTES = ERROR_BODY_RETAIN_BYTES / 2
-const ERROR_BODY_TAIL_BYTES = ERROR_BODY_RETAIN_BYTES - ERROR_BODY_HEAD_BYTES
-/** 单次错误体读取最多消费的字节数。错误 JSON 可能位于 64KiB 之后，故保留头尾各 32KiB。 */
+/** 单次错误体读取最多消费的字节数；读到多少就返回多少，错误 JSON 可能在中段（第四轮 F3）。 */
 const ERROR_BODY_READ_BUDGET_BYTES = 1024 * 1024
 const ERROR_BODY_READ_TIMEOUT_MS = 5_000
 
@@ -395,13 +392,25 @@ export function isRetryableFreecodeRateLimit(text: string, headers: HeaderReader
   const directive = shouldRetryDirective(headers)
   if (directive === false) return false
   if (directive === true) return true
-  return /all runs are busy|runs? (?:are|is) busy|too many concurrent|并发/i.test(text)
+  /**
+   * 双审第四轮 F5：原正则只要出现「并发」就重试 ⇒ `额度耗尽（非并发场景）`、
+   * `not all runs are busy today` 也会被当成并发限流。现在：
+   * - 英文先剔除**否定句**（`not all runs are busy`），再只认 `all runs are busy` /
+   *   `runs (are|is) busy` / `too many concurrent`；
+   * - 中文先剔除 `非并发…` 片段，再要求「并发(数|运行|请求)? + 已满/满额/超限/上限」共现。
+   */
+  const normalized = text
+    .replace(/\bnot\s+(?:all\s+)?runs?\s+(?:are|is)\s+busy\b/gi, ' ')
+    .replace(/非并发[^，。；,;\s]*/g, ' ')
+  if (/\ball runs are busy\b|\bruns? (?:are|is) busy\b|\btoo many concurrent\b/i.test(normalized)) return true
+  return /并发(?:数|运行|请求)?\s*(?:已满|满额|超限|上限)/.test(normalized)
 }
 
 /**
  * 解析 `x-ratelimit-reset`（`retry-after` 缺失时的兜底）。
  *
- * 数值 ≥ 1e9 视为 Unix epoch 秒（10 位时间戳），否则视为相对秒数；
+ * 数值 ≥ 1e12 视为 Unix epoch 毫秒（13 位），≥ 1e9 视为 Unix epoch 秒（10 位），
+ * 否则视为相对秒数；
  * 无法解析/负数返回 `undefined`。返回值最后仍会被 {@link clampRateLimitWait} 夹住。
  */
 export function rateLimitResetMsFromResponse(headers: HeaderReader, nowMs: number = Date.now()): number | undefined {
@@ -409,6 +418,8 @@ export function rateLimitResetMsFromResponse(headers: HeaderReader, nowMs: numbe
   if (raw === undefined || raw === '') return undefined
   const value = Number(raw)
   if (!Number.isFinite(value) || value < 0) return undefined
+  // 13 位是 epoch 毫秒（双审第四轮 F5：原先被当秒再 ×1000 ⇒ 被夹到 15s）。
+  if (value >= 1e12) return Math.max(0, value - nowMs)
   return value >= 1e9 ? Math.max(0, value * 1000 - nowMs) : Math.ceil(value * 1000)
 }
 
@@ -501,11 +512,11 @@ function copyChunkRange(chunks: readonly Uint8Array[], start: number, end: numbe
 /**
  * 带上限地读取错误响应体（**不把整条 body 读进内存**）。
  *
- * 规则（双审第二/三轮）：
+ * 规则（双审第二/三/四轮）：
  * - 最多**读取** {@link ERROR_BODY_READ_BUDGET_BYTES} 字节，达到上限即停止并取消剩余流；
- * - 最多**保留** {@link ERROR_BODY_RETAIN_BYTES} 字节：body 超过 64KiB 时保留**头 32KiB +
- *   尾 32KiB**。第三轮实测：只保留开头会把位于 64KiB 之后的 `{"error":{"message":…}}`
- *   整个丢掉；保留尾部后 `freecodeRelayErrorDetail` 能从尾部字面量里还原 message；
+ * - **读到多少返多少**（≤1MiB）。第四轮 F3 实测：头尾各 32KiB 保留仍会把位于「中段」
+ *   的 `{"error":{"message":…}}` 整条丢掉；现在的读取预算已足以覆盖常见错误体，
+ *   `freecodeRelayErrorDetail` 从整段里抽 message/code，最终文案仍只取摘要；
  * - **硬超时** {@link ERROR_BODY_READ_TIMEOUT_MS} 毫秒：`reader.read()` 与超时/取消通过
  *   `Promise.race` 竞争，且 `finally` 里**不 `await`** `reader.cancel()`（第三轮 P3：
  *   cancel 永不 resolve 时，原先的 `await` 让 5s 超时变成无上限）；
@@ -575,19 +586,14 @@ export async function readErrorBodyLimited(response: Response, signal?: AbortSig
     // ⚠️ 不 await：cancel 可能永不 resolve（双审第三轮 P3）。
     cancelReader('done')
   }
-  const retain = Math.min(total, ERROR_BODY_RETAIN_BYTES)
-  let merged: Uint8Array
-  if (total <= retain) {
-    merged = copyChunkRange(chunks, 0, total)
-  } else {
-    // 头 ERROR_BODY_HEAD_BYTES + 尾 ERROR_BODY_TAIL_BYTES（共 64KiB）。
-    const head = copyChunkRange(chunks, 0, ERROR_BODY_HEAD_BYTES)
-    const tail = copyChunkRange(chunks, total - ERROR_BODY_TAIL_BYTES, total)
-    merged = new Uint8Array(head.byteLength + tail.byteLength)
-    merged.set(head, 0)
-    merged.set(tail, head.byteLength)
-  }
-  return new TextDecoder().decode(merged)
+  /**
+   * ★★ **返回读到多少就多少**（≤ `ERROR_BODY_READ_BUDGET_BYTES`，双审第四轮 F3）：
+   * 早期只保留头尾各 32KiB，实测 body = 100KB 填充 + `{"error":{"message":…}}` + 35KB
+   * 尾巴时，位于中段的 message/code 既不在头窗也不在尾窗 ⇒ 整条丢失。body 读取本身
+   * 已被 1MiB 预算夹住，整段交给 `freecodeRelayErrorDetail` 做字段抽取，最终文案仍
+   * 只取摘要（≤500 字符），不会把 1MiB 灌进错误消息。
+   */
+  return new TextDecoder().decode(copyChunkRange(chunks, 0, total))
 }
 
 /** Freecode 桌面中继适配器。 */
@@ -601,6 +607,12 @@ export class FreecodeAdapter extends LlmAdapter {
    * （双审第三轮 P2：实测 5 路并发 429 时重试 spread 为 0ms）。
    */
   private rateLimitCooldownUntil = 0
+  /**
+   * 共享冷却期内**第几个**等待者（双审第四轮 F5）：抖动完全依赖随机源，实测注入
+   * `random: () => 0` 时 5 路并发 waits 全相等、spread=0 ⇒ 同刻醒来再撞墙。
+   * 这里叠一个只依赖序号的小错峰（0/25/50…ms），保证随机源退化时仍有分散。
+   */
+  private rateLimitWaitSeq = 0
 
   constructor(private readonly options: FreecodeAdapterOptions = {}) {
     super()
@@ -634,9 +646,11 @@ export class FreecodeAdapter extends LlmAdapter {
     const remainingCooldown = Math.max(0, this.rateLimitCooldownUntil - now)
     const random = this.options.random ?? Math.random
     const jitter = Math.floor(random() * RATE_LIMIT_JITTER_MS)
+    // 共享冷却期内按等待序号叠加 0/25/50…ms 的确定性错峰（随机源退化为 0 时仍有 spread）。
+    const stagger = remainingCooldown > 0 ? (this.rateLimitWaitSeq++ % 8) * 25 : 0
     const waitMs = Math.min(
-      Math.max(base, remainingCooldown) + jitter,
-      RATE_LIMIT_MAX_WAIT_MS + RATE_LIMIT_JITTER_MS,
+      Math.max(base, remainingCooldown) + jitter + stagger,
+      RATE_LIMIT_MAX_WAIT_MS + RATE_LIMIT_JITTER_MS + 200,
     )
     this.rateLimitCooldownUntil = Math.max(this.rateLimitCooldownUntil, now + waitMs)
     return waitMs
@@ -794,6 +808,8 @@ export class FreecodeAdapter extends LlmAdapter {
     let failureText: string | undefined
     /** 本轮已用掉的重试次数（429 退避与 401 轮换**共用** {@link MAX_REQUEST_RETRIES} 预算）。 */
     let retriesUsed = 0
+    /** 最后一次 429 是否属于「并发 run 已满」一类（决定最终文案，第四轮 F5）。 */
+    let last429Retryable: boolean | undefined
     let lastWaitMs: number | undefined
     let lastSuggestedMs: number | undefined
     try {
@@ -812,7 +828,9 @@ export class FreecodeAdapter extends LlmAdapter {
           const retryAfterMs = retryAfterMsFromResponse(response.headers)
             ?? rateLimitResetMsFromResponse(response.headers)
           lastSuggestedMs = retryAfterMs
-          if (isRetryableFreecodeRateLimit(text, response.headers) && retriesUsed < MAX_REQUEST_RETRIES) {
+          const retryable = isRetryableFreecodeRateLimit(text, response.headers)
+          last429Retryable = retryable
+          if (retryable && retriesUsed < MAX_REQUEST_RETRIES) {
             retriesUsed += 1
             const waitMs = this.rateLimitWaitMs(retryAfterMs)
             lastWaitMs = waitMs
@@ -837,6 +855,8 @@ export class FreecodeAdapter extends LlmAdapter {
           }
           if (
             latest !== undefined
+            // ⚠️ 上游显式 `x-should-retry: false` 时不做轮换重试（第四轮 F5：401 原先不看它）。
+            && shouldRetryDirective(response.headers) !== false
             && (latest.baseURL !== config.baseURL || latest.apiKey !== config.apiKey)
             && retriesUsed < MAX_REQUEST_RETRIES
           ) {
@@ -879,7 +899,9 @@ export class FreecodeAdapter extends LlmAdapter {
         : response.status === 403
           ? '（官方桌面端拒绝了本次请求：请确认桌面端已登录、账号状态正常且当前网络可用；本插件不会绕过官方校验）'
           : response.status === 429
-            ? `（同一账号的并发 run 已满：稍等几秒再发；${formatFreecode429Hint(retriesUsed, lastWaitMs, lastSuggestedMs)}）`
+            ? (last429Retryable === true
+                ? `（同一账号的并发 run 已满：稍等几秒再发；${formatFreecode429Hint(retriesUsed, lastWaitMs, lastSuggestedMs)}）`
+                : `（上游返回 429 限流；${formatFreecode429Hint(retriesUsed, lastWaitMs, lastSuggestedMs)}）`)
             : ''
       throw new LlmError(
         `freecode: 官方桌面中继返回 HTTP ${response.status}${detail === '' ? '' : `：${detail}`}${hint}`,
@@ -941,55 +963,151 @@ function isErrorObject(value: unknown): value is AnyError {
     && typeof (value as AnyError).name === 'string'
 }
 
-/** 递归脱敏一个「错误值」：字符串直接替换；对象按 Error-like 重建，保留 name/code/stack。 */
-function redactErrorValue(
+/** 递归脱敏/拷贝的上限：cause 链或嵌套对象超过这个深度就截断（双审第四轮 F2）。 */
+const MAX_REDACT_DEPTH = 16
+
+/**
+ * 递归脱敏任意值（**普通对象 / 数组 / Error-like 都覆盖**）。
+ *
+ * 双审第四轮 F2：原实现只对 `message`/`cause` 求值 `changed`，key 落在自有字符串属性、
+ * 嵌套普通对象、cause 自身属性或 stack 时，会把**含明文的对象原样上抛**。这里改成
+ * 全量遍历：字符串替换；数组/普通对象递归拷贝（无变化时返回原引用）；Error 走
+ * {@link redactErrorValue}；循环引用与过深分别替换成占位串，避免无限递归/爆栈。
+ */
+function redactValueDeep(
   value: unknown,
   apiKey: string,
-  seen: Set<unknown> = new Set(),
+  seen: Set<unknown>,
+  depth: number,
 ): { value: unknown; changed: boolean } {
   if (typeof value === 'string') {
     const redacted = redactFreecodeSecrets(value, apiKey)
     return { value: redacted, changed: redacted !== value }
   }
-  if (!isErrorObject(value)) return { value, changed: false }
-  if (seen.has(value)) return { value: undefined, changed: true }
+  if (value === null || typeof value !== 'object') return { value, changed: false }
+  if (depth > MAX_REDACT_DEPTH) return { value: '[redacted: depth limit]', changed: true }
+  if (seen.has(value)) return { value: '[redacted: circular]', changed: true }
+  // Error-like 交给 redactErrorValue 处理（由它登记 seen，避免这里重复 add 后被判成循环引用）。
+  if (isErrorObject(value)) return redactErrorValue(value, apiKey, seen, depth)
   seen.add(value)
-  if (value instanceof LlmError) return rebuildLlmErrorRedacted(value, apiKey, seen)
-  const message = redactFreecodeSecrets(value.message, apiKey)
-  let changed = message !== value.message
-  let cause: { value: unknown; changed: boolean } | undefined
-  if (value.cause !== undefined) {
-    cause = redactErrorValue(value.cause, apiKey, seen)
-    changed = changed || cause.changed
+  if (Array.isArray(value)) {
+    let changed = false
+    const out = value.map((item) => {
+      const next = redactValueDeep(item, apiKey, seen, depth + 1)
+      changed = changed || next.changed
+      return next.value
+    })
+    return { value: changed ? out : value, changed }
+  }
+  let changed = false
+  const out: Record<string, unknown> = {}
+  for (const [key, child] of Object.entries(value)) {
+    const next = redactValueDeep(child, apiKey, seen, depth + 1)
+    changed = changed || next.changed
+    out[key] = next.value
   }
   if (!changed) return { value, changed: false }
-  const clone = new Error(message) as AnyError
-  clone.name = value.name
-  if (value.code !== undefined) clone.code = value.code
+  return { value: Object.assign(Object.create(Object.getPrototypeOf(value)), out), changed: true }
+}
+
+/** 按原类型（Error/TypeError/…）重建一个脱敏后的错误，保留 instanceof。 */
+function makeRedactedClone(original: AnyError, message: string): AnyError {
+  const ctor = (original as { constructor?: unknown }).constructor
+  if (typeof ctor === 'function' && ctor !== Error) {
+    try {
+      return new (ctor as new (text?: string) => AnyError)(message)
+    } catch {
+      // 构造函数签名不接受 message：退回普通 Error（name 仍会保留）。
+    }
+  }
+  return new Error(message) as AnyError
+}
+
+/**
+ * 递归脱敏一个「错误值」：字符串直接替换；Error 重建并保留 name/code/stack/cause 与
+ * **全部自有属性**（字符串与嵌套结构都过一遍脱敏）。
+ *
+ * 双审第四轮 F2：`changed` 必须覆盖 message + stack + name + code + cause + 所有自有
+ * 属性；任一含密钥就重建，否则返回原对象（零改动）。
+ */
+function redactErrorValue(
+  value: unknown,
+  apiKey: string,
+  seen: Set<unknown> = new Set(),
+  depth = 0,
+): { value: unknown; changed: boolean } {
+  if (typeof value === 'string') {
+    const redacted = redactFreecodeSecrets(value, apiKey)
+    return { value: redacted, changed: redacted !== value }
+  }
+  if (!isErrorObject(value)) return redactValueDeep(value, apiKey, seen, depth)
+  if (depth > MAX_REDACT_DEPTH) return { value: '[redacted: depth limit]', changed: true }
+  if (seen.has(value)) return { value: '[redacted: circular]', changed: true }
+  seen.add(value)
+  if (value instanceof LlmError) return rebuildLlmErrorRedacted(value, apiKey, seen, depth)
+  const message = redactFreecodeSecrets(value.message, apiKey)
+  let changed = message !== value.message
+  const name = typeof value.name === 'string' ? redactFreecodeSecrets(value.name, apiKey) : value.name
+  changed = changed || name !== value.name
+  const stack = typeof value.stack === 'string' ? redactFreecodeSecrets(value.stack, apiKey) : value.stack
+  changed = changed || stack !== value.stack
+  let cause: { value: unknown; changed: boolean } | undefined
+  if (value.cause !== undefined) {
+    cause = redactValueDeep(value.cause, apiKey, seen, depth + 1)
+    changed = changed || cause.changed
+  }
+  let code = value.code
+  if (typeof code === 'string') {
+    const redacted = redactFreecodeSecrets(code, apiKey)
+    changed = changed || redacted !== code
+    code = redacted
+  }
+  const extras: Array<[string, unknown]> = []
   for (const key of Object.keys(value)) {
     if (key === 'message' || key === 'stack' || key === 'cause' || key === 'name' || key === 'code') continue
-    const prop = value[key]
-    clone[key] = typeof prop === 'string' ? redactFreecodeSecrets(prop, apiKey) : prop
+    const next = redactValueDeep(value[key], apiKey, seen, depth + 1)
+    changed = changed || next.changed
+    extras.push([key, next.value])
   }
+  if (!changed) return { value, changed: false }
+  const clone = makeRedactedClone(value, message)
+  clone.name = name
+  if (code !== undefined) clone.code = code
+  for (const [key, child] of extras) clone[key] = child
   if (cause !== undefined && cause.value !== undefined) clone.cause = cause.value
-  if (value.stack !== undefined) clone.stack = redactFreecodeSecrets(value.stack, apiKey)
+  if (stack !== undefined) clone.stack = stack
   return { value: clone, changed: true }
 }
 
 /**
  * 重建脱敏后的 `LlmError`：保留 failure 里的全部字段（含 `offloadImages`）、脱敏后的
- * cause 链与**原 stack 的帧**（栈首行的明文同样被抹掉）。
+ * cause 链、**原 stack 的帧**（栈首行的明文同样被抹掉）以及**全部额外自有属性**
+ * （双审第四轮 F2：原实现重建时把 `extra/meta/retryable` 等自有属性一起丢了）。
  */
 function rebuildLlmErrorRedacted(
   error: LlmError,
   apiKey: string,
   seen: Set<unknown> = new Set(),
+  depth = 0,
 ): { value: LlmError; changed: boolean } {
   const message = redactFreecodeSecrets(error.message, apiKey)
-  const cause = error.cause === undefined ? undefined : redactErrorValue(error.cause, apiKey, seen)
-  const changed = message !== error.message || (cause?.changed ?? false)
-  if (!changed) return { value: error, changed: false }
+  let changed = message !== error.message
+  const stack = error.stack === undefined ? undefined : redactFreecodeSecrets(error.stack, apiKey)
+  changed = changed || stack !== error.stack
+  let cause: { value: unknown; changed: boolean } | undefined
+  if (error.cause !== undefined) {
+    cause = redactValueDeep(error.cause, apiKey, seen, depth + 1)
+    changed = changed || cause.changed
+  }
   const failure = error.failure
+  const extras: Array<[string, unknown]> = []
+  for (const key of Object.keys(error)) {
+    if (key === 'message' || key === 'stack' || key === 'cause' || key === 'name' || key === 'code' || key === 'failure') continue
+    const next = redactValueDeep((error as unknown as Record<string, unknown>)[key], apiKey, seen, depth + 1)
+    changed = changed || next.changed
+    extras.push([key, next.value])
+  }
+  if (!changed) return { value: error, changed: false }
   const rebuilt = new LlmError(message, failure.code, {
     ...(failure.status === undefined ? {} : { status: failure.status }),
     ...(failure.providerRetryAfterMs === undefined ? {} : { providerRetryAfterMs: failure.providerRetryAfterMs }),
@@ -998,7 +1116,8 @@ function rebuildLlmErrorRedacted(
     ...(cause !== undefined && cause.value !== undefined ? { cause: cause.value } : {}),
   })
   // ⚠️ 原 stack 首行含明文 message，整串过一遍脱敏再赋回（保留原帧，不重置到包装层）。
-  if (error.stack !== undefined) rebuilt.stack = redactFreecodeSecrets(error.stack, apiKey)
+  if (stack !== undefined) rebuilt.stack = stack
+  for (const [key, child] of extras) (rebuilt as unknown as Record<string, unknown>)[key] = child
   return { value: rebuilt, changed: true }
 }
 
@@ -1009,10 +1128,7 @@ export async function* redactFreecodeStreamErrors(
   try {
     yield* chunks
   } catch (error) {
-    if (error instanceof LlmError) {
-      const rebuilt = rebuildLlmErrorRedacted(error, apiKey)
-      throw rebuilt.changed ? rebuilt.value : error
-    }
+    if (!isErrorObject(error)) throw error
     const rebuilt = redactErrorValue(error, apiKey)
     throw rebuilt.changed ? rebuilt.value : error
   }

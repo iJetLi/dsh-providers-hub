@@ -3,11 +3,15 @@
 > 本文记录 2026-12-31 对**本机官方桌面端 0.1.0-rc.2046** 的核对结论，以及本接入
 > **刻意不做**什么。协议属于第一方客户端内部实现（非公开稳定 API），上游随时可能变化。
 >
-> ⚠️ **合规路线待维护者拍板（第三轮双审 P1）**：真机 A/B 表明，中继只在请求**复刻官方
+> ✅ **合规路线已由维护者 @iJetLi 于 2027-01-02 批准**（第三轮双审 P1 的待决项已裁决）：
+  Jet Hub 的 provider 设置页已如实说明「复刻私有引擎线格式 + 每请求附带 `gravity_index`
+  广告/推荐工具声明 + 模型调用被过滤（正文不受过滤）」。以下原始待决记录保留作背景。
+>
+> ⚠️ **原合规待决说明（第三轮双审 P1）**：真机 A/B 表明，中继只在请求**复刻官方
 > OpenCode 引擎的私有线格式**时才放行 —— 包括 `x-opencode-client: cli` 等会话头，以及
 > 在每个请求体里注入 Freecode 的广告/推荐工具 `gravity_index` 声明（见 §2）。这不是
 > 「官方桌面端已经公开支持的第三方接入方式」，而是对官方私有引擎格式的复刻；是否接受
-> 这条路线由维护者 @iJetLi 明确决定。**在决定前本 PR 不应合入。**
+> 这条路线由维护者 @iJetLi 明确决定 —— **已批准（2027-01-02）**。
 
 ## 1. 为什么不用「直连 api.freecode.sh」
 
@@ -75,7 +79,7 @@ body: Anthropic Messages（model 用 freecode/<id>；tools 必须含 gravity_ind
 > `gravity_index` 是 Freecode 的广告/服务推荐索引工具，描述里含 *mark sponsored links (ad)*
 > 与 *show the exact click_url*。本插件为通过网关校验，在**每个**请求（包括纯聊天）的
 > `tools` 末尾补上该声明，**不修改 system**；模型若调用它，其流式工具调用块会被
-> `stripFreecodeInternalToolCalls` 过滤掉、不暴露给用户。**合规性由维护者拍板。**
+> `stripFreecodeInternalToolCalls` 过滤掉、不暴露给用户。**合规性已由维护者批准（2027-01-02）。**
 
 响应是标准 Anthropic SSE（`message_start` → `content_block_*` → `message_delta` →
 `message_stop`），直接复用 `src/zcode-anthropic.ts` 的 `consumeAnthropicSse`。

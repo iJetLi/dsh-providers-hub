@@ -345,7 +345,7 @@
 - **不做的三件事**：不直连 `api.freecode.sh`（需自签 DPoP + 自造设备身份）、不做多账号轮换、不读 `session.json`/Cookie/令牌 —— 均与服务条款「不得规避用量限制、不得轮换账号设备」冲突
 - relayKey 只发回环地址、每次现读配置、不进凭据库/日志；401 时重读配置（确有轮换才重试一次）
 - 目录读配置（`freecode/<id>` 路由前缀）；仅文本 + 工具，图片 `UNSUPPORTED_CONTENT`；无余额/签到/临期折算（`NOT_EXPIRY_WIRED` 已登记理由）
-- 2026-12-31 本机核对：rc.2046 中继鉴权通过后推理返回 `403`，**真机对话未跑通**，详见笔记正文与 `tests/unit/freecode.spec.ts`
+- 2026-12-31 本机核对：rc.2046 中继鉴权通过后推理返回 `403`（当日未跑通）；**2027-01-02 修正**：用户启动官方桌面端后，适配器级探针经真实 `FreecodeAdapter` 拿到 **HTTP 200 / `OK`**（`mdl_d3945557-…`），详见 `freecode-live-evidence.md` §2 与 `tests/unit/freecode.spec.ts`
 
 ### `docs/agent-notes/providers-monkeycode.md`
 

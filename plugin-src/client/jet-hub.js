@@ -7140,7 +7140,9 @@ function ProviderPanel({
       setProbeNotice({
         tone: 'ok',
         text: 'Freecode 必须在本机安装并运行官方 Freecode 桌面端且完成登录，无需在 Jet Hub 新建账号或填写 API Key。本插件只复用桌面端在 127.0.0.1 上的本地中继；桌面端运行后模型会自动出现在选择器中，不支持跨机器/远程调用。',
-        details: [],
+        details: [
+          '本渠道复刻官方桌面引擎的请求格式（含其私有会话头等线格式）。为通过官方中继的网关校验，每个请求都会附带 Freecode 官方广告/推荐工具 gravity_index 的工具声明；模型若调用它，本插件会把该调用从流里过滤、不展示给用户（正文不受过滤）。该路线已由维护者批准（2027-01-02）。',
+        ],
       });
       return;
     }
@@ -9257,7 +9259,9 @@ function ProviderPanel({
                       React.createElement('p', null,
                         'Freecode 不需要在 Jet Hub 添加账号或填写 API Key。请先在本机安装官方 Freecode 桌面端，启动并完成登录，Freecode 模型会自动出现在模型选择器中。'),
                       React.createElement('p', { className: 'dim-jh-hint' },
-                        '本插件只读取桌面端生成的本地中继配置（127.0.0.1），不读取 Cookie / session.json；桌面端和 Jet Hub 必须在同一台机器上，不支持跨机器或远程直连。'))
+                        '本插件只读取桌面端生成的本地中继配置（127.0.0.1），不读取 Cookie / session.json；桌面端和 Jet Hub 必须在同一台机器上，不支持跨机器或远程直连。'),
+                      React.createElement('p', { className: 'dim-jh-hint' },
+                        '本渠道复刻官方桌面引擎的请求格式（私有线格式）。为通过官方中继的网关校验，每个请求都会附带 Freecode 官方广告/推荐工具 gravity_index 的工具声明；模型若调用它，本插件会把该调用从流里过滤、不展示给用户（正文不受过滤）。该路线已由维护者批准（2027-01-02）。'))
                 : React.createElement('div', null,
                     React.createElement('p', null, '尚未配置账号'),
                     React.createElement('p', null, '点击"+ 新建账号"进行浏览器登录。')))

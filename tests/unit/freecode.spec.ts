@@ -862,7 +862,7 @@ describe('Freecode 适配器', () => {
 
   /**
    * ★★ **双审第二轮 P2**：401 body 读取原先无上限、无超时、吞 AbortError。
-   * 这里验证：超大 401 body 被截断到 64KiB 以内（不会把整条读进内存）。
+   * 这里验证：超大 401 body 读体有上限（1MiB），最终文案只取摘要。
    */
   it('★ 401 超大响应体只读前 64KiB（双审 P2：原实现把 256MB 全读进内存）', async () => {
     const huge = 'x'.repeat(200_000)
@@ -881,7 +881,7 @@ describe('Freecode 适配器', () => {
     }).rejects.toSatisfy((error: unknown) => {
       const message = (error as Error).message
       // 非 JSON 的 200k 原文只回摘要（≤500 字符）⇒ 最终文案很短；读体上限由
-      // 「64KiB 头尾保留」用例单独锁死。
+      // 「读满 1MiB 预算」用例单独锁死。
       expect(message.length).toBeLessThan(2_000)
       expect(message).toContain('HTTP 401')
       return true
@@ -1346,10 +1346,11 @@ describe('Freecode 适配器', () => {
      * ⚠️ 跑的是 `lib/` 编译产物（真实运行路径）；`lib` 未构建时 skip（与仓库既有
      * `lib` 产物测试同规）。
      */
-    it('★★ 裸子进程里 sleepAbortable 必须真正等待并 settle（unref() 回归会红）', () => {
+    it.skipIf(!existsSync(resolvePath(dirname(fileURLToPath(import.meta.url)), '../../lib/freecode-adapter.js')))('★★ 裸子进程里 sleepAbortable 必须真正等待并 settle（unref() 回归会红）', () => {
       const here = dirname(fileURLToPath(import.meta.url))
       const lib = resolvePath(here, '../../lib/freecode-adapter.js')
-      if (!existsSync(lib)) return // lib 未构建 ⇒ skip（不假绿：CI 会先 build）
+      // lib 未构建时用 `it.skipIf` **显式 skip**（第四轮 P3：原 `if (!existsSync) return`
+      // 会被计为 passed，等于「静默绿」，看不出这条守卫根本没跑）。
       const script = `import { sleepAbortable } from ${JSON.stringify('file:///' + lib.replaceAll('\\\\', '/'))}; const t = Date.now(); await sleepAbortable(150); console.log('done', Date.now() - t);`
       const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
         encoding: 'utf8',
@@ -1404,13 +1405,17 @@ describe('Freecode 适配器', () => {
       }
     })
 
-    it('★★ 64KiB 截断保留尾部：位于 100KB 之后的 message/code 仍能被提取', async () => {
+    it('★★ 读到的整段都返回：位于 100KB 之后、以及「中段」的 message/code 都能被提取（第四轮 F3）', async () => {
       const padding = 'x'.repeat(100_000)
-      const body = `{"error":{"padding":"${padding}","message":"tail-visible-msg","code":"tail_code"}}`
-      const text = await readErrorBodyLimited(new Response(body, { status: 401, headers: { 'content-type': 'application/json' } }))
-      expect(text.length).toBeLessThanOrEqual(64 * 1024)
-      expect(text.length).toBeGreaterThan(60_000)
-      expect(freecodeRelayErrorDetail(text)).toBe('tail-visible-msg [tail_code]')
+      const tailBody = `{"error":{"padding":"${padding}","message":"tail-visible-msg","code":"tail_code"}}`
+      const tailText = await readErrorBodyLimited(new Response(tailBody, { status: 401, headers: { 'content-type': 'application/json' } }))
+      // 不再只留头尾各 32KiB：预算内的整段都返回，但不会超过 1MiB 读取预算。
+      expect(tailText.length).toBeLessThanOrEqual(1024 * 1024)
+      expect(freecodeRelayErrorDetail(tailText)).toBe('tail-visible-msg [tail_code]')
+      // 中段形态：JSON 前后都有大量填充（旧实现头尾各 32KiB 时这里整条丢失）。
+      const middleBody = `{"error":{"padding":"${'x'.repeat(100_000)}","message":"middle-visible-msg","code":"middle_code"}}${'y'.repeat(35_000)}`
+      const middleText = await readErrorBodyLimited(new Response(middleBody, { status: 401, headers: { 'content-type': 'application/json' } }))
+      expect(freecodeRelayErrorDetail(middleText)).toBe('middle-visible-msg [middle_code]')
     })
 
     it('★ 401 响应体 >64KiB：错误文案仍带尾部 message/code（走完整 stream 路径）', async () => {
@@ -1442,8 +1447,201 @@ describe('Freecode 适配器', () => {
         cancel() { cancelled = true },
       })
       const text = await readErrorBodyLimited(new Response(stream, { status: 401, headers: { 'content-type': 'application/json' } }))
-      expect(text.length).toBeLessThanOrEqual(64 * 1024)
+      expect(text.length).toBeLessThanOrEqual(1024 * 1024)
       expect(cancelled, '达到 1MiB 读取预算后必须取消剩余流').toBe(true)
     })
+  })
+})
+
+/**
+ * ★★ **双审第四轮 F1**：脱敏不能依赖「整串形态枚举」——上游可能只把**某一个**字符
+ * 写成 `\u002B`、`&#43;`、`&plus;`、`=2B`，或把单个 `%` 多重 URL-encode。这里逐格锁死。
+ */
+describe('redactFreecodeSecrets：编码形态（双审第四轮 F1）', () => {
+  const key = 'relay+Key/Secret=='
+  it.each([
+    ['字面 \\u002B（只转义一个符号）', 'bad relay\\u002BKey/Secret== end'],
+    ['字面 \\u0072（只转义首字母）', 'bad \\u0072elay+Key/Secret== end'],
+    ['HTML 十进制实体', 'bad relay&#43;Key&#47;Secret&#61;&#61; end'],
+    ['HTML 十六进制实体', 'bad relay&#x2B;Key&#x2F;Secret&#x3D;&#x3D; end'],
+    ['HTML 命名实体', 'bad relay&plus;Key&sol;Secret&equals;&equals; end'],
+    ['quoted-printable', 'bad relay=2BKey=2FSecret=3D=3D end'],
+    ['三重 URL-encode', 'bad relay%25252BKey%25252FSecret%25253D%25253D end'],
+  ])('%s ⇒ 整串替换为 [redacted]', (_name, text) => {
+    expect(redactFreecodeSecrets(text, key)).toBe('bad [redacted] end')
+  })
+
+  it('401 错误文案里 HTML 实体形态的 key 也被脱敏（出网点，不只纯函数）', async () => {
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig({ apiKey: key }),
+      fetchImpl: async () => new Response('bad relay&#43;Key&#47;Secret&#61;&#61; end', {
+        status: 401,
+        headers: { 'content-type': 'text/plain' },
+      }),
+    })
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    }).rejects.toSatisfy((error: unknown) => {
+      const message = (error as Error).message
+      expect(message).toContain('[redacted]')
+      expect(message).not.toContain('relay&')
+      expect(message).not.toContain('Key')
+      return true
+    })
+  })
+})
+
+/**
+ * ★★ **双审第四轮 F2**：重建脱敏的 `changed` 只看 `message`/`cause` 时，key 落在
+ * 自有字符串属性 / 嵌套普通对象 / cause 自身属性 / stack 上会把**原对象（含明文）直接上抛**；
+ * 重建还会丢掉 `extra/meta` 这类额外自有属性。这里逐格锁死。
+ */
+describe('流内错误重建：自有属性、嵌套与 cause（双审第四轮 F2）', () => {
+  const key = 'relay+Key/Secret=='
+
+  async function thrownFrom(error: unknown): Promise<unknown> {
+    async function* failing(): AsyncIterable<never> { throw error }
+    try {
+      for await (const _chunk of redactFreecodeStreamErrors(failing(), key)) { /* consume */ }
+    } catch (caught) {
+      return caught
+    }
+    throw new Error('预期抛错')
+  }
+
+  it('key 只在自有字符串属性里 ⇒ 重建并脱敏，不再原样上抛', async () => {
+    const original = Object.assign(new Error('clean message'), { detail: `secret ${key}` })
+    const rebuilt = await thrownFrom(original) as Error & { detail?: string }
+    expect(rebuilt).not.toBe(original)
+    expect(rebuilt.detail).toContain('[redacted]')
+    expect(rebuilt.detail).not.toContain(key)
+  })
+
+  it('key 在嵌套普通对象 / 数组属性里 ⇒ 递归脱敏', async () => {
+    const original = Object.assign(new Error('clean'), {
+      info: { nested: `secret ${key}`, list: ['ok', `also ${key}`] },
+    })
+    const rebuilt = await thrownFrom(original) as Error & { info?: { nested?: string; list?: string[] } }
+    expect(rebuilt.info?.nested).toContain('[redacted]')
+    expect(rebuilt.info?.nested).not.toContain(key)
+    expect(rebuilt.info?.list?.[1]).toContain('[redacted]')
+    expect(rebuilt.info?.list?.[1]).not.toContain(key)
+  })
+
+  it('cause 自身属性含 key ⇒ cause 被递归脱敏（不挂回未脱敏原 cause）', async () => {
+    const cause = Object.assign(new Error('clean cause'), { detail: `secret ${key}` })
+    const original = Object.assign(new Error(`boom ${key}`), { cause })
+    const rebuilt = await thrownFrom(original) as Error & { cause?: Error & { detail?: string } }
+    expect(rebuilt.cause).not.toBe(cause)
+    expect(rebuilt.cause?.detail).toContain('[redacted]')
+    expect(rebuilt.cause?.detail).not.toContain(key)
+  })
+
+  it('LlmError 重建保留额外自有属性（extra/meta 不再丢）', async () => {
+    const original = new LlmError(`boom ${key}`, 'SERVER', { status: 500 })
+    ;(original as unknown as Record<string, unknown>)['extra'] = 'keep-me'
+    ;(original as unknown as Record<string, unknown>)['meta'] = { retryable: false }
+    const rebuilt = await thrownFrom(original) as LlmError & { extra?: string; meta?: { retryable?: boolean } }
+    expect(rebuilt.message).not.toContain(key)
+    expect(rebuilt.extra).toBe('keep-me')
+    expect(rebuilt.meta).toEqual({ retryable: false })
+  })
+
+  it('key 只在 stack 里 ⇒ 也会被抹掉（changed 覆盖 stack）', async () => {
+    const original = new Error('clean message')
+    original.stack = `Error: clean message\n    at framesite (${key})`
+    const rebuilt = await thrownFrom(original) as Error
+    expect(rebuilt.stack).not.toContain(key)
+    expect(rebuilt.stack).toContain('at framesite')
+  })
+})
+
+/**
+ * ★★ **双审第四轮 F5**：429 判定不能只认「出现并发」；非并发 429 文案不得说「并发 run 已满」；
+ * 401 轮换也要尊重 `x-should-retry: false`；`x-ratelimit-reset` 13 位毫秒不能当秒再夹 15s；
+ * 随机源退化为 0 时并发重试仍要有错峰。
+ */
+describe('429 判定与文案（双审第四轮 F5）', () => {
+  const textSse = 'event: message_start\ndata: {"type":"message_start","message":{"id":"m","usage":{"input_tokens":1}}}\n\nevent: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\nevent: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n'
+
+  it('否定句 / 中文非并发 不再被判成可重试', () => {
+    const headers = new Headers()
+    expect(isRetryableFreecodeRateLimit('not all runs are busy today', headers)).toBe(false)
+    expect(isRetryableFreecodeRateLimit('额度耗尽（非并发场景）', headers)).toBe(false)
+    expect(isRetryableFreecodeRateLimit('All runs are busy.', headers)).toBe(true)
+    expect(isRetryableFreecodeRateLimit('并发已满，请稍后', headers)).toBe(true)
+  })
+
+  it('x-ratelimit-reset 的 13 位 epoch 毫秒按毫秒解析（不再 ×1000 被夹 15s）', () => {
+    const now = 1_700_000_000_000
+    expect(rateLimitResetMsFromResponse(new Headers({ 'x-ratelimit-reset': String(now + 3_000) }), now)).toBe(3_000)
+    expect(rateLimitResetMsFromResponse(new Headers({ 'x-ratelimit-reset': '2' }))).toBe(2_000)
+  })
+
+  it('额度耗尽类 429：不重试，且文案不写「并发 run 已满」', async () => {
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig(),
+      fetchImpl: async () => new Response('{"error":{"message":"quota exhausted"}}', {
+        status: 429,
+        headers: { 'content-type': 'application/json', 'retry-after': '1' },
+      }),
+    })
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    }).rejects.toSatisfy((error: unknown) => {
+      const message = (error as Error).message
+      expect(message).toContain('HTTP 429')
+      expect(message).toContain('上游返回 429 限流')
+      expect(message).not.toContain('并发 run 已满')
+      return true
+    })
+  })
+
+  it('401 带 x-should-retry:false 时不做轮换重试（即使配置确实变了）', async () => {
+    let calls = 0
+    let configCalls = 0
+    const adapter = new FreecodeAdapter({
+      readConfig: () => {
+        configCalls += 1
+        return makeConfig({ apiKey: configCalls === 1 ? 'k1' : 'k2' })
+      },
+      fetchImpl: async () => {
+        calls += 1
+        return new Response('{"error":{"message":"unauthorized"}}', {
+          status: 401,
+          headers: { 'content-type': 'application/json', 'x-should-retry': 'false' },
+        })
+      },
+    })
+    await expect(async () => {
+      for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    }).rejects.toSatisfy(() => true)
+    expect(calls, 'x-should-retry:false 时 401 不得重发').toBe(1)
+  })
+
+  it('随机源恒 0 时并发 429 仍按序号错峰（spread > 0）', async () => {
+    const waits: number[] = []
+    let inflight = 0
+    const adapter = new FreecodeAdapter({
+      readConfig: () => makeConfig(),
+      sleep: async (ms) => { waits.push(ms) },
+      random: () => 0,
+      fetchImpl: async () => {
+        inflight += 1
+        // 前 3 次并发请求各回一次 busy 429，之后正常。
+        return inflight <= 3
+          ? new Response('{"error":{"message":"All runs are busy."}}', {
+            status: 429,
+            headers: { 'content-type': 'application/json', 'retry-after': '1' },
+          })
+          : new Response(textSse, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      },
+    })
+    const consume = async (): Promise<void> => {
+      for await (const _chunk of adapter.stream({ provider: 'freecode', model: 'free', messages: [{ role: 'user', content: 'x' }] } as never)) { /* consume */ }
+    }
+    await Promise.all([consume(), consume(), consume()])
+    expect(waits.length).toBeGreaterThanOrEqual(3)
+    expect(new Set(waits).size, 'random=0 时仍应有不同等待（序号错峰）').toBeGreaterThan(1)
   })
 })

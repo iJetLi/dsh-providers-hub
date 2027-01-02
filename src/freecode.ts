@@ -117,66 +117,121 @@ export function isFreecodeLoopbackRelayUrl(raw: string): boolean {
  * `+ / = _ -` 等正则元字符（如 `relay+Key/Secret==`）。
  */
 export function redactFreecodeSecrets(text: string, apiKey?: string): string {
-  let out = text.replace(/\bBearer\s+([A-Za-z0-9._~+/=%-]+)/gi, (match, token: string) =>
+  // 容错：调用方都传字符串；替身/异常路径可能给出非字符串（双审第四轮低危）。
+  const source = typeof text === 'string' ? text : String(text)
+  let out = source.replace(/\bBearer\s+([A-Za-z0-9._~+/=%-]+)/gi, (match, token: string) =>
     token.length >= 8 && /[0-9._~+/=%-]/.test(token) && /[A-Za-z]/.test(token) ? 'Bearer [redacted]' : match)
   const key = apiKey?.trim()
-  if (key !== undefined && key.length > 0) {
-    const forms = new Set<string>()
-    const addForm = (value: string): void => {
-      if (value.length >= 4) forms.add(value)
-    }
-    addForm(key)
-    try {
-      /**
-       * JSON 转义形态（双审第三轮 P1）：
-       * 上游可能把 `+ / =` 等写成 `\u002B`（JSON.stringify 本身不转义这些，
-       * 所以不能只加 JSON.stringify 的结果）。这里补三种：
-       * - 标准 JSON 转义（引号、控制字符等）；
-       * - **全量** `\uXXXX`；
-       * - 字母数字保留、其余 `\uXXXX` 的混合形态（`relay\u002Dkey`）。
-       * 大小写由下面的 `i` 标志覆盖。
-       */
-      addForm(JSON.stringify(key).slice(1, -1))
-      addForm(key.split('').map((ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''))
-      addForm(key.split('').map((ch) => (
-        /[A-Za-z0-9]/.test(ch) ? ch : `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`
-      )).join(''))
-    } catch {
-      // ignore
-    }
-    try {
-      const once = encodeURIComponent(key)
-      addForm(once)
-      addForm(encodeURIComponent(once))
-    } catch {
-      // 极少数孤立代理项会抛错 ⇒ 只用原样。
-    }
-    try {
-      const b64 = Buffer.from(key, 'utf8').toString('base64')
-      addForm(b64)
-      addForm(b64.replace(/=+$/, ''))
-      const b64url = Buffer.from(key, 'utf8').toString('base64url')
-      addForm(b64url)
-      addForm(b64url.replace(/=+$/, ''))
-    } catch {
-      // ignore
-    }
-    // 长形态优先，避免无 padding 的 base64url 被带 padding 的 base64 前缀先替换掉一半。
-    for (const form of [...forms].sort((a, b) => b.length - a.length)) {
-      // 含正则元字符的 key 必须 escape；`i` 让它大小写不敏感。
-      out = out.replace(new RegExp(escapeRegExp(form), 'gi'), '[redacted]')
-    }
+  if (key === undefined || key.length === 0) return out
+  const forms = new Set<string>()
+  const addForm = (value: string): void => {
+    if (value.length >= 4) forms.add(value)
+  }
+  addForm(key)
+  try {
     /**
-     * 被换行/制表符（实际字符或字面 `\n` `\t`）拆开的 key（双审第三轮 P1）：
-     * 在 key 的每两个字符之间允许空白/转义空白。须放在字面量替换之后，
-     * 且只在确实拼成 key 时才命中。
+     * JSON 转义形态（双审第三轮 P1）：
+     * 上游可能把 `+ / =` 等写成 `\u002B`（JSON.stringify 本身不转义这些，
+     * 所以不能只加 JSON.stringify 的结果）。这里补三种：
+     * - 标准 JSON 转义（引号、控制字符等）；
+     * - **全量** `\uXXXX`；
+     * - 字母数字保留、其余 `\uXXXX` 的混合形态（`relay\u002Dkey`）。
+     * 大小写由下面的 `i` 标志覆盖。
      */
-    const splitPattern = key.split('').map((ch) => escapeRegExp(ch)).join('(?:\\s|\\\\[nrt])*')
-    if (key.length >= 4 && splitPattern !== '') {
-      out = out.replace(new RegExp(splitPattern, 'gi'), '[redacted]')
-    }
+    addForm(JSON.stringify(key).slice(1, -1))
+    addForm(Array.from(key).map((ch) => `\\u${(ch.codePointAt(0) ?? 0).toString(16).padStart(4, '0')}`).join(''))
+    addForm(Array.from(key).map((ch) => (
+      /[A-Za-z0-9]/.test(ch) ? ch : `\\u${(ch.codePointAt(0) ?? 0).toString(16).padStart(4, '0')}`
+    )).join(''))
+  } catch {
+    // ignore
+  }
+  try {
+    const once = encodeURIComponent(key)
+    addForm(once)
+    addForm(encodeURIComponent(once))
+  } catch {
+    // 极少数孤立代理项会抛错 ⇒ 只用原样。
+  }
+  try {
+    const b64 = Buffer.from(key, 'utf8').toString('base64')
+    addForm(b64)
+    addForm(b64.replace(/=+$/, ''))
+    const b64url = Buffer.from(key, 'utf8').toString('base64url')
+    addForm(b64url)
+    addForm(b64url.replace(/=+$/, ''))
+  } catch {
+    // ignore
+  }
+  // 长形态优先，避免无 padding 的 base64url 被带 padding 的 base64 前缀先替换掉一半。
+  for (const form of [...forms].sort((a, b) => b.length - a.length)) {
+    // 含正则元字符的 key 必须 escape；`i` 让它大小写不敏感。
+    out = out.replace(new RegExp(escapeRegExp(form), 'gi'), '[redacted]')
+  }
+  /**
+   * ★★ **逐字符「任意编码形态」宽松匹配**（双审第四轮 F1）：
+   * 上游可能只把**某一个**字符写成 `\u002B`、`&#43;`、`=2B`、`&plus;`，或把单个 `%`
+   * 多重 URL-encode（`%25252B`），上面「整串形态」枚举必然漏。这里把 key 拆成
+   * 字符，每个字符允许「字面量 / `\uXXXX` / HTML 数字或命名实体 / 多层 `%XX` /
+   * quoted-printable `=XX`」中的任意一种；字符之间仍允许空白或字面 `\n`/`\t`。
+   */
+  const chars = Array.from(key)
+  if (chars.length >= 4) {
+    const pattern = chars
+      .map((ch) => `(?:${encodedCharAlternatives(ch).join('|')})`)
+      .join('(?:\\s|\\\\[nrt])*')
+    out = out.replace(new RegExp(pattern, 'gi'), '[redacted]')
   }
   return out
+}
+
+/** HTML 命名实体（只挑与 key 字符集相关的常见项；其余走数字实体）。 */
+const HTML_NAMED_ENTITIES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  '+': ['plus'],
+  '=': ['equals'],
+  '/': ['sol'],
+  '&': ['amp'],
+  '"': ['quot'],
+  "'": ['apos'],
+  '<': ['lt'],
+  '>': ['gt'],
+  ' ': ['nbsp'],
+})
+
+/**
+ * 单个字符可能在上游错误体里出现的全部编码形态（用作正则分支）。
+ *
+ * 覆盖：字面量、`\uXXXX`、HTML 数字实体（十进制/十六进制，分号可选）、HTML 命名实体、
+ * 多层 URL-encode（`(?:%25)*%XX`，按 UTF-8 逐字节）、quoted-printable（`=XX`）。
+ */
+function encodedCharAlternatives(ch: string): string[] {
+  /**
+   * ⚠️ **长形态必须排在字面量之前**：正则分支是「先匹配先赢」——若字面量在前，
+   * `=3D` 会被字面 `=` 先吃掉一半（实测残留 `3D`），`&#x2B;` 也会被拆开。
+   */
+  const parts: string[] = []
+  const code = ch.codePointAt(0) ?? 0
+  const hex = code.toString(16).padStart(4, '0')
+  // JSON/JS `\\uXXXX`（hex 字母大小写由正则的 `i` 覆盖）。
+  parts.push(`\\\\u${hex}`)
+  // HTML 数字实体：`&#43;` / `&#x2B;`，零填充与前缀 X 都容忍。
+  parts.push(`&#0*${code};?`)
+  // HTML 十六进制实体**不带前导零**（`&#x2B;`，不是 `&#x00002B;`）——用未填充的 hex。
+  parts.push(`&#[xX]0*${code.toString(16)};?`)
+  for (const name of HTML_NAMED_ENTITIES[ch] ?? []) parts.push(`&${name};`)
+  /**
+   * URL-encode（可多层嵌套）与 quoted-printable：按 UTF-8 字节逐字节允许。
+   *
+   * 反复编码 `%2B` 的形态是 `%` + `25`×(n-1) + `2B`（`%2B` → `%252B` → `%25252B`），
+   * 即 `%(?:25)*XX`，**不是** `(?:%25)*%XX`（后者会把 `%252B` 判成不匹配）。
+   */
+  for (const byte of Buffer.from(ch, 'utf8')) {
+    const byteHex = byte.toString(16).padStart(2, '0').toUpperCase()
+    parts.push(`%(?:25)*${byteHex}`)
+    parts.push(`=${byteHex}`)
+  }
+  parts.push(escapeRegExp(ch))
+  return parts
 }
 
 /** 把字符串里的正则元字符转义（用于把任意 key 当字面量模式）。 */
