@@ -170,6 +170,19 @@ x-freecode-request-id: mdl_…
 | 临期折算 | 见上：没有合规数据源 ⇒ 不进 `WIRED_EXPIRY_PROVIDERS` |
 | 把 `gravity_index` 功能暴露给用户 | 它只是网关校验的通行证；模型若调用它，输出会被 `stripFreecodeInternalToolCalls` 过滤掉 |
 
+### 插件内使用说明（设置页空态，2027-01-02 补）
+
+Freecode 在 Jet Hub 里**永远没有账号**，设置页账号列表恒为空态。通用空态写的是
+「点击『+ 新建账号』进行浏览器登录」，对 Freecode 完全不适用，因此插件内已给专属说明
+（`plugin-src/client/jet-hub.js` 空态分支 + 点击「新建账号」后的提示）：
+
+- 必须**在本机安装官方 Freecode 桌面端，并保持运行与已登录**；
+- 不需要在 Jet Hub 添加账号或填写 API Key；
+- 本插件只读取桌面端在 `127.0.0.1` 上的本地中继配置，不读取 `Cookie` / `session.json`；
+- 桌面端和 Jet Hub 必须在同一台机器上，**不支持跨机器或远程直连**；
+- 桌面端运行后，Freecode 模型会自动出现在模型选择器中；点击「新建账号」只显示说明，
+  不调用 `account.create`，不产生幽灵账号卡。
+
 ## 4.1 「无账号渠道」的两处豁免（双审 P0-1 / P0-2）
 
 本渠道 `channel: true` 但 **Jet Hub 里永远没有账号**，而两处共享判据都默认

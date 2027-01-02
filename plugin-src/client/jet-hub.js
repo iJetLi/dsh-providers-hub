@@ -7138,7 +7138,7 @@ function ProviderPanel({
     if (provider === 'freecode') {
       setProbeNotice({
         tone: 'ok',
-        text: 'Freecode 通过本机官方桌面端中继接入，无需在 Jet Hub 新建账号。请启动并登录 Freecode 桌面端，模型会自动出现在选择器中。',
+        text: 'Freecode 必须在本机安装并运行官方 Freecode 桌面端且完成登录，无需在 Jet Hub 新建账号或填写 API Key。本插件只复用桌面端在 127.0.0.1 上的本地中继；桌面端运行后模型会自动出现在选择器中，不支持跨机器/远程调用。',
         details: [],
       });
       return;
@@ -9249,6 +9249,14 @@ function ProviderPanel({
                       '尚未添加账号。免费模型无需账号即可使用；添加自己的 API key 可启用付费模型，并为每个账号配置独立出口。'),
                     React.createElement('p', { className: 'dim-jh-hint' },
                       'API key 在 opencode.ai/console/account 生成（旧 key 形如 sk-…，新 key 形如 oc_sk_…）'))
+                // Freecode 没有 Jet Hub 账号、也不发 API Key：必须在本机装并运行官方桌面端。
+                // 这里必须专属文案，不能落到下面通用的「点击新建账号进行浏览器登录」。
+                : provider === 'freecode'
+                  ? React.createElement('div', null,
+                      React.createElement('p', null,
+                        'Freecode 不需要在 Jet Hub 添加账号或填写 API Key。请先在本机安装官方 Freecode 桌面端，启动并完成登录，Freecode 模型会自动出现在模型选择器中。'),
+                      React.createElement('p', { className: 'dim-jh-hint' },
+                        '本插件只读取桌面端生成的本地中继配置（127.0.0.1），不读取 Cookie / session.json；桌面端和 Jet Hub 必须在同一台机器上，不支持跨机器或远程直连。'))
                 : React.createElement('div', null,
                     React.createElement('p', null, '尚未配置账号'),
                     React.createElement('p', null, '点击"+ 新建账号"进行浏览器登录。')))
