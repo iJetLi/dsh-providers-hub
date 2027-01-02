@@ -3136,6 +3136,10 @@ export function apply(ctx: Context): void {
       const agents = ctx.get('agents') as {get?(id:string): {session?:unknown} | undefined} | undefined
       return agents?.get?.(id)?.session
     },
+    resolveTurnStart: (session) => {
+      const agents = ctx.get('agents') as {turnBoundaryOf?(s:unknown):{openTurnStartSeq?:number|null}} | undefined
+      return agents?.turnBoundaryOf?.(session)?.openTurnStartSeq
+    },
     credentialRef: credentialRef(BUDDY_CREDENTIAL_REF),
     resolveCredential: createCredentialResolver<BuddyCredential>(
       // ⚠️ 依赖在**每次 apply() 时**构造一次，闭包捕获的是同一批引用。

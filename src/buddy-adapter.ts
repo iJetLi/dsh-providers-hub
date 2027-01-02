@@ -1,5 +1,5 @@
 import { setTimeout as waitForBuddy } from 'node:timers/promises'
-import { fitBuddyBody, BUDDY_BODY_LIMIT, HISTORY_IMAGE, TOOL_IMAGE, batchToolImages, inspectBuddy413, buddyResetKind, currentTurnIds, protectedUploads, OPTIONAL_UPLOAD } from './buddy-body.js'
+import { humanUpload, fitBuddyBody, BUDDY_BODY_LIMIT, HISTORY_IMAGE, TOOL_IMAGE, batchToolImages, inspectBuddy413, buddyResetKind, currentTurnIds, protectedUploads, OPTIONAL_UPLOAD } from './buddy-body.js'
 /**
  * buddy (腾讯 CodeBuddy) LlmAdapter
  *
@@ -253,6 +253,8 @@ const EFFORT_NAMES: Readonly<Record<string, string>> = {
 export interface BuddyAdapterOptions {
   /** 用 DSH 请求自身的会话 ID 查询当前会话，缺失时按最近一组上传保护。 */
   resolveSession?: (sessionId: string) => unknown
+  /** 当前开放轮次在会话日志中的真实起点，旧宿主可缺省。 */
+  resolveTurnStart?: (session: unknown) => number | null | undefined
   credentialRef: CredentialRef
   /** 前缀缓存会话标识（prompt_cache_key）；未提供时随机生成一个。 */
   sessionId?: string
@@ -3356,7 +3358,7 @@ export class BuddyAdapter extends LlmAdapter {
       }
     }
     const turnIds = this.product.id === 'buddy' && imageUrls?.size
-      ? await currentTurnIds(wireHistory, options.sessionId, this.options.resolveSession, options.signal)
+      ? await currentTurnIds(wireHistory, options.sessionId, this.options.resolveSession, options.signal, this.options.resolveTurnStart)
       : undefined
     const messages = serializeMessages(wireHistory, imageUrls, this.product.id, turnIds)
     if (options.system !== undefined && options.system.length > 0) {
@@ -3505,7 +3507,7 @@ export class BuddyAdapter extends LlmAdapter {
     const maxTokens = plan.maxTokens
     if (maxTokens !== undefined) bodyObj.max_tokens = maxTokens
     const limited = this.product.id === 'buddy'
-    let body = limited ? fitBuddyBody(bodyObj, messages, BUDDY_BODY_LIMIT) : JSON.stringify(bodyObj)
+    let body = limited ? fitBuddyBody(bodyObj, messages, BUDDY_BODY_LIMIT, undefined, !turnIds && wireHistory.some(humanUpload)) : JSON.stringify(bodyObj)
     let retried = false
     const sendBudgeted = async (credential: BuddyCredential): Promise<Response> => {
       for (;;) {

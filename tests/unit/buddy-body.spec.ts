@@ -21,7 +21,7 @@ const enhance = () => new TypeError('fetch failed: NGHTTP2_ENHANCE_YOUR_CALM')
 const streamReset = () => new TypeError('fetch failed',{cause:Object.assign(Error('stream closed'),{code:'ERR_HTTP2_STREAM_ERROR'})})
 const success = () => new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
   {headers:{'content-type':'text/event-stream'}})
-function adapter(fetchImpl: typeof fetch, product = CODEBUDDY, resolveSession?: BuddyAdapterOptions['resolveSession']) {
+function adapter(fetchImpl: typeof fetch, product = CODEBUDDY, resolveSession?: BuddyAdapterOptions['resolveSession'], resolveTurnStart?: BuddyAdapterOptions['resolveTurnStart']) {
   return new BuddyAdapter({
     credentialRef:credentialRef('TEST_BUDDY_IMAGE_BUDGET'),
     resolveCredential:async()=>({access_token:'fake',refresh_token:'fake',
@@ -31,7 +31,7 @@ function adapter(fetchImpl: typeof fetch, product = CODEBUDDY, resolveSession?: 
     readImage:async (ref)=>({
       data:Buffer.alloc(800000,(ref as {attachmentId:string}).attachmentId==='upload'?7:8),mediaType:'image/png',
     }),
-    fetchImpl, product, resolveSession,
+    fetchImpl, product, resolveSession, resolveTurnStart,
   })
 }
 async function collect(a: BuddyAdapter, messages: object[], system = '', signal?: AbortSignal) {
@@ -340,6 +340,84 @@ describe('CodeBuddy 人类上传与 DSH 注入',()=>{
     expect([first,unknown].map(protect)).toEqual([true,true])
     const injected={...unknown,source:{kind:'runtime-context'}}
     expect(protectedUploads([first,injected])(injected)).toBe(false)
+  })
+  it.each(['long','slow','throw','short','snapshot'])('上一轮中断无回复，按真实起点恢复上传边界 %s',async mode=>{
+    const events=[start,event(first),{type:'turn/end',data:{reason:'aborted'}},start,event(latest),...Array(9000).fill({type:'step/end'})]
+    const live=session(events)
+    const snapshotEvents=vi.fn((from:number,to:number)=>events.slice(from,to))
+    const projection={...live,surface:{nodes:[1,4]},snapshotEvents}
+    if(mode==='slow') live.readEvents.mockImplementation(()=>new Promise(()=>{}))
+    if(mode==='throw') live.readEvents.mockRejectedValue(Error('private'))
+    if(mode==='short') live.readEvents.mockResolvedValue([])
+    if(mode==='snapshot') Reflect.deleteProperty(projection,'readEvents')
+    const send=vi.fn<typeof fetch>(async()=>success())
+    await collect(adapter(send,CODEBUDDY,()=>projection,()=>3),[first,latest],'x'.repeat(6300000))
+    expect(send).toHaveBeenCalledOnce()
+    const body=String(send.mock.calls[0][1]?.body)
+    expect(body).toContain(url)
+    expect(body.match(/data:image/g)).toHaveLength(1)
+    if(mode==='long')expect(snapshotEvents).not.toHaveBeenCalled()
+    else expect(snapshotEvents).toHaveBeenCalled()
+  })
+  it('稀疏轮次内两次上传均保护，不把消息序号间距当边界',async()=>{
+    const live=session([start,event(first),...Array(9000).fill({type:'step/end'}),event(latest)])
+    const current=()=>({...live,surface:{nodes:[1,9002]}})
+    const ids=await currentTurnIds([first,latest],'s',current,undefined,()=>0)
+    expect(ids).toEqual(new Set(['first','latest']))
+    expect(live.readEvents.mock.calls.length).toBeLessThan(5)
+  })
+  it('轮次投影不可用时仍可通过短日志恢复真实边界',async()=>{
+    const live={...session([start,event(first),{type:'turn/end'},start,event(latest)]),surface:{nodes:[1,4]}}
+    const ids=await currentTurnIds([first,latest],'s',()=>live,undefined,()=>{throw Error('unavailable')})
+    expect(ids).toEqual(new Set(['latest']))
+    expect(live.readEvents).toHaveBeenCalledWith(0,5)
+  })
+  it.each(['start','anchor','short'])('投影与日志不一致时不使用部分轮次 %s',async mode=>{
+    const live={...session([start,event(first),{type:'turn/end'},start,event(latest)]),
+      surface:{nodes:mode==='anchor'?[1]:[1,4]},snapshotEvents:()=>[]}
+    if(mode==='short') live.readEvents.mockResolvedValue([])
+    const ids=await currentTurnIds([first,latest],'s',()=>live,undefined,()=>mode==='start'?0:3)
+    expect(ids).toBeUndefined()
+    const keep=protectedUploads([first,latest],ids)
+    expect([first,latest].filter(keep)).toHaveLength(2)
+  })
+  it.each(['none','slow','limit'])('中断后无可核实的边界，不猜测分轮 %s',async mode=>{
+    const live=session([start,event(first),{type:'turn/end'},start,event(latest),...Array(9000).fill({type:'step/end'})])
+    if(mode==='slow') live.readEvents.mockImplementation(()=>new Promise(()=>{}))
+    const send=vi.fn<typeof fetch>(async()=>success())
+    await expect(collect(adapter(send,CODEBUDDY,mode==='none'?undefined:()=>live),[first,latest],'x'.repeat(6300000)))
+      .rejects.toMatchObject({code:'INVALID_REQUEST',message:expect.stringMatching(/轮次/)})
+    expect(send).not.toHaveBeenCalled()
+  })
+  it('优先核对同 ID 原始来源，显式 user 也可能是被改写的注入',async()=>{
+    const projected={...latest,id:'projected',content:[image('auto')]}
+    const original={...projected,source:{kind:'runtime-context'}}
+    const live=session([start,event(latest),event(original)])
+    const send=vi.fn<typeof fetch>(async()=>success())
+    await collect(adapter(send,CODEBUDDY,()=>live),[latest,projected],'x'.repeat(6500000))
+    expect(send).toHaveBeenCalledOnce()
+    expect(String(send.mock.calls[0][1]?.body)).toContain(url)
+  })
+  it('来源不明的尾图不会挤掉上一组明确的真人上传',async()=>{
+    const unknown={...user,id:'auto',content:[image('auto')]}
+    const send=vi.fn<typeof fetch>(async()=>success())
+    await expect(collect(adapter(send),[latest,answer,unknown],'x'.repeat(6500000)))
+      .rejects.toMatchObject({code:'INVALID_REQUEST'})
+    expect(send).not.toHaveBeenCalled()
+  })
+  it.each(['resolve','read','short','seq','snapshot'])('降级诊断包含原因和耗时，隐藏会话和异常原文 %s',async mode=>{
+    const log=vi.spyOn(console,'warn').mockImplementation(()=>{})
+    const id='private-session'
+    const fail=()=>{throw Error('private-message')}
+    const readEvents=mode==='snapshot'?undefined:mode==='read'?fail:async()=>[]
+    try {
+      const resolve=mode==='resolve'?fail:()=>({id,seq:mode==='seq'?NaN:2,readEvents,snapshotEvents:mode==='snapshot'?fail:undefined})
+      expect(await currentTurnIds([latest],id,resolve)).toBeUndefined()
+      const text=log.mock.calls.flat().join(' ')
+      expect(text).toContain(mode)
+      expect(text).toMatch(/耗时.*ms/)
+      expect(text).not.toContain('private')
+    } finally {log.mockRestore()}
   })
   it('无会话时连续两次上传均不可丢失',async()=>{
     const send=vi.fn<typeof fetch>(async()=>success())

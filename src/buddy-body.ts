@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { LlmError } from './llm-error-compat.js'
 
 // 本地保护阈值。仅改写待发送的消息副本。
@@ -14,7 +15,7 @@ function humanInput(message: InputMessage): boolean {
     (!Array.isArray(message.content) || message.content.some(p => p?.type !== 'tool-result'))
 }
 
-function humanUpload(message: InputMessage): boolean {
+export function humanUpload(message: InputMessage): boolean {
   return humanInput(message) && Array.isArray(message.content) &&
     message.content.some(p => p?.type === 'image' && p.attachment && !p.offloaded)
 }
@@ -23,92 +24,159 @@ type TurnEvent = {type:string, data?:InputMessage}
 type SessionLog = {
   id: string
   seq: number
+  surface?: {nodes: readonly number[]}
   readEvents?(from:number, to:number): Promise<readonly TurnEvent[]>
   snapshotEvents?(from:number, to:number): readonly TurnEvent[]
 }
 
-// 仅有上传时查询当前轮次。0.3 优先使用异步接口，0.2 的同步接口只读取指定区间。
+// 轮次投影指出起点，surface 指出实际可见消息。合并邻近序号以跳过大量
+// 流式增量事件，同时保证单页最多 128 条。不能用消息间隔推断 turn。
+function projectedPages(session: SessionLog, start: number, end: number) {
+  const nodes = session.surface?.nodes
+  if (!Array.isArray(nodes) || !Number.isSafeInteger(start) || start < 0 || start >= end) return
+  const seqs = [start]
+  for (const seq of nodes) {
+    if (!Number.isSafeInteger(seq) || seq < 0 || seq >= end) return
+    if (seq > start) seqs.push(seq)
+    if (seqs.length > 8192) return
+  }
+  // 压缩替换后的 surface 顺序可能与日志顺序不同。
+  seqs.sort((a,b)=>a-b)
+  const pages: [number,number][] = []
+  for (const seq of seqs) {
+    const last=pages.at(-1)
+    if (last && seq-last[0]<128) last[1]=seq+1
+    else pages.push([seq,seq+1])
+  }
+  return pages.length<=64 ? pages.reverse() : undefined
+}
+
 export async function currentTurnIds(messages: readonly InputMessage[], sessionId?: string,
-  resolveSession?: (id:string)=>unknown, signal?: AbortSignal): Promise<ReadonlySet<string> | undefined> {
-  if (!sessionId || !resolveSession || !messages.some(humanUpload)) return
-  const last = messages.findLast(humanInput)?.id
-  if (typeof last !== 'string' || !last || messages.some(m => humanUpload(m) && (typeof m.id !== 'string' || !m.id))) return
+  resolveSession?: (id:string)=>unknown, signal?: AbortSignal,
+  resolveTurnStart?: (session:unknown)=>number|null|undefined): Promise<ReadonlySet<string> | undefined> {
+  if (!messages.some(humanUpload)) return
   signal?.throwIfAborted()
-  // 最多 8192 个事件，所有页共享等待预算。卡住的异步读取不应拖住模型请求。
-  let stop!: () => void
-  const stopped = new Promise<undefined>(resolve => { stop = () => resolve(undefined) })
-  const deadline = performance.now() + 250
-  const timer = setTimeout(stop, 250)
-  signal?.addEventListener('abort', stop, {once:true})
+  const began=performance.now()
+  const log=(reason:string):undefined=>{
+    const tag=sessionId ? createHash('sha256').update(sessionId).digest('hex').slice(0,10) : '-'
+    console.warn('[buddy] 上传轮次查询 '+reason+'，会话指纹 '+tag+'，耗时 '+Math.round(performance.now()-began)+' ms')
+  }
+  if (!sessionId || !resolveSession) return log('no-resolver，按连续输入保护')
+  const humans=messages.filter(humanInput)
+  const projected=new Set(humans.map(m=>m.id))
+  const last=humans.at(-1)?.id
+  if (typeof last!=='string' || !last || messages.some(m=>humanUpload(m) && (typeof m.id!=='string'||!m.id)))
+    return log('missing-id，按连续输入保护')
+  let session: SessionLog | undefined
+  try { session=resolveSession(sessionId) as SessionLog | undefined }
+  catch { return log('resolve-error，按连续输入保护') }
+  if (!session || session.id!==sessionId) return log('session-mismatch，按连续输入保护')
+
+  // 所有页和一次并发重读共享预算。双接口宿主给同步快照留少量时间，
+  // 异步读取失败时只补同一页，不读完整日志，也不把部分结果当完整轮次。
+  let stop!:()=>void
+  const stopped=new Promise<undefined>(resolve=>{stop=()=>resolve(undefined)})
+  const timeout=session.snapshotEvents ? 220 : 250
+  const timer=setTimeout(stop,Math.max(0,timeout-(performance.now()-began)))
+  signal?.addEventListener('abort',stop,{once:true})
+  let asyncRead=typeof session.readEvents==='function'
+  let pagesLeft=64
   try {
-    const session = resolveSession(sessionId) as SessionLog | undefined
-    if (session?.id !== sessionId) return
-    let end = session.seq
-    if (!Number.isSafeInteger(end)) return
-    const ids = new Set<string>()
-    // 投影可能丢失 source。只接受同一消息 ID 的会话事件作证，不靠正文猜测来源。
-    const unknown = new Set(messages.filter(m => humanInput(m) && !(m.source as {kind?:string})?.kind).map(m=>m.id))
-    const injected = new Set<string>()
-    let restarted = false
-    let to = end
-    for (let page = 0; to > 0 && page < 64; ++page) {
-      const from = Math.max(0, to - 128)
-      const events = typeof session.readEvents === 'function'
-        ? await Promise.race([session.readEvents(from, to), stopped])
-        : session.snapshotEvents?.(from, to)
-      signal?.throwIfAborted()
-      if ((!events && typeof session.readEvents === 'function') || performance.now() >= deadline) {
-        console.warn('[buddy] 读取轮次超过 250 ms，改按最近连续输入保护上传')
-        return
+    for (let attempt=0;attempt<2;++attempt) {
+      const end=session.seq
+      if (!Number.isSafeInteger(end) || end<1) return log('invalid-seq')
+      let ranges: [number,number][] | undefined
+      if (resolveTurnStart && session.surface) {
+        try {
+          const start=resolveTurnStart(session)
+          if (typeof start==='number') ranges=projectedPages(session,start,end)
+        } catch { log('projection-error，回退日志扫描') }
       }
-      if (!events || events.length !== to - from) return
-      if (session.seq !== end) {
-        // 标题等并发写入会增长 seq。只允许在同一读取预算内重新取一次完整快照。
-        if (restarted || !Number.isSafeInteger(session.seq) || session.seq < end) return
-        restarted = true
-        ids.clear()
-        injected.clear()
-        to = end = session.seq
-        continue
-      }
-      for (let i = events.length - 1; i >= 0; --i) {
-        const {type, data} = events[i]
-        if (type === 'turn/end') return
-        if (type === 'turn/start') {
-          const anchor = injected.size
-            ? messages.findLast(m => humanInput(m) && !injected.has(String(m.id)))?.id
-            : last
-          return typeof anchor === 'string' && ids.has(anchor) ? ids : undefined
+      const ids=new Set<string>()
+      const injected=new Set<string>()
+      let to=end
+      while (to>0) {
+        signal?.throwIfAborted()
+        if (pagesLeft--<=0) return log('page-limit，扫描上限 8192 个事件')
+        if (performance.now()-began>=250) return log('timeout，预算 250 ms')
+        const range=ranges?.shift()
+        if (ranges && !range) return log('projection-mismatch')
+        const [from,until]=range ?? [Math.max(0,to-128),to]
+        let events:readonly TurnEvent[]|undefined
+        if (asyncRead) {
+          let reason=''
+          try {
+            events=await Promise.race([session.readEvents!(from,until),stopped])
+            signal?.throwIfAborted()
+            if (!events) reason='read-timeout，预算 250 ms'
+            else if (events.length!==until-from) reason='read-short'
+          } catch {
+            signal?.throwIfAborted()
+            reason='read-error'
+          }
+          if (reason) {
+            log(reason)
+            if (!session.snapshotEvents || performance.now()-began>=250) return
+            asyncRead=false
+          }
         }
-        if (type === 'user/message') {
-          if (typeof data?.id !== 'string' || !data.id) return
-          const kind = (data.source as {kind?:unknown} | undefined)?.kind
-          if (unknown.has(data.id) && typeof kind === 'string' && kind && kind !== 'user') injected.add(data.id)
-          else ids.add(data.id)
+        if (!asyncRead) {
+          if (!session.snapshotEvents) return log('no-reader')
+          try { events=session.snapshotEvents(from,until) }
+          catch { return log('snapshot-error') }
         }
+        signal?.throwIfAborted()
+        if (performance.now()-began>=250) return log('timeout，预算 250 ms')
+        if (!events || events.length!==until-from) return log('snapshot-short')
+        if (session.seq!==end) {
+          if (attempt || !Number.isSafeInteger(session.seq) || session.seq<end) return log('seq-changed')
+          break
+        }
+        for (let i=events.length-1;i>=0;--i) {
+          const {type,data}=events[i]
+          if (type==='turn/end') return log('turn-closed')
+          if (type==='turn/start') {
+            if (ranges && (ranges.length || i!==0)) return log('projection-mismatch')
+            const anchor=humans.findLast(m=>!injected.has(String(m.id)))?.id
+            if (typeof anchor!=='string' || !ids.has(anchor)) return log('anchor-mismatch')
+            return ids
+          }
+          if (type==='user/message') {
+            if (typeof data?.id!=='string' || !data.id) return log('missing-event-id')
+            const kind=(data.source as {kind?:unknown}|undefined)?.kind
+            // 同 ID 原始事件可以纠正投影丢失或错误标注的来源。
+            if (projected.has(data.id) && typeof kind==='string' && kind && kind!=='user') injected.add(data.id)
+            else ids.add(data.id)
+          }
+        }
+        to=from
       }
-      to = from
+      if (!to) return log('missing-turn-start')
     }
-    if (to > 0) console.warn('[buddy] 读取轮次达到 8192 个事件的扫描上限，改按最近连续输入保护上传')
   } catch {
     signal?.throwIfAborted()
-    // 会话不可用时保护最近连续输入中的所有上传。
+    log('session-error')
   } finally {
     clearTimeout(timer)
-    signal?.removeEventListener('abort', stop)
+    signal?.removeEventListener('abort',stop)
   }
 }
 
 export function protectedUploads(messages: readonly InputMessage[], ids?: ReadonlySet<string>) {
   if (ids) return (message: InputMessage) =>
     humanInput(message) && typeof message.id === 'string' && ids.has(message.id)
-  // 无可靠轮次时只保最近一次上传所在的连续输入组。尾随工具调用或纯文本
-  // steer 不会移除该组，向前遇到任何 assistant（包括工具调用）则停止。
+  // 从最近一次上传回溯，保护到最近一组明确的人类上传为止。
+  // 尾随工具调用或纯文本 steer 不会移除该组。若全无来源，保守保留。
   const keep = new Set<InputMessage>()
-  for (let i = messages.findLastIndex(humanUpload); i >= 0; --i) {
-    const message = messages[i]
-    if (message.role === 'assistant') break
-    if (humanUpload(message)) keep.add(message)
+  let confirmed=false
+  for (let i=messages.findLastIndex(humanUpload);i>=0;--i) {
+    const message=messages[i]
+    // 尾部来源不明的图可能是注入，不能让它挤掉最近一组明确的人类上传。
+    if (message.role==='assistant' && confirmed) break
+    if (humanUpload(message)) {
+      keep.add(message)
+      if ((message.source as {kind?:string}|undefined)?.kind==='user') confirmed=true
+    }
   }
   return (message: InputMessage) => keep.has(message)
 }
@@ -164,6 +232,7 @@ export function fitBuddyBody(
   messages: Record<string, unknown>[],
   limit: number,
   retryFrom?: number,
+  uncertainTurn = false,
 ): string {
   const tools: ImageSlot[] = []
   const history: ImageSlot[] = []
@@ -198,7 +267,9 @@ export function fitBuddyBody(
   if (mandatoryBytes > limit) {
     for (const {parts, index, part} of [...optional, ...removed]) parts[index] = part
     if (retryFrom !== undefined) return ''
-    throw new LlmError('buddy: 文本、工具定义或必保图片超出 8 MiB 请求预算。请压缩会话或缩小图片。', 'INVALID_REQUEST')
+    throw new LlmError('buddy: 文本、工具定义或必保图片超出 8 MiB 请求预算。'
+      + (uncertainTurn ? '无法核实上传轮次，已保守保留可能属于本轮的图片。' : '')
+      + '请压缩会话或缩小图片。', 'INVALID_REQUEST')
   }
   let bytes = mandatoryBytes
   for (let i = optional.length - 1; i >= 0; i--) {
