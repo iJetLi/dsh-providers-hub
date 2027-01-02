@@ -87,23 +87,31 @@ export function policyForRequest(base: Config, rule: Budget, window: number | un
 }
 
 type SurfaceEvent = {type:string, data?:{
-  message?:{content?:readonly {type:string}[]}, source?:{kind?:string}
+  message?:{content?:readonly {type:string}[]}, source?:{kind?:string}, content?:unknown,
+  compactionId?:string, error?:unknown
 }}
-type Surface = {eventAt(seq:number): SurfaceEvent}
+type Surface = {
+  eventAt(seq:number): SurfaceEvent
+  seq?:number
+  surface?: {nodes: readonly number[],replaceGeneration:number}
+}
 type Cut = {end:number, tail:number}
 type Observed = Route & {threshold:number, goal:number, fixed:number, margin:number, tail:number|null, at:number}
 
 // 与 DSH 0.3 的 toolPairingBalancedBefore 一致，按当前 surface 顺序计未闭合调用，
 // 不把 step 边界当作配对边界。只在宿主已经验证过的最大范围内缩短压缩区间。
 export function fitSuffix(measurement: Measurement, session: Surface, start:number, end:number,
-  threshold:number, goal:number, summaryCap:number) {
+  threshold:number, goal:number, summaryCap:number, retry?:{after:number,price:number}) {
   const {nodes,totalTokens}=measurement
   const first=nodes[0] && session.eventAt(nodes[0].seq).type==='system/message' ? 1 : 0
   const fixed=Math.max(0,totalTokens-nodes.reduce((sum,n,i)=>i<first ? sum : sum+n.tokens,0))
-  const margin=Math.min(summaryCap,Math.max(1,Math.floor(threshold/4)))
+  // 重选时已知道上次摘要的实际计量（含包装），即使超过配置上限也不能截断。
+  const margin=Math.max(retry?.price??0, Math.min(summaryCap,Math.max(1,Math.floor(threshold/4))))
   const budget={fixed,margin,goal,threshold}
   const last=nodes.findIndex(n=>n.seq===end)
   if (last<first || last>=nodes.length-1) throw Error('压缩期间会话终点发生变化')
+  const after=retry ? nodes.findIndex(n=>n.seq===retry.after) : first-1
+  if (retry && (after<first || after>=last)) return {...budget,cut:undefined}
   let pending=0, tail=totalTokens-fixed
   let cut: Cut | undefined
   if (nodes[first]?.seq!==start) throw Error('压缩期间会话起点发生变化')
@@ -118,13 +126,43 @@ export function fitSuffix(measurement: Measurement, session: Surface, start:numb
     // 按前缀递增枚举。优先选达到原保留目标的最短安全尾部，否则保留目标以下最长的安全尾部。
     // 上一次摘要是唯一可压内容时，不对它单独发起第二次摘要。
     const checkpointOnly=i===first && event.data?.source?.kind==='compact-checkpoint'
-    if (!pending && !checkpointOnly && fixed+tail+margin<threshold) {
+    if (i>after && !pending && !checkpointOnly && fixed+tail+margin<threshold) {
+      // 已失败的切点只向后移动。第一个能容纳实测摘要的完整前缀保留原文最多。
+      if (retry) return {...budget,cut:{end:seq,tail}}
       if (cut && tail<goal) break
       cut={end:seq,tail}
       if (tail<=goal) break
     }
   }
   return {...budget,cut}
+}
+
+// 0.3 的摘要收缩校验没有独立错误码。只接受宿主的完整诊断和未改写的原始范围。
+function rejectedSummary(error:unknown, measurement:Measurement, session:Surface,
+  generation:number|undefined, begin:number|undefined, shadowed:number) {
+  if (!(error instanceof Error) || generation===undefined) return
+  const match=/^summary is not smaller than the shadowed content \((\d+) estimated framed tokens >= (\d+)\)$/.exec(error.message)
+  if (!match || begin===undefined || session.seq===undefined || session.seq<begin+2) return
+  const opened=session.eventAt(begin)
+  const closed=session.eventAt(session.seq-1)
+  if (opened?.type!=='compaction/start' || closed?.type!=='compaction/end' || !closed.data?.error ||
+      !opened.data?.compactionId || closed.data.compactionId!==opened.data.compactionId) return
+  const price=Number(match[1])
+  const current=session.surface
+  if (!Number.isSafeInteger(price) || price<shadowed || Number(match[2])!==shadowed ||
+      !current || current.replaceGeneration!==generation || current.nodes.length!==measurement.nodes.length ||
+      current.nodes.some((seq,i)=>seq!==measurement.nodes[i].seq)) return
+  return price
+}
+
+// 旧会话把工具结果嵌在用户消息中。宿主只接受顶层 tool/result，不自行伪造配对。
+function hasEmbeddedResult(session:Surface, measurement:Measurement) {
+  return measurement.nodes.some(({seq})=>{
+    const event=session.eventAt(seq)
+    if (event.type!=='user/message') return false
+    const data=event.data
+    return Array.isArray(data?.content) && data.content.some(block=>block?.type==='tool-result')
+  })
 }
 
 function pressureBudget(config:Config,route:Route,window:number,output:number) {
@@ -371,21 +409,50 @@ export class ContextSettings {
       const scoped=withValue(withValue(this,'config',budget.config),'ctx',scopedCtx)
       const blocked=Error('压缩没有可用的安全切分点或摘要空间，请提高阈值、缩小工具结果或手动整理会话')
       let committed=false
+      let retried=false
       const compact = async (start:number,end:number,owner:unknown,cancel?:AbortSignal) => {
         if (!latest || owner!==agent) throw Error('未取得当前会话的压缩计量')
-        const {cut,...stats}=fitSuffix(latest,session,start,end,budget.threshold,budget.goal,budget.summaryCap)
+        const measurement=latest
+        const {cut,...stats}=fitSuffix(measurement,session,start,end,budget.threshold,budget.goal,budget.summaryCap)
         settings.latest.set(key,{...stats,provider:route.provider,model:route.model,tail:cut?.tail??null,at:Date.now()})
         if (!cut) {
           settings.warn(blocked.message)
           throw blocked
         }
-        const result=await region.call(this,start,cut.end,owner,cancel)
+        const generation=session.surface?.replaceGeneration
+        const begin=session.seq
+        let result: unknown
+        try {
+          result=await region.call(this,start,cut.end,owner,cancel)
+        } catch (error) {
+          cancel?.throwIfAborted()
+          signal?.throwIfAborted()
+          if (retried || committed || latest!==measurement) throw error
+          const shadowed=measurement.totalTokens-stats.fixed-cut.tail
+          const price=rejectedSummary(error,measurement,session,generation,begin,shadowed)
+          if (price===undefined) throw error
+          const {cut:next,...retryStats}=fitSuffix(measurement,session,start,end,budget.threshold,
+            budget.goal,budget.summaryCap,{after:cut.end,price})
+          if (!next) throw error
+          // 只重选一次，仍由原生 compactRegion 校验、重新生成摘要并提交。
+          retried=true
+          settings.latest.set(key,{...retryStats,provider:route.provider,model:route.model,tail:next.tail,at:Date.now()})
+          result=await region.call(this,start,next.end,owner,cancel)
+        }
         committed=true
         return result
       }
+      const warnLegacy=()=>{
+        if (latest && latest.totalTokens>=budget.threshold && hasEmbeddedResult(session,latest)) {
+          settings.warn('未找到安全压缩范围。会话含旧版内嵌工具结果，宿主仅支持顶层工具结果配对，请整理历史或新建会话')
+        }
+      }
       try {
-        return await pressure.call(withValue(scoped,'compactRegion',compact),agent,request,signal,...args)
+        const result=await pressure.call(withValue(scoped,'compactRegion',compact),agent,request,signal,...args)
+        if (result===null) warnLegacy()
+        return result
       } catch (error) {
+        if (error instanceof Error && error.message.startsWith('no safe compaction range ')) warnLegacy()
         // 与宿主无可用范围时一致。严格切换或已提交摘要后仍超限，必须向调用方报告失败。
         if (error===blocked && !committed && args[0]===false) return null
         throw error

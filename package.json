@@ -36,7 +36,7 @@
     "pretest": "npm run typecheck:tests",
     "test": "vitest run",
     "posttest": "tsc -p tsconfig.json && node --test tests/context-engine.test.mjs",
-    "test:context-engine": "tsc -p tsconfig.json && node --test tests/context-engine.test.mjs",
+    "test:context-engine": "tsc -p tsconfig.json && cross-env DSH_REQUIRE_ENGINE=1 node --test tests/context-engine.test.mjs",
     "shot:label": "vitest run --config vitest.shot.config.ts",
     "shot:label:measure": "node tools/measure-model-label.mjs",
     "test:e2e:login": "cross-env DSH_CODEARTS_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/login.e2e.spec.ts",

@@ -14,13 +14,31 @@ try {
   host.resolve('@deepseek-ai/dsh-compaction-basic')
 } catch (error) {
   if (error.code !== 'MODULE_NOT_FOUND' || process.env.DSH_ENGINE_ROOT) throw error
+  if (process.env.DSH_REQUIRE_ENGINE==='1') throw Error('缺少真实 DSH 压缩引擎，请设置 DSH_ENGINE_ROOT')
+  console.warn('未运行真实压缩验证：请设置 DSH_ENGINE_ROOT 后执行 npm run test:context-engine')
   available = false
 }
 const route = {provider:'test',model:'flash'}
 const rule = {...route,window:512000,percent:95,output:16384,retain:65536}
 
 const small={...rule,window:100000,percent:1,output:250,retain:400}
+const retryRule={...small,output:100,retain:380}
+const retryInput=[535,347,311,7]
 for (const [window,rawDefault,settings,count,price,expected,options={}] of [
+  ...[534,535,542,600,681,682,992].map(summary=>[
+    100000,1000,retryRule,4,retryInput,summary+(summary<682?318:7),
+    {roles:'uuuu',summary,calls:2,replacements:summary===534?2:1,
+      ...(summary===534?{}:{cut:summary<682?[1,2]:[1,2,3]})}]),
+  [100000,1000,{...small,retain:500},4,[100,400,400,200],700,
+    {roles:'uuuu',summary:500,calls:2,cut:[1,2,3]}],
+  [100000,1000,retryRule,4,retryInput,549,{roles:'ucru',summary:542,calls:2,cut:[1,2,3]}],
+  [100000,1000,retryRule,4,retryInput,null,{roles:'uuuu',summary:993,fail:'no-space'}],
+  [100000,1000,retryRule,4,retryInput,null,{roles:'uuuu',summary:542,fail:'larger'}],
+  ...['changed','moved','unclosed','mismatch'].map(fail=>[
+    100000,1000,retryRule,4,retryInput,null,{roles:'uuuu',summary:542,fail}]),
+  [100000,1000,retryRule,4,retryInput,null,{roles:'uuuu',summary:542,fail:'cancel'}],
+  [100000,1000,retryRule,4,retryInput,null,{roles:'uuuu',summary:542,fail:'network'}],
+  [100000,1000,small,4,[500,200,200,200],null,{roles:'clcu',legacy:true}],
   [100000,1000,small,4,[110,600,300,120],220,{roles:'ucru',cut:[1,2,3]}],
   [100000,1000,{...small,output:100,retain:500},3,[400,400,200],300,{roles:'cru',cut:[1,2]}],
   [100000,1000,small,4,[350,250,200,200],300,{roles:'drru',cut:[1,2,3]}],
@@ -41,7 +59,7 @@ for (const [window,rawDefault,settings,count,price,expected,options={}] of [
   [200000,16384,{...rule,window:200000,percent:80,retain:159999},200,800,80100],
   [200000,16384,{...rule,retain:180000},20,9181,91910],
 ]) for (const strict of [false,true]) test(
-  '真实压力压缩 '+window+' / '+count+'×'+price+' / strict='+strict,
+  '真实压力压缩 '+window+' / '+count+'×'+price+' / strict='+strict+' / '+(options.roles??'')+' / '+(options.fail??options.summary??''),
   {skip:available ? false : '未安装 DSH 压缩引擎，请设置 DSH_ENGINE_ROOT'}, async t => {
   const {BasicCompactionEngine} = await load('dsh-compaction-basic')
   const {Context} = await load('cordis')
@@ -59,6 +77,8 @@ for (const [window,rawDefault,settings,count,price,expected,options={}] of [
     else process.env.DSH_JET_HUB_STATE_DIR = old
   }
   const store = settingsFor(ctx)
+  const warnings=[]
+  if(options.legacy)store.warn=message=>warnings.push(message)
   store.save(settings,false)
   const adapter = withContextSettings({ctx},{
     async resolveModel(){return {context:{contextWindow:window},defaultMaxTokens:rawDefault}},
@@ -72,6 +92,7 @@ for (const [window,rawDefault,settings,count,price,expected,options={}] of [
     surface, get seq(){return events.length},eventAt:i=>events[i],
     requestHeader:()=>header,deriveEventMessage:e=>e.data.message??e.data,
     append(type,data,{surfaceOp:op}={}) {
+      if(type==='compaction/end' && options.fail==='unclosed')data={...data,compactionId:'wrong-id'}
       const event = {seq:events.length,type,data}
       events.push(event)
       if (op) {
@@ -83,12 +104,15 @@ for (const [window,rawDefault,settings,count,price,expected,options={}] of [
       return event
     },
   }
-  const summaryPrice=options.oversize?550:100
+  const controller=new AbortController()
+  const summaryPrice=options.summary??(options.oversize?550:100)
+  let pressureReads=0
   let pruned=false
   if(options.prune) ctx.provide('toolResultPruner',{pruneSession(){pruned=true}})
   const meter = {
-    estimateMessage:()=>summaryPrice,
-    measure(){
+    estimateMessage:()=>options.fail==='larger'&&calls>1?1000:summaryPrice,
+    measure(_session,request){
+      if(request)++pressureReads
       const nodes = surface.nodes.map(seq=>{
         const tokens = events[seq].data.source ? summaryPrice
           : pruned && events[seq].type==='tool/result' ? options.prune
@@ -103,6 +127,11 @@ for (const [window,rawDefault,settings,count,price,expected,options={}] of [
   let calls = 0
   engine.summarize = async input=>{
     ++calls
+    if(options.fail==='network')throw Error('network unavailable')
+    if(options.fail==='cancel')controller.abort()
+    if(options.fail==='changed')++surface.replaceGeneration
+    if(options.fail==='moved')surface.nodes.reverse()
+    if(options.fail==='mismatch')throw Error('summary is not smaller than the shadowed content (542 estimated framed tokens >= 534)')
     assert.ok(input.messages.length>=1)
     return {...route,summary:'short summary'}
   }
@@ -114,15 +143,35 @@ for (const [window,rawDefault,settings,count,price,expected,options={}] of [
     if(role==='s')return session.append('system/message',{role:'system',content:'system'})
     if(role==='c'||role==='d')return session.append('assistant/message',{message:{role:'assistant',
       content:Array.from({length:role==='d'?2:1},(_,i)=>({type:'tool-call',id:'t'+i,name:'read',arguments:'{}'}))}})
+    if(role==='l')return session.append('user/message',{role:'user',content:[{type:'tool-result',toolCallId:'t0',content:'old'}]})
     if(role==='r')return session.append('tool/result',{role:'tool',toolCallId:'t'+tool++,content:'result'})
     return session.append('user/message',{role:'user',content:'sample'})
   }
   const initial = options.roles ? 1 : Math.min(8,count-1)
   for(let i=0;i<initial;i++) add()
-  const check = ()=>engine.compactPressure({session},header,undefined,strict)
+  const check = ()=>engine.compactPressure({session},header,controller.signal,strict)
   assert.equal(await check(),null)
   for(let i=initial;i<count;i++) add()
   const before = meter.measure().totalTokens
+  pressureReads=0
+  if(options.fail || options.legacy) {
+    if(options.legacy) {
+      if(strict)await assert.rejects(check(),/no safe compaction range/)
+      else assert.equal(await check(),null)
+      assert.equal(calls,0)
+      assert.match(warnings.join(' '),/旧版内嵌工具结果/)
+    } else {
+      const pattern=options.fail==='network'?/network unavailable/:options.fail==='cancel'?/abort/i:/summary is not smaller/
+      await assert.rejects(check(),pattern)
+      assert.equal(calls,options.fail==='larger'?2:1)
+    }
+    assert.equal(surface.replaceGeneration,options.fail==='changed'?1:0)
+    assert.equal(events.filter(e=>e.type==='compaction/start').length,calls)
+    assert.equal(events.filter(e=>e.type==='compaction/end' && e.data.error).length,calls)
+    assert.equal(meter.measure().totalTokens,before)
+    store.dispose()
+    return
+  }
   if(options.blocked || options.oversize || options.prune) {
     if(options.oversize || (strict && options.blocked)) await assert.rejects(check(),/摘要空间|安全切分/)
     else assert.equal(await check(),null)
@@ -137,13 +186,17 @@ for (const [window,rawDefault,settings,count,price,expected,options={}] of [
     assert.deepEqual(result?.shadowedSeqs,options.cut)
     const [stats]=store.observations
     assert.equal(stats.tail,expected-summaryPrice-stats.fixed)
+    if(options.calls===2) assert.equal(stats.margin,options.summary)
     if(options.extra) assert.equal(stats.fixed,8000)
     if(options.summaryCap) assert.equal(stats.margin,options.summaryCap)
   }
   assert.ok(result?.shadowedSeqs.length>1)
   assert.deepEqual(events.slice(-4).map(e=>e.type),['compaction/start','compaction/summary','user/message','compaction/end'])
-  assert.equal(calls,1)
-  assert.equal(surface.replaceGeneration,1)
+  assert.equal(calls,options.calls??1)
+  assert.equal(surface.replaceGeneration,options.replacements??1)
+  // 只有压力检查的初始计量和每次提交后的复查带 header，不为选切点重复计量。
+  assert.equal(pressureReads,1+surface.replaceGeneration)
+  assert.equal(events.filter(e=>e.type==='compaction/end' && e.data.error).length,calls-surface.replaceGeneration)
   assert.equal(surface.nodes.at(-1),count)
   assert.equal(meter.measure().totalTokens,expected)
   assert.equal(await check(),null)
@@ -156,7 +209,7 @@ test('1,500 组确定性混合序列与真实宿主配对边界一致',
     const {fitSuffix}=await import('../lib/context-settings.js')
     const engine=createRequire(host.resolve('@deepseek-ai/dsh-compaction-basic'))
     const {toolPairingBalancedAfter}=await import(pathToFileURL(engine.resolve('@deepseek-ai/dsh-compaction')))
-    let seed=353, feasible=0
+    let seed=353, feasible=0, deeper=0
     const random=max=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return Math.floor(seed/4294967296*max)}
     for(let run=0;run<1500;run++){
       const events=[], nodes=[]
@@ -188,7 +241,15 @@ test('1,500 组确定性混合序列与真实宿主配对边界一致',
       if(expected)feasible++
       assert.deepEqual(fitSuffix({nodes,totalTokens},session,nodes[first].seq,cuts.at(-1).seq,
         threshold,goal,cap).cut,expected,'样本 '+run)
+      if(expected){
+        const price=totalTokens-fixed-expected.tail+run%23
+        const next=candidates.find(c=>c.end>expected.end && fixed+c.tail+price<threshold)
+        if(next)++deeper
+        assert.deepEqual(fitSuffix({nodes,totalTokens},session,nodes[first].seq,cuts.at(-1).seq,
+          threshold,goal,cap,{after:expected.end,price}).cut,next,'重选样本 '+run)
+      }
     }
     t.diagnostic('满足预算的切点样本 '+feasible+' / 1500')
-    assert.ok(feasible>0 && feasible<1500)
+    t.diagnostic('实测摘要可扩大范围的样本 '+deeper+' / '+feasible)
+    assert.ok(deeper>0 && deeper<feasible && feasible<1500)
   })

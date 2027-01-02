@@ -260,7 +260,7 @@ it('面板等待活锁释放，回收已退出进程的锁，仅清理旧临时�
 })
 
 describe('真实引擎未安装时也校验压缩切点',()=>{
-  function plan(roles:string,prices:number[],goal:number,cap=65536,extra=0,threshold=1000) {
+  function plan(roles:string,prices:number[],goal:number,cap=65536,extra=0,threshold=1000,retry?:{after:number,price:number}) {
     // 模拟摘要替换后的非单调 surface 序号。
     const nodes=prices.map((tokens,i)=>({seq:i===0?90:i,tokens}))
     const session={eventAt(seq:number) {
@@ -271,7 +271,7 @@ describe('真实引擎未安装时也校验压缩切点',()=>{
       return {type:'user/message',data:{source:{kind:role==='k'?'compact-checkpoint':'user'}}}
     }}
     return fitSuffix({nodes,totalTokens:extra+prices.reduce((a,b)=>a+b,0)},session,
-      nodes[roles.startsWith('s')?1:0].seq,nodes[nodes.length-2].seq,threshold,goal,cap)
+      nodes[roles.startsWith('s')?1:0].seq,nodes[nodes.length-2].seq,threshold,goal,cap,retry)
   }
   it('只能整体压缩工具调用和结果，含一次发起多个调用的情况',()=>{
     expect(plan('ucru',[110,600,300,120],400).cut).toEqual({end:2,tail:120})
@@ -289,6 +289,21 @@ describe('真实引擎未安装时也校验压缩切点',()=>{
   it('摘要上限小于阈值四分之一时避免多压一条',()=>{
     expect(plan('uuuu',[150,150,550,230],400,120)).toMatchObject({margin:120,cut:{end:1,tail:780}})
     expect(plan('uuuu',[150,150,550,230],400).cut?.tail).toBe(230)
+  })
+  it('重选按 surface 顺序扩大前缀并计入实测摘要，不拆工具对',()=>{
+    const prices=[535,347,311,7]
+    const retry={after:90,price:542}
+    expect(plan('uuuu',prices,380,100,0,1000,retry)).toMatchObject({margin:542,cut:{end:1,tail:318}})
+    expect(plan('ucru',prices,380,100,0,1000,retry).cut).toEqual({end:2,tail:7})
+    expect(plan('uuuu',prices,380,100,0,1000,{...retry,price:993}).cut).toBeUndefined()
+    expect(plan('uuuu',prices,380,100,0,1000,{...retry,after:2}).cut).toBeUndefined()
+    expect(plan('uuuu',prices,380,100,0,1000,{...retry,after:77}).cut).toBeUndefined()
+  })
+  it('孤立工具结果必须终止，不能抵消后续调用',()=>{
+    expect(()=>plan('rcu',[500,500,1],300)).toThrow(/缺少配对/)
+  })
+  it.each([2,3])('极小阈值 %i 仍预留至少一个 token',threshold=>{
+    expect(plan('uu',[5,1],1,100,0,threshold).margin).toBe(1)
   })
   it('不重复压单条摘要，不压进不可行预算',()=>{
     expect(plan('ku',[550,450],500).cut).toBeUndefined()
