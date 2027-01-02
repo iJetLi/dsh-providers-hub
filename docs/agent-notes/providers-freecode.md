@@ -144,11 +144,12 @@ x-freecode-request-id: mdl_…
 | 鉴权 | 错误 relayKey → `401`（中继本地）；正确的 → 通过并到达上游 |
 | `GET /v1/models` | `405`（中继不提供目录端点，目录只读配置） |
 | **本插件适配器 → 真实中继** | `freecode/free` → **200**，文本 `OK`，`usage.inputTokens=1111 / outputTokens=23`；`freecode/muse-ember`（max_tokens≥256）→ **200** `OK`；带自定义工具（`read_file`）→ **200** `OK` |
+| **适配器级探针（2027-01-02 18:43 HKT）** | `pnpm test:e2e:freecode` → `freecode/free` HTTP **200**，文本 `OK`（chunkCount=5），`x-freecode-request-id: mdl_d3945557-d580-4d8f-b69e-bd3afb1ae351`，`x-freecode-trace-id: trc_37783fd0-9b7c-4081-bde7-de8363cd6cdd`（中继 `127.0.0.1:54236`；当时目录只列 `free`） |
 | 官方目录 `limit` | 真实 `opencode.json` 里确认有 `limit.context=200000`、`limit.output=32768` |
 
 > 原始 request-id / SSE 样本与证据局限见 `docs/agent-notes/freecode-live-evidence.md`。
-> 2027-01-02 第三轮修复复核时，本机桌面端未能启动（配置端口不通），故本轮没有新的
-> 适配器级 200 原始日志；已入库门控探针 `pnpm test:e2e:freecode`，桌面端运行时即可补齐。
+> 当天早些时候桌面端未运行导致无法重跑；用户启动桌面端后，2027-01-02 18:43 HKT 的
+> 适配器级探针一次通过，原始 `FREECODE_E2E` 输出已补进证据文档 §2。
 
 ### 曾误判为「不可用」的经过（留档，避免重蹈）
 
