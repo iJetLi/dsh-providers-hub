@@ -226,7 +226,9 @@ if (process.env.DSH_CODEARTS_CACHE_DIR === undefined) {
  */
 process.env.DSH_HOME = makeTrackedTempDir('dsh-home-model-catalog-')
 
-const syncIsolationDir = mkdtempSync(join(tmpdir(), 'dsh-sync-isolated-'))
+// 走 makeTrackedTempDir（#376 / AGENTS.md 规则）：新建的 dsh-sync-isolated-* 也要纳入 afterAll/exit 清理，
+// 否则每个测试文件都会在 %TEMP% 里遗留一个 sync 隔离目录。
+const syncIsolationDir = makeTrackedTempDir('dsh-sync-isolated-')
 process.env.PI_CODING_AGENT_DIR = join(syncIsolationDir, 'pi-agent')
 process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = join(syncIsolationDir, 'zcode', 'provider_config.json')
 delete process.env.DSH_OPENAI_GATEWAY_PORT
