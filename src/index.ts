@@ -546,7 +546,11 @@ export function makeReadImageRequest(ctx: Context) {
     } | undefined
     if (attachments?.readImageRequest === undefined) return undefined
     try {
-      const projected = await attachments.readImageRequest(attachment as never, target as never)
+      const projected = await attachments.readImageRequest(attachment as never, {
+        ...target,
+        maxImageBytes: target.maxBytes,
+        imageTargetBytes: Math.max(1, Math.floor(target.maxBytes * 0.85)),
+      } as never)
       const mediaType = projected.mediaType ?? projected.attachment?.mediaType
       if (mediaType === undefined) return undefined
       return { data: projected.data, mediaType }
@@ -3132,6 +3136,14 @@ export function apply(ctx: Context): void {
   // 初值两个 false —— 首轮真正拉取之前没有任何来源可算「取到」。
   buddy.lastCatalogOutcome = { scopedOk: false, configOk: false }
   const buddyAdapter = registerBuddyLlm(ctx, {
+    resolveSession: (id) => {
+      const agents = ctx.get('agents') as {get?(id:string): {session?:unknown} | undefined} | undefined
+      return agents?.get?.(id)?.session
+    },
+    resolveTurnStart: (session) => {
+      const agents = ctx.get('agents') as {turnBoundaryOf?(s:unknown):{openTurnStartSeq?:number|null}} | undefined
+      return agents?.turnBoundaryOf?.(session)?.openTurnStartSeq
+    },
     credentialRef: credentialRef(BUDDY_CREDENTIAL_REF),
     resolveCredential: createCredentialResolver<BuddyCredential>(
       // ⚠️ 依赖在**每次 apply() 时**构造一次，闭包捕获的是同一批引用。

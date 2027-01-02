@@ -26,6 +26,7 @@
   // 本仓库的约定是「只有需要类型层检查的测试才列在这里」，而这两个文件恰好是
   // IKLUME 的**唯一行为守卫**，值得列。
   "include": [
+    "tests/unit/buddy-body.spec.ts",
     "tests/unit/context-settings.spec.ts",
     "tests/unit/jet-hub-rpc.spec.ts",
     "src",

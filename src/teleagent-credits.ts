@@ -29,12 +29,17 @@ import {
   type TeleagentCredential,
   type TeleagentFetchOptions,
 } from './teleagent.js'
+import {
+  recordTeleagentAccountConcurrency,
+  resolveTeleagentMaxConcurrency,
+} from './teleagent-traffic-guard.js'
 
 /** 余额结果（与 `ProviderBalanceDetail` 结构兼容）。 */
 export interface TeleagentBalanceDetail {
   balance: CreditBalance | null
   error?: string
   extra?: { accountTier?: { label: string; title: string } }
+  maxConcurrentTasks?: number
 }
 
 /** 签到面板的归一读数。 */
@@ -109,6 +114,10 @@ export async function fetchTeleagentBalanceDetailed(
     }
     const plan = nonEmptyString(record.plan_display_name)
     const total = roundCredits(raw)
+    const maxConcurrentTasks = resolveTeleagentMaxConcurrency(record)
+    if (maxConcurrentTasks !== undefined) {
+      recordTeleagentAccountConcurrency(credential, maxConcurrentTasks)
+    }
     /**
      * ⚠️⚠️ **必须合成一个包**（GitHub #348 双审 P0，2026-12-30）。
      *
@@ -141,8 +150,15 @@ export async function fetchTeleagentBalanceDetailed(
       expiredTotal: 0,
     }
     return plan === undefined
-      ? { balance }
-      : { balance, extra: { accountTier: { label: plan, title: plan } } }
+      ? {
+          balance,
+          ...(maxConcurrentTasks === undefined ? {} : { maxConcurrentTasks }),
+        }
+      : {
+          balance,
+          extra: { accountTier: { label: plan, title: plan } },
+          ...(maxConcurrentTasks === undefined ? {} : { maxConcurrentTasks }),
+        }
   } catch (error) {
     return { balance: null, error: errorMessage(error) }
   }
