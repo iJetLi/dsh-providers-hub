@@ -95,6 +95,7 @@
     "test:e2e:image-burst": "cross-env DSH_IMAGE_BURST_E2E=1 DSH_IMAGE_BURST_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/image-burst-cross-provider.e2e.spec.ts",
     "test:e2e:image-bisect": "cross-env DSH_IMAGE_BISECT_E2E=1 DSH_IMAGE_BISECT_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/image-limit-bisect.e2e.spec.ts",
     "test:e2e:accio": "cross-env DSH_ACCIO_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/accio-probe.e2e.spec.ts",
+    "test:e2e:freecode": "cross-env DSH_FREECODE_E2E=1 DSH_FREECODE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/freecode-live-probe.e2e.spec.ts",
     "test:e2e:accio-chat": "cross-env DSH_ACCIO_CHAT_E2E=1 DSH_ACCIO_CHAT_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/accio-chat-probe.e2e.spec.ts",
     "test:e2e:accio-tools": "cross-env DSH_ACCIO_TOOLS_E2E=1 DSH_ACCIO_TOOLS_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/accio-tools-probe.e2e.spec.ts",
     "test:e2e:accio-refresh": "cross-env DSH_ACCIO_REFRESH_E2E=1 DSH_ACCIO_REFRESH_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/accio-refresh-probe.e2e.spec.ts",

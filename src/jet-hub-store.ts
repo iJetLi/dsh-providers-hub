@@ -2075,6 +2075,10 @@ const REF_PREFIX_TO_PROVIDER: ReadonlyArray<readonly [string, string]> = [
   //    `.credentials.yaml`）。前缀必须与 `account.create` 生成的
   //    `${provider.toUpperCase()}_ACCOUNT_${suffix}` 逐字对上。
   ['TELEAGENT', 'teleagent'],
+  // ⚠️ **Freecode 刻意不在本表**（2026-12）：它按设计**永不在 Jet Hub 建账号**
+  //    （登录、额度与设备校验都在官方桌面端），因此不存在 `FREECODE_ACCOUNT_*` 凭据
+  //    可反推。它已登记进 `tests/unit/jet-hub-store.spec.ts` 的
+  //    `NO_CREDENTIAL_PROVIDERS`（与 `aggregate` 同格），漏登记即红。
   // ⚠️ 第 14 个 provider（gemini，2026-10-03）—— 同款坑第 **三** 次。
   // 漏加 = `GEMINI_ACCOUNT_*` 的账号在 `state.json` 缺失时静默消失
   //（凭据还在 `.credentials.yaml` 里，只是索引建不出来，用户只能重新授权）。

@@ -3,6 +3,9 @@ import { parseCredentialJson } from './credential-json.js'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { BuddyCredential } from './buddy.js'
 import { identityKey } from './backup.js'
+// ⚠️ 只取一个**纯数据**查询函数：`provider-registry.ts` 零 import，不会成环。
+//    用于「无账号渠道」的目录可见性豁免（见 `providerCatalogVisible`）。
+import { isAccountlessProvider } from './provider-registry.js'
 import type { BuddyProduct } from './product.js'
 import { createJetHubStore, clearRejectionLayer, DEFAULT_PANEL_ENTRY, sanitizeSubagentRotation, isValidResetAtMs, MAX_DATE_MS, mergeLegacyLoomyLock, migrateDisabledModelKey, sanitizeAccounts, sanitizeAggregateAllowed, sanitizeAggregateOrder, sanitizeAggregateOrderMode, sanitizeAggregateRejections, sanitizeDisabledModels, sanitizePanelEntry, sanitizePermanentLocks, sanitizePreferredRotation, sanitizeProviderClosed, sanitizeCreditWindows, sanitizeStrictManualOrder, withAllowed, withoutAllowed } from './jet-hub-store.js'
 import type { AggregateAllowedMap, AggregateOrderMap, AggregateOrderMode, AggregateRejectionMap, JetHubStore, JetHubState, ModelDisableMap, PanelEntry, PermanentLockMap, PreferredRotationMap, ProviderClosedMap, StrictManualOrderMap } from './jet-hub-store.js'
@@ -4727,6 +4730,21 @@ export async function providerCatalogVisible(
   provider: string,
 ): Promise<boolean> {
   if (!resolveHideWithoutAccountFlag(process.env.DSH_HIDE_MODELS_WITHOUT_ACCOUNT)) return true
+  /**
+   * ★★★ **无账号渠道恒可见**（双审 P0-1，2026-12）。
+   *
+   * 本函数的前提是「`channel: true` 的渠道都有账号」—— 对 `freecode` 不成立：
+   * 它的登录、额度与设备校验全在官方桌面端里，Jet Hub **按设计永不建账号**
+   *（`account.create` 对该 id 直接早退）。
+   *
+   * 缺这一行时症状是**静默**的：`listModels('freecode')` 恒 `[]` ⇒ 模型选择器里
+   * 一个 Freecode 模型都没有，而设置页 `listAllModels()` 却是非空的（它不走门控）
+   * —— 「设置页有模型、选择器空」这种自相矛盾的状态没有任何报错。
+   *
+   * ⚠️ 豁免**只针对账号存在性**：模型黑名单与「关闭整个供应商」仍由
+   *    `model-catalog.ts` 里 `providerClosedFor` / `disabledModelsFor` 两道判据生效。
+   */
+  if (isAccountlessProvider(provider)) return true
   if (accountPool === undefined) return true
   /**
    * ★★★ **2026-11-20：优先用「已登录**且启用**」判据**（真实启动卡顿修复）。

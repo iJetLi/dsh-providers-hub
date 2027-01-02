@@ -297,7 +297,21 @@ describe('modelAdapters 的键集合守卫（行为断言）', () => {
       expect(readProviders).toContain(id)
       expect(body.result.value.statuses[id]?.models.total).toBe(0)
     }
-    const NO_ACCOUNT_SCOPED_CATALOG = new Set(['agnescode', 'agnescodeintl', 'codearts', ...todayChannels])
+    /**
+     * ⚠️⚠️ **Freecode（2026-12）必须在此豁免**（双审 P0-3，干净环境实测红）。
+     *
+     * 它的目录来自**本机官方桌面端**的 `opencode.json`（只读、不联网）：没有安装/启动
+     * 桌面端的机器上 `listAllModels()` 如实为 `[]` ⇒ `models.total = 0`。
+     * 那个 0 是**事实**（此刻确实一个模型都没有，不存在「可选却关不掉」的模型），
+     * 与 agnescode / codearts 的「目录按账号下发」同一形态。
+     *
+     * ⚠️ 这条豁免**不掩盖漏接线**：`provider.status` 走的是 `modelAdapters` 表，
+     *    本渠道的键由 `provider-runtime-wiring.spec.ts` 的 `WRITE_SITE_FILES` 与
+     *    「注册清单 == registry」两条守卫独立覆盖。
+     * ⚠️ 反过来说：**不得**为了让本条变绿而给 freecode 编静态兜底目录 ——
+     *    上游模型按账号/地区/活动变化，编表会让选择器出现上游不认的 id。
+     */
+    const NO_ACCOUNT_SCOPED_CATALOG = new Set(['agnescode', 'agnescodeintl', 'codearts', 'freecode', ...todayChannels])
     const missing = channelIds
       .filter((id) => !NO_ACCOUNT_SCOPED_CATALOG.has(id))
       .filter((id) => (body.result.value.statuses[id]?.models.total ?? 0) === 0)
