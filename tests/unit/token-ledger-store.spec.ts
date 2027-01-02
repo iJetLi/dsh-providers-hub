@@ -11,6 +11,18 @@ import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 
 const createdTempDirs: string[] = []
+/**
+ * 固定 `Date.now` 到 2026-10-06 00:00（UTC+8）：本文件多条用例用 `Date.UTC(2026, 9, 5/6)` 做夹具，
+ * 存储按 `Date.now()` 裁剪最近 90 天的日键 —— 真实时间走过保留窗口后夹具被合法淘汰，导致假红。
+ * 返回还原函数（务必在 finally 里调用）。
+ */
+function freezeLedgerClock(): () => void {
+  const realNow = Date.now
+  const fixedNow = Date.UTC(2026, 9, 5, 16, 0, 0)
+  Date.now = () => fixedNow
+  return () => { Date.now = realNow }
+}
+
 function makeTrackedTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
   createdTempDirs.push(dir)
@@ -57,6 +69,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
   })
 
   it('append 后 flush 落盘；新实例 load 读回一致', () => {
+    const restoreClock = freezeLedgerClock()
     const home = makeTrackedTempDir('token-ledger-store-')
     const store = createTokenLedgerStore({ logger: undefined, get: () => undefined } as never)
     // ⚠️ createTokenLedgerStore 走 resolveJetHubHome(ctx)：无 profileContext 时
@@ -79,6 +92,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
       const buckets = days.get('2026-10-05')!
       expect(buckets.get('direct|codearts||GLM-5.2')!.inputTokens).toBe(10)
     } finally {
+      restoreClock()
       if (prev === undefined) delete process.env.DSH_JET_HUB_STATE_DIR
       else process.env.DSH_JET_HUB_STATE_DIR = prev
     }
@@ -106,6 +120,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
   })
 
   it('deleteDay 只删除选中日期；重启与后续新请求都不会恢复旧累计', () => {
+    const restoreClock = freezeLedgerClock()
     const home = makeTrackedTempDir('token-ledger-delete-day-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
@@ -132,6 +147,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
       expect(next.get('2026-10-05')?.get('direct|codearts||GLM-5.2')?.inputTokens).toBe(2)
       expect(next.get('2026-10-06')?.get('direct|codearts||GLM-5.2')?.inputTokens).toBe(30)
     } finally {
+      restoreClock()
       if (prev === undefined) delete process.env.DSH_JET_HUB_STATE_DIR
       else process.env.DSH_JET_HUB_STATE_DIR = prev
     }
@@ -498,6 +514,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
    * 「写入 → 落盘 → 新实例读回」这条链上不丢数据。
    */
   it('★ 空 model / 空 account 的桶必须能读回（写入与读取判据同构）', () => {
+    const restoreClock = freezeLedgerClock()
     const home = makeTrackedTempDir('token-ledger-empty-model-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
@@ -519,6 +536,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
       expect(restarted.load().get('2026-10-05')?.get('direct|codearts||')?.inputTokens, '空 model 桶重启后丢失').toBe(77)
       expect(restarted.load().get('2026-10-06')?.get('direct|codearts||GLM-5.2')?.inputTokens, '空 account 桶重启后丢失').toBe(5)
     } finally {
+      restoreClock()
       if (prev === undefined) delete process.env.DSH_JET_HUB_STATE_DIR
       else process.env.DSH_JET_HUB_STATE_DIR = prev
     }
