@@ -102,42 +102,78 @@ export function isFreecodeLoopbackRelayUrl(raw: string): boolean {
 /**
  * 把文本里出现的凭据抹掉（**上游回显防线**）。
  *
- * 覆盖的形态（**双审第二轮 P1/P2**，都按「不可信上游会回显」的保守口径处理）：
+ * 覆盖的形态（双审第二/三轮均按「不可信上游会回显」的保守口径处理）：
  *
- * 1. `Bearer <任意>` —— 先抹，避免只抹 key 而留下 `Bearer` 前缀；
- * 2. 明文 key 本身，**大小写不敏感**（key 可能在错误体里被转大小写）；
- * 3. `encodeURIComponent(key)`（key 出现在 query / form 回显里时会被转义）；
- * 4. 明文 key 的 **base64**（若上游回显 header 的 base64 形式；可选的额外保险）。
+ * 1. 明文 key 本身，**大小写不敏感**（key 可能在错误体里被转大小写）；
+ * 2. JSON 字符串转义形态（上游把 `+`/`/` 等写成 `\u002B` 时，未解析文本也要能抹）；
+ * 3. `encodeURIComponent(key)` 及双重 URL-encode（`%252B`）；
+ * 4. base64 / base64url（有/无 padding）。
+ *
+ * `Bearer <token>` 只对**确实像凭据**的 token（长度 ≥ 8 且含数字或符号）整段抹掉；
+ * 正常英文（`Bearer token invalid` / `invalid Bearer credentials supplied`）保持原样，
+ * 避免没有密钥的错误也被改写（双审第三轮 P2）。
  *
  * ⚠️ 实现用 `escapeRegExp` + `i` 标志，**不用 `split/join` 裸字面量**：key 可能含
  * `+ / = _ -` 等正则元字符（如 `relay+Key/Secret==`）。
  */
 export function redactFreecodeSecrets(text: string, apiKey?: string): string {
-  /**
-   * ⚠️ `Bearer` 后的 token 用 `\S+`（非空白）而不是字符集白名单：URL-encode 过的凭据
-   * 含 `%` 等字符，白名单会只吃掉 `Bearer relay` 而把 `%2BKey...` 后缀留在正文里
-   *（双审第二轮 P2 实测）。错误消息里 `Bearer` 后面本来就不该留任何东西。
-   */
-  let out = text.replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
+  let out = text.replace(/\bBearer\s+([A-Za-z0-9._~+/=%-]+)/gi, (match, token: string) =>
+    token.length >= 8 && /[0-9._~+/=%-]/.test(token) && /[A-Za-z]/.test(token) ? 'Bearer [redacted]' : match)
   const key = apiKey?.trim()
   if (key !== undefined && key.length > 0) {
-    // 三种表示：原样、URL-encode 后的、base64（若与原文不同才替换，避免重复）。
-    const forms = new Set<string>([key])
+    const forms = new Set<string>()
+    const addForm = (value: string): void => {
+      if (value.length >= 4) forms.add(value)
+    }
+    addForm(key)
     try {
-      const enc = encodeURIComponent(key)
-      if (enc !== key) forms.add(enc)
+      /**
+       * JSON 转义形态（双审第三轮 P1）：
+       * 上游可能把 `+ / =` 等写成 `\u002B`（JSON.stringify 本身不转义这些，
+       * 所以不能只加 JSON.stringify 的结果）。这里补三种：
+       * - 标准 JSON 转义（引号、控制字符等）；
+       * - **全量** `\uXXXX`；
+       * - 字母数字保留、其余 `\uXXXX` 的混合形态（`relay\u002Dkey`）。
+       * 大小写由下面的 `i` 标志覆盖。
+       */
+      addForm(JSON.stringify(key).slice(1, -1))
+      addForm(key.split('').map((ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''))
+      addForm(key.split('').map((ch) => (
+        /[A-Za-z0-9]/.test(ch) ? ch : `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`
+      )).join(''))
+    } catch {
+      // ignore
+    }
+    try {
+      const once = encodeURIComponent(key)
+      addForm(once)
+      addForm(encodeURIComponent(once))
     } catch {
       // 极少数孤立代理项会抛错 ⇒ 只用原样。
     }
     try {
       const b64 = Buffer.from(key, 'utf8').toString('base64')
-      if (b64 !== key && b64.length >= 8) forms.add(b64)
+      addForm(b64)
+      addForm(b64.replace(/=+$/, ''))
+      const b64url = Buffer.from(key, 'utf8').toString('base64url')
+      addForm(b64url)
+      addForm(b64url.replace(/=+$/, ''))
     } catch {
       // ignore
     }
-    for (const form of forms) {
+    // 长形态优先，避免无 padding 的 base64url 被带 padding 的 base64 前缀先替换掉一半。
+    for (const form of [...forms].sort((a, b) => b.length - a.length)) {
       // 含正则元字符的 key 必须 escape；`i` 让它大小写不敏感。
       out = out.replace(new RegExp(escapeRegExp(form), 'gi'), '[redacted]')
+    }
+    /**
+     * 被换行/制表符（实际字符或字面 `\n` `\t`）拆开的 key（双审第三轮 P1）：
+     * 在 key 的每两个字符之间允许空白/转义空白。须放在字面量替换之后，
+     * 且只在确实拼成 key 时才命中。
+     */
+    const splitPattern = key.split('').map((ch) => escapeRegExp(ch)).join('(?:\\s|\\\\[nrt])*')
+    if (key.length >= 4 && splitPattern !== '') {
+      out = out.replace(new RegExp(splitPattern, 'gi'), '[redacted]')
     }
   }
   return out

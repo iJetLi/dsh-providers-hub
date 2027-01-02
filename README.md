@@ -889,12 +889,18 @@ DevEco Code 是 **DevEco Studio 内嵌的 AI 编程助手**。它与本插件的
 - **接入方式**：Freecode 不发行 API Key，也没有公开推理 API。本插件**只复用你本机官方
   Freecode 桌面端自带的中继**：桌面端登录后会在 `127.0.0.1` 的随机端口启动中继，并把地址
   与一次性 relayKey 写进 `~/.freecode/native/desktop/config/opencode/opencode.json`。
-  Jet Hub 每次请求前现读该配置，把标准 Anthropic Messages 请求交给官方中继。
+  Jet Hub 每次请求前现读该配置，把 Anthropic Messages 请求交给官方中继。
+  ⚠️ 为了让中继放行，请求会**复刻官方 OpenCode 引擎的私有线格式**（`x-opencode-client: cli`
+  等会话头），并在**每个**请求的 `tools` 里注入 Freecode 的 `gravity_index` 广告/推荐工具
+  声明（纯聊天也注入；模型若调用它，调用块会被过滤掉，不展示给用户）。这不是公开 API
+  契约，**合规路线待维护者拍板**，见下「可用性」。
 - **不需要也不会新建账号**：在 Freecode 面板点「新建账号」只会给出操作提示。
   **不读取** `session.json`、Cookie 或令牌，**不伪造**设备身份，**不做**多账号轮换 ——
   登录、设备校验、免费额度与风控全部由官方桌面端负责。relayKey 只发往本机回环地址，
   不落 Jet Hub 凭据库、不进日志与错误文案（四处出网点统一脱敏：非 2xx、非事件流、
-  传输错误、以及 200 SSE 内的 `event: error` 帧；大小写不敏感且覆盖 URL-encode 形态）。
+  传输错误、以及 200 SSE 内的 `event: error` 帧；**解析后再脱敏**，覆盖 JSON `\uXXXX`
+  转义、大小写、URL-encode/双重编码、base64/base64url 与换行拆分形态；错误重建保留
+  `status`/`requestId`/`offloadImages`/脱敏后的 `cause` 与栈帧）。
 - **模型**：目录实时来自桌面端配置（通常是 `free` / DeepSeek 4.1 Flash 与 `muse-ember` /
   Muse Ember，随账号与活动变化），请求体按官方约定使用 `freecode/<id>`。
 - **能力边界**：目前支持**文本与工具调用**；图片输入会被明确拒绝（不会静默丢图）。
@@ -902,13 +908,17 @@ DevEco Code 是 **DevEco Studio 内嵌的 AI 编程助手**。它与本插件的
   支持面、也违反 Freecode 服务条款，因此本渠道如实不声明这两项能力。
 - **排障**：桌面端退出/未登录时目录为空、对话会提示「请启动并登录 Freecode 桌面端」；
   桌面端重启换端口或密钥时，请求遇 401 会自动重读配置并重试一次。**429「All runs are
-  busy」**（同账号并发 run 已满，响应头带 `retry-after`）会按服务端建议等待片刻后
-  **自动重试一次**；仍失败则给出带原因的提示，稍后再发即可。
+  busy」**（同账号并发 run 已满，响应头带 `retry-after`）仅在服务端未返回
+  `x-should-retry: false` 且属于已知可重试的并发限流时，才在共享冷却 + 抖动后**自动重试
+  一次**（与 401 轮换共用一次重试预算）；实际等待夹在 [1s, 15s]，文案写实际等待秒数，
+  不把服务端建议的 600 秒写成实际等待。仍失败则给出带原因的提示。
 - **可用性（2026-12-31 实测）**：桌面端 `0.1.0-rc.2046` 运行期间，本渠道已通过
   官方本地中继拿到真实对话响应（`freecode/free` 与 `freecode/muse-ember` 均返回 `OK`，
-  带自定义工具也可用）。上游网关要求请求携带 `gravity_index` 工具声明与会话头，
-  本插件已在出网请求里按官方引擎的形状补齐（该内部工具不会展示给用户，模型对它的
-  调用也会被过滤）。协议细节与实测记录见 `docs/agent-notes/providers-freecode.md`。
+  带自定义工具也可用）。**⚠️ 合规披露**：上游网关要求请求携带 `gravity_index` 工具
+  声明与官方引擎会话头，本插件按官方引擎抓包形状补齐 —— 这是对**官方私有引擎线格式的
+  复刻**（不是公开 API 契约），是否接受该路线**由维护者拍板**。证据样本（原始 request-id
+  与 SSE）见 `docs/agent-notes/freecode-live-evidence.md`；协议细节与实测记录见
+  `docs/agent-notes/providers-freecode.md`；可复跑探针 `pnpm test:e2e:freecode`（默认 skip）。
 - **已知限制**：桌面端未运行时会报「未找到中继配置」；同一账号并发请求会触发中继的
   429「All runs are busy」，稍后重试即可；`muse-ember` 的思考会占用输出预算，
   `max_tokens` 过小可能得到无文本的截断响应。
