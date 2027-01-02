@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { buildVirtualModels } from '../../src/aggregate-catalog.js'
+import { TELEAGENT_MODELS } from '../../src/teleagent-product.js'
+import { TeleagentAdapter } from '../../src/teleagent-adapter.js'
 import {
   EXCLUDED_ALIASES,
   canonicalDisplayName,
@@ -328,6 +330,54 @@ describe('规范展示名', () => {
 
   it('未登记的键回退为键本身（不编造展示名）', () => {
     expect(canonicalDisplayName('some-unknown-model')).toBe('some-unknown-model')
+  })
+
+  it('从 TeleAgent 真实九档展示名与免费标志派生规范键和展示名', () => {
+    const expected: Record<string, { key: string; display: string }> = {
+      'chat-pro': { key: 'chat-pro', display: '智能 (TeleAgent)' },
+      'chat-flagship': { key: 'chat-flagship', display: '旗舰 (TeleAgent)' },
+      'chat-flash': { key: 'chat-flash', display: '极速 (TeleAgent)' },
+      'xing4.1-preview': { key: 'xing4-1-preview-free', display: 'Xing4.1-Preview (免费)' },
+      'qwen4-max': { key: 'qwen4-max', display: 'Qwen4-Max' },
+      'kimi-k3.1-pro-a': { key: 'kimi-k3-1-pro-a', display: 'Kimi K3.1 Pro (TeleAgent)' },
+      'deepseek-v4.1-flash-1214-53zmyk': {
+        key: 'deepseek-v4-1-flash-1214-53zmyk', display: 'DeepSeek V4.1 Flash 1214 (TeleAgent)',
+      },
+      'chat-lite': { key: 'chat-lite', display: '经典轻量 (Lite · TeleAgent)' },
+      'chat-nano': { key: 'chat-nano', display: '经典极简 (Nano · TeleAgent)' },
+    }
+    expect(TELEAGENT_MODELS).toHaveLength(9)
+    const items = new TeleagentAdapter({ slots: async () => [] }).listAllModels()
+    expect(items).toHaveLength(9)
+    expect(items.map((item) => item.id)).toEqual(TELEAGENT_MODELS.map((model) => model.id))
+    for (const item of items) {
+      const result = canonicalKeyFor('teleagent', item.id, item.name, item.isFree ? { isFree: true } : undefined)
+      expect(result, item.id).toBeDefined()
+      const key = result!.key
+      const display = canonicalDisplayName(key)
+      expect({ key, display }, item.id).toEqual(expected[item.id])
+      expect(display).not.toBe(key)
+    }
+  })
+
+  it('★★ TeleAgent 九档的规范键都有可读展示名（且均不等于裸键）', () => {
+    const expected: ReadonlyArray<readonly [key: string, display: string]> = [
+      ['chat-pro', '智能 (TeleAgent)'],
+      ['chat-flagship', '旗舰 (TeleAgent)'],
+      ['chat-flash', '极速 (TeleAgent)'],
+      ['xing4-1-preview', 'Xing4.1-Preview'],
+      ['xing4-1-preview-free', 'Xing4.1-Preview (免费)'],
+      ['kimi-k3-1-pro-a', 'Kimi K3.1 Pro (TeleAgent)'],
+      ['deepseek-v4-1-flash-1214-53zmyk', 'DeepSeek V4.1 Flash 1214 (TeleAgent)'],
+      ['chat-lite', '经典轻量 (Lite · TeleAgent)'],
+      ['chat-nano', '经典极简 (Nano · TeleAgent)'],
+    ]
+    expect(expected).toHaveLength(9)
+    for (const [key, display] of expected) {
+      expect(canonicalDisplayName(key), key).toBe(display)
+      expect(canonicalDisplayName(key), key).not.toBe(key)
+    }
+    expect(canonicalDisplayName('qwen4-max')).toBe('Qwen4-Max')
   })
 })
 

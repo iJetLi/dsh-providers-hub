@@ -153,6 +153,8 @@ const STYLES = `
 /* TeleAgent（天翼 AI）：手绘内联 SVG 自带蓝青渐变圆角底，本身即完整图形，
    容器保持透明（与 qwenwork / zcode 同因）。 */
 .dim-jh-providerIcon.teleagent { background: transparent; }
+/* Freecode：内联 SVG 自带深色圆角底与在线绿点，容器保持透明。 */
+.dim-jh-providerIcon.freecode { background: transparent; }
 
 /* provider 文案：align dsh-im .dim-channelCopy */
 .dim-jh-providerLabel { min-width: 0; display: grid; }
