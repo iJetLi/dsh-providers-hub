@@ -82,7 +82,6 @@ const STYLELESS_BY_DESIGN = new Set([
   'dim-jh-checkinJitter',
   'dim-jh-creditPools',
   'dim-jh-error',
-  'dim-jh-hint',
   'dim-jh-import-mode',
   'dim-jh-network-settings',
   'dim-jh-quotaLoadCol',

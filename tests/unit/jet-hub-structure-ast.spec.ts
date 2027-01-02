@@ -113,11 +113,11 @@ describe('★★ 账号管理页结构（AST 级，防括号错位）', () => {
     //    用户以为那个开关管的是别的东西。
     expect(
       children.length,
-      `panelHead 应包 1 标题 + 8 条状态提示 + 1 排序提示 + 1 严格手动顺序行 + 1 按钮组 = 12 个子项，实际 ${children.length} 个`
-      + `（多出来的是被括号错位圈进来的：第 13 个起是 ${children.slice(12)
+      `panelHead 应包 1 标题 + 9 条状态提示 + 1 排序提示 + 1 严格手动顺序行 + 1 按钮组 = 13 个子项，实际 ${children.length} 个`
+      + `（多出来的是被括号错位圈进来的：第 14 个起是 ${children.slice(13)
         .map((c) => source.slice(c.getStart(sf), c.getStart(sf) + 40).replace(/\s+/g, ' '))
         .join(' | ')}）`,
-    ).toBe(12)
+    ).toBe(13)
     // ⚠️ 2026-11-06：第一个子项从 `.dim-jh-panelTitle` 变成
     //    `.dim-jh-panelTitleRow`（标题 + 最右侧的「供应商开关」图标**包了一层
     //    行容器**）。**不能**直接把标题改成 `flex: 1 1 auto` 了事 —— 那样
@@ -168,7 +168,7 @@ describe('★★ 账号管理页结构（AST 级，防括号错位）', () => {
    *    section 之外的别处也有，改错位置不会变红。必须 AST 定位到 panelHead
    *    的子节点序列，逐个判 className 与位置。
    */
-  it('★★ 八条状态提示都在 panelHead 内、且都排在按钮组之前', () => {
+  it('★★ 九条状态提示都在 panelHead 内、且都排在按钮组之前', () => {
     const ph = panelHeadCall()
     expect(ph, '找不到 .dim-jh-panelHead').toBeTruthy()
     const children = ph.arguments.slice(2)
@@ -183,9 +183,9 @@ describe('★★ 账号管理页结构（AST 级，防括号错位）', () => {
     })
     expect(
       noticeNodes.length,
-      `按钮组之前应有 8 条提示（minimaxintl 地理分流说明/探测/锁定/领取/新手任务/登录链接/回调链接/补偿卡），实际 ${noticeNodes.length} 条`
+      `按钮组之前应有 9 条提示（minimaxintl 地理分流说明/opencode 通道与额度说明/探测/锁定/领取/新手任务/登录链接/回调链接/补偿卡），实际 ${noticeNodes.length} 条`
       + '（少了说明有提示还留在 section 直接子级 ⇒ 会落到按钮行下方）',
-    ).toBe(8)
+    ).toBe(9)
   })
 
   /**
