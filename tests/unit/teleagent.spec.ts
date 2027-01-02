@@ -43,9 +43,12 @@ import {
 } from '../../src/teleagent-product.js'
 import { priceFactorFromName } from '../../src/aggregate-core.js'
 
-function makeToken(expSeconds: number = Math.floor(Date.now() / 1000) + 86_400): string {
+function makeToken(
+  expSeconds: number = Math.floor(Date.now() / 1000) + 86_400,
+  accountId = 'acc-123',
+): string {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
-  const payload = Buffer.from(JSON.stringify({ exp: expSeconds, account_id: 'acc-123' })).toString('base64url')
+  const payload = Buffer.from(JSON.stringify({ exp: expSeconds, account_id: accountId })).toString('base64url')
   return `tenant:${header}.${payload}.signaturePartABC1234567890`
 }
 
@@ -724,8 +727,8 @@ describe('TeleAgent 适配器', () => {
     })
     const adapter = new TeleagentAdapter({
       slots: async () => [
-        { id: 't1', credential: { ...FIXED_CREDENTIAL, access_token: makeToken() } },
-        { id: 't2', credential: { ...FIXED_CREDENTIAL, access_token: makeToken() } },
+        { id: 't1', credential: { ...FIXED_CREDENTIAL, access_token: makeToken(undefined, 'acc-1') } },
+        { id: 't2', credential: { ...FIXED_CREDENTIAL, access_token: makeToken(undefined, 'acc-2') } },
       ],
       fetchImpl: fetchImpl as unknown as typeof fetch,
       warn: () => {},

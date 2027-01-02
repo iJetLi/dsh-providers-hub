@@ -345,7 +345,7 @@ describe('模型限流按钮门控（重测 / 重置）', () => {
     //   仍然不写、不换号。
     // - teleagent（2026-12）：请求级失败只在内存内换下一个账号，不写限流标记、
     //   不在 probeById 里 ⇒ 「重测 / 重置」按钮恒为惰性（registry `rateLimit: false`）。
-    expect(disabled).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'doubao', 'gemini', 'loomy', 'magicrew', 'magicrewintl', 'officeace', 'teleagent'])
+    expect(disabled).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'doubao', 'freecode', 'gemini', 'loomy', 'magicrew', 'magicrewintl', 'officeace', 'teleagent'])
   })
 
   it('★ 「产品取舍」那一类也必须被点名（不得悄悄混进「管辖不到」里）', () => {

@@ -311,6 +311,8 @@ export const PROVIDERS_WITHOUT_REASONING: readonly string[] = Object.freeze([
   // TeleAgent（天翼 AI，2026-12）：静态九档模型均只有文本与工具调用，适配器不写 reasoning 字段
   // （实测部分档位返回 reasoning_content 但未逐档核验可控性，暂不放开思考档位）。
   'teleagent',
+  // Freecode（2026-12）：首版只复用官方桌面端本地中继的文本/工具流，目录不声明思考档位。
+  'freecode',
 ])
 
 /**

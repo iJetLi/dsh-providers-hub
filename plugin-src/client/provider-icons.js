@@ -397,6 +397,8 @@ const QWENWORK_ICON = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy5
  * 将来拿到官方 logo 只换本常量，`PROVIDER_ICONS` 的键名不动。
  */
 const TELEAGENT_ICON = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiMxYTczZTgiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiMwMGI4ZDkiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHJ4PSI1IiBmaWxsPSJ1cmwoI2cpIi8+PHBhdGggZD0iTTUuOCA3LjJoMTIuNHYyLjNoLTVWMThIMTAuNlY5LjVINS44eiIgZmlsbD0iI2ZmZiIvPjxjaXJjbGUgY3g9IjE3LjQiIGN5PSIxNS44IiByPSIxLjUiIGZpbGw9IiNmZmYiLz48L3N2Zz4='
+/** Freecode：手绘内联 SVG（深色圆角底 + 白色 f + 在线绿点），不冒充官方商标。 */
+const FREECODE_ICON = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0Ij48cmVjdCB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHJ4PSI2IiBmaWxsPSIjMTExODI3Ii8+PHBhdGggZD0iTTE1LjYgNS40SDkuMkEyLjIgMi4yIDAgMCAwIDcgNy42djguOGEyLjIgMi4yIDAgMCAwIDIuMiAyLjJoMS45VjEwaDQuNVY1LjRabS00LjUgNi43aDMuNHYyLjFIMTEuMXoiIGZpbGw9IiNmZmYiLz48Y2lyY2xlIGN4PSIxNyIgY3k9IjE3IiByPSIyLjEiIGZpbGw9IiMyMmM1NWUiLz48L3N2Zz4='
 
 export const PROVIDER_ICONS = {
   codearts: CODEARTS_ICON,
@@ -487,4 +489,6 @@ export const PROVIDER_ICONS = {
   // TeleAgent（天翼 AI，2026-12）：手绘内联 SVG 占位（见 TELEAGENT_ICON 注释）。
   // 漏加这行会让 provider-registry / provider-icon-coverage 的键集合断言变红。
   teleagent: TELEAGENT_ICON,
+  // Freecode（2026-12）：官方桌面端本地中继渠道；漏加会触发图标覆盖守卫。
+  freecode: FREECODE_ICON,
 };

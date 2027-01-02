@@ -89,6 +89,7 @@ import { TODAY, TODAY_INTL } from '../../src/today-product.js'
 import { parseTodayCredential } from '../../src/today.js'
 import { DoubaoAdapter } from '../../src/doubao-adapter.js'
 import { TeleagentAdapter } from '../../src/teleagent-adapter.js'
+import { FreecodeAdapter } from '../../src/freecode-adapter.js'
 // ⚠️ **本 fork 独有**（qiniu/七牛云，2026-10-29）。
 import { QiniuAdapter } from '../../src/qiniu-adapter.js'
 import { QurworkAdapter } from '../../src/qurwork-adapter.js'
@@ -1005,6 +1006,22 @@ id: 'autoclaw',
         slots: async () => [{ id: 'teleagent-parity', credential: { access_token: 'x' } as never }],
       } as never),
     },
+    {
+      // Freecode（2026-12）：目录来自本机官方桌面端中继配置；离线对拍注入固定配置。
+      id: 'freecode',
+      make: () => new FreecodeAdapter({
+        readConfig: () => ({
+          baseURL: 'http://127.0.0.1:65465/v1',
+          apiKey: 'test-relay-key',
+          configPath: 'test-opencode.json',
+          defaultModel: 'free',
+          models: [
+            { id: 'free', name: 'DeepSeek 4.1 Flash 12-14', contextWindow: 200_000, maxTokens: 32_768 },
+            { id: 'muse-ember', name: 'Muse Ember 1.1' },
+          ],
+        }),
+      }),
+    },
   ]
 
   /**
@@ -1134,7 +1151,8 @@ id: 'autoclaw',
     // ⚠️ 加 qurwork（QuWork，2026-12-08）⇒ 34 → 35。
     // 2026-12-12: 加 deveco（DevEco Code）⇒ 35 → 36。
     // TeleAgent（天翼 AI，2026-12）接入后是 39 个 channel（本表 38 → 39）。
-    expect(CASES).toHaveLength(39)
+    // Freecode（2026-12，官方桌面端本地中继）接入后 39 → 40。
+    expect(CASES).toHaveLength(40)
   })
 
   it('★★ `catalog` 具备 `refresh` 的家，适配器上必须**存在** `refresh` 成员（转发接线）', () => {

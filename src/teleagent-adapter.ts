@@ -45,6 +45,14 @@ import {
   type TeleagentProduct,
 } from './teleagent-product.js'
 import { buildTeleagentInferHeaders } from './teleagent-sign.js'
+import {
+  createTeleagentTrafficGuard,
+  isTeleagentAccountBanned40109,
+  isTeleagentRiskControl40105,
+  isTeleagentSlotBusy,
+  teleagentGuardKeyOf,
+  type TeleagentTrafficGuard,
+} from './teleagent-traffic-guard.js'
 import { isTeleagentCredentialExpired, type TeleagentCredential } from './teleagent.js'
 
 /** 一个可用账号槽（接线层已解析好凭据）。 */
@@ -67,6 +75,7 @@ export interface TeleagentAdapterOptions {
   product?: TeleagentProduct
   /** 单测可注入 fetch；生产不传。 */
   fetchImpl?: typeof fetch
+  guard?: TeleagentTrafficGuard
 }
 
 /** 从 LlmError 上取 HTTP 状态（失败信息挂在 `failure` 上）。 */
@@ -82,23 +91,86 @@ export function teleagentErrorHint(text: string): string {
     || /unsupported sign version|invalid signature/i.test(text)) {
     return '（网关签名校验失败：请确认导入的登录凭据包含与该 token 匹配的 installId / deviceId；仍失败请重新登录）'
   }
-  if (/"?code"?\s*:\s*"?40109"?/.test(text) || /current user is banned/i.test(text)) {
+  if (isTeleagentAccountBanned40109(text)) {
     return '（账号已被风控封禁：请立即停止请求、等待解封）'
   }
-  if (/"?code"?\s*:\s*"?40105"?/.test(text) || /疑似攻击/.test(text)) {
+  if (isTeleagentRiskControl40105(text)) {
     return '（触发风控 40105：请立即停止请求并降低频率，避免账号级封禁 40109）'
   }
   return ''
+}
+
+function isErrorFinish(reason: string | { kind: string }): boolean {
+  return typeof reason === 'string' ? reason === 'error' : reason.kind === 'error'
+}
+
+const NON_SSE_BUFFER_LIMIT = 16 * 1024
+
+function inspectRiskStream(body: ReadableStream<Uint8Array>, check: (payload: string) => void): ReadableStream<Uint8Array> {
+  const decoder = new TextDecoder()
+  let pending = ''
+  let sawAnySseLine = false
+  let nonSseBuffer = ''
+
+  function inspectLine(raw: string): void {
+    const line = raw.trim()
+    if (line === '') return
+    if (/^(?:data|event|id|retry)?:/.test(line)) {
+      sawAnySseLine = true
+      if (line.startsWith('data:')) {
+        const payload = line.slice(5).trim()
+        if (payload !== '' && payload !== '[DONE]') check(payload)
+      }
+    } else if (!sawAnySseLine) {
+      const available = NON_SSE_BUFFER_LIMIT - Buffer.byteLength(nonSseBuffer)
+      if (available <= 0) return
+      const part = (nonSseBuffer === '' ? '' : '\n') + line
+      if (Buffer.byteLength(part) <= available) {
+        nonSseBuffer += part
+      } else {
+        const bytes = Buffer.alloc(available)
+        const written = bytes.write(part)
+        nonSseBuffer += bytes.toString('utf8', 0, written)
+      }
+      check(nonSseBuffer)
+    }
+  }
+
+  return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      const lines = (pending + decoder.decode(chunk, { stream: true })).split(/[\r\n]/)
+      pending = lines.pop() ?? ''
+      if (pending.length > NON_SSE_BUFFER_LIMIT && !pending.trimStart().startsWith('data:')) {
+        pending = pending.slice(0, NON_SSE_BUFFER_LIMIT)
+      }
+      try {
+        for (const line of lines) inspectLine(line)
+        controller.enqueue(chunk)
+      } catch (error) {
+        controller.error(error)
+      }
+    },
+    flush(controller) {
+      try {
+        inspectLine(pending + decoder.decode())
+        if (!sawAnySseLine && nonSseBuffer.trim() !== '') check(nonSseBuffer)
+      } catch (error) {
+        controller.error(error)
+      }
+    },
+  }))
 }
 
 /** TeleAgent 适配器。 */
 export class TeleagentAdapter extends LlmAdapter {
   private readonly product: TeleagentProduct
   private readonly skeletonCatalog
+  private readonly trafficGuard: TeleagentTrafficGuard
 
   constructor(private readonly options: TeleagentAdapterOptions) {
     super()
     this.product = options.product ?? TELEAGENT
+    this.trafficGuard = options.guard ?? createTeleagentTrafficGuard()
     this.skeletonCatalog = createModelCatalog(
       this.options.accountPool === undefined ? {} : { accountPool: this.options.accountPool },
       {
@@ -184,28 +256,60 @@ export class TeleagentAdapter extends LlmAdapter {
     }
 
     let lastError: unknown
-    for (const slot of slots) {
-      let delivered = false
-      try {
-        for await (const chunk of this.streamVia(slot, options)) {
-          delivered = true
-          yield chunk
+    let pendingSlots = slots
+    let deadlineMs: number | undefined
+    while (pendingSlots.length > 0) {
+      const busySlots: TeleagentSlot[] = []
+      for (const slot of pendingSlots) {
+        let delivered = false
+        try {
+          for await (const chunk of this.streamVia(slot, options)) {
+            delivered = true
+            yield chunk
+          }
+          return
+        } catch (error) {
+          if (delivered) throw error
+          if (isAbortLike(error, options.signal)) throw error
+          const status = failureStatus(error)
+          if (status === 400 || status === 404 || status === 422) throw error
+          if (isTeleagentSlotBusy(error)) busySlots.push(slot)
+          lastError = error
+          const detail = error instanceof Error ? error.message : String(error)
+          const action = deadlineMs === undefined ? '请求' : '短等重试'
+          this.options.warn?.(`teleagent: 账号 ${slot.id} ${action}失败，换下一个账号：${detail.slice(0, 300)}`)
         }
-        return
-      } catch (error) {
-        // 已交付内容的流不重放（否则用户看到两份重复输出）。
-        if (delivered) throw error
-        // 取消必须最先判：否则被当成可换号重试，用户点了取消还在继续发请求。
-        if (isAbortLike(error, options.signal)) throw error
-        const status = failureStatus(error)
-        // 400 / 404 / 422：换号无益（每个槽发的是同一个请求体），原样上抛。
-        if (status === 400 || status === 404 || status === 422) throw error
-        lastError = error
-        const detail = error instanceof Error ? error.message : String(error)
-        this.options.warn?.(`teleagent: 账号 ${slot.id} 请求失败，换下一个账号：${detail.slice(0, 300)}`)
       }
+      if (busySlots.length === 0 || this.trafficGuard.busyWaitMs <= 0) break
+      if (deadlineMs === undefined) {
+        if (busySlots.length !== slots.length) break
+        deadlineMs = this.trafficGuard.nowMs() + this.trafficGuard.busyWaitMs
+      }
+      const remainingMs = deadlineMs - this.trafficGuard.nowMs()
+      if (remainingMs <= 0) break
+      const busyKeys = busySlots.map((slot) => teleagentGuardKeyOf(slot.id, slot.credential))
+      const woke = await this.trafficGuard.waitForAnyRelease(busyKeys, options.signal, remainingMs)
+      if (!woke) break
+      pendingSlots = busySlots
     }
     throw lastError instanceof Error ? lastError : new LlmError(String(lastError), 'SERVER')
+  }
+
+  private throwIfRiskPayload(
+    text: string,
+    status: number,
+    guardKey: string,
+    accessToken: string,
+    prefix: string,
+  ): void {
+    if (isTeleagentAccountBanned40109(text)) {
+      this.trafficGuard.recordAccountBanned40109(guardKey, accessToken)
+      throw new LlmError(`${prefix}${teleagentErrorHint(text)}`, 'PERMISSION_DENIED', { status })
+    }
+    if (isTeleagentRiskControl40105(text)) {
+      this.trafficGuard.recordRiskControl40105(guardKey)
+      throw new LlmError(`${prefix}${teleagentErrorHint(text)}`, 'RATE_LIMIT', { status })
+    }
   }
 
   /** 指定槽发一次请求（轮换循环的复用单元）。 */
@@ -264,57 +368,111 @@ export class TeleagentAdapter extends LlmAdapter {
 
     // ⚠️ 只序列化一次：这个字符串既用于签名哈希，也用于实际发送。
     const bodyText = JSON.stringify(body)
-    const headers = buildTeleagentInferHeaders({
+    const guardKey = teleagentGuardKeyOf(slot.id, credential)
+    const lease = await this.trafficGuard.acquire({
+      accountId: slot.id,
       credential,
-      body: bodyText,
-      method: 'POST',
-      signPath: this.product.signPath,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
     })
-
-    const fetchImpl = this.options.fetchImpl ?? fetch
-    let response: Response
     try {
-      response = await fetchImpl(this.product.apiBase + this.product.chatPath, {
-        method: 'POST',
-        headers,
+      const headers = buildTeleagentInferHeaders({
+        credential,
         body: bodyText,
-        signal: options.signal ?? AbortSignal.timeout(this.product.requestTimeoutMs),
+        method: 'POST',
+        signPath: this.product.signPath,
       })
-    } catch (error) {
-      if (isAbortLike(error, options.signal)) throw error
-      const detail = error instanceof Error ? error.message : String(error)
-      throw new LlmError(`teleagent: 请求失败：${detail}`, 'TRANSPORT')
-    }
+      const fetchImpl = this.options.fetchImpl ?? fetch
+      let response: Response
+      try {
+        response = await fetchImpl(this.product.apiBase + this.product.chatPath, {
+          method: 'POST',
+          headers,
+          body: bodyText,
+          signal: options.signal ?? AbortSignal.timeout(this.product.requestTimeoutMs),
+        })
+      } catch (error) {
+        if (isAbortLike(error, options.signal)) throw error
+        const detail = error instanceof Error ? error.message : String(error)
+        throw new LlmError(`teleagent: 请求失败：${detail}`, 'TRANSPORT')
+      }
 
-    if (!response.ok) {
-      const text = await response.text().catch(() => '')
-      const code = response.status === 402 ? 'QUOTA_EXCEEDED' : httpErrorCode(response.status)
-      throw new LlmError(
-        `teleagent: HTTP ${response.status}${text === '' ? '' : ` — ${errorDetail(text).slice(0, 500)}`}${teleagentErrorHint(text)}`,
-        code,
-        { status: response.status },
-      )
+      if (!response.ok) {
+        const text = await response.text().catch(() => '')
+        const prefix = `teleagent: HTTP ${response.status}${text === '' ? '' : ` — ${errorDetail(text).slice(0, 500)}`}`
+        this.throwIfRiskPayload(text, response.status, guardKey, credential.access_token, prefix)
+        const code = response.status === 402 ? 'QUOTA_EXCEEDED' : httpErrorCode(response.status)
+        throw new LlmError(
+          `${prefix}${teleagentErrorHint(text)}`,
+          code,
+          { status: response.status },
+        )
+      }
+      const contentType = response.headers.get('content-type')?.trim().toLowerCase() ?? ''
+      if (contentType !== '' && !contentType.includes('text/event-stream') && !contentType.includes('text/plain')) {
+        const peek = await response.text().catch(() => '')
+        const riskPrefix = `teleagent: 上游返回风控/封禁响应（HTTP ${response.status}）${peek === '' ? '' : ` — ${errorDetail(peek).slice(0, 500)}`}`
+        this.throwIfRiskPayload(peek, response.status, guardKey, credential.access_token, riskPrefix)
+        throw new LlmError(
+          `teleagent: 上游未返回事件流（content-type: ${contentType}）`
+          + `${peek === '' ? '' : ` —— 服务端原文：${peek.slice(0, 200)}`}`,
+          'SERVER',
+          { status: response.status },
+        )
+      }
+      let detectedRiskError: LlmError | undefined
+      const checkPayload = (payload: string): void => {
+        try {
+          this.throwIfRiskPayload(
+            payload, response.status, guardKey, credential.access_token,
+            `teleagent: 上游返回风控/封禁响应（HTTP ${response.status}）`,
+          )
+        } catch (error) {
+          if (error instanceof LlmError) detectedRiskError = error
+          throw error
+        }
+      }
+      let wrappedResponse = response
+      if (response.body === null) {
+        checkPayload(await response.text().catch(() => ''))
+      } else {
+        wrappedResponse = new Response(inspectRiskStream(response.body, checkPayload), {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers,
+        })
+      }
+      let sawValidContent = false
+      let sawFinishError = false
+      try {
+        for await (const chunk of consumeOpenAiSse(
+          wrappedResponse,
+          options.signal !== undefined ? { signal: options.signal } : {},
+          {
+            label: 'teleagent',
+            firstTokenTimeoutMs: this.product.requestTimeoutMs,
+            chunkTimeoutMs: this.product.requestTimeoutMs,
+            ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+          },
+        )) {
+          if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type === 'tool-call-delta'
+            || chunk.type === 'block-start' || chunk.type === 'block-end') sawValidContent = true
+          if (chunk.type === 'finish' && isErrorFinish(chunk.reason)) sawFinishError = true
+          yield chunk
+        }
+        if (detectedRiskError !== undefined) throw detectedRiskError
+        options.signal?.throwIfAborted()
+        if (sawValidContent && !sawFinishError) lease.markSuccess()
+        else lease.markStreamFailure()
+      } catch (error) {
+        if (detectedRiskError !== undefined) throw detectedRiskError
+        if (!isAbortLike(error, options.signal)) lease.markStreamFailure()
+        throw error
+      } finally {
+        void wrappedResponse.body?.cancel().catch(() => {})
+      }
+    } finally {
+      lease.release()
     }
-    const contentType = response.headers.get('content-type') ?? ''
-    if (contentType !== '' && !contentType.includes('text/event-stream') && !contentType.includes('text/plain')) {
-      const peek = await response.text().catch(() => '')
-      throw new LlmError(
-        `teleagent: 上游未返回事件流（content-type: ${contentType}）`
-        + `${peek === '' ? '' : ` —— 服务端原文：${peek.slice(0, 200)}`}`,
-        'SERVER',
-        { status: response.status },
-      )
-    }
-    yield* consumeOpenAiSse(
-      response,
-      options.signal !== undefined ? { signal: options.signal } : {},
-      {
-        label: 'teleagent',
-        firstTokenTimeoutMs: this.product.requestTimeoutMs,
-        chunkTimeoutMs: this.product.requestTimeoutMs,
-        ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
-      },
-    )
   }
 }
 
