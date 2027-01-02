@@ -1058,7 +1058,7 @@ describe('★★ 生产积分表的内容（源码文本断言的行为替代）
     }
   })
 
-  it('★ fetchStatus 只登记在**真有**同构状态端点的渠道上（buddy 系 + minimax 两站 + 千问双站）', () => {
+  it('★ fetchStatus 只登记在**真有**同构状态端点的渠道上（buddy 系 + minimax 两站 + 千问国内站）', () => {
     // ⚠️ 写死这几家是**有意**的：其余渠道（codearts / lobsterai / trae / cline /
     //    loomy）**没有**与 `CheckinStatus` 同构的状态端点 —— 给它们补一个
     //    `fetchStatus` 会让 `credits.status` 从「如实 null」变成「臆造
@@ -1066,9 +1066,10 @@ describe('★★ 生产积分表的内容（源码文本断言的行为替代）
     //    的假数据。故本清单变更时必须人工复核。
     // ⚠️ 2026-10-15：minimaxintl 与 `minimax` **共用同一个状态端点形状**
     //    （只差主机），故它同样登记（漏了它 ⇒ 国际站面板的签到状态恒 null）。
-    // ⚠️ 2026-12-26（Task 5）：qwenwork / qwenworkintl 新增只读 `fetchStatus`，
+    // ⚠️ 2026-12-26（Task 5）：qwenwork 新增只读 `fetchStatus`（千问国内站），
     //    内部走 `createQwenworkTaskCheckin(...).status()` 精确统计今日任务完成数
     //    （绝不发 POST），失败返回 null 让骨架回退 claim 兜底。
+    // ⚠️ 2027-01-01（issue #363）：qwenworkintl 无任务中心接口，摘除 fetchStatus / claim。
     const table = createProviderCredits()
     const withStatus = Object.entries(table)
       .filter(([, impl]) => impl.fetchStatus !== undefined)
@@ -1077,7 +1078,7 @@ describe('★★ 生产积分表的内容（源码文本断言的行为替代）
     // ⚠️ 2026-12：teleagent 加入 fetchStatus（`checkDayTask` 的 `daily_task` 与
     //    `CheckinStatus` 同构：claimed_today → todayCheckedIn、daily_claimable_points →
     //    dailyCredit、total_claim_days → streakDays、total_claimed_points → totalCredits）。
-    expect(withStatus).toEqual(['buddy', 'minimax', 'minimaxintl', 'qwenwork', 'qwenworkintl', 'teleagent', 'workbuddy'])
+    expect(withStatus).toEqual(['buddy', 'minimax', 'minimaxintl', 'qwenwork', 'teleagent', 'workbuddy'])
   })
 
   it('★ 余额查询优先走**传入的 auth 实例**（它可能带注入的 fetchImpl）', async () => {

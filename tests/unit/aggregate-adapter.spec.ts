@@ -81,6 +81,11 @@ function makePool() {
  *
  * **（空集）** —— 2026-10-20 起没有任何豁免项。
  *
+ * ⚠️ Freecode（2026-12）**不是**豁免项：它已进 `AGGREGATE_CHANNELS`（模型层归并可见）。
+ * 它未接入临期折算（官方中继不暴露用量接口、本渠道不逆向签名），因此不进
+ * `WIRED_EXPIRY_PROVIDERS` —— 那条判据属于**另一张表**，与「是否参与聚合目录」无关；
+ * 其轮换默认态由 `jet-hub-store.ts` 的显式允许白名单决定（与其余未接线渠道同款）。
+ *
  * ### 历史：`astudio` 曾在此登记，现已接入
  *
  * 2026-10-16 曾定案「`astudio` 有意不进聚合」，理由两条：①模型目录来自上游动态
@@ -2280,6 +2285,59 @@ describe('★ 未接入临期折算的渠道：模型**仍然可见**（用户 2
     const entry = catalog.models.find((m) => m.canonicalId === 'deepseek-v4-1-flash')
     expect(entry!.candidates[0]!.state, '显式拒绝 ⇒ rejected 态').toBe('rejected')
     expect(entry!.candidates[0]!.rejected).toBe(true)
+  })
+
+  /**
+   * ★★★ **双审 P0-2 的回归用例**：无账号渠道的候选不得因「池里没有账号」被判不可用。
+   *
+   * `availableByModel` 对每个候选调 `getAvailableAccount`；`freecode` 按设计没有
+   * Jet Hub 账号 ⇒ 真池恒返回 `null` ⇒ 原判据把这个候选**整个丢掉**（用户手工
+   * allowed 白名单也救不回，因为候选根本没进分发表）。
+   *
+   * ⚠️ **不能拿 `describeCatalog()` 当判据**（初版就是这么写错的）：它列的是
+   *    「候选全集 + 三态」，与 `availableByModel` 无关 ⇒ 那种断言在去掉豁免后
+   *    **照样全绿**（本仓库明令禁止的恒真用例形态）。这里直接驱动 `availableByModel`
+   *    与 `targetAvailableNow` 两个真实判据。
+   */
+  it('★★ 无账号渠道（freecode）：池恒 null 时 availableByModel / targetAvailableNow 仍判可用（双审 P0-2）', async () => {
+    const nullForFreecodePool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async (provider: string) =>
+        provider === 'freecode' ? null : { entry: { id: 'a1' }, credential: {} },
+    } as never
+    const adapter = new AggregateAdapter(makeCtx({ freecode: [{ id: 'free', name: 'Free' }] }), {
+      accountPool: nullForFreecodePool,
+    })
+    const priv = adapter as unknown as {
+      availableByModel: (
+        pool: ReadonlyArray<{ provider: string; realId: string }>,
+      ) => Promise<Map<{ provider: string; realId: string }, boolean>>
+      targetAvailableNow: (target: { provider: string; realId: string }) => Promise<boolean>
+    }
+    const freecodeCandidate = { provider: 'freecode', realId: 'free' }
+    const otherCandidate = { provider: 'buddy', realId: 'deepseek-v4.1-flash' }
+    const avail = await priv.availableByModel([freecodeCandidate, otherCandidate])
+    expect(avail.get(freecodeCandidate), 'freecode 因「池里没账号」被判不可用 ⇒ accountless 豁免失效').toBe(true)
+    // 对照：同池下有账号的渠道照常判可用（证明上面那条不是「全都 true」的恒真）。
+    expect(avail.get(otherCandidate)).toBe(true)
+    // 同样要覆盖「请求期间重查」那条腿（两份判据必须同改）。
+    expect(await priv.targetAvailableNow(freecodeCandidate)).toBe(true)
+  })
+
+  it('★ 无账号豁免不越过 `modelRoutable`（用户关闭的模型仍判不可用）', async () => {
+    const adapter = new AggregateAdapter(makeCtx({ freecode: [{ id: 'free', name: 'Free' }] }), {
+      accountPool: { disabledModelsFor: () => new Set<string>(), getAvailableAccount: async () => null } as never,
+      modelRoutable: (provider: string) => provider !== 'freecode',
+    })
+    const priv = adapter as unknown as {
+      availableByModel: (
+        pool: ReadonlyArray<{ provider: string; realId: string }>,
+      ) => Promise<Map<{ provider: string; realId: string }, boolean>>
+      targetAvailableNow: (target: { provider: string; realId: string }) => Promise<boolean>
+    }
+    const candidate = { provider: 'freecode', realId: 'free' }
+    expect((await priv.availableByModel([candidate])).get(candidate)).toBe(false)
+    expect(await priv.targetAvailableNow(candidate)).toBe(false)
   })
 
   it('候选里有任一已接入渠道 ⇒ 该虚拟模型仍被播报，且两渠道都在候选表里', async () => {

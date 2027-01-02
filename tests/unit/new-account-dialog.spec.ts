@@ -281,6 +281,15 @@ describe('A. 「+ 新建账号」必须按 provider 分支（IKJLK3 A1/A2/A3）'
     }
   })
 
+  it('E-L5: new-account.js 对未知或死别名 mode 只回落 web，不向后端传非标准值', () => {
+    for (const p of ['qwenwork', 'qwenworkintl']) {
+      for (const bad of ['local-browser', 'desktop', 'magpie-import', 'bogus', '']) {
+        expect(buildCreateAccountPayload(p, undefined, undefined, undefined, undefined, bad))
+          .toEqual({ provider: p, mode: 'web', qwenworkMode: 'web' })
+      }
+    }
+  })
+
   it('★ zcode 的载荷带上渠道（这是它唯一一次选择的落点）', () => {
     expect(buildCreateAccountPayload('zcode', 'zai')).toEqual({ provider: 'zcode', zcodeProvider: 'zai' })
     expect(buildCreateAccountPayload('zcode', 'bigmodel')).toEqual({ provider: 'zcode', zcodeProvider: 'bigmodel' })

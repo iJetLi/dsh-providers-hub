@@ -1,3 +1,5 @@
+import { setTimeout as waitForBuddy } from 'node:timers/promises'
+import { humanUpload, fitBuddyBody, BUDDY_BODY_LIMIT, HISTORY_IMAGE, TOOL_IMAGE, batchToolImages, inspectBuddy413, buddyResetKind, currentTurnIds, protectedUploads, OPTIONAL_UPLOAD } from './buddy-body.js'
 /**
  * buddy (腾讯 CodeBuddy) LlmAdapter
  *
@@ -259,6 +261,10 @@ class BuddyStreamGuardRetry extends Error {
 }
 
 export interface BuddyAdapterOptions {
+  /** 用 DSH 请求自身的会话 ID 查询当前会话，缺失时按最近一组上传保护。 */
+  resolveSession?: (sessionId: string) => unknown
+  /** 当前开放轮次在会话日志中的真实起点，旧宿主可缺省。 */
+  resolveTurnStart?: (session: unknown) => number | null | undefined
   credentialRef: CredentialRef
   /** 前缀缓存会话标识（prompt_cache_key）；未提供时随机生成一个。 */
   sessionId?: string
@@ -409,6 +415,7 @@ export function serializeMessages(
   messages: readonly { role: string; content: unknown }[],
   imageUrls: ReadonlyMap<string, string> | undefined,
   provider: string,
+  turnIds?: ReadonlySet<string>,
 ): Array<Record<string, unknown>> {
   const wire: Array<Record<string, unknown>> = []
   // 工具结果内嵌图片（read_image 等）不能并入 `role:'tool'` 消息：OpenAI 兼容
@@ -480,6 +487,7 @@ export function serializeMessages(
   const normalized = normalizeHarnessMessages(messages)
   const { keepCallIds, keepResultIds } = resolveToolPairing(normalized)
 
+  const protect = provider === 'buddy' ? protectedUploads(normalized, turnIds) : undefined
   for (const message of normalized) {
     if (message.role === 'assistant') {
       // 存量自愈：清洗历史里已持久化的行首 `course` / `课` 泄漏
@@ -600,6 +608,11 @@ export function serializeMessages(
     const parts = regularImageUrls === undefined && !carriesOffloadedImage(regular)
       ? undefined
       : userContentParts(regular, regularImageUrls ?? new Map())
+    if (parts && protect && !protect(message)) {
+      for (const part of parts) {
+        if (part.type === 'image_url') Object.defineProperty(part, OPTIONAL_UPLOAD, {value:true})
+      }
+    }
     // ⚠️⚠️ **两条互斥分支**（Issue IKLIFH 的落点）：
     //
     // | 本条形态                | 处置                                                  |
@@ -684,7 +697,7 @@ export function serializeMessages(
          *
          * 与共享实现（`openai-compat.ts`）及 `lobsterai` / `trae` 三处**同口径**。
          */
-        const resultParts = userContentParts(result.content, regularImageUrls ?? new Map())
+        const resultParts = userContentParts(result.content, regularImageUrls ?? new Map(), true)
         if (resultParts !== undefined) {
           pendingToolImages.push(...resultParts.filter((part) => part.type !== 'text'))
           const joined = resultParts
@@ -2264,6 +2277,7 @@ function isTransportError(error: unknown): boolean {
 function userContentParts(
   content: readonly unknown[],
   imageUrls: ReadonlyMap<string, string>,
+  toolImage = false,
 ): Array<Record<string, unknown>> | undefined {
   const parts: Array<Record<string, unknown>> = []
   let hasImage = false
@@ -2290,19 +2304,23 @@ function userContentParts(
         continue
       }
       hasImage = true
+      if (HISTORY_IMAGE in block) {
+        parts.push({ type: HISTORY_IMAGE })
+        continue
+      }
       const url = block.attachment?.attachmentId === undefined
         ? undefined
         : imageUrls.get(String(block.attachment.attachmentId))
       // 解析不到字节时留占位文本，而不是静默吞掉整张图。
       parts.push(url === undefined
         ? { type: 'text', text: '[image unavailable]' }
-        : { type: 'image_url', image_url: { url } })
+        : { type: 'image_url', image_url: { url }, ...(toolImage ? { [TOOL_IMAGE]: true } : {}) })
       continue
     }
     if (block.type === 'tool-result' && Array.isArray(block.content)) {
       // 递归取内层 parts：内层只要出现图片，hasImage 即为真，
       // 从而让整条消息升级为多模态形态。
-      const inner = userContentParts(block.content, imageUrls)
+      const inner = userContentParts(block.content, imageUrls, true)
       if (inner !== undefined) {
         hasImage = true
         parts.push(...inner)
@@ -2350,6 +2368,7 @@ function collectImages(content: readonly unknown[], refs: Map<string, unknown>):
       // ATTACHMENT_NOT_FOUND 让整轮失败；② 字节尚存时也会被原样重传，折叠
       // 等于没生效。DSH 官方适配器同此纪律（先 projectOffloadedImages 再读）。
       if ((block as { offloaded?: unknown }).offloaded === true) continue
+      if (HISTORY_IMAGE in block) continue
       refs.set(block.attachment.attachmentId, block.attachment)
       continue
     }
@@ -3324,6 +3343,8 @@ export class BuddyAdapter extends LlmAdapter {
     currentAccountId: string
     body: string
     maxTokens: number | undefined
+    /** 带 HTTP/2 重置重发与 413 缩体预算的发送器（master 侧能力；accountId 可传轮换后的新账号）。 */
+    sendBudgeted: (credential: BuddyCredential, accountId?: string) => Promise<Response>
   }> {
     // 1. 获取凭据（过期则先静默续期）
     let credential = await this.options.resolveCredential(options.model, options.sessionId)
@@ -3372,8 +3393,9 @@ export class BuddyAdapter extends LlmAdapter {
     // 2. 序列化消息
     // 图片：读原始字节并以内联 data URL 发出——这是 CodeBuddy 唯一接受的
     // 图片形态（{type:'image'} 会被服务端 400 拒绝）。
+    const wireHistory = this.product.id === 'buddy' ? batchToolImages(options.messages) : options.messages
     const imageRefs = new Map<string, unknown>()
-    for (const message of options.messages) {
+    for (const message of wireHistory) {
       if (Array.isArray(message.content)) collectImages(message.content, imageRefs)
     }
     let imageUrls: Map<string, string> | undefined
@@ -3448,7 +3470,10 @@ export class BuddyAdapter extends LlmAdapter {
         imageUrls.set(id, `data:${image.mediaType};base64,${Buffer.from(image.data).toString('base64')}`)
       }
     }
-    const messages = serializeMessages(options.messages, imageUrls, this.product.id)
+    const turnIds = this.product.id === 'buddy' && imageUrls?.size
+      ? await currentTurnIds(wireHistory, options.sessionId, this.options.resolveSession, options.signal, this.options.resolveTurnStart)
+      : undefined
+    const messages = serializeMessages(wireHistory, imageUrls, this.product.id, turnIds)
     if (options.system !== undefined && options.system.length > 0) {
       // ⚠️ 这条是 `serializeMessages` 之外的**第四个**产出点：`options.system`
       // 不经过那个函数，漏掉它等于「走 messages 的会话被救了、走 system 的会话照样被拦」。
@@ -3594,15 +3619,50 @@ export class BuddyAdapter extends LlmAdapter {
     }
     const maxTokens = plan.maxTokens
     if (maxTokens !== undefined) bodyObj.max_tokens = maxTokens
-    const body = JSON.stringify(bodyObj)
-    return { credential, currentAccountId, body, maxTokens }
+    const limited = this.product.id === 'buddy'
+    let body = limited ? fitBuddyBody(bodyObj, messages, BUDDY_BODY_LIMIT, undefined, !turnIds && wireHistory.some(humanUpload)) : JSON.stringify(bodyObj)
+    let retried = false
+    const sendBudgeted = async (credential: BuddyCredential, accountId: string = currentAccountId): Promise<Response> => {
+      for (;;) {
+        let result: Response
+        try {
+          result = await this.send(credential, body, options, accountId)
+        } catch (err) {
+          if (!limited || options.signal?.aborted) throw err
+          const reset = buddyResetKind(err)
+          if (!reset) throw err
+          if (retried) {
+            throw new LlmError(`${this.product.id}: HTTP/2 流被重置，已停止自动重发，请稍后重试。`, 'UPSTREAM', {cause:err as Error})
+          }
+          // 小请求和未知原因且无法缩小的请求沿用宿主 TRANSPORT 重试。
+          const bytes = Buffer.byteLength(body)
+          if (bytes < 1024 * 1024) throw err
+          const smaller = fitBuddyBody(bodyObj, messages, Math.floor(bytes / 2), bytes)
+          if (!smaller && reset !== 'enhance') throw err
+          retried = true
+          if (smaller) body = smaller
+          await waitForBuddy(3000, undefined, {signal:options.signal})
+          options.signal?.throwIfAborted()
+          continue
+        }
+        if (!limited || result.status !== 413) return result
+        const inspected = await inspectBuddy413(result, options.signal, retried)
+        if (!inspected.retry) return inspected.response
+        const bodyBytes = Buffer.byteLength(body)
+        const smaller = fitBuddyBody(bodyObj, messages, Math.floor(bodyBytes / 2), bodyBytes)
+        if (!smaller) return inspected.response
+        retried = true
+        body = smaller
+        options.signal?.throwIfAborted()
+      }
+    }
+    return { credential, currentAccountId, body, maxTokens, sendBudgeted }
   }
-
   /** 未接入守护（或守护关闭/workbuddy）时的原有完整流程；与接入守护前逐字相同。 */
   private async *legacyStream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    let { credential, currentAccountId, body, maxTokens } = await this.prepareGuardedRequest(options)
+    let { credential, currentAccountId, body, maxTokens, sendBudgeted } = await this.prepareGuardedRequest(options)
     // 4. 发送请求（401/403 时刷新当前账号一次，仍失败则换号重试）
-    let response = await this.send(credential, body, options, currentAccountId)
+    let response = await sendBudgeted(credential, currentAccountId)
     if (!response.ok && (response.status === 401 || response.status === 403)) {
       // ⚠️ 腾讯侧的安全策略拦截（`code:11140`）**也回 HTTP 403**。实测确认它是
       // **账号级**拦截（同一请求体在池里 7 个账号上「2 通 4 拦 1 限流」），因此
@@ -3717,7 +3777,7 @@ export class BuddyAdapter extends LlmAdapter {
       }
       if (refreshedCredential !== undefined && refreshedCredential.access_token.length > 0) {
         credential = refreshedCredential
-        response = await this.send(credential, body, options, currentAccountId)
+        response = await sendBudgeted(credential, currentAccountId)
         if (response.ok) {
           yield* this.consumeSse(response, options, currentAccountId)
           return
@@ -3754,7 +3814,7 @@ export class BuddyAdapter extends LlmAdapter {
           rotated = true
           credential = next.credential
           currentAccountId = next.entry.id
-          response = await this.send(credential, body, options, currentAccountId)
+          response = await sendBudgeted(credential, currentAccountId)
           if (response.ok) {
             yield* this.consumeSse(response, options, currentAccountId)
             return
@@ -3972,7 +4032,7 @@ export class BuddyAdapter extends LlmAdapter {
             triedPolicy.add(next.entry.id)
             credential = next.credential
             currentAccountId = next.entry.id
-            response = await this.send(credential, body, options, currentAccountId)
+            response = await sendBudgeted(credential, currentAccountId)
             if (response.ok) {
               yield* this.consumeSse(response, options, currentAccountId)
               return
@@ -4146,7 +4206,7 @@ export class BuddyAdapter extends LlmAdapter {
             + `—— 不换号、不写限流标记：饱和是模型级，池里其它账号会撞同一堵墙`,
           )
           await sleepMs(waitMs)
-          response = await this.send(credential, body, options, currentAccountId)
+          response = await sendBudgeted(credential, currentAccountId)
           if (response.ok) {
             yield* this.consumeSse(response, options, currentAccountId)
             return
@@ -4303,7 +4363,7 @@ export class BuddyAdapter extends LlmAdapter {
           tried.add(next.entry.id)
           credential = next.credential
           currentAccountId = next.entry.id
-          response = await this.send(credential, body, options, currentAccountId)
+          response = await sendBudgeted(credential, currentAccountId)
           if (response.ok) {
             yield* this.consumeSse(response, options, currentAccountId)
             return
@@ -4455,7 +4515,7 @@ export class BuddyAdapter extends LlmAdapter {
       if (options.signal?.aborted === true) throw new DOMException('Aborted', 'AbortError')
       const prepared = await this.prepareGuardedRequest(options)
       let { credential, currentAccountId: accountId } = prepared
-      let response = await this.send(credential, prepared.body, options, accountId)
+      let response = await prepared.sendBudgeted(credential)
       for (;;) {
         if (response.ok) {
           const outcome = yield* this.consumeGuardedSse(response, options, accountId)
@@ -4494,7 +4554,7 @@ export class BuddyAdapter extends LlmAdapter {
           if (outcome.kind === 'switch') {
             credential = outcome.credential
             accountId = outcome.accountId
-            response = await this.send(credential, prepared.body, options, accountId)
+            response = await prepared.sendBudgeted(credential, accountId)
             continue
           }
           if (outcome.kind === 'exhausted') throw new LlmError(outcome.message, 'QUOTA_EXCEEDED', { status })

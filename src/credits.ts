@@ -120,6 +120,8 @@ export interface TaskProgressInfo {
    * 服务端显式满额信号为 true；仅本地计数达参考上限时 quotaFull 为 true 而 serverQuotaFull 不为 true。
    */
   readonly serverQuotaFull?: boolean
+  /** 参考每日上限（缺省由前端回落到 3，兼容老宿主未下发该字段）。 */
+  readonly dailyQuota?: number
 }
 
 /** 签到活动状态（字段名已转为 camelCase）。 */
@@ -476,6 +478,8 @@ export interface CreditBalance {
   expiredTotal: number
   /** 日奖励发放记录中最近的到期时刻（毫秒），仅用于展示，不表示该批魔粒仍有余额。 */
   dailyGrantExpiresAt?: number
+  /** 每日登录赠送积分到账附注（纯展示字段，无额外请求）。 */
+  dailyGrantNote?: string
   /**
    * `total` 中**即将到期**的额度（可选；`undefined` = 上游未下发该口径）。
    *

@@ -25,6 +25,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AccountPool } from '../../src/account-pool.js'
 import { collectClaimResults, JET_HUB_API_PATH, registerJetHubRpc } from '../../src/jet-hub-rpc.js'
+import { isUnsupportedCheckin } from '../../src/auto-checkin.js'
 import { apply } from '../../src/index.js'
 import { PROVIDER_REGISTRY, descriptorOf } from '../../src/provider-registry.js'
 import { clearProviderRuntimes, registerProviderRuntime, runtimeOf } from '../../src/provider-runtime.js'
@@ -274,7 +275,8 @@ describe('签到能力：registry 声明与 runtime 实现必须一致', () => {
     //    合并后两家都在，所以是 19。改这里的数字前先跑一遍本用例。
     // ⚠️ doubao（豆包）已翻 `channel: true` 并接入 runtime（`credits` 含 `claim`）⇒ 19 → 20。
     // TeleAgent（天翼 AI，2026-12）接入 `dailyCheckin: true` 与 runtime credits（含 claim）⇒ 22 → 23。
-    expect(checked.length, '没有任何渠道被检查 = 本用例什么都没守').toBe(23)
+    // ⚠️ 2027-01-01：qwenworkintl 无任务中心摘除签到（issue #363）⇒ 23 → 22。
+    expect(checked.length, '没有任何渠道被检查 = 本用例什么都没守').toBe(22)
 
     /**
      * ⚠️⚠️ **只数数量挡不住「删一家 + 加一家」** —— 数量不变就静默通过，
@@ -1258,13 +1260,13 @@ describe('★ loomy 的 claim 返回 coversToday 语义与旧循环一致', () =
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 六、千问双站 precheckStatus / fetchStatus（Task 5 只读预检接线）
+// 六、千问国内站 precheckStatus / fetchStatus（Task 5 只读预检接线）
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('★ 千问双站 precheckStatus 为 true 时具备 fetchStatus', () => {
-  it('qwenwork / qwenworkintl 在真实装配下 precheckStatus=true 且 fetchStatus 为函数', () => {
+describe('★ 千问国内站 qwenwork precheckStatus 为 true 时具备 fetchStatus', () => {
+  it('qwenwork 在真实装配下 precheckStatus=true 且 fetchStatus 为函数', () => {
     applyOnce()
-    for (const id of ['qwenwork', 'qwenworkintl']) {
+    for (const id of ['qwenwork']) {
       const credits = runtimeOf(id)?.credits
       expect(credits, `${id} 应在 provider-credits 表中注册`).toBeDefined()
       expect(credits?.precheckStatus, `${id} 必须开启只读预检`).toBe(true)
@@ -1272,12 +1274,12 @@ describe('★ 千问双站 precheckStatus 为 true 时具备 fetchStatus', () =>
     }
   })
 
-  it('fetchStatus 预检抛异常时千问双站均返回 null 而不抛出（骨架回退 claim 兜底）', async () => {
+  it('fetchStatus 预检抛异常时千问国内站返回 null 而不抛出（骨架回退 claim 兜底）', async () => {
     applyOnce()
     const saved = globalThis.fetch
     try {
       vi.stubGlobal('fetch', async () => new Response('boom', { status: 500 }))
-      for (const id of ['qwenwork', 'qwenworkintl']) {
+      for (const id of ['qwenwork']) {
         const credits = runtimeOf(id)?.credits
         expect(credits?.fetchStatus, `${id} 应有 fetchStatus`).toBeTypeOf('function')
         const credential = {
@@ -1296,15 +1298,15 @@ describe('★ 千问双站 precheckStatus 为 true 时具备 fetchStatus', () =>
     }
   })
 
-  it('千问双站 fetchStatus 在服务端显式满额信号时 todayCheckedIn=true 且带 taskProgress', async () => {
+  it('千问国内站 fetchStatus 在服务端显式满额信号时 todayCheckedIn=true 且带 taskProgress', async () => {
     applyOnce()
     vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ daily_limit_reached: true, tasks: [] }), {
       status: 200,
       headers: { 'content-type': 'application/json' },
     }))
-    for (const id of ['qwenwork', 'qwenworkintl']) {
+    for (const id of ['qwenwork']) {
       const credits = runtimeOf(id)?.credits
-      const result = await credits!.fetchStatus!({ access_token: 't-' + id }, { accountId: id } as never)
+      const result = await credits!.fetchStatus!({ access_token: 't-' + id }, { accountId: id + '-srv-full' } as never)
       expect(result, id + ' fetchStatus 不应为 null').not.toBeNull()
       expect(result!.todayCheckedIn, id).toBe(true)
       expect(result!.taskProgress?.quotaFull, id).toBe(true)
@@ -1319,7 +1321,7 @@ describe('★ 千问双站 precheckStatus 为 true 时具备 fetchStatus', () =>
    * （实测 26.5h / 64 轮 / 512 次 GET）。本用例给的是「3 个已完成、无可执行任务」，
    * 因此现在**应拦截**（todayCheckedIn=true），不再每次都白跑 claim()。
    */
-  it('千问双站 fetchStatus 在本地完成 3 个且无可执行任务、无显式信号时 todayCheckedIn=true（本地兜底拦截）', async () => {
+  it('千问国内站 fetchStatus 在本地完成 3 个且无可执行任务、无显式信号时 todayCheckedIn=true（本地兜底拦截）', async () => {
     applyOnce()
     const nowIso = new Date().toISOString()
     const tasks = ['t1', 't2', 't3'].map((taskId) => ({
@@ -1340,9 +1342,9 @@ describe('★ 千问双站 precheckStatus 为 true 时具备 fetchStatus', () =>
       if (url.includes('/api/chat-sessions/')) return json({ created_at: nowIso })
       throw new Error('未预期的请求：' + url)
     })
-    for (const id of ['qwenwork', 'qwenworkintl']) {
+    for (const id of ['qwenwork']) {
       const credits = runtimeOf(id)?.credits
-      const result = await credits!.fetchStatus!({ access_token: 't-' + id }, { accountId: id } as never)
+      const result = await credits!.fetchStatus!({ access_token: 't-' + id }, { accountId: id + '-local-3' } as never)
       expect(result, id + ' fetchStatus 不应为 null').not.toBeNull()
       expect(result!.todayCheckedIn, id + ' 本地兜底：达阈值且无可执行任务 ⇒ 应拦截（避免每轮白跑 claim）').toBe(true)
       expect(result!.taskProgress?.doneToday, id).toBe(3)
@@ -1421,5 +1423,65 @@ describe('★ 千问双站 precheckStatus 为 true 时具备 fetchStatus', () =>
     const outcome = res.results[0]?.outcome
     expect(outcome?.kind).toBe('already-claimed')
     expect(outcome?.actionRequired).toBe(true)
+  })
+
+  it('D5: credits.claimAll 通用查表分支结果行带 provider 字段', async () => {
+    const { call, pool, credentials } = makeRpc({
+      buddy: {
+        claim: async () => ({ kind: 'claimed', credit: 50, streakDays: 1, isStreakDay: false }),
+      } as never,
+    })
+    await seed(pool, 'buddy', 'buddy-d5-1', 'BUDDY_ACCOUNT_D5SPEC')
+    await credentials.set('BUDDY_ACCOUNT_D5SPEC', JSON.stringify({ access_token: 'at-buddy-d5' }))
+    vi.stubGlobal('fetch', async () => { throw new Error('哨兵替身不该发网络请求') })
+    const result = await call('credits.claimAll', { provider: 'buddy' })
+    expect(result.ok).toBe(true)
+    expect(result.value.results).toHaveLength(1)
+    expect(result.value.results[0].provider).toBe('buddy')
+  })
+
+  it('D5: credits.claimAll 的 ZCode 特例展开分支结果行也带 provider 字段', async () => {
+    const { call, pool, credentials } = makeRpc(undefined, {
+      ...emptyAuths(),
+      zcode: {
+        claimDailyFor: async () => [
+          { kind: 'claimed', credit: 11, streakDays: 0, isStreakDay: false },
+        ],
+        mintCaptcha: async () => 'param-sentinel',
+      },
+    })
+    await seed(pool, 'zcode', 'z-d5-1', 'ZCODE_ACCOUNT_D5SPEC')
+    await credentials.set('ZCODE_ACCOUNT_D5SPEC', JSON.stringify({ zcode_jwt: 'jwt-d5', user_id: 'uid-d5', device_mid: 'mid-d5' }))
+    vi.stubGlobal('fetch', async () => { throw new Error('哨兵替身不该发网络请求') })
+    const result = await call('credits.claimAll', { provider: 'zcode' })
+    expect(result.ok).toBe(true)
+    expect(result.value.results).toHaveLength(1)
+    expect(result.value.results[0].provider).toBe('zcode')
+  })
+
+  it('★ qwenworkintl 不声明签到也不注册 claim/fetchStatus（issue #363）', async () => {
+    applyOnce()
+    expect(descriptorOf('qwenwork').credits.dailyCheckin).toBe(true)
+    expect(descriptorOf('qwenworkintl').credits.dailyCheckin).toBe(false)
+    const credits = runtimeOf('qwenworkintl')?.credits
+    expect(credits, 'qwenworkintl 余额实现仍应在 provider-credits 中注册').toBeDefined()
+    expect(credits?.fetchBalanceDetailed).toBeTypeOf('function')
+    expect('claim' in (credits ?? {})).toBe(false)
+    expect(credits?.fetchStatus).toBeUndefined()
+    expect(credits?.precheckStatus).toBeUndefined()
+  })
+
+  it('★ 端点级哨兵：对 qwenworkintl 调 credits.claimAll 返回不支持且零上游请求（issue #363）', async () => {
+    const { call, pool, credentials } = makeRpc()
+    await seed(pool, 'qwenworkintl', 'qw-intl-1', 'QWENWORK_INTL_ACCOUNT_TEST1')
+    await credentials.set('QWENWORK_INTL_ACCOUNT_TEST1', JSON.stringify({ access_token: 'at-test-1', site: 'intl' }))
+    const spy = vi.fn(async () => new Response('{}', { status: 200 }))
+    vi.stubGlobal('fetch', spy)
+
+    const result = await call('credits.claimAll', { provider: 'qwenworkintl' })
+    expect(result.ok).toBe(false)
+    expect(result.error?.message).toBe('unsupported provider: qwenworkintl')
+    expect(isUnsupportedCheckin(result.error?.message ?? '')).toBe(true)
+    expect(spy).not.toHaveBeenCalled()
   })
 })

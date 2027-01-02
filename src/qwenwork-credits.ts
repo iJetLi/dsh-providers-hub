@@ -8,7 +8,8 @@
  * - 逐钱包明细完整、非分页截断、到期时刻齐全且有效金额之和与三档之和在容差内时，
  *   且有效余额之和与三档之和（或三档扣除已过期钱包后的差额）在容差内对账一致时，
  *   才用明细生成带精确 `deductionEndTime` 的活跃包分布（`total` 取活跃明细之和 `activeSum`）；
- *   否则回退三档虚拟包并扣除已知的已过期金额（`total` 取扣减后金额，满足守恒不变量）。
+ *   否则回退三档虚拟包：若三档已扣过过期余额（`|activeSum - tierTotal| <= 容差`）则不再重复扣减，
+ *   否则按已过期金额保守扣减并夹紧到三档之和（`total` 取扣减后金额，满足守恒不变量）。
  * - 上游只给当前余额、不给初始总额 ⇒ 所有包一律 `totalKnown: false`。
  * - 辅助接口 `account-context` 仅在需要回退三档包时懒加载，用于取月度刷新参考日，
  *   失败静默降级；主路径（明细直接可用）只请求 `wallets`，不发任何辅助请求。
@@ -35,6 +36,45 @@ export interface QwenworkTokenCredentialLike {
 
 const WALLETS_PATH = '/api/v1/adapter/user/wallets'
 const ACCOUNT_CONTEXT_PATH = '/api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing'
+
+/** 每日登录赠送积分「已到账」判据门槛（issue #363 主理人拍板：每日赠送池余额 >= 100）。 */
+export const QWENWORK_DAILY_GRANT_MIN = 100
+
+/** 每日登录赠送已到账文案（issue #363 主理人拍板原文）。 */
+export const QWENWORK_DAILY_GRANT_CREDITED_NOTE = '今日登录赠送已到账 ✓'
+
+/** 每日登录赠送未到账文案（issue #363 主理人拍板原文）。 */
+export const QWENWORK_DAILY_GRANT_PENDING_NOTE = '今日登录赠送未到账（登录或 00:00 服务端补发）'
+
+/** 纯判据：每日赠送池余额 >= 门槛返回已到账文案，否则返回未到账文案。 */
+export function qwenworkDailyGrantNoteOf(dailyBalance: number): string {
+  return dailyBalance >= QWENWORK_DAILY_GRANT_MIN ? QWENWORK_DAILY_GRANT_CREDITED_NOTE : QWENWORK_DAILY_GRANT_PENDING_NOTE
+}
+
+/**
+ * 只读查询每日赠送积分池余额并给出到账判据（供签到收尾 afterClaimNote 复用）。
+ * 只发 1 次 GET wallets（超时 8s），任何异常或非 ok 一律返回 undefined，绝不抛错。
+ * 签名：product 在前、credential 在后（对齐 fetchQwenworkBalanceDetailed）。
+ */
+export async function fetchQwenworkDailyGrantNote(
+  product: QwenworkCreditsProductLike,
+  credential: QwenworkTokenCredentialLike,
+  fetcher?: typeof fetch,
+): Promise<string | undefined> {
+  try {
+    const doFetch = fetcher ?? getChannelFetcher(product.id, '')
+    if (typeof credential?.access_token !== 'string' || credential.access_token.length === 0) return undefined
+    const baseUrl = product.gatewayBaseUrl.replace(/\/+$/, '')
+    const result = await requestJson(baseUrl + WALLETS_PATH, product, credential, doFetch, 8000)
+    const parsed = readWalletsEnvelope(result)
+    if (parsed.error !== undefined || !parsed.data) return undefined
+    const dailyRaw = asRecord(parsed.data.daily_credits)?.total_balance
+    if (!isFiniteNumber(dailyRaw)) return undefined
+    return qwenworkDailyGrantNoteOf(dailyRaw)
+  } catch {
+    return undefined
+  }
+}
 
 /** 请求超时（毫秒），与上游积分查询 30s 口径一致。 */
 const REQUEST_TIMEOUT_MS = 30_000
@@ -228,6 +268,8 @@ interface WalletScanResult {
   readonly packages: CreditPackage[]
   readonly activeSum: number
   readonly expiredSum: number
+  /** 每日赠送档（daily_credits）余额原值（有限数值时才有），供赠送到账附注判据使用。 */
+  readonly dailyBalance?: number
   /** 各档位非过期钱包的最大 deductionEndTime（仅当钱包记录带可识别档位字段时可得）。 */
   readonly tierMaxEnds: TierEnds
   /** 明细可信且对账在容差内（直接路径命中）；否则回退三档包。 */
@@ -246,9 +288,9 @@ interface WalletScanResult {
  * - `detailTrusted === false` 的**回退路径**：只把 `expiredSum` 作为扣减项，
  *   不进 packages。
  *
- * ⚠️ 已知保守偏差（未改，留待真机定口径）：回退路径固定 `usableTotal = tierTotal - expiredSum`，
- * 而 `directHit` 同时接受「三档已扣过期」与「三档含过期」两种上游口径 ⇒ 若三档本身已扣过，
- * 回退会**重复扣减**（低估可用额度）。方向是保守（不会把过期算成可用），故先登记不修。
+ * 口径对齐（C-L1）：`directHit` 同时接受「三档已扣过期」与「三档含过期」两种上游口径；
+ * 回退路径与之同口径——三档已扣过期（`|activeSum - tierTotal| <= tolerance`）时不再扣 `expiredSum`，
+ * 否则按「三档含过期/未对账」保守扣减并把扣减量夹紧到 `tierTotal`，避免重复扣减。
  */
 function scanWallets(data: Record<string, unknown>, now: number): WalletScanResult | null {
   const dailyRaw = asRecord(data.daily_credits)?.total_balance
@@ -318,7 +360,7 @@ function scanWallets(data: Record<string, unknown>, now: number): WalletScanResu
     && nonEmptyOk
     && (Math.abs(activeSum - tierTotal) <= tolerance
       || Math.abs(activeSum + expiredSum - tierTotal) <= tolerance)
-  return { tiers, tierTotal, activePackages, packages: allPackages, activeSum, expiredSum, tierMaxEnds, directHit, detailTrusted, truncated, nonEmptyOk }
+  return { tiers, tierTotal, activePackages, packages: allPackages, activeSum, expiredSum, dailyBalance: isFiniteNumber(dailyRaw) ? dailyRaw : undefined, tierMaxEnds, directHit, detailTrusted, truncated, nonEmptyOk }
 }
 
 function buildFallbackBalance(
@@ -326,12 +368,16 @@ function buildFallbackBalance(
   monthlyRefreshMs: number | undefined,
   now: number,
 ): CreditBalance {
-  const { tiers, tierTotal, expiredSum, tierMaxEnds } = scan
+  const { tiers, tierTotal, expiredSum, activeSum, tierMaxEnds } = scan
   const packages = buildTierFallbackPackages(tiers, monthlyRefreshMs, now, tierMaxEnds)
-  const usableTotal = expiredSum > 0
+  // C-L1：与 directHit 同口径。三档本身已扣除过期钱包（|activeSum - tierTotal| <= tolerance）时
+  // 不能再扣一次 expiredSum；仅当三档含过期或对账不成立时才按 expiredSum 保守扣减（夹紧到 tierTotal）。
+  const tolerance = Math.max(0.01, tierTotal * 1e-4)
+  const tierExcludesExpired = Math.abs(activeSum - tierTotal) <= tolerance
+  const usableTotal = expiredSum > 0 && !tierExcludesExpired
     ? Math.max(0, tierTotal - Math.min(expiredSum, tierTotal))
     : tierTotal
-  if (expiredSum > 0 && packages.length > 0) {
+  if (expiredSum > 0 && usableTotal < tierTotal && packages.length > 0) {
     const originalSum = packages.reduce((s, p) => s + p.remaining, 0)
     let running = 0
     packages.forEach((p, i) => {
@@ -387,12 +433,17 @@ export async function fetchQwenworkBalanceDetailed(
     return { balance: null, error: '查询 QwenWork 积分失败：响应缺少三档积分余额字段' }
   }
 
+  // 每日赠送池余额缺失/非法按 0 处理（< 100 走未到账文案，与按主理人原文的判据一致）。
+  const dailyGrantNote = qwenworkDailyGrantNoteOf(scan.dailyBalance ?? 0)
+  const grantExtra = { dailyGrantNote }
+
   if (scan.directHit) {
     return {
       balance: {
         total: scan.activeSum,
         packages: scan.packages,
         expiredTotal: scan.expiredSum,
+        ...grantExtra,
       },
     }
   }
@@ -410,5 +461,5 @@ export async function fetchQwenworkBalanceDetailed(
     }
   }
   const monthlyRefreshMs = await fetchMonthlyRefreshMs()
-  return { balance: buildFallbackBalance(scan, monthlyRefreshMs, now) }
+  return { balance: { ...buildFallbackBalance(scan, monthlyRefreshMs, now), ...grantExtra } }
 }

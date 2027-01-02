@@ -909,7 +909,7 @@ export function describeChannel(summary: {
    * 以兼容尚未上报该字段的旧响应（与 `coversToday` 的兜底同思路）。
    */
   totalByUnit?: Partial<Record<'token' | 'credit', number>>
-}): string {
+}, results?: ReadonlyArray<{ outcome?: { kind?: string; actionRequired?: boolean; taskProgress?: { doneToday?: number } } }>): string {
   const parts: string[] = []
   if (summary.claimed > 0) {
     // ⚠️ 「领到了但 +0 分」与「今天已领」必须能分辨：前者写成「已领」会和
@@ -923,7 +923,20 @@ export function describeChannel(summary: {
   }
   if (summary.alreadyClaimed > 0) parts.push(`${summary.alreadyClaimed} 个今天已领`)
   if (summary.failed > 0) parts.push(`${summary.failed} 个失败`)
-  if (summary.inactive > 0) parts.push(`${summary.inactive} 个未开启`)
+  const actionItems = (results ?? []).filter(
+    (x) => x?.outcome?.kind === 'inactive' && x.outcome.actionRequired === true,
+  )
+  const actionRequiredCount = actionItems.length
+  const plainInactiveCount = Math.max(0, summary.inactive - actionRequiredCount)
+  if (actionRequiredCount > 0) {
+    const doneToday = actionItems[0]?.outcome?.taskProgress?.doneToday
+    parts.push(
+      actionRequiredCount === 1 && typeof doneToday === 'number' && Number.isFinite(doneToday)
+        ? `1 个需在官方客户端完成（今日 ${Math.max(0, Math.trunc(doneToday))}/3）`
+        : `${actionRequiredCount} 个需在官方客户端完成`,
+    )
+  }
+  if (plainInactiveCount > 0) parts.push(`${plainInactiveCount} 个未开启`)
   if (parts.length === 0) return '无可领'
   // ⚠️ 声称「今天已领」之前先自问一句：这些痕迹是不是**今天这一轮**的？
   // Qoder 在 10:00（UTC+8）刷新前看到的 `CLAIMED` 属于昨天 —— 此时那句
@@ -1394,7 +1407,7 @@ export function createAutoCheckin(deps: AutoCheckinDeps): AutoCheckin {
       // 上报该字段的旧响应（缺字段 ≠ 0，否则整轮会被判成「什么都没证明」）。
       const coversToday = summary.coversToday ?? (summary.claimed + summary.alreadyClaimed)
       totals.coversToday += coversToday
-      channels.push({ provider, text: describeChannel(summary) })
+      channels.push({ provider, text: describeChannel(summary, result.value?.results) })
       if (coversToday > 0) {
         proven.add(provider)
       } else if (costly) {

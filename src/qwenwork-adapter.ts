@@ -338,7 +338,7 @@ export class QwenworkAdapter extends LlmAdapter {
         product: this.product,
         loadCatalog: async () => (await this.loadCatalog()).map((m) => this.toSharedCatalogEntry(m)),
         syncCatalog: () => {
-          const hit = this.catalogCacheByBucket.get(this.catalogBucket())
+          const hit = this.catalogCacheByBucket.get(this.catalogReadBucket())
           return hit !== undefined && hit.models.length > 0
             ? hit.models.map((m) => this.toSharedCatalogEntry(m))
             : (this.product.fallbackModels ?? []).map((m) => ({
@@ -370,11 +370,62 @@ export class QwenworkAdapter extends LlmAdapter {
   }
   /** 面板与 modelAdapters 用的同步全量目录快照（不套用户黑名单，不发网络请求）。 */
   listAllModels(): Array<{ id: string; name: string; description?: string }> {
-    const hit = this.catalogCacheByBucket.get(this.catalogBucket())
+    const hit = this.catalogCacheByBucket.get(this.catalogReadBucket())
     if (hit !== undefined && hit.models.length > 0) {
       return hit.models.map((m) => ({ id: m.id, name: m.displayName }))
     }
     return (this.product.fallbackModels ?? []).map((m) => ({ id: m.id, name: m.name ?? m.id }))
+  }
+
+  /**
+   * 删号回收：清掉该账号在适配器四个缓存 Map 中的条目，防止已删账号的 token/broker/目录长期滞留。
+   * 幂等；不存在的键直接忽略。
+   */
+  evictAccount(accountId: string): void {
+    if (accountId === '') return
+    this.currentTokens.delete(accountId)
+    this.accountBrokers.delete(accountId)
+    this.catalogCacheByBucket.delete(accountId)
+    this.catalogInflightByBucket.delete(accountId)
+    // 清理指向该账号目录桶的桥接占位（activeBucket ≠ bucket 时桥接占位挂在 activeBucket 键下），
+    // 否则 evict 后的新 loadCatalog 会命中残留桥接占位而复用 evict 前的旧在飞结果。
+    for (const [bridgeKey, targetBucket] of [...this.catalogBridgeByActive.entries()]) {
+      if (bridgeKey === accountId || targetBucket === accountId) {
+        this.catalogInflightByBucket.delete(bridgeKey)
+        this.catalogBridgeByActive.delete(bridgeKey)
+      }
+    }
+    if (this.lastLoadedCatalogBucket === accountId) this.lastLoadedCatalogBucket = undefined
+    this.markBucketEvicted(accountId)
+  }
+
+  /** 桥接映射：activeBucket（如 currentAccountId 为空时的 'default' 桶）→ token 所属真实账号桶。 */
+  private readonly catalogBridgeByActive = new Map<string, string>()
+  /** 桥接占位 Promise 创建时的 evict 全局序号：若之后发生过 evict，则新调用不得复用该跨窗口占位。 */
+  private readonly catalogPlaceholderSeq = new WeakMap<Promise<QwenworkCatalogModel[]>, number>()
+  private lastLoadedCatalogBucket: string | undefined
+
+  /**
+   * 同步目录读取（listAllModels / syncCatalog）使用的桶：
+   * - 当前有显式活跃账号（catalogBucket() ≠ accountKey）或本桶已有缓存时读当前桶，绝不跨账号串目录（B-L2 语义）；
+   * - 无显式活跃账号（回落 accountKey='default'）且本桶无缓存时，跟随桥接/最近一次加载的真实账号桶，
+   *   避免 loadCatalog 写进 'acc-A' 而同步快照读 'default' 拿不到刚拉到的模型。
+   */
+  private catalogReadBucket(): string {
+    const current = this.catalogBucket()
+    if (current !== this.accountKey || this.catalogCacheByBucket.has(current)) return current
+    const bridged = this.catalogBridgeByActive.get(current)
+    if (bridged !== undefined && this.catalogCacheByBucket.has(bridged)) return bridged
+    if (this.lastLoadedCatalogBucket !== undefined && this.catalogCacheByBucket.has(this.lastLoadedCatalogBucket)) {
+      return this.lastLoadedCatalogBucket
+    }
+    return current
+  }
+
+  /** 记录一次目录桶回收（递增全局序号并落该桶的最近序号）。 */
+  private markBucketEvicted(accountId: string): void {
+    this.catalogEvictSeq += 1
+    this.catalogEvictedSeqByBucket.set(accountId, this.catalogEvictSeq)
   }
 
   /** 单凭据 broker 的 host token 读取器：优先当前已写入的 T1，其次 getAccessToken。 */
@@ -487,19 +538,84 @@ export class QwenworkAdapter extends LlmAdapter {
     }))
   }
 
+  /** 全局 evict 序号：每次 evictAccount 递增；目录任务在同步入口记录起点，写回前比对序号。 */
+  private catalogEvictSeq = 0
+  /** 每个被 evict 的目录桶最近一次 evict 的序号（按 accountId 一条，账号数有限，不会无界增长）。 */
+  private readonly catalogEvictedSeqByBucket = new Map<string, number>()
+
   private async loadCatalog(signal?: AbortSignal): Promise<QwenworkCatalogModel[]> {
-    const bucket = this.catalogBucket()
-    const cached = this.catalogCacheByBucket.get(bucket)
-    if (cached !== undefined && Date.now() < cached.expiresAt) {
-      return Promise.resolve(cached.models)
+    // 1) 先看读取桶是否已有新鲜缓存（无显式活跃账号时读桶与桥接/最近真实桶对齐，不触发 getAccessToken）。
+    const activeBucket = this.catalogBucket()
+    const readBucket = this.catalogReadBucket()
+    const activeCached = this.catalogCacheByBucket.get(readBucket)
+    if (activeCached !== undefined && Date.now() < activeCached.expiresAt) {
+      return Promise.resolve(activeCached.models)
     }
-    const inflight = this.catalogInflightByBucket.get(bucket)
-    if (inflight) return inflight
+
+    // 2) 以 activeBucket 同步占位去重：resolveCatalogAccess() 是异步的（含 await），
+    //    在它之前若没有 inflight 占位，并发首调会各自建 task 并重复发目录请求。
+    const placeholder = this.catalogInflightByBucket.get(activeBucket)
+    // 复用桥接占位的前提：占位创建后全局没有发生过 evictAccount（否则占位可能属于刚被回收的账号）。
+    if (placeholder !== undefined && (this.catalogPlaceholderSeq.get(placeholder) ?? this.catalogEvictSeq) === this.catalogEvictSeq) {
+      return placeholder
+    }
+    // 同步入口记录 evict 序号起点：覆盖 resolveCatalogAccess 窗口内的 evict（否则快照晚于 evict 会漏判）。
+    const seqAtStart = this.catalogEvictSeq
+
+    let ownPlaceholder!: Promise<QwenworkCatalogModel[]>
+    ownPlaceholder = (async (): Promise<QwenworkCatalogModel[]> => {
+      // 先确定 token 及其所属账号，再以该账号作为目录桶键：A 账号禁用而 getAccessToken 回落到
+      // 启用账号 B 时，B 的目录绝不能写进 A 的桶（否则多账号切换串目录）。
+      let access: { token: string; accountId: string } | undefined
+      try {
+        access = await this.resolveCatalogAccess()
+      } catch {
+        access = undefined
+      }
+      const bucket = access !== undefined ? access.accountId : this.catalogBucket()
+      // 同步登记桥接关系并记录最近真实加载桶；在飞占位统一交给 runCatalogLoad 管理清理。
+      if (bucket !== activeBucket) {
+        this.catalogBridgeByActive.set(activeBucket, bucket)
+      }
+      this.lastLoadedCatalogBucket = bucket
+      // 并发第二调若已在 bucket 上建了真实 task，复用之（但起点之后被 evict 过的旧任务不复用）。
+      return this.runCatalogLoad(bucket, access, signal, ownPlaceholder, seqAtStart, activeBucket)
+    })()
+
+    this.catalogPlaceholderSeq.set(ownPlaceholder, seqAtStart)
+    this.catalogInflightByBucket.set(activeBucket, ownPlaceholder)
+    void ownPlaceholder.finally(() => {
+      if (this.catalogInflightByBucket.get(activeBucket) === ownPlaceholder) this.catalogInflightByBucket.delete(activeBucket)
+    }).catch(() => {})
+    return ownPlaceholder
+  }
+
+  private async runCatalogLoad(
+    bucket: string,
+    access: { token: string; accountId: string } | undefined,
+    signal: AbortSignal | undefined,
+    ownPlaceholder: Promise<QwenworkCatalogModel[]>,
+    seqAtStart: number,
+    activeBucket: string,
+  ): Promise<QwenworkCatalogModel[]> {
+    // 起点之后被 evict 过的旧任务：不复用旧缓存/旧 inflight、且绝不把结果写回缓存（写回始终比对原始 seqAtStart），
+    // 避免 evict 前在飞的 l1 污染 evict 后的缓存；新发起的 l2（seqAtStart >= evict 序号）正常读写。
+    const evictedBeforeStart = this.catalogBucketEvictedSince(bucket, seqAtStart)
+    const cached = this.catalogCacheByBucket.get(bucket)
+    if (!evictedBeforeStart && cached !== undefined && Date.now() < cached.expiresAt) return cached.models
+
+    // 排除自己刚登记的占位 Promise（bucket === activeBucket 时会在本 Map 里看到自己，
+    // 若错把它当既有 inflight 返回就会自我等待死锁）。
+    const existing = this.catalogInflightByBucket.get(bucket)
+    if (!evictedBeforeStart && existing !== undefined && existing !== ownPlaceholder
+        && (this.catalogPlaceholderSeq.get(existing) ?? this.catalogEvictSeq) === this.catalogEvictSeq) {
+      return existing
+    }
 
     const task = (async (): Promise<QwenworkCatalogModel[]> => {
       let externallyAborted = false
       try {
-        const token = await this.resolveCatalogT1(signal)
+        const token = access?.token
         if (token !== undefined && token !== '') {
           const credential: QwenworkCredential = {
             access_token: token,
@@ -509,9 +625,8 @@ export class QwenworkAdapter extends LlmAdapter {
             redirect_uri: this.product.redirectUri,
             site: this.product.site,
           }
-          const fetchAccountId = this.options.accountIdOverride ?? this.options.currentAccountId?.() ?? this.accountKey
-          // 与 catalogBucket() 一致：空串回落到 accountKey，避免空串时跳过 fetchFor 回落全局 fetch。
-          const fetcher = this.fetchForAccount(fetchAccountId !== '' ? fetchAccountId : this.accountKey)
+          // 目录抓取同样归属 token 的实际账号（与 bucket 同源）。
+          const fetcher = this.fetchForAccount(access !== undefined ? access.accountId : bucket)
           // 目录拉取独立超时保护（默认 8s，按 Spec T3.1），防止网关挂起阻塞首 token；外部 signal 一并尊重。
           // 用显式 setTimeout（而非 AbortSignal.timeout）以便测试假定时器可推进、且超时后必定清理。
           const timeoutController = new AbortController()
@@ -524,6 +639,7 @@ export class QwenworkAdapter extends LlmAdapter {
             clearTimeout(timeoutTimer)
           }
           if (remote.length > 0) {
+            if (evictedBeforeStart || this.catalogBucketEvictedSince(bucket, seqAtStart)) return remote
             this.catalogCacheByBucket.set(bucket, { models: remote, expiresAt: Date.now() + CATALOG_TTL_MS })
             try { this.options.onCatalogLoaded?.() } catch { /* 通知失败不影响目录 */ }
             return remote
@@ -535,28 +651,58 @@ export class QwenworkAdapter extends LlmAdapter {
       }
       const fallback = this.fallbackCatalogModels()
       // 失败/空列表写 30s 短负缓存（外部主动取消不写），且不广播 onCatalogLoaded 避免前端误刷离线兜底。
-      if (!externallyAborted) {
+      if (!evictedBeforeStart && !externallyAborted && !this.catalogBucketEvictedSince(bucket, seqAtStart)) {
         this.catalogCacheByBucket.set(bucket, { models: fallback, expiresAt: Date.now() + CATALOG_NEGATIVE_CACHE_TTL_MS })
       }
       return fallback
     })()
 
+    this.catalogPlaceholderSeq.set(task, seqAtStart)
     this.catalogInflightByBucket.set(bucket, task)
     void task.finally(() => {
       if (this.catalogInflightByBucket.get(bucket) === task) this.catalogInflightByBucket.delete(bucket)
     }).catch(() => {})
-    return task
+    return task.finally(() => {
+      // 同步清理桥接键上仍指向本次调用的占位（ownPlaceholder 的清理在 loadCatalog 侧也有，双保险幂等）。
+      if (activeBucket !== bucket && this.catalogInflightByBucket.get(activeBucket) === ownPlaceholder) {
+        this.catalogInflightByBucket.delete(activeBucket)
+      }
+    })
   }
 
-  private async resolveCatalogT1(_signal?: AbortSignal): Promise<string | undefined> {
+  /** 该桶在序号 seqAtStart 之后是否被 evictAccount 回收过（只阻止被回收那次在飞任务写回，不永久禁用桶）。 */
+  private catalogBucketEvictedSince(accountId: string, seqAtStart: number): boolean {
+    return (this.catalogEvictedSeqByBucket.get(accountId) ?? 0) > seqAtStart
+  }
+
+  /** 解析目录 T1 及其所属账号：用于决定目录桶与隔离 fetcher，避免「bucket=active、token=另一账号」错配。 */
+  private async resolveCatalogAccess(): Promise<{ token: string; accountId: string } | undefined> {
     const t = await this.getAccessToken?.()
-    if (t) return t
+    if (t) {
+      return { token: t, accountId: await this.resolveTokenAccountId(t) }
+    }
     // 池/resolveCredential 模式下不为了拉目录额外触发选号副作用，复用已缓存 T1 或回退离线目录。
     const cached = this.currentTokens.get(this.accountKey)
-    if (cached !== undefined) return cached
+    if (cached !== undefined) return { token: cached, accountId: this.accountKey }
     const overrideId = this.options.accountIdOverride ?? this.options.currentAccountId?.()
-    if (overrideId !== undefined && this.currentTokens.has(overrideId)) return this.currentTokens.get(overrideId)
+    if (overrideId !== undefined && this.currentTokens.has(overrideId)) {
+      return { token: this.currentTokens.get(overrideId) as string, accountId: overrideId }
+    }
     return undefined
+  }
+
+  /** 反查给定 T1 所属的账号 id；反查不可用或失败时回退当前目录桶。 */
+  private async resolveTokenAccountId(token: string): Promise<string> {
+    const override = this.options.accountIdOverride
+    if (override !== undefined && override !== '') return override
+    const pool = this.options.accountPool
+    if (pool !== undefined && typeof pool.findAccountIdByCredential === 'function') {
+      try {
+        const found = await pool.findAccountIdByCredential(this.product.id, token)
+        if (typeof found === 'string' && found !== '') return found
+      } catch { /* 反查失败回退既有桶推导 */ }
+    }
+    return this.catalogBucket()
   }
 
   private toCatalogEntryView(model: QwenworkCatalogModel): CatalogEntryView {
@@ -927,10 +1073,8 @@ export class QwenworkAdapter extends LlmAdapter {
     const modelId = options.model
     const sessionUuid = normalizeDesktopSessionUuid(options.sessionId)
 
-    // 拉目录确定协议与图片能力（失败回退兜底）。
-    if (this.getAccessToken !== undefined && !this.currentTokens.has(this.accountKey)) {
-      try { this.currentTokens.set(this.accountKey, await this.getAccessToken()) } catch { /* 目录失败回退 */ }
-    }
+    // 拉目录确定协议与图片能力（失败回退兜底）。目录 token 由 loadCatalog 内部按需解析，
+    // 不再在每流开头无条件多调一次 getAccessToken（并写入错误的 accountKey 键）。
     const view = await this.resolveCatalogView(modelId, options.signal)
     const protocol = view?.protocol ?? 'openai/chat-completions'
 

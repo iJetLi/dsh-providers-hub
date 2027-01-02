@@ -8,7 +8,26 @@
 import { mkdtempSync, existsSync, readFileSync, readdirSync, mkdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, describe, expect, it } from 'vitest'
+
+const createdTempDirs: string[] = []
+/**
+ * 固定 `Date.now` 到 2026-10-06 00:00（UTC+8）：本文件多条用例用 `Date.UTC(2026, 9, 5/6)` 做夹具，
+ * 存储按 `Date.now()` 裁剪最近 90 天的日键 —— 真实时间走过保留窗口后夹具被合法淘汰，导致假红。
+ * 返回还原函数（务必在 finally 里调用）。
+ */
+function freezeLedgerClock(): () => void {
+  const realNow = Date.now
+  const fixedNow = Date.UTC(2026, 9, 5, 16, 0, 0)
+  Date.now = () => fixedNow
+  return () => { Date.now = realNow }
+}
+
+function makeTrackedTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  createdTempDirs.push(dir)
+  return dir
+}
 import { createTokenLedgerStore } from '../../src/token-ledger-store.js'
 import type { TokenLedgerEntry } from '../../src/token-ledger.js'
 
@@ -27,7 +46,7 @@ function makeEntry(over: Partial<Omit<TokenLedgerEntry, 'ts'>> = {}): Omit<Token
 
 describe('createTokenLedgerStore（文件后端）', () => {
   it('超过 5 分钟但持有进程仍存活时不得回收写锁', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-live-lock-'))
+    const home = makeTrackedTempDir('token-ledger-live-lock-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     const lockPath = join(home, 'jet-hub', 'token-ledger.json.lock')
@@ -50,7 +69,8 @@ describe('createTokenLedgerStore（文件后端）', () => {
   })
 
   it('append 后 flush 落盘；新实例 load 读回一致', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-store-'))
+    const restoreClock = freezeLedgerClock()
+    const home = makeTrackedTempDir('token-ledger-store-')
     const store = createTokenLedgerStore({ logger: undefined, get: () => undefined } as never)
     // ⚠️ createTokenLedgerStore 走 resolveJetHubHome(ctx)：无 profileContext 时
     // 落 ~/.dsh —— 绝不能让测试写真实用户目录。这里用 env 隔离（与全局 setup 同理）。
@@ -72,6 +92,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
       const buckets = days.get('2026-10-05')!
       expect(buckets.get('direct|codearts||GLM-5.2')!.inputTokens).toBe(10)
     } finally {
+      restoreClock()
       if (prev === undefined) delete process.env.DSH_JET_HUB_STATE_DIR
       else process.env.DSH_JET_HUB_STATE_DIR = prev
     }
@@ -79,7 +100,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
   })
 
   it('append 持续合并到同一日桶（多次 append 不增行）', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-store-'))
+    const home = makeTrackedTempDir('token-ledger-store-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -99,7 +120,8 @@ describe('createTokenLedgerStore（文件后端）', () => {
   })
 
   it('deleteDay 只删除选中日期；重启与后续新请求都不会恢复旧累计', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-delete-day-'))
+    const restoreClock = freezeLedgerClock()
+    const home = makeTrackedTempDir('token-ledger-delete-day-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -125,13 +147,14 @@ describe('createTokenLedgerStore（文件后端）', () => {
       expect(next.get('2026-10-05')?.get('direct|codearts||GLM-5.2')?.inputTokens).toBe(2)
       expect(next.get('2026-10-06')?.get('direct|codearts||GLM-5.2')?.inputTokens).toBe(30)
     } finally {
+      restoreClock()
       if (prev === undefined) delete process.env.DSH_JET_HUB_STATE_DIR
       else process.env.DSH_JET_HUB_STATE_DIR = prev
     }
   })
 
   it('文档损坏按空表处理（不抛错、不阻断启动）', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-store-'))
+    const home = makeTrackedTempDir('token-ledger-store-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -156,7 +179,11 @@ describe('createTokenLedgerStore（文件后端）', () => {
    * 出现「空表覆盖盘上数据」的窗口。
    */
   it('★ 重启：新实例首次落盘不得抹掉盘上历史日（构造时必须先读盘）', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-restart-'))
+    // 固定系统时钟到 2026-10-06（UTC+8），避免跨 90 天保留窗口后 '2026-10-01' 被 pruneDays 合法淘汰导致基线假红。
+    const realNow = Date.now
+    const fixedNow = Date.UTC(2026, 9, 5, 16, 0, 0)
+    Date.now = () => fixedNow
+    const home = makeTrackedTempDir('token-ledger-restart-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -182,6 +209,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
       // 新写入的日也在
       expect(readDays()['2026-10-05']![key]!.inputTokens).toBe(7)
     } finally {
+      Date.now = realNow
       if (prev === undefined) delete process.env.DSH_JET_HUB_STATE_DIR
       else process.env.DSH_JET_HUB_STATE_DIR = prev
     }
@@ -197,7 +225,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
    * 契约：读盘**只在构造时发生一次**；此后 `load()` 是纯内存读。
    */
   it('★ 运行中读取不得覆盖未落盘的计数（读盘只在构造时一次）', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-read-'))
+    const home = makeTrackedTempDir('token-ledger-read-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -240,7 +268,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
    * ```
    */
   it('★ 两实例并存：后 flush 者不得抹掉先者的数据（增量合并写）', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-clobber-'))
+    const home = makeTrackedTempDir('token-ledger-clobber-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -283,7 +311,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
    * 与本文档模块头均已记载该共享关系）。
    */
   it('★ 别实例后写的数据不被本实例覆盖（跨实例可见性）', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-visible-'))
+    const home = makeTrackedTempDir('token-ledger-visible-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -315,7 +343,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
 
   /** 合并写不得重复计数：反复 flush 幂等（基线前移后增量应为 0）。 */
   it('★ 反复 flush 不重复计数（增量基线正确前移）', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-idem-'))
+    const home = makeTrackedTempDir('token-ledger-idem-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -350,7 +378,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
    * 判据：零增量的桶必须**完全不碰**盘上那一格。
    */
   it('★ 幽灵日：外部删除的日键不得被零增量重建（否则重启后真值变 0）', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-ghost-'))
+    const home = makeTrackedTempDir('token-ledger-ghost-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -388,7 +416,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
 
   /** 零增量时不得重写文件（内容与 mtime 都不该变）—— 幽灵日的另一面。 */
   it('★ 无增量时 flush 不重写文件', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-noop-'))
+    const home = makeTrackedTempDir('token-ledger-noop-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -420,7 +448,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
    * 「只查 inputTokens/outputTokens」后，其余 11 条用例**全部仍绿**，只有本条变红。
    */
   it('★ 纯失败请求（token 全 0 但 requests/errors 为 1）必须落盘', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-failed-'))
+    const home = makeTrackedTempDir('token-ledger-failed-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -458,7 +486,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
   })
 
   it('account 维度进入桶键（第 2 期）', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-store-'))
+    const home = makeTrackedTempDir('token-ledger-store-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -486,7 +514,8 @@ describe('createTokenLedgerStore（文件后端）', () => {
    * 「写入 → 落盘 → 新实例读回」这条链上不丢数据。
    */
   it('★ 空 model / 空 account 的桶必须能读回（写入与读取判据同构）', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-empty-model-'))
+    const restoreClock = freezeLedgerClock()
+    const home = makeTrackedTempDir('token-ledger-empty-model-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -507,13 +536,14 @@ describe('createTokenLedgerStore（文件后端）', () => {
       expect(restarted.load().get('2026-10-05')?.get('direct|codearts||')?.inputTokens, '空 model 桶重启后丢失').toBe(77)
       expect(restarted.load().get('2026-10-06')?.get('direct|codearts||GLM-5.2')?.inputTokens, '空 account 桶重启后丢失').toBe(5)
     } finally {
+      restoreClock()
       if (prev === undefined) delete process.env.DSH_JET_HUB_STATE_DIR
       else process.env.DSH_JET_HUB_STATE_DIR = prev
     }
   })
 
   it('桶键段数 / channel 取值非法的条目仍被拒绝（放宽不得放进脏键）', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-badkey-'))
+    const home = makeTrackedTempDir('token-ledger-badkey-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -555,7 +585,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
    * 保护下限是「损坏原件留档 `.corrupt-*`，可人工恢复」+「本进程内 UI 仍读内存」。
    */
   it('★ 损坏搬走后只写增量：既不留档丢失，也不复活历史（取舍用例）', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-corrupt-'))
+    const home = makeTrackedTempDir('token-ledger-corrupt-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -595,7 +625,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
    * 直接覆盖用户清空历史的意图。本用例锁死新语义。
    */
   it('★ 用户主动 rm 整个账本后，flush 不得复活已删历史', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-user-del-'))
+    const home = makeTrackedTempDir('token-ledger-user-del-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -636,7 +666,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
    * 本用例锁死的正是这条不变式：**损坏文档下删除，其他日期必须完好**。
    */
   it('★ 损坏文件下 deleteDay：其他日期在内存与磁盘上都不得消失', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-delete-corrupt-'))
+    const home = makeTrackedTempDir('token-ledger-delete-corrupt-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -674,7 +704,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
    * 守卫已删除；本用例锁死「存在超期日键时删除照常可用」。
    */
   it('★ 存在超过保留期的老日键时，deleteDay 仍必须可用（守卫时代曾永久失效）', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-prune-delete-'))
+    const home = makeTrackedTempDir('token-ledger-prune-delete-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -712,7 +742,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
    * 本用例说的是 **deleteDay 不得因此拒绝**。两条各管一侧，互不矛盾。
    */
   it('★ 外部删除某日键（幽灵日）后，本实例仍能删除其它日期', () => {
-    const home = mkdtempSync(join(tmpdir(), 'token-ledger-ghost-delete-'))
+    const home = makeTrackedTempDir('token-ledger-ghost-delete-')
     const prev = process.env.DSH_JET_HUB_STATE_DIR
     process.env.DSH_JET_HUB_STATE_DIR = home
     try {
@@ -757,7 +787,7 @@ describe('createTokenLedgerStore（文件后端）', () => {
   describe('★ deleteDay 磁盘行为：盘上缺桶/缺日时不额外抹数据', () => {
     /** 建一个含 10-05/10-06 的 store，落盘后按 mutate 改写盘上文档。 */
     function seedThenMutate(mutate: (file: string) => void) {
-      const home = mkdtempSync(join(tmpdir(), 'token-ledger-disk-del-'))
+      const home = makeTrackedTempDir('token-ledger-disk-del-')
       process.env.DSH_JET_HUB_STATE_DIR = home
       const file = join(home, 'jet-hub', 'token-ledger.json')
       const store = createTokenLedgerStore({ logger: undefined } as never)
@@ -850,6 +880,18 @@ describe('createTokenLedgerStore（文件后端）', () => {
   })
 })
 
-afterEach(() => {
-  // 每条用例后不再有共享状态（store 按用例新建，env 在用例内恢复）。
-})
+const cleanupTempDirs = (): void => {
+  for (let i = createdTempDirs.length - 1; i >= 0; i--) {
+    const dir = createdTempDirs[i]!
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      createdTempDirs.splice(i, 1)
+    } catch {
+      // 句柄暂未释放：保留在数组里，下一轮 afterEach / 退出时再重试。
+    }
+  }
+}
+
+afterEach(cleanupTempDirs)
+afterAll(cleanupTempDirs)
+process.once('exit', cleanupTempDirs)

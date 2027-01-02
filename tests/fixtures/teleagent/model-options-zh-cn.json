@@ -1,0 +1,72 @@
+{
+  "code": 0,
+  "data": {
+    "language": "zh-CN",
+    "version": "a141eff125578414f7295a80d80f84f42c2bee5bcf478bb06effd5593f2f37d4",
+    "models": [
+      {
+        "model": "chat-pro",
+        "display_name": "智能",
+        "category": "preset",
+        "is_default": true,
+        "points_multiplier": "0.3",
+        "context_limit": null,
+        "capabilities": { "input": { "text": true, "image": false }, "attachment": true }
+      },
+      {
+        "model": "chat-flagship",
+        "display_name": "旗舰",
+        "category": "preset",
+        "is_default": false,
+        "points_multiplier": "1.0",
+        "context_limit": null,
+        "capabilities": { "input": { "text": true, "image": false }, "attachment": true }
+      },
+      {
+        "model": "chat-flash",
+        "display_name": "极速",
+        "category": "preset",
+        "is_default": false,
+        "points_multiplier": "0.1",
+        "context_limit": null,
+        "capabilities": { "input": { "text": true, "image": false }, "attachment": true }
+      },
+      {
+        "model": "xing4.1-preview",
+        "display_name": "Xing4.1-Preview",
+        "category": "frontier",
+        "is_default": false,
+        "points_multiplier": "",
+        "context_limit": { "context": 1024000, "output": 128000 },
+        "capabilities": { "input": { "text": true, "image": false }, "attachment": true }
+      },
+      {
+        "model": "qwen4-max",
+        "display_name": "Qwen4-Max",
+        "category": "frontier",
+        "is_default": false,
+        "points_multiplier": "1.7",
+        "context_limit": { "context": 1000000, "output": 65536 },
+        "capabilities": { "input": { "text": true, "image": true }, "attachment": true }
+      },
+      {
+        "model": "kimi-k3.1-pro-a",
+        "display_name": "Kimi K3.1 Pro",
+        "category": "frontier",
+        "is_default": false,
+        "points_multiplier": "2.3",
+        "context_limit": { "context": 1000000, "output": 65536 },
+        "capabilities": { "input": { "text": true, "image": true }, "attachment": true }
+      },
+      {
+        "model": "deepseek-v4.1-flash-1214-53zmyk",
+        "display_name": "DeepSeek V4.1 Flash 1214",
+        "category": "frontier",
+        "is_default": false,
+        "points_multiplier": "0.4",
+        "context_limit": { "context": 1000000, "output": 65536 },
+        "capabilities": { "input": { "text": true, "image": true }, "attachment": true }
+      }
+    ]
+  }
+}

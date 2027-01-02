@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { BlockAssembler, LlmError } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { QwenworkAdapter, classifyHttpFailure, classifyStreamError, codeForFailure, registerQwenworkLlm, repackageStreamError } from '../../src/qwenwork-adapter.js'
@@ -6,6 +10,8 @@ import { QWENWORK } from '../../src/qwenwork-product.js'
 import type { QwenworkCredential } from '../../src/qwenwork.js'
 import { nextUtc8DayStartMs } from '../../src/model-queue.js'
 import { normalizeDesktopSessionUuid } from '../../src/qwenwork-maas.js'
+import { registerJetHubRpc } from '../../src/jet-hub-rpc.js'
+import { AccountPool } from '../../src/account-pool.js'
 
 const T1 = 't1-host-token-secret'
 const MAAS_BASE = 'https://api9.qwenwork.cn'
@@ -1253,7 +1259,7 @@ describe('F1 目录 T1 回退与上下文超长错误码', () => {
     }
   }
 
-  it('getAccessToken 返回非空 T1：resolveCatalogT1 用它，在线目录带该 Bearer 拉取', async () => {
+  it('getAccessToken 返回非空 T1：resolveCatalogAccess 用它，在线目录带该 Bearer 拉取', async () => {
     const server = createMockServer(async (url) => {
       if (url.endsWith('/api/desktop/chat-modes')) {
         return jsonResponse({ catalog: [{ key: 'remote-pool-model', display_name: '远端池模型', format: 'openai/chat-completions' }] })
@@ -1267,8 +1273,8 @@ describe('F1 目录 T1 回退与上下文超长错误码', () => {
     })
     // 预置旧缓存：非空 getAccessToken 应优先于 currentTokens 缓存
     ;(adapter as unknown as { currentTokens: Map<string, string> }).currentTokens.set('default', 'stale-cached-token')
-    const t1 = await (adapter as unknown as { resolveCatalogT1: (signal?: AbortSignal) => Promise<string | undefined> }).resolveCatalogT1()
-    expect(t1).toBe('pool-t1-from-ref')
+    const access = await (adapter as unknown as { resolveCatalogAccess: () => Promise<{ token: string; accountId: string } | undefined> }).resolveCatalogAccess()
+    expect(access?.token).toBe('pool-t1-from-ref')
 
     const models = await adapter.listModels(QWENWORK.id)
     expect(models.map((m) => m.id)).toContain('remote-pool-model')
@@ -1277,7 +1283,7 @@ describe('F1 目录 T1 回退与上下文超长错误码', () => {
     expect(catCalls[0]?.headers['authorization']).toBe('Bearer pool-t1-from-ref')
   })
 
-  it('getAccessToken 返回空串：resolveCatalogT1 继续回退 currentTokens 缓存（含 currentAccountId 对应缓存）', async () => {
+  it('getAccessToken 返回空串：resolveCatalogAccess 继续回退 currentTokens 缓存（含 currentAccountId 对应缓存）', async () => {
     const adapter = new QwenworkAdapter({
       product: QWENWORK,
       getAccessToken: async () => '',
@@ -1285,19 +1291,19 @@ describe('F1 目录 T1 回退与上下文超长错误码', () => {
     })
     const inner = adapter as unknown as {
       currentTokens: Map<string, string>
-      resolveCatalogT1: (signal?: AbortSignal) => Promise<string | undefined>
+      resolveCatalogAccess: () => Promise<{ token: string; accountId: string } | undefined>
     }
     // 1) 仅当前 activeAccountId 对应的缓存有值
     inner.currentTokens.set('acct-pool-1', 'cached-pool-t1')
-    expect(await inner.resolveCatalogT1()).toBe('cached-pool-t1')
+    expect((await inner.resolveCatalogAccess())?.token).toBe('cached-pool-t1')
 
     // 2) 默认 accountKey 缓存优先命中
     inner.currentTokens.set('default', 'cached-default-t1')
-    expect(await inner.resolveCatalogT1()).toBe('cached-default-t1')
+    expect((await inner.resolveCatalogAccess())?.token).toBe('cached-default-t1')
 
     // 3) 缓存全空时回退 undefined，不返回空串
     inner.currentTokens.clear()
-    expect(await inner.resolveCatalogT1()).toBeUndefined()
+    expect(await inner.resolveCatalogAccess()).toBeUndefined()
   })
 
   it('HTTP 400 上下文超长：非池模式抛 CONTEXT_WINDOW_EXCEEDED 且不触发 refresh', async () => {
@@ -2118,4 +2124,341 @@ describe('BUG-1 fetchForAccount 的 default 账号键不再被归零（显式指
     expect(captured.length).toBeGreaterThan(0)
     expect(captured.every((id) => id === 'default'), '推理路径也不应把显式 default 账号 id 归零').toBe(true)
   })
+})
+
+describe('簇 B：账号回收、目录分桶一致与重复取 token 收敛（Task 2）', () => {
+  it('evictAccount(accountId)：回收四个缓存 Map 中该账号的键且不波及其它账号', async () => {
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        return jsonResponse({ catalog: [{ key: 'remote-evict-model', display_name: '远端回收模型', format: 'openai/chat-completions' }] })
+      }
+      throw new Error('unexpected fetch ' + url)
+    })
+    let active = 'acct-evict'
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => T1,
+      currentAccountId: () => active,
+      fetchImpl: server.fetchImpl,
+    })
+    const inner = adapter as unknown as {
+      currentTokens: Map<string, string>
+      accountBrokers: Map<string, unknown>
+      catalogCacheByBucket: Map<string, unknown>
+      catalogInflightByBucket: Map<string, unknown>
+      evictAccount: (accountId: string) => void
+    }
+    await adapter.listModels(QWENWORK.id)
+    expect(adapter.listAllModels().map((m) => m.id)).toContain('remote-evict-model')
+    inner.currentTokens.set('acct-evict', 't1-evict')
+    inner.accountBrokers.set('acct-evict', {})
+    inner.catalogInflightByBucket.set('acct-evict', Promise.resolve([]))
+    // 另一账号的键必须保留
+    inner.currentTokens.set('acct-keep', 't1-keep')
+    inner.accountBrokers.set('acct-keep', {})
+    inner.catalogCacheByBucket.set('acct-keep', { models: [], expiresAt: Date.now() + 60_000 })
+    expect(inner.catalogCacheByBucket.has('acct-evict')).toBe(true)
+
+    inner.evictAccount('acct-evict')
+
+    expect(inner.currentTokens.has('acct-evict')).toBe(false)
+    expect(inner.accountBrokers.has('acct-evict')).toBe(false)
+    expect(inner.catalogCacheByBucket.has('acct-evict')).toBe(false)
+    expect(inner.catalogInflightByBucket.has('acct-evict')).toBe(false)
+    expect(inner.currentTokens.get('acct-keep')).toBe('t1-keep')
+    expect(inner.accountBrokers.has('acct-keep')).toBe(true)
+    expect(inner.catalogCacheByBucket.has('acct-keep')).toBe(true)
+    // 行为断言：当前桶目录被回收后，同步快照回退兜底目录
+    expect(adapter.listAllModels().map((m) => m.id)).not.toContain('remote-evict-model')
+    // evict 后重新切到另一账号能正常命中其桶
+    active = 'acct-keep'
+    expect(inner.catalogCacheByBucket.has('acct-keep')).toBe(true)
+  })
+
+
+  it('I-1：并发 loadCatalog 把 getAccessToken 也纳入去重（只取 1 次 token、只发 1 次目录请求）', async () => {
+    let catalogCalls = 0
+    let tokenCalls = 0
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        catalogCalls += 1
+        await new Promise((r) => setTimeout(r, 30))
+        return jsonResponse({ catalog: [{ key: 'concurrent-model', display_name: '并发模型', format: 'openai/chat-completions' }] })
+      }
+      throw new Error('unexpected fetch ' + url)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => { tokenCalls += 1; return 'pool-t1-concurrent' },
+      accountIdOverride: 'acct-concurrent',
+      fetchImpl: server.fetchImpl,
+    })
+    const [a, b] = await Promise.all([
+      adapter.listModels(QWENWORK.id),
+      adapter.listModels(QWENWORK.id),
+    ])
+    expect(a.map((m) => m.id)).toContain('concurrent-model')
+    expect(b.map((m) => m.id)).toContain('concurrent-model')
+    // 旧实现两个并发调用各自 await resolveCatalogAccess() → getAccessToken 被调 2 次；
+    // 同步占位后只有 1 次（这是能区分新旧实现的断言）。
+    expect(tokenCalls).toBe(1)
+    expect(catalogCalls).toBe(1)
+  })
+
+  it('I-2：evictAccount 后，在飞目录任务完成也不把缓存写回已回收的桶', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    let catalogStarted = false
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        catalogStarted = true
+        await gate
+        return jsonResponse({ catalog: [{ key: 'stale-model', display_name: '过期模型', format: 'openai/chat-completions' }] })
+      }
+      throw new Error('unexpected fetch ' + url)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: async () => 'pool-t1-evict-race',
+      accountIdOverride: 'acct-evict-race',
+      fetchImpl: server.fetchImpl,
+    })
+    const inflight = adapter.listModels(QWENWORK.id)
+    // 等目录请求真正开始
+    for (let i = 0; i < 50 && !catalogStarted; i += 1) await new Promise((r) => setTimeout(r, 5))
+    expect(catalogStarted).toBe(true)
+    adapter.evictAccount('acct-evict-race')
+    release()
+    await inflight
+    const inner = adapter as unknown as { catalogCacheByBucket: Map<string, unknown> }
+    expect(inner.catalogCacheByBucket.has('acct-evict-race')).toBe(false)
+  })
+
+
+  it('R-2：evictAccount 发生在 resolveCatalogAccess 窗口期（task 尚未创建）也不写回缓存', async () => {
+    let catalogStarted = false
+    let releaseToken!: (v: string) => void
+    const tokenGate = new Promise<string>((r) => { releaseToken = r })
+    const server = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        catalogStarted = true
+        return jsonResponse({ catalog: [{ key: 'resolve-window-model', display_name: '窗口模型', format: 'openai/chat-completions' }] })
+      }
+      throw new Error('unexpected fetch ' + url)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken: () => tokenGate,
+      accountIdOverride: 'acct-evict-window',
+      fetchImpl: server.fetchImpl,
+    })
+    const p = adapter.listModels(QWENWORK.id)
+    // 等 resolveCatalogAccess 真正挂起在 getAccessToken 上
+    await new Promise((r) => setTimeout(r, 20))
+    adapter.evictAccount('acct-evict-window')
+    releaseToken('pool-t1-window')
+    await p
+    expect(catalogStarted).toBe(true)
+    const inner = adapter as unknown as { catalogCacheByBucket: Map<string, unknown> }
+    expect(inner.catalogCacheByBucket.has('acct-evict-window')).toBe(false)
+  })
+
+  it('B-L2 目录分桶跟 token 所属账号：A 禁用、B 启用时不得把 B 的目录写进 A 桶', async () => {
+    const entries = [
+      { id: 'acct-A', enabled: false, credentialRef: 'QWENWORK_ACCOUNT_A' },
+      { id: 'acct-B', enabled: true, credentialRef: 'QWENWORK_ACCOUNT_B' },
+    ]
+    const tokens: Record<string, string> = { 'acct-A': 't1-acc-a', 'acct-B': 't1-acc-b' }
+    const pool = {
+      findAccountIdByCredential: vi.fn(async (_p: string, token: string) =>
+        Object.entries(tokens).find(([, t]) => t === token)?.[0] ?? ''),
+      getAvailableAccount: vi.fn(async () => null as null | { entry: { id: string }; credential: QwenworkCredential }),
+      updateModelRateLimit: vi.fn(async () => {}),
+      listAccountsByProvider: vi.fn(() => entries),
+      disabledModelsFor: vi.fn(() => undefined),
+    }
+    const server = createMockServer(async (url, init) => {
+      if (url.endsWith('/api/desktop/chat-modes')) {
+        expect(new Headers(init.headers).get('authorization')).toBe('Bearer t1-acc-b')
+        return jsonResponse({ catalog: [{ key: 'bucket-b-only', display_name: 'B 桶模型', format: 'openai/chat-completions' }] })
+      }
+      throw new Error('unexpected fetch ' + url)
+    })
+    let activeId = 'acct-A'
+    // 复刻生产 getAccessToken 的选号顺序：active 账号被禁用时回落遍历启用账号（取到 B 的 token）。
+    const getAccessToken = vi.fn(async () => {
+      const activeEntry = entries.find((a) => a.id === activeId && a.enabled !== false)
+      const ordered = activeEntry !== undefined
+        ? [activeEntry, ...entries.filter((a) => a.id !== activeEntry.id && a.enabled !== false)]
+        : entries.filter((a) => a.enabled !== false)
+      const first = ordered.find((e) => tokens[e.id] !== undefined)
+      return first !== undefined ? tokens[first.id]! : ''
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken,
+      accountPool: pool as never,
+      currentAccountId: () => activeId,
+      fetchImpl: server.fetchImpl,
+    })
+
+    const models = await adapter.listModels(QWENWORK.id)
+    expect(models.map((m) => m.id)).toContain('bucket-b-only')
+    // 目录应写入 token 所属账号 B 的桶：active 仍是 A 时同步快照不应命中，切到 B 后命中。
+    expect(adapter.listAllModels().map((m) => m.id)).not.toContain('bucket-b-only')
+    activeId = 'acct-B'
+    expect(adapter.listAllModels().map((m) => m.id)).toContain('bucket-b-only')
+  })
+
+  it('B-P2 池模式单次 stream 对 getAccessToken 的调用不超过 1 次', async () => {
+    const pool = {
+      findAccountIdByCredential: vi.fn(async (_p: string, token: string) => (token === 't1-pool-b' ? 'acc-1' : '')),
+      getAvailableAccount: vi.fn(async () => null as null | { entry: { id: string }; credential: QwenworkCredential }),
+      updateModelRateLimit: vi.fn(async () => {}),
+    }
+    const getAccessToken = vi.fn(async () => 't1-pool-b')
+    const resolveCredential = vi.fn(async (): Promise<QwenworkCredential> => ({
+      access_token: 't1-pool-b',
+      refresh_token: 'rt-1',
+      expires_at: Date.now() + 3600_000,
+      client_id: QWENWORK.clientId,
+      redirect_uri: QWENWORK.redirectUri,
+      site: 'cn',
+    }))
+    const srv = createMockServer(async (url) => {
+      if (url.endsWith('/api/desktop-sessions')) return jsonResponse({ access_token: 't2-pool-b', base_url: MAAS_BASE, ttl_ms: 3600_000 })
+      if (url.endsWith('/api/desktop/chat-modes')) return jsonResponse({ catalog: [{ key: 'flash', display_name: 'Flash', format: 'openai/chat-completions' }] })
+      if (url.includes('/v1/')) return sseResponse(OAI_SSE)
+      throw new Error('unexpected fetch ' + url)
+    })
+    const adapter = new QwenworkAdapter({
+      product: QWENWORK,
+      getAccessToken,
+      resolveCredential,
+      accountPool: pool as never,
+      currentAccountId: () => 'acc-1',
+      fetchImpl: srv.fetchImpl,
+    })
+
+    const chunks = await drain(adapter.stream(makeGenOptions('flash')))
+    expect(textOf(chunks)).toBe('你好')
+    expect(getAccessToken.mock.calls.length).toBeLessThanOrEqual(1)
+  })
+
+  it('接线：account.delete 删号路径回收 qwenwork / qwenworkintl 适配器的账号缓存', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-qw-evict-'))
+    const prev = process.env['DSH_JET_HUB_STATE_DIR']
+    process.env['DSH_JET_HUB_STATE_DIR'] = dir
+    try {
+      const ctx = new Context()
+      const creds = { resolve: async () => undefined, set: async () => {}, unset: async () => {} }
+      ctx.provide('credentials', creds as never)
+      ctx.logger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as never
+      const pool = new AccountPool(ctx)
+      const evictCn = vi.fn()
+      const evictIntl = vi.fn()
+      let handler: ((req: Request) => Promise<Response>) | undefined
+      const rpcCtx = {
+        get: (key: string) => {
+          if (key === 'connection') {
+            return { fetch: { register: (config: { path: string; fetch: typeof handler }) => { if (config.path === '/api/jet-hub') handler = config.fetch } } }
+          }
+          if (key === 'credentials') return ctx.get('credentials')
+          if (key === 'llm') return { listModels: async () => [], resolveModelInfo: async () => ({}) }
+          return undefined
+        },
+        credentials: ctx.get('credentials'),
+        inject: (_deps: string[], cb: (c: unknown) => void) => { cb(rpcCtx) },
+        logger: { warn: () => {}, info: () => {}, debug: () => {} },
+        emit: () => {},
+      }
+      const modelAdapters = {
+        qwenwork: { listAllModels: () => [], evictAccount: evictCn },
+        qwenworkintl: { listAllModels: () => [], evictAccount: evictIntl },
+      }
+      registerJetHubRpc(rpcCtx as never, pool, {} as never, modelAdapters as never)
+      if (handler === undefined) throw new Error('RPC handler 未注册')
+      const res = await handler(new Request('http://localhost/api/jet-hub', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'client-request', rpcId: 'r1', method: 'jet-hub', payload: { method: 'account.delete', payload: { accountId: 'acct-qw-del' } } }),
+      }))
+      const body = await res.json() as { result: { ok: boolean } }
+      expect(body.result.ok).toBe(true)
+      expect(evictCn).toHaveBeenCalledWith('acct-qw-del')
+      expect(evictIntl).toHaveBeenCalledWith('acct-qw-del')
+    } finally {
+      if (prev === undefined) delete process.env['DSH_JET_HUB_STATE_DIR']
+      else process.env['DSH_JET_HUB_STATE_DIR'] = prev
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  describe('终审 C-1 回归：目录桥接桶与真实桶一致性', () => {
+    const makePoolWithAccountA = (tokens: Record<string, string>) => ({
+      findAccountIdByCredential: vi.fn(async (_p: string, token: string) =>
+        Object.entries(tokens).find(([, t]) => t === token)?.[0] ?? ''),
+      getAvailableAccount: vi.fn(async () => null as null | { entry: { id: string }; credential: QwenworkCredential }),
+      updateModelRateLimit: vi.fn(async () => {}),
+      listAccountsByProvider: vi.fn(() => [{ id: 'acc-A', enabled: true, credentialRef: 'R_A' }]),
+      disabledModelsFor: vi.fn(() => undefined),
+    })
+
+    it('C-1a currentAccountId 为空（未选中活跃账号）时 loadCatalog 拉完，listAllModels 同步快照命中远端目录', async () => {
+      const tokens = { 'acc-A': 't1-acc-a' }
+      const server = createMockServer(async (url) => {
+        if (url.endsWith('/api/desktop/chat-modes')) {
+          return jsonResponse({ catalog: [{ key: 'remote-from-a', display_name: '远端A', format: 'openai/chat-completions' }] })
+        }
+        throw new Error('unexpected fetch ' + url)
+      })
+      const adapter = new QwenworkAdapter({
+        product: QWENWORK,
+        getAccessToken: vi.fn(async () => 't1-acc-a'),
+        accountPool: makePoolWithAccountA(tokens) as never,
+        currentAccountId: () => '',
+        fetchImpl: server.fetchImpl,
+      })
+      const models = await adapter.listModels(QWENWORK.id)
+      expect(models.map((m) => m.id)).toContain('remote-from-a')
+      expect(adapter.listAllModels().map((m) => m.id)).toContain('remote-from-a')
+    })
+
+    it('C-1b evictAccount 清掉桥接占位：evict 前 loadCatalog 在途（resolve 窗口），evict 后新 loadCatalog 必须重新发请求且不返回 evict 前旧数据', async () => {
+      let releaseToken!: (v: string) => void
+      const tokenGate = new Promise<string>((r) => { releaseToken = r })
+      let tokenCalls = 0
+      let catalogCalls = 0
+      const server = createMockServer(async (url) => {
+        if (url.endsWith('/api/desktop/chat-modes')) {
+          catalogCalls += 1
+          return jsonResponse({ catalog: [{ key: 'fresh-after-evict', display_name: '新目录', format: 'openai/chat-completions' }] })
+        }
+        throw new Error('unexpected fetch ' + url)
+      })
+      const adapter = new QwenworkAdapter({
+        product: QWENWORK,
+        getAccessToken: vi.fn(async () => {
+          tokenCalls += 1
+          if (tokenCalls === 1) return tokenGate
+          return 't1-acc-a'
+        }),
+        accountPool: makePoolWithAccountA({ 'acc-A': 't1-acc-a' }) as never,
+        currentAccountId: () => '',
+        fetchImpl: server.fetchImpl,
+      })
+      const l1 = adapter.listModels(QWENWORK.id)
+      await new Promise((r) => setTimeout(r, 20))
+      adapter.evictAccount('acc-A')
+      releaseToken('t1-acc-a')
+      const l2 = adapter.listModels(QWENWORK.id)
+      const [r1, r2] = await Promise.all([l1, l2])
+      expect(r2.map((m) => m.id)).toContain('fresh-after-evict')
+      expect(catalogCalls).toBeGreaterThanOrEqual(1)
+      // evict 前在飞的 l1 不得把旧目录写回缓存：
+      expect(adapter.listAllModels().map((m) => m.id)).toContain('fresh-after-evict')
+      void r1
+    })
+  })
+
 })

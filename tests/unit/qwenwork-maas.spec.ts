@@ -562,6 +562,97 @@ describe('Fix Round 1 回归测试：代次竞态 / expires_at / endpoint / base
   })
 })
 describe('缓存键回收', () => {
+  it('C-L5：CachedSession 不再携带死字段 t1Fingerprint，缓存条目仅保留 credential 与 mintedAtMs', async () => {
+    const { fetchImpl } = makeFetchMock(() =>
+      jsonResponse({
+        access_token: 't2-l5',
+        base_url: 'https://maas-l5.example.com',
+        expires_at_ms: Date.now() + 100_000,
+        ttl_ms: 100_000,
+      }),
+    )
+    const broker = makeBroker({ fetchImpl })
+    await broker.resolve('l5-s')
+    const internals = broker as unknown as { cache: Map<string, Record<string, unknown>> }
+    const entry = [...internals.cache.values()][0]!
+    expect(Object.prototype.hasOwnProperty.call(entry, 't1Fingerprint')).toBe(false)
+    expect(Object.keys(entry).sort()).toEqual(['credential', 'mintedAtMs'])
+  })
+
+  it('C-L4：generations 不随 T1 轮换累积（mock 20 个 T1 后 size 不增长），且 invalidate 无在途时立即回收', async () => {
+    let t1 = 't1-0'
+    const { fetchImpl, calls } = makeFetchMock(() =>
+      jsonResponse({
+        access_token: 't2-' + t1,
+        base_url: 'https://maas-gen.example.com',
+        expires_at_ms: Date.now() + 100_000,
+        ttl_ms: 100_000,
+      }),
+    )
+    const broker = makeBroker({
+      fetchImpl,
+      getHostToken: async () => ({ token: t1, accountKey: 'acct-gen', endpoint: 'ep-cn' }),
+    })
+    const internals = broker as unknown as {
+      generations: Map<string, number>
+      cache: Map<string, unknown>
+      inflight: Map<string, unknown>
+    }
+    let sizeAfterFirst = -1
+    for (let i = 0; i < 20; i += 1) {
+      t1 = 't1-' + i
+      await broker.resolve('gen-s')
+      broker.invalidate('gen-s')
+      if (i === 0) sizeAfterFirst = internals.generations.size
+    }
+    expect(sizeAfterFirst).toBeLessThanOrEqual(1)
+    expect(internals.generations.size).toBe(sizeAfterFirst)
+    expect(internals.cache.size).toBeLessThanOrEqual(1)
+    expect(internals.inflight.size).toBe(0)
+    expect(calls).toHaveLength(20)
+  })
+
+  it('C-L4：pruneStaleKeys 回收旧 T1 在途结束后的 generations 条目，不打断旧 key 在途调用', async () => {
+    let t1 = 't1-old'
+    let n = 0
+    let release: (() => void) | undefined
+    const gate = new Promise<void>((res) => { release = res })
+    const { fetchImpl, calls } = makeFetchMock(async (call) => {
+      const tokenAtCall = call.headers.authorization?.replace(/^Bearer /, '') ?? ''
+      n += 1
+      if (n === 1) await gate
+      return jsonResponse({
+        access_token: 't2-' + tokenAtCall,
+        base_url: 'https://maas-prune2.example.com',
+        expires_at_ms: Date.now() + 100_000,
+        ttl_ms: 100_000,
+      })
+    })
+    const broker = makeBroker({
+      fetchImpl,
+      getHostToken: async () => ({ token: t1, accountKey: 'acct-prune', endpoint: 'ep-cn' }),
+    })
+    const internals = broker as unknown as {
+      generations: Map<string, number>
+      cache: Map<string, unknown>
+      inflight: Map<string, unknown>
+    }
+    const pOld = broker.resolve('prune-s2')
+    await vi.waitFor(() => expect(calls).toHaveLength(1))
+    broker.invalidate('prune-s2')
+    t1 = 't1-new'
+    const pNew = broker.resolve('prune-s2')
+    const fresh = await pNew
+    expect(fresh.accessToken).toBe('t2-t1-new')
+    // 旧 key 仍在途，不得提前删 generations（否则迟到结果会错误写回缓存）
+    expect(internals.cache.has([...internals.cache.keys()][0]!)).toBe(true)
+    release!()
+    const stale = await pOld
+    expect(stale.accessToken).toBe('t2-t1-old')
+    await vi.waitFor(() => expect(internals.inflight.size).toBe(0))
+    // 旧 key 在途已结束，generations 条目被回收；新 key 缓存保留
+    expect(internals.generations.size).toBe(0)
+  })
 
   it('缓存键回收：同 accountKey T1 变化时不无限堆积同会话旧键，invalidate 按规范化 sessionId 正确清理', async () => {
     let t1 = 't1-first'

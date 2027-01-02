@@ -41,7 +41,7 @@ function positiveNumber(value: unknown): number | undefined {
 }
 
 /** 将秒/毫秒时间戳或 JWT 字符串归一化为毫秒时间戳（>1e12 视为毫秒防重乘）。 */
-export function normalizeExpiresAtMs(value: unknown, _nowMs?: number): number | undefined {
+export function normalizeExpiresAtMs(value: unknown): number | undefined {
   const num = typeof value === 'string'
     ? (/^\d+(?:\.\d+)?$/.test(value.trim()) ? Number(value.trim()) : undefined)
     : value

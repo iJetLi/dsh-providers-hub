@@ -939,6 +939,8 @@ export interface RpcCreditsClaimAccountResult {
   accountId: string
   nickname: string
   outcome: import('./credits.js').ClaimOutcome
+  /** 来源渠道 id（老宿主或未显式声明时可为 undefined，前端据此做兼容门控）。 */
+  provider?: string
 }
 /** 领取汇总 */
 export interface RpcCreditsClaimSummary {

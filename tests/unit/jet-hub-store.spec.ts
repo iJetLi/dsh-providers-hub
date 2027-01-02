@@ -896,7 +896,9 @@ describe('文件后端（FileStore）', () => {
      * ⚠️ 豁免本身必须被**验证**（下面的 `expect(...).toContain(...)`），否则
      * 「忘了登记」与「本来就该豁免」就分不开了 —— 那正是本断言存在的意义。
      */
-    const NO_CREDENTIAL_PROVIDERS = ['aggregate']
+    // ⚠️ Freecode（2026-12）：登录、额度与设备校验全在官方桌面端，Jet Hub **永不建账号**
+    //    ⇒ 与 `aggregate` 同格：`.credentials.yaml` 里不会有它的 ref，恢复表也不该造。
+    const NO_CREDENTIAL_PROVIDERS = ['aggregate', 'freecode']
     for (const id of NO_CREDENTIAL_PROVIDERS) {
       expect(allIds, `豁免项 ${id} 必须真的在客户端 PROVIDERS 里`).toContain(id)
     }

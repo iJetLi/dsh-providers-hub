@@ -1,4 +1,5 @@
 import { BUDDY_GUARD_MODES, validateBuddyGuardGapMs, type BuddyGuardHandle, type BuddyGuardMode } from './buddy-account-guard.js'
+import { settingsFor, shareContextSettings, type Budget } from './context-settings.js'
 /**
  * Jet Hub 多账号管理的 RPC 端点注册。
  *
@@ -1496,7 +1497,7 @@ export async function collectClaimResults<TCredential = BuddyCredential, TProduc
       }
     }
     outcomes.push(outcome)
-    results.push({ accountId: entry.id, nickname: entry.nickname, outcome })
+    results.push({ accountId: entry.id, nickname: entry.nickname, provider: entry.provider, outcome })
     // ★ **签到收尾的附加提示**（2026-10-20）：本条对 `claimed` 与 `already-claimed`
     //   **都会跑** —— 后者正是「今天已签到」的账号（本家 precheck 直接回它、
     //   连 `claim` 都不调），而它恰恰最该抽奖。见 `afterClaimNote` 的契约说明。
@@ -2558,6 +2559,7 @@ export function registerJetHubRpc(
   buddyGuard?: BuddyGuardHandle,
 ): void {
   ctx.inject(['connection'], (connectionCtx) => {
+    shareContextSettings(ctx, connectionCtx as Context)
     registerJetHubEndpoints(connectionCtx as Context, pool, auths, modelAdapters, buddyGuard)
   })
 }
@@ -2743,6 +2745,13 @@ export interface ModelCatalogSource {
    *    在 `usage.badge` 里再声明一份同样的形状必然漂移。
    */
   autoState?(): AutoBadgeState
+  /**
+   * 删号回收（**可选** —— 目前只有 qwenwork / qwenworkintl 适配器实现它）。
+   *
+   * `account.delete` 删除账号后调用，清掉适配器内按 accountId 缓存的 token / broker /
+   * 目录条目（qwenwork-adapter.ts 的 evictAccount）。实现方必须幂等且零 IO。
+   */
+  evictAccount?(accountId: string): void
 }
 
 /**
@@ -5692,6 +5701,26 @@ function registerJetHubEndpoints(
       const handled = await handleMinimaxIntlRpc(ctx, pool, method, payload)
       if (handled !== undefined) return handled
     }
+    if (['context.list', 'context.save', 'context.reset'].includes(method)) {
+      const store = settingsFor(ctx)
+      if (!store) return { ok: false, error: { code: 'bad-request', message: '当前宿主无法读取上下文设置' } }
+      try {
+        if (method !== 'context.list') {
+          const rule = payload as Budget
+          if (method === 'context.save') {
+            if (!modelAdapters || !Object.hasOwn(modelAdapters, rule.provider)) throw Error('未知渠道')
+            const adapter = modelAdapters[rule.provider] as { resolveModel?: (p: string, m: string) => Promise<{context?: {contextWindow?: number}}> }
+            const info = await adapter.resolveModel?.(rule.provider, rule.model)
+            const capacity = info?.context?.contextWindow
+            if (!capacity || rule.window > capacity) throw Error(capacity ? '超出模型窗口 ' + capacity : '该模型没有可核实的窗口容量')
+          }
+          await store.saveWithRetry(rule, method === 'context.reset')
+        }
+        return { ok: true, value: { rules: store.rules, status: store.status, recovery: store.recovery, backup: store.backup, observations: store.observations } }
+      } catch (e) {
+        return { ok: false, error: { code: 'bad-request', message: e instanceof Error ? e.message : '设置失败' } }
+      }
+    }
     if (method.startsWith('network.')) {
       const settings = await handleNetworkSettingsRpc(pool, method, payload)
       if (settings !== undefined) return settings
@@ -6167,7 +6196,7 @@ function registerJetHubEndpoints(
           const rawMode = typeof req.qwenworkMode === 'string' ? req.qwenworkMode : (typeof req.mode === 'string' ? req.mode : 'web')
           const reqExtra = req as { token?: unknown; pat?: string }
           const patValue = [reqExtra.pat, reqExtra.token, req.password].find((v): v is string => typeof v === 'string' && v.trim() !== '')?.trim() ?? ''
-          const qwMode: 'pat' | 'local' | 'web' = patValue !== '' || rawMode === 'pat' ? 'pat' : (rawMode === 'local' || rawMode === 'local-browser' || rawMode === 'desktop' || rawMode === 'magpie-import') ? 'local' : 'web'
+          const qwMode: 'pat' | 'local' | 'web' = patValue !== '' || rawMode === 'pat' ? 'pat' : rawMode === 'local' ? 'local' : 'web'
           // 同身份卡反查（防御兜底）：底层 saveLoginCredential 正常已合并并回填，仅当
           // 传入 refName/accountId 未命中时按 user_id/sub 再扫一遍池内同 provider 条目；
           // 单次登录仅在异常兜底路径调用，非热路径，遍历条目逐条 currentCredential 的
@@ -6253,7 +6282,8 @@ function registerJetHubEndpoints(
           }).catch((err) => { void failLogin(id, err) }).finally(() => {
             if (qwenworkBrowserFlows.get(id) === started.close) qwenworkBrowserFlows.delete(id)
           })
-          return { ok: true as const, value: { accountId: id, loginUrl: started.loginUrl } }
+          const browserOpened = (await started.browserOpened) !== false
+          return { ok: true as const, value: { accountId: id, loginUrl: started.loginUrl, browserOpened } }
         }
 
         if (provider === MARVIS.id && req.mode === 'magpie-import') {
@@ -9182,6 +9212,15 @@ function registerJetHubEndpoints(
           }
         }
         await pool.removeAccount(req.accountId)
+        // 删号回收：清掉 qwenwork / qwenworkintl 适配器按 accountId 缓存的 token/broker/目录条目。
+        for (const provider of [QWENWORK.id, QWENWORKINTL.id]) {
+          const adapter = modelAdapters !== undefined && Object.hasOwn(modelAdapters, provider)
+            ? modelAdapters[provider]
+            : undefined
+          try {
+            adapter?.evictAccount?.(req.accountId)
+          } catch { /* 回收失败不阻断删号 */ }
+        }
         return { ok: true, value: undefined }
       }
 
@@ -11012,7 +11051,7 @@ function registerJetHubEndpoints(
             // ⚠ 一个账号可能有多条 outcome（多个 plan）——
             // `RpcCreditsClaimAccountResult` 只装一条，故逐条展开。
             for (const outcome of accountOutcomes) {
-              results.push({ accountId: account.id, nickname: account.nickname, outcome })
+              results.push({ accountId: account.id, nickname: account.nickname, provider: req.provider, outcome })
               outcomes.push(outcome)
             }
           }

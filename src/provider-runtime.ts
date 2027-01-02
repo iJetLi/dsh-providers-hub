@@ -682,7 +682,8 @@ export interface ProviderCredits {
    * - **永不抛**：失败不得影响签到结果（本仓库有两轮「登录成功却因记账失败被报成
    *   失败」的事故史）。
    *
-   * ⚠️ 只有 trae / workbuddy 注入；其余 provider 不传 ⇒ 行为逐字不变。
+   * ⚠️ 只有 trae / workbuddy / qwenwork 注入；其余 provider 不传 ⇒ 行为逐字不变。
+   * （qwenwork 仅在 claimed / already-claimed 时查 /wallets 附「今日登录赠送已到账 ✓」，inactive/failed 零请求，见 provider-credits.ts）
    *
    * ## ⚠️⚠️ 第四参 `outcome` 是**必须**的（PR #87 对抗审计 P1-1/P1-2）
    *

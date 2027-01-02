@@ -4,14 +4,16 @@
  * @module src/qwenwork-oauth.ts
  */
 
-import { execFileSync, spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
 import { createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir, hostname, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { getChannelFetcher } from './channel-http-client.js'
 import { QWENWORK, QWENWORKINTL, type QwenworkProduct } from './qwenwork-product.js'
-import { RefreshFailureError, refreshFailureFromResponse } from './refresh-failure.js'
+import { refreshFailureFromResponse } from './refresh-failure.js'
+import { autoOpenBrowserEnabled } from './login-preferences.js'
 import { decodeJwtPayload, normalizeExpiresAtMs, type QwenworkCredential } from './qwenwork.js'
 
 export type QwenworkStoredCredential = QwenworkCredential
@@ -20,6 +22,8 @@ export interface QwenworkLoginFlowHandle {
   loginUrl: string
   result: Promise<QwenworkCredential>
   close: () => void
+  /** 浏览器授权页是否已成功调起（autoOpenBrowserEnabled() 关闭或 openFn 返回 false 时为 false）。 */
+  readonly browserOpened?: boolean | Promise<boolean>
   /** 由 QwenworkAuth.startLogin 提供：内部已调用 saveLoginCredential 落库并回填池后的结果。 */
   readonly persisted?: Promise<{ credential: QwenworkCredential; refName: string; accountId?: string }>
 }
@@ -229,6 +233,12 @@ export function buildQwenworkAuthUrl(params: {
 export function openQwenworkBrowser(url: string): boolean {
   // 仅允许 https 链接，防止 file://、javascript: 或自定义协议注入
   if (!url.startsWith('https://')) return false
+  // 与 login.ts / accio-oauth.ts / deveco-oauth.ts 同一条面板闸门（默认开）：
+  // 用户关掉「自动打开浏览器」后不 spawn，只把地址写进日志，让 ta 手动复制。
+  if (!autoOpenBrowserEnabled()) {
+    console.info('[jet-hub] 已关闭「自动打开浏览器」，请手动打开千问办公登录地址:', url)
+    return false
+  }
   try {
     let child: ReturnType<typeof spawn>
     if (process.platform === 'win32') {
@@ -271,11 +281,17 @@ export function startQwenworkLoginFlow(options: {
   }
 
   const openFn = options.openBrowser ?? openQwenworkBrowser
+  let browserOpened: boolean | Promise<boolean> = false
   try {
-    void Promise.resolve(openFn(loginUrl)).catch(() => false)
+    const opened = openFn(loginUrl)
+    browserOpened = typeof opened === 'boolean'
+      ? opened
+      : Promise.resolve(opened).then((v) => v === true, () => false)
   } catch {
     // 浏览器唤起失败不阻断后台轮询，用户可手动打开 loginUrl。
+    browserOpened = false
   }
+  if (typeof browserOpened !== 'boolean') void browserOpened.catch(() => false)
 
   const result = pollQwenworkDeviceToken({
     product,
@@ -298,6 +314,7 @@ export function startQwenworkLoginFlow(options: {
   return {
     loginUrl,
     result,
+    browserOpened,
     close: () => {
       controller.abort()
     },
@@ -552,7 +569,9 @@ export function decryptAuthV2Buffer(raw: Buffer, aesKey: Buffer): Record<string,
   return undefined
 }
 
-function dpapiUnprotectToBase64(cipherBlobB64: string): Buffer {
+const execFileAsync = promisify(execFile)
+
+async function dpapiUnprotectToBase64(cipherBlobB64: string): Promise<Buffer> {
   const psCode = [
     "$ErrorActionPreference = 'Stop'",
     'Add-Type -AssemblyName System.Security',
@@ -562,12 +581,12 @@ function dpapiUnprotectToBase64(cipherBlobB64: string): Buffer {
     '[Console]::Out.Write([Convert]::ToBase64String($key))',
   ].join('\n')
   const encoded = Buffer.from(psCode, 'utf16le').toString('base64')
-  const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], {
+  const { stdout } = await execFileAsync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], {
     encoding: 'utf8',
     timeout: 20_000,
     windowsHide: true,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  }).trim()
+  })
+  const out = String(stdout).trim()
   const keyBuf = Buffer.from(out, 'base64')
   if (keyBuf.length !== 32) throw new Error('DPAPI 解出的 AES 密钥长度非 32 字节')
   return keyBuf
@@ -703,7 +722,7 @@ export async function importQwenworkDesktopCredential(
       if (!encryptedKeyB64) return { ok: false, reason: 'Local State 缺少 os_crypt.encrypted_key' }
       const rawKeyBlob = Buffer.from(encryptedKeyB64, 'base64')
       const cipherBlob = rawKeyBlob.subarray(0, 5).toString('ascii') === 'DPAPI' ? rawKeyBlob.subarray(5) : rawKeyBlob
-      aesKey = dpapiUnprotectToBase64(cipherBlob.toString('base64'))
+      aesKey = await dpapiUnprotectToBase64(cipherBlob.toString('base64'))
     } catch (dpErr) {
       return { ok: false, reason: 'DPAPI 解密密钥失败' }
     }
