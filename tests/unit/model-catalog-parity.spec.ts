@@ -89,6 +89,7 @@ import { TODAY, TODAY_INTL } from '../../src/today-product.js'
 import { parseTodayCredential } from '../../src/today.js'
 import { DoubaoAdapter } from '../../src/doubao-adapter.js'
 import { TeleagentAdapter } from '../../src/teleagent-adapter.js'
+import { FreecodeAdapter } from '../../src/freecode-adapter.js'
 // ⚠️ **本 fork 独有**（qiniu/七牛云，2026-10-29）。
 import { QiniuAdapter } from '../../src/qiniu-adapter.js'
 import { QurworkAdapter } from '../../src/qurwork-adapter.js'
@@ -997,13 +998,29 @@ id: 'autoclaw',
       } as never),
     },
     {
-      // TeleAgent（天翼 AI，2026-12）：静态三档目录，无远端端点。
+      // TeleAgent（天翼 AI，2026-12）：静态九档目录，不拉远端目录。
       // ⚠️ 目录按账号门控 ⇒ slots 必须给一个槽，否则 listModels 返回空数组。
       id: 'teleagent',
       make: () => new TeleagentAdapter({
         ...NO_CRED,
         slots: async () => [{ id: 'teleagent-parity', credential: { access_token: 'x' } as never }],
       } as never),
+    },
+    {
+      // Freecode（2026-12）：目录来自本机官方桌面端中继配置；离线对拍注入固定配置。
+      id: 'freecode',
+      make: () => new FreecodeAdapter({
+        readConfig: () => ({
+          baseURL: 'http://127.0.0.1:65465/v1',
+          apiKey: 'test-relay-key',
+          configPath: 'test-opencode.json',
+          defaultModel: 'free',
+          models: [
+            { id: 'free', name: 'DeepSeek 4.1 Flash 12-14', contextWindow: 200_000, maxTokens: 32_768 },
+            { id: 'muse-ember', name: 'Muse Ember 1.1' },
+          ],
+        }),
+      }),
     },
   ]
 
@@ -1040,7 +1057,7 @@ id: 'autoclaw',
     // 先报一个服务端可能不认的模态、让请求打到上游才 400。
     // ⚠️ 与 buddy 系同型：这是**保守侧**的省略，不是漏配。
     'baizhi',
-    // TeleAgent（天翼 AI，2026-12）：已知三档模型明确 `['text']`；未知 id 刻意
+    // TeleAgent（天翼 AI，2026-12）：已知九档模型明确 `['text']`；未知 id 刻意
     // 省略（不声明模态 = 未知），宁可拒绝未经验证的图片输入，也不臆造能力。
     'teleagent',
   ])
@@ -1134,7 +1151,8 @@ id: 'autoclaw',
     // ⚠️ 加 qurwork（QuWork，2026-12-08）⇒ 34 → 35。
     // 2026-12-12: 加 deveco（DevEco Code）⇒ 35 → 36。
     // TeleAgent（天翼 AI，2026-12）接入后是 39 个 channel（本表 38 → 39）。
-    expect(CASES).toHaveLength(39)
+    // Freecode（2026-12，官方桌面端本地中继）接入后 39 → 40。
+    expect(CASES).toHaveLength(40)
   })
 
   it('★★ `catalog` 具备 `refresh` 的家，适配器上必须**存在** `refresh` 成员（转发接线）', () => {

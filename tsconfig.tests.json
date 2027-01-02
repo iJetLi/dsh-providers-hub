@@ -26,6 +26,9 @@
   // 本仓库的约定是「只有需要类型层检查的测试才列在这里」，而这两个文件恰好是
   // IKLUME 的**唯一行为守卫**，值得列。
   "include": [
+    "tests/unit/buddy-body.spec.ts",
+    "tests/unit/context-settings.spec.ts",
+    "tests/unit/jet-hub-rpc.spec.ts",
     "src",
     // ⚠️ 2026-11-15 补：PR #185 的三条行为级守卫（messages[] 里的 system 必须改写 /
     //    大小写与空白变体 / 多条 system）都在这份 spec 里，而它原先**不在** include 白名单
@@ -121,6 +124,7 @@
     // 只纳入这一份（不把整个 `tests/e2e/**` 塞进来）：其余 e2e 未做类型检查，
     // 一次性纳入会冒出与本文任务无关的诊断，属独立任务。
     "tests/e2e/lobsterai-probe.e2e.spec.ts",
+    "tests/e2e/teleagent-models-probe.e2e.spec.ts",
     // ⚠️ 2026-12-12 补（deveco 接线审计 S4）：同 PR #114 那条「忘了 import、只有真跑
     // e2e 才炸」的坑 —— 本探针此前**不在任何 tsconfig 的 include 里**，而它由
     // vitest/esbuild 转译 ⇒ 类型层完全看不见。它恰是 deveco 的**真实端到端报警器**
@@ -173,5 +177,12 @@
     "tests/unit/qwenwork-tasks.spec.ts",
     "tests/unit/qwenwork-protocol.spec.ts",
     "tests/unit/qwenwork-adapter.spec.ts",
-]
+    // Freecode（官方桌面端本地中继）：配置校验、Anthropic 请求体、流式/错误映射。
+    "tests/unit/freecode.spec.ts",
+    // ⚠️ 2027-01-02 补（第四轮双审 P3）：e2e 探针此前不在任何 tsconfig 的 include 里
+    //    —— 它默认 `describe.skip`、只有 `DSH_FREECODE_E2E=1` + `DSH_FREECODE_E2E_CONFIRM=yes`
+    //    才真跑，一个 ReferenceError/类型错误可以潜伏到打开闸门那一刻（同
+    //    lobsterai/devEco 两条先例）。只纳入这一份，不把整个 tests/e2e 塞进来。
+    "tests/e2e/freecode-live-probe.e2e.spec.ts",
+  ]
 }

@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defineConfig } from 'vitest/config'
@@ -16,6 +16,10 @@ import { defineConfig } from 'vitest/config'
  * **兜底**：万一某个环境没加载 setup 文件，也仍然不会写到 `~/.dsh`。
  */
 const fallbackStateDir = mkdtempSync(join(tmpdir(), 'dsh-jet-hub-fallback-'))
+// config 在主进程求值一次，主进程退出时用同步 rmSync 清理兜底目录，避免 %TEMP% 残留。
+process.once('exit', () => {
+  try { rmSync(fallbackStateDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }) } catch {}
+})
 
 /**
  * Qoder 设备身份：**测试里绝不能真的 spawn `runtime-info.exe`**。

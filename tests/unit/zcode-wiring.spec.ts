@@ -425,7 +425,8 @@ describe('ZCode 客户端接入（缺口 3 / 4 / 5）', () => {
     // today + todayintl -> 33 -> 35.
     // 2026-12-12: deveco（DevEco Code）-> 36 -> 37.
     // TeleAgent（天翼 AI，2026-12）-> 39 -> 40。
-    expect(ids).toHaveLength(40)
+    // Freecode（2026-12，官方桌面端本地中继）-> 40 -> 41。
+    expect(ids).toHaveLength(41)
   })
 
   it('展示名与产品配置一致（避免两处漂移）', () => {
@@ -678,7 +679,8 @@ describe('ZCode RPC 分派（缺口 2：接线）', () => {
     // today + todayintl -> 33 -> 35.
     // 2026-12-12: deveco（DevEco Code）-> 36 -> 37（图标表同步加一项）。
     // TeleAgent（天翼 AI，2026-12）-> 39 -> 40（图标表同步加一项）。
-    expect(clientIds.length).toBe(40)
+    // Freecode（2026-12）图标表同步加一项 -> 40 -> 41。
+    expect(clientIds.length).toBe(41)
     // ⚠️ **21 个 auth 键**（23 个客户端 id − opencode − aggregate）。
     //    ⚠️ 2026-10-22（A6）：codely **已接续期**（`CodelyAuth` 签名修正为单参
     //    `refreshAll(pool)`，并接入 `index.ts` 的 `auths`）⇒ 它不再是豁免项。
@@ -695,7 +697,8 @@ describe('ZCode RPC 分派（缺口 2：接线）', () => {
     const withoutKey = clientIds.filter((id) => !keys.includes(id))
     // 2026-12: teleagent 也没有 XxxAuth 服务（无 refresh 端点，凭据过期只能重新导入）
     // ⇒ 不占 JetHubAuths 键位；keys 仍是 36。
-    expect([...withoutKey].sort()).toEqual(['aggregate', 'doubao', 'opencode', 'teleagent'])
+    // Freecode（2026-12）复用官方桌面端本地中继，没有 Jet Hub auth 服务。
+    expect([...withoutKey].sort()).toEqual(['aggregate', 'doubao', 'freecode', 'opencode', 'teleagent'])
   })
 
   it('★ 不占键位的是 opencode 与 aggregate（豁免被验证，不是被假设）', () => {
@@ -718,7 +721,7 @@ describe('ZCode RPC 分派（缺口 2：接线）', () => {
     //    断言写成数组（而非 `toHaveLength(2)`）是为了在**将来多出豁免**时
     //    立刻可见是哪几个。
     // 2026-12: teleagent 同样没有 auth 服务（无 refresh 端点）。
-    expect([...withoutKey].sort()).toEqual(['aggregate', 'doubao', 'opencode', 'teleagent'])
+    expect([...withoutKey].sort()).toEqual(['aggregate', 'doubao', 'freecode', 'opencode', 'teleagent'])
   })
 })
 

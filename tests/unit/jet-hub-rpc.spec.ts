@@ -166,7 +166,7 @@ describe('积分领取结果汇总', () => {
 
   it('★ unit 为未知值时按积分兜底（脏数据不制造出第三种单位）', () => {
     const summary = computeClaimSummary([
-      { kind: 'claimed', credit: 50, streakDays: 0, isStreakDay: false, unit: 'credits' } as ClaimOutcome,
+      { kind: 'claimed', credit: 50, streakDays: 0, isStreakDay: false, unit: 'credits' } as unknown as ClaimOutcome,
     ])
     expect(summary.totalByUnit).toEqual({ token: 0, credit: 50 })
   })
@@ -749,10 +749,10 @@ describe('credits.claimAll 单账号异常隔离与顺序性', () => {
  */
 describe('credits.balances 逐账号余额收集', () => {
   const BALANCE: CreditBalance = {
-    total: 347.87,
+    total: 347.87, expiredTotal: 0,
     packages: [
-      { name: 'Bonus Pack', unit: 'credit', remaining: 247.87, total: 250, used: 2.13, cycleStartTime: '', cycleEndTime: '2026-09-28 10:05:56' },
-      { name: 'Free Plan Subscription', unit: 'credits', remaining: 100, total: 100, used: 0, cycleStartTime: '', cycleEndTime: '2026-09-30 23:59:59' },
+      { name: 'Bonus Pack', unit: 'credit', remaining: 247.87, total: 250, used: 2.13, active: true, expiredTime: '', cycleStartTime: '', cycleEndTime: '2026-09-28 10:05:56' },
+      { name: 'Free Plan Subscription', unit: 'credits', remaining: 100, total: 100, used: 0, active: true, expiredTime: '', cycleStartTime: '', cycleEndTime: '2026-09-30 23:59:59' },
     ],
   }
 
@@ -764,7 +764,7 @@ describe('credits.balances 逐账号余额收集', () => {
   })
 
   it('余额为 0 与查询失败严格区分', async () => {
-    const empty: CreditBalance = { total: 0, packages: [] }
+    const empty: CreditBalance = { total: 0, expiredTotal: 0, packages: [] }
     let call = 0
     const deps = makeDeps({ fetchBalance: async () => (call++ === 0 ? empty : null) })
     const results = await collectCreditBalances(
@@ -1973,7 +1973,7 @@ describe('model.list / model.setDisabled 端点', () => {
       expect(ids).toContain('glm-5')
     } else {
       // 读失败本就该如实报错 —— 这也符合契约。
-      expect(result.error.code).toBe('bad-request')
+      expect(result.error).toMatchObject({code:'bad-request'})
     }
   })
 
@@ -4040,7 +4040,7 @@ describe('model.list / model.setDisabled 端点', () => {
     clearCatalogInvalidations()
     try {
       let probes = 0
-      const fetchImpl = (async (input: RequestInfo | URL) => {
+      const fetchImpl = (async (input: Parameters<typeof fetch>[0]) => {
         const url = String(input)
         if (url.includes('/v2/models')) {
           probes += 1
@@ -4063,7 +4063,7 @@ describe('model.list / model.setDisabled 端点', () => {
       } as never)
       const { call } = registerEndpoints({
         models: [],
-        llmListModels: provider => adapter.listModels(provider) as Promise<Array<{ id: string; name: string }>>,
+        llmListModels: async provider => (await adapter.listModels(provider)).map(m => ({id:m.id,name:m.name ?? m.id})),
         modelAdapters: { officeace: adapter as never, aggregate: { listAllModels: () => [], updateProviderCatalog: async () => {} } },
       })
       expect((await call('model.list', { provider: 'officeace' })).ok).toBe(true)
@@ -4107,7 +4107,7 @@ describe('model.list / model.setDisabled 端点', () => {
         accountId: 'a',
         credential: { cookie_raw: '__Secure-better-auth.session_token=x.sig', realm: TODAY.realm },
       }],
-      fetchImpl: (async (input: RequestInfo | URL) => {
+      fetchImpl: (async (input: Parameters<typeof fetch>[0]) => {
         const url = String(input)
         if (url.endsWith('/api/token')) return json({ token: 't' })
         if (new URL(url).pathname === '/v1/model-services/catalog') {
@@ -4178,13 +4178,13 @@ describe('provider.closed（徽标专用极轻端点）', () => {
 
     const r = await call('provider.closed', { providers: ['buddy', 'qoder'] })
     expect(r.ok).toBe(true)
-    expect(r.value.closed.buddy, '关闭的渠道必须报 true（徽标据此不渲染）').toBe(true)
-    expect(r.value.closed.qoder, '没关的渠道必须报 false（徽标照常渲染）').toBe(false)
+    expect((r.value as {closed:Record<string,boolean>}).closed.buddy, '关闭的渠道必须报 true（徽标据此不渲染）').toBe(true)
+    expect((r.value as {closed:Record<string,boolean>}).closed.qoder, '没关的渠道必须报 false（徽标照常渲染）').toBe(false)
     // ★ 与 provider.status 的 closed **必须逐格相同** —— 这是「同一份判据」的守卫
     const st = await call('provider.status', { providers: ['buddy', 'qoder'] })
     expect(st.ok).toBe(true)
-    expect(r.value.closed.buddy).toBe(st.value.statuses.buddy.closed)
-    expect(r.value.closed.qoder).toBe(st.value.statuses.qoder.closed)
+    expect((r.value as {closed:Record<string,boolean>}).closed.buddy).toBe((st.value as {statuses:Record<string,{closed:boolean}>}).statuses.buddy.closed)
+    expect((r.value as {closed:Record<string,boolean>}).closed.qoder).toBe((st.value as {statuses:Record<string,{closed:boolean}>}).statuses.qoder.closed)
   })
 
   it('★ 关闭后再打开 ⇒ 翻回 false（不留粘滞）', async () => {
@@ -4192,15 +4192,15 @@ describe('provider.closed（徽标专用极轻端点）', () => {
     await call('provider.setEnabled', { provider: 'buddy', enabled: false })
     await call('provider.setEnabled', { provider: 'buddy', enabled: true })
     const r = await call('provider.closed', { providers: ['buddy'] })
-    expect(r.value.closed.buddy).toBe(false)
+    expect((r.value as {closed:Record<string,boolean>}).closed.buddy).toBe(false)
   })
 
   it('★ 未知 provider ⇒ false（只读端点不加白名单，与 provider.status 契约一致）', async () => {
     const { call } = registerEndpoints({ models: MODELS })
     const r = await call('provider.closed', { providers: ['p0', 'not-a-provider'] })
     expect(r.ok, '未知 id 不能报错 —— 徽标会对任意当前 provider 发这一问').toBe(true)
-    expect(r.value.closed.p0).toBe(false)
-    expect(r.value.closed['not-a-provider']).toBe(false)
+    expect((r.value as {closed:Record<string,boolean>}).closed.p0).toBe(false)
+    expect((r.value as {closed:Record<string,boolean>}).closed['not-a-provider']).toBe(false)
   })
 
   it('★ 非法参数 ⇒ bad-request（缺省 / 非数组 / 元素非字符串）', async () => {
@@ -5324,7 +5324,7 @@ describe('provider.status / provider.setEnabled 端点', () => {
       // 黑名单必须**原样不动** —— 目录快照里根本没有它的模型，写进去就是凭空造数据。
       expect(storedDisabled().aggregate ?? null).toBeNull()
       const status = await call('provider.status', { providers: ['aggregate'] })
-      expect(status.value.statuses.aggregate.closed).toBe(true)
+      expect(status.value).toMatchObject({statuses:{aggregate:{closed:true}}})
     })
 
     it('★★ 打开方向：清掉意图后渠道恢复可点', async () => {
@@ -5334,10 +5334,10 @@ describe('provider.status / provider.setEnabled 端点', () => {
         accounts: [],
       })
       await call('provider.setEnabled', { provider: 'aggregate', enabled: false })
-      expect((await call('provider.status', { providers: ['aggregate'] })).value.statuses.aggregate.closed).toBe(true)
+      expect((await call('provider.status', { providers: ['aggregate'] })).value).toMatchObject({statuses:{aggregate:{closed:true}}})
       const reopened = await call('provider.setEnabled', { provider: 'aggregate', enabled: true })
       expect(reopened).toMatchObject({ ok: true, value: { provider: 'aggregate', enabled: true } })
-      expect((await call('provider.status', { providers: ['aggregate'] })).value.statuses.aggregate.closed).toBe(false)
+      expect((await call('provider.status', { providers: ['aggregate'] })).value).toMatchObject({statuses:{aggregate:{closed:false}}})
     })
 
     it('★★★ 已接入模型目录的 channel:true 渠道（doubao）必须走目录核实，缺失适配器时拒绝', async () => {
@@ -6301,7 +6301,7 @@ describe('provider.status / provider.setEnabled 端点', () => {
       providerId: 'aggregate',
       catalog: [{ id: 'auto', name: 'Auto（聚合 · 跨渠道）' }],
       catalogReadiness: { ready: false, reason: '聚合目录尚未成功推导过（冷启动）' },
-    } as const
+    }
 
     it('★★ C2：未就绪时 provider.setEnabled(false) 必须**拒绝**且不落盘（不得只关 auto 却成功）', async () => {
       const { call, emitted, writeOrder, storedDisabled, storedAccounts } = setup({
@@ -6494,7 +6494,7 @@ describe('account.test 端点（**无条件**真发一次请求）', () => {
    */
   function stubFetch(): string[] {
     const calls: string[] = []
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    vi.stubGlobal('fetch', async (input: Parameters<typeof fetch>[0]) => {
       calls.push(String(input))
       return new Response('{"error":{"code":429,"message":"rate limit exceeded"}}', {
         status: 429,
@@ -6514,7 +6514,7 @@ describe('account.test 端点（**无条件**真发一次请求）', () => {
    */
   function stubFetchOk(): string[] {
     const calls: string[] = []
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    vi.stubGlobal('fetch', async (input: Parameters<typeof fetch>[0]) => {
       calls.push(String(input))
       const frame = JSON.stringify({
         response: {
@@ -7037,9 +7037,11 @@ describe('cline.quota / cline.requestLog 端点', () => {
 
   describe('cline.requestLog', () => {
     /** 种入一条本地流水记录(模块级可变状态,用例间会泄漏,须先清)。 */
-    const seedOne = (entry: Parameters<typeof recordClineRequest>[0]) => {
+    type Entry = Parameters<typeof recordClineRequest>[0]
+    type Defaults = 'usageReported' | 'effort' | 'upstream' | 'ttfcMs'
+    const seedOne = (entry: Omit<Entry, Defaults> & Partial<Pick<Entry, Defaults>>) => {
       resetClineRequestHistory()
-      recordClineRequest(entry)
+      recordClineRequest({usageReported:false, effort:'', upstream:'', ttfcMs:0, ...entry})
     }
 
     it('回传当前账号的记录,字段对齐参考实现', async () => {
@@ -7215,23 +7217,6 @@ describe('★★ 聚合门控 / 手工排序端点', () => {
   // ⚠️ `Handler` 是各 describe 块自己声明的局部类型（本文件的既有体例），故这里也带一份。
   type Handler = (request: Request) => Promise<Response>
 
-  const ALL_AUTH = {
-    codearts: {} as never,
-    buddy: {} as never,
-    workbuddy: {} as never,
-    lobsterai: {} as never,
-    qoder: {} as never,
-    qodercn: {} as never,
-    trae: {} as never,
-    cline: {} as never,
-    loomy: {} as never,
-    raccoon: {} as never,
-    minimax: {} as never,
-    zcode: {} as never,
-    gemini: {} as never,
-    officeace: {} as never,
-  }
-
   function setup(options: {
     /** 聚合适配器替身（只实现被测到的方法）。 */
     aggregate?: Record<string, unknown>
@@ -7277,7 +7262,7 @@ describe('★★ 聚合门控 / 手工排序端点', () => {
     registerJetHubRpc(
       ctx as never,
       pool,
-      ALL_AUTH,
+      authsStub(),
       (options.aggregate === undefined
         ? {}
         : { aggregate: options.aggregate }) as never,
@@ -7804,7 +7789,7 @@ describe('★★★ 复审补齐的 4 处接线：端点跑完后该 provider �
      *   的入参）⇒ 不传会让两家共用类都登记到缺省 id 上。这正是「共用类双站」
      *   那条既有守卫量的东西，这里只是复用它的正确用法。
      */
-    function counted(product: LoomyProduct) {
+    function counted(product: LoomyProduct | typeof RACCOON) {
       const fetchRemoteModels = vi.fn(async () => [{ id: `${product.id}-remote`, name: 'R' }])
       const adapter = new LoomyAdapter({
         credentialRef: 'CRED',
@@ -8816,7 +8801,7 @@ describe('★★ account.retestAll：纯 policy 账号必须用目录模型补�
 
   function stubGemini(ok: boolean): string[] {
     const calls: string[] = []
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    vi.stubGlobal('fetch', async (input: Parameters<typeof fetch>[0]) => {
       calls.push(String(input))
       if (!ok) {
         return new Response('{"error":{"code":429,"message":"rate limit exceeded"}}', {
@@ -9002,7 +8987,7 @@ describe('★★ account.retest（单账号）：纯 policy 账号必须用本 p
   })
   it('★★ 纯 policy 账号：注入本 provider 的目录前 3 个模型；全通过才清封禁、clearedCount=0', async () => {
     const calls: string[] = []
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    vi.stubGlobal('fetch', async (input: Parameters<typeof fetch>[0]) => {
       calls.push(String(input))
       const frame = JSON.stringify({
         response: { candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 1, totalTokenCount: 4 } },

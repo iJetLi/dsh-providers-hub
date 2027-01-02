@@ -66,6 +66,13 @@
   改完这个文件**必须跑一次 `pnpm build:client`** —— 单测只读源码文本，不会因此失败。
 - **测试**：Vitest（单元测试 + E2E 端到端测试）
   - `pnpm test` — 单元测试（快速，无网络，全部 mock）
+
+### 测试临时目录隔离与清理
+
+- 凡在 `os.tmpdir()`（`%TEMP%`）下用 `mkdtempSync`/`mkdtemp` 建目录的测试或 setup 文件，必须把路径收集到本进程/本文件的 `createdTempDirs` 数组，并用 Vitest `afterEach`/`afterAll` 同步 `rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })` 清理，再配 `process.once('exit', ...)` 同步兜底；失败的目录留在数组里下轮重试，绝不用 `splice(0)` 把未删成功的路径丢弃。
+- **禁止只写 `process.once('exit')`**：vitest 默认 `worker_threads` 池终止 worker 线程不触发 `exit` 事件，仅靠它每轮测试仍会遗留目录（曾堆积数万条目导致 DSH 宿主 chokidar 遍历卡死）。
+- 只删本文件自建的具体路径，严禁扫描 `tmpdir()` 批量删除（会误删并行进程目录）；`afterEach` 清理必须包 try/catch，绝不能让清理失败把已通过的测试判为失败。
+- 用 `Date.now()` 做日期窗口裁剪（如保留 90 天）的逻辑，测试夹具必须固定时钟（`Date.now` 或 `vi.useFakeTimers({ toFake: ['Date'] })`），避免跨窗口后硬编码日期被正常淘汰造成基线假红。
   - `pnpm test:e2e:*` — 端到端测试，按 provider 分列（如 `test:e2e:codearts`、`test:e2e:buddy`、`test:e2e:workbuddy-claim`）；**均有闸门，默认全部跳过**，详见 `tests/e2e/README.md`
 - **依赖管理**：pnpm workspace（作为 DSH 插件安装）
 - **代码风格**：与 `@deepseek-ai/dsh` 主仓库保持一致
