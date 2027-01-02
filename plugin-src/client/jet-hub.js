@@ -1,3 +1,4 @@
+import { ContextSection } from './context-section.js'
 import * as React from 'react';
 import { AggregateAliases, AliasDialog, useAliasManager } from './aggregate-aliases.js';
 import { aliasSourceBadgeOf, dropNeedsPreview, hasOverrides } from './aggregate-alias-logic.js';
@@ -1758,6 +1759,12 @@ function CreditBalanceRow({ balance, error, loading, windowDays, imminentDays, p
         hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
       }).format(balance.dailyGrantExpiresAt) + ' 到期'
     : null;
+  // 每日登录赠送积分到账附注（issue #363）：必须在 lineText 之前声明，严防 const TDZ。
+  // 按字段非空判断、不按 provider 硬编码（Spec 4.2：与 balance.usage 等通用附注字段同处理方式）；
+  // 空/undefined 不产生任何分隔符；子元素不挂 title，由父级 hoverTitle 统一承载。
+  const qwenworkGrantNote = typeof balance.dailyGrantNote === 'string' && balance.dailyGrantNote !== ''
+    ? balance.dailyGrantNote
+    : undefined;
   const lineText = [
     mainText,
     dailyGrantExpiry,
@@ -1765,6 +1772,7 @@ function CreditBalanceRow({ balance, error, loading, windowDays, imminentDays, p
     poolSplitText,
     namedPoolText,
     accioResetNote,
+    qwenworkGrantNote,
     !poolSplitText && expiryParts.length > 0
       ? expiryParts
         .map((part) => (part.countdown === undefined ? part.text : `${part.text}（${part.countdown}）`))
@@ -1881,6 +1889,9 @@ function CreditBalanceRow({ balance, error, loading, windowDays, imminentDays, p
           // ⚠️ **不能**在这里再挂 title（见 hoverTitle 上方「子元素 title 会抢走
           //    父级 title」的注释）。说明文字已并入 hoverTitle。
         }, accioResetNote)
+      : null,
+    qwenworkGrantNote !== undefined
+      ? React.createElement('span', { className: 'dim-jh-creditPools' }, qwenworkGrantNote)
       : null,
     // 两个 buddy + TRAE + LobsterAI：按「会不会近期作废」分桶，与选号判据同一套规则。
     // 这条也解释了「锁定永久积分后为什么没有可用账号」——临时桶是 0。
@@ -6283,7 +6294,8 @@ function ProviderPanel({
            */
           const serverFull = outcome.taskProgress.serverQuotaFull === true ? '（服务端确认满额）' : '';
           const action = outcome.actionRequired === true ? '（需去官方客户端完成）' : '';
-          details.push(`${item.nickname || item.accountId}：今日任务 ${shownDone}/3${serverFull}${action}`);
+          const quota = typeof outcome.taskProgress.dailyQuota === 'number' && Number.isInteger(outcome.taskProgress.dailyQuota) && outcome.taskProgress.dailyQuota > 0 ? outcome.taskProgress.dailyQuota : 3;
+          details.push(`${item.nickname || item.accountId}：今日任务 ${shownDone}/${quota}${serverFull}${action}`);
         }
       }
       // 成长中心任务明细（仅 supportsGrowthTasks 时后端才返回 growth）。
@@ -7133,6 +7145,18 @@ function ProviderPanel({
       setTeleagentModal({ importing: false, importError: '' });
       return;
     }
+    // Freecode（2026-12）：只复用本机官方桌面端中继，没有 Jet Hub 账号/凭据可新建。
+    // 不调用 account.create（否则会留下没有凭据的幽灵占位卡），只给操作提示。
+    if (provider === 'freecode') {
+      setProbeNotice({
+        tone: 'ok',
+        text: 'Freecode 必须在本机安装并运行官方 Freecode 桌面端且完成登录，无需在 Jet Hub 新建账号或填写 API Key。本插件只复用桌面端在 127.0.0.1 上的本地中继；桌面端运行后模型会自动出现在选择器中，不支持跨机器/远程调用。',
+        details: [
+          '本渠道复刻官方桌面引擎的请求格式（含其私有会话头等线格式）。为通过官方中继的网关校验，每个请求都会附带 Freecode 官方广告/推荐工具 gravity_index 的工具声明；模型若调用它，本插件会把该调用从流里过滤、不展示给用户（正文不受过滤）。该路线已由维护者批准（2027-01-02）。',
+        ],
+      });
+      return;
+    }
     if (provider === 'today') {
       setTodayModal({ provider: 'today', error: '' });
       return;
@@ -7289,11 +7313,6 @@ function ProviderPanel({
       const res = await rpcCall('account.create',
         // ⚠ 各 provider 的专属参数各占独立位置参数，不可合并 —— 载荷字段不同，合并会静默串台。
         buildCreateAccountPayload(provider, zcodeProvider, accioRegion, astudioLoginMethod, autoclawMode, qwenworkMode, qwenworkPat));
-      // 千问办公弹窗无论成败都已关闭，重置本次选择避免下次打开残留。
-      if (qwenworkDialog) {
-        setQwenworkMode('web');
-        setQwenworkPat('');
-      }
       accountId = res.accountId;
       loginUrl = res.loginUrl;
       console.log('[jet-hub] account.create ok, provider =', provider, ', accountId =', accountId);
@@ -7393,14 +7412,23 @@ function ProviderPanel({
         //    改为展示「已打开浏览器 + 可点击重开授权页」兜底链接，并照常走下方轮询。
         if (qwenworkDialog) {
           setLoginUrlForManual(loginUrl);
-          setLoginManualMode(false);
           setLoginLinkCopied(null);
           skipClientOpen = true;
-          setProbeNotice({
-            tone: 'ok',
-            text: '已为你打开浏览器授权页；若未自动打开或窗口被拦截，可点下方链接重开授权页。',
-            details: [],
-          });
+          if (res.browserOpened === false) {
+            setLoginManualMode(true);
+            setProbeNotice({
+              tone: 'warn',
+              text: '浏览器未自动打开（已关闭自动打开或未唤起成功），请手动点击或复制下方链接完成授权。',
+              details: [],
+            });
+          } else {
+            setLoginManualMode(false);
+            setProbeNotice({
+              tone: 'ok',
+              text: '已为你打开浏览器授权页；若未自动打开或窗口被拦截，可点下方链接重开授权页。',
+              details: [],
+            });
+          }
         } else if (!loginAutoOpenEnabled()) {
           const manualUrl = typeof res.forcedLoginUrl === 'string' && res.forcedLoginUrl.length > 0
             ? res.forcedLoginUrl
@@ -7543,6 +7571,11 @@ function ProviderPanel({
       setError('新建账号失败：' + (caught?.message || '未知错误'));
       setPhase('error');
     } finally {
+      // 千问办公无论 RPC 成败都在此清理本次选择，避免失败路径残留 PAT / mode。
+      if (qwenworkDialog) {
+        setQwenworkMode('web');
+        setQwenworkPat('');
+      }
       // ⚠ 只在**没有**轮询在跑时释放「新建中」。登录未完成期间按钮必须保持禁用，
       // 否则用户再点一次就是「叠加第二个轮询 + 宿主再插一条占位账号」的缺陷。
       if (pollRef.current === 0) setCreating(false);
@@ -8259,6 +8292,13 @@ function ProviderPanel({
       provider === 'minimaxintl'
         ? React.createElement('div', { className: 'dim-jh-probeNotice' },
             'MiniMax Code (国际版) 按出口 IP 所在国家/地区分流：出口 IP 被判成中国区（内网或无法解析的地址同样会被判成中国区）时，请求会被重定向到中国站，导致「余额查询失败」「模型不可用」（凭据本身正常）。请通过「渠道代理」、账号卡片「代理」或「设置 → 网络与代理」将出口切换至海外 IP。')
+        : null,
+      provider === 'opencode'
+        ? React.createElement('div', { className: 'dim-jh-probeNotice' },
+            '免费模型在所有通道间自动轮换，收费模型仅「API key 账号」可用。'
+            + '匿名通道无需 key，可添加多条、各自配代理；'
+            + '注意额度按「出口 IP」计算 —— 多条通道共用一个出口不会增加额度，'
+            + '分别配不同代理才会各自获得独立额度。')
         : null,
       // ⚠️ 2026-10-26 用户要求「信息应该在按钮行上方行，而不是下方行」：
       //    面板级状态提示（探测结果 / 锁定状态 / 领取结果 / 新手任务 / 登录链接 /
@@ -9239,6 +9279,16 @@ function ProviderPanel({
                       '尚未添加账号。免费模型无需账号即可使用；添加自己的 API key 可启用付费模型，并为每个账号配置独立出口。'),
                     React.createElement('p', { className: 'dim-jh-hint' },
                       'API key 在 opencode.ai/console/account 生成（旧 key 形如 sk-…，新 key 形如 oc_sk_…）'))
+                // Freecode 没有 Jet Hub 账号、也不发 API Key：必须在本机装并运行官方桌面端。
+                // 这里必须专属文案，不能落到下面通用的「点击新建账号进行浏览器登录」。
+                : provider === 'freecode'
+                  ? React.createElement('div', null,
+                      React.createElement('p', null,
+                        'Freecode 不需要在 Jet Hub 添加账号或填写 API Key。请先在本机安装官方 Freecode 桌面端，启动并完成登录，Freecode 模型会自动出现在模型选择器中。'),
+                      React.createElement('p', { className: 'dim-jh-hint' },
+                        '本插件只读取桌面端生成的本地中继配置（127.0.0.1），不读取 Cookie / session.json；桌面端和 Jet Hub 必须在同一台机器上，不支持跨机器或远程直连。'),
+                      React.createElement('p', { className: 'dim-jh-hint' },
+                        '本渠道复刻官方桌面引擎的请求格式（私有线格式）。为通过官方中继的网关校验，每个请求都会附带 Freecode 官方广告/推荐工具 gravity_index 的工具声明；模型若调用它，本插件会把该调用从流里过滤、不展示给用户（正文不受过滤）。该路线已由维护者批准（2027-01-02）。'))
                 : React.createElement('div', null,
                     React.createElement('p', null, '尚未配置账号'),
                     React.createElement('p', null, '点击"+ 新建账号"进行浏览器登录。')))
@@ -9252,16 +9302,6 @@ function ProviderPanel({
               // `align-items: flex-start` ⇒ 全部子项 stretch）⇒ 本条规则现在是冗余兜底。
               // ⚠️ 注释里原先写的「654px 长的排序提示」是**错的**（2026-10-21 实测：
               // 那句是两段拼接、共 100 字符、12px 字号 ⇒ max-content **约 1200px**）。
-              // ⚠️ opencode 专属策略提示：必须说清「多账号 ≠ 多额度」——
-              // 匿名通道按出口 IP 限流，同一出口下的多个账号共用一份额度。
-              // 不解释的话，用户加了 5 个号却只看到一份配额，会以为功能坏了。
-              provider === 'opencode'
-                ? React.createElement('p', { className: 'dim-jh-hint' },
-                    '免费模型在所有通道间自动轮换，收费模型仅「API key 账号」可用。'
-                    + '匿名通道无需 key，可添加多条、各自配代理；'
-                    + '注意额度按「出口 IP」计算 —— 多条通道共用一个出口不会增加额度，'
-                    + '分别配不同代理才会各自获得独立额度。')
-                : null,
               // ⚠️ 排序提示**已挪到 `.dim-jh-panelHead` 里**（用户 2026-10-26
               //    「将按钮行合并到文案行最右侧」）—— 它必须与按钮组同父级
               //    才能排到同一行。**不要**搬回这里：搬回来会立刻变回三行。
@@ -14706,6 +14746,7 @@ export function JetHubPage({ rpcCall }) {
                   });
                 },
               }, '打开供应商开关'))),
+          React.createElement(ContextSection, { providers: PROVIDERS, rpcCall }),
           // ①b 网络与代理（原顶栏 /settings 页迁移至设置弹窗内）
           React.createElement(NetworkProxySettingsSection, {
             rpcCall,

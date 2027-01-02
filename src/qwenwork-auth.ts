@@ -408,6 +408,7 @@ export class QwenworkAuth extends Service {
 
     const handle: QwenworkLoginFlowHandle = {
       loginUrl: rawHandle.loginUrl,
+      browserOpened: rawHandle.browserOpened,
       close: () => {
         tracked.delete(handle)
         if (tracked.size === 0) this.loginHandlesByRef.delete(targetRef)

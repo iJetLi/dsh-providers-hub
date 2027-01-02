@@ -1487,7 +1487,7 @@ function UsageBadgeActive(props) {
           const result = await claimCredits(id);
           const summary = result?.summary || {};
           const bits = [];
-          const pNote = (id === 'qwenwork' || id === 'qwenworkintl')
+          const pNote = id === 'qwenwork'
             ? qwenworkProgressNote(result?.results)
             : '';
           if (summary.claimed > 0) {
@@ -3820,11 +3820,17 @@ export function qwenworkProgressNote(results) {
   let hasEntry = false;
   let anyServerFull = false;
   let anyAction = false;
+  let dailyQuota = 3;
+  let hasDailyQuota = false;
   for (const item of results) {
     const outcome = item?.outcome ?? item;
     const progress = outcome?.taskProgress ?? item?.taskProgress;
     if (!progress || typeof progress.doneToday !== 'number' || !Number.isFinite(progress.doneToday)) continue;
     hasEntry = true;
+    if (!hasDailyQuota && typeof progress.dailyQuota === 'number' && Number.isInteger(progress.dailyQuota) && progress.dailyQuota > 0) {
+      dailyQuota = progress.dailyQuota;
+      hasDailyQuota = true;
+    }
     const entryDone = Math.max(0, Math.trunc(progress.doneToday));
     if (entryDone > maxDone) maxDone = entryDone;
     if (progress.serverQuotaFull === true) anyServerFull = true;
@@ -3841,9 +3847,9 @@ export function qwenworkProgressNote(results) {
    */
   const text = anyServerFull
     ? (maxDone > 0
-        ? '千问今日任务 ' + maxDone + '/3（服务端确认满额）'
+        ? '千问今日任务 ' + maxDone + '/' + dailyQuota + '（服务端确认满额）'
         : '千问今日任务已满额（服务端确认）')
-    : '千问今日任务 ' + maxDone + '/3';
+    : '千问今日任务 ' + maxDone + '/' + dailyQuota;
   return anyAction ? text + '（还有任务需在官方客户端完成）' : text;
 }
 

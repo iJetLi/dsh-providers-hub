@@ -153,6 +153,8 @@ const STYLES = `
 /* TeleAgent（天翼 AI）：手绘内联 SVG 自带蓝青渐变圆角底，本身即完整图形，
    容器保持透明（与 qwenwork / zcode 同因）。 */
 .dim-jh-providerIcon.teleagent { background: transparent; }
+/* Freecode：内联 SVG 自带深色圆角底与在线绿点，容器保持透明。 */
+.dim-jh-providerIcon.freecode { background: transparent; }
 
 /* provider 文案：align dsh-im .dim-channelCopy */
 .dim-jh-providerLabel { min-width: 0; display: grid; }
@@ -777,6 +779,9 @@ const STYLES = `
 .dim-jh-modelPanelActions { flex: none; display: flex; align-items: center; gap: 8px; }
 .dim-jh-modelPanelCount { font-size: 12px; line-height: 18px; font-weight: 400; color: var(--dsw-alias-label-tertiary, #8f959e); }
 .dim-jh-modalHint { flex: none; margin: 10px 0 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-jh-hint { margin: 6px 0 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-jh-empty .dim-jh-hint { font-size: 12px; line-height: 18px; }
+.dim-jh-formRows .dim-jh-hint { margin: 0; }
 /* 弹窗提示里的强调词：danger=危险操作（覆盖/不可撤销），warn=警示（妥善保管） */
 .dim-jh-emph-danger { color: var(--dsw-alias-label-danger, #b3261e); font-weight: 600; }
 .dim-jh-emph-warn { color: #b45309; font-weight: 600; }

@@ -66,6 +66,13 @@
   改完这个文件**必须跑一次 `pnpm build:client`** —— 单测只读源码文本，不会因此失败。
 - **测试**：Vitest（单元测试 + E2E 端到端测试）
   - `pnpm test` — 单元测试（快速，无网络，全部 mock）
+
+### 测试临时目录隔离与清理
+
+- 凡在 `os.tmpdir()`（`%TEMP%`）下用 `mkdtempSync`/`mkdtemp` 建目录的测试或 setup 文件，必须把路径收集到本进程/本文件的 `createdTempDirs` 数组，并用 Vitest `afterEach`/`afterAll` 同步 `rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })` 清理，再配 `process.once('exit', ...)` 同步兜底；失败的目录留在数组里下轮重试，绝不用 `splice(0)` 把未删成功的路径丢弃。
+- **禁止只写 `process.once('exit')`**：vitest 默认 `worker_threads` 池终止 worker 线程不触发 `exit` 事件，仅靠它每轮测试仍会遗留目录（曾堆积数万条目导致 DSH 宿主 chokidar 遍历卡死）。
+- 只删本文件自建的具体路径，严禁扫描 `tmpdir()` 批量删除（会误删并行进程目录）；`afterEach` 清理必须包 try/catch，绝不能让清理失败把已通过的测试判为失败。
+- 用 `Date.now()` 做日期窗口裁剪（如保留 90 天）的逻辑，测试夹具必须固定时钟（`Date.now` 或 `vi.useFakeTimers({ toFake: ['Date'] })`），避免跨窗口后硬编码日期被正常淘汰造成基线假红。
   - `pnpm test:e2e:*` — 端到端测试，按 provider 分列（如 `test:e2e:codearts`、`test:e2e:buddy`、`test:e2e:workbuddy-claim`）；**均有闸门，默认全部跳过**，详见 `tests/e2e/README.md`
 - **依赖管理**：pnpm workspace（作为 DSH 插件安装）
 - **代码风格**：与 `@deepseek-ai/dsh` 主仓库保持一致
@@ -1039,7 +1046,7 @@ cmd /c mklink /J "D:\...\wt-a1\node_modules" "D:\...\主工作区\node_modules"
 | `docs/agent-notes/providers-opencode.md` | `opencode` | Key 放行 `oc_sk_` 及合法 ref 防撞、同源 `proxyFetch`、models.dev `provider.api` 权威可达性、`src/models-dev-cache.ts` 白名单三级缓存 |
 | `docs/agent-notes/providers-qiniu.md` | `qiniu` | 无余额/无 refresh、模型 id 原样透传、非空静态快照防误判已关闭、UTC+8 自然日 250 额度冷却、超限映射 `CONTEXT_WINDOW_EXCEEDED_CODE`、`QINIU` ref 哈希后缀 |
 | `docs/agent-notes/providers-qoder.md` | `qoder` / `qodercn` | WASM 签名与 `COSY_VERSION` 门槛、`chat ∪ app` 场景去重、`QoderAuth.fetchModels(pool)`、企业版 `orgResourcePackage` 与 `expiryUnknown`、出口代理三域修复、业务码 `110` 链 |
-| `docs/agent-notes/providers-qwenwork.md` | `qwenwork` / `qwenworkintl` | T1→T2 两层令牌与动态 `base_url` 禁写死、四协议分流、钱包 `valid_to` 精确临期折算、任务中心只读进度 + 需人工（`actionRequired`，不自动领取） |
+| `docs/agent-notes/providers-qwenwork.md` | `qwenwork` / `qwenworkintl` | T1→T2 两层令牌与动态 `base_url` 禁写死、四协议分流、钱包 `valid_to` 精确临期折算、仅国内站有任务中心签到（只读进度 + 需人工 `actionRequired`，不自动领取，自动签到短状态单列 `N 个需在官方客户端完成`）；国际站 `qwenworkintl` `dailyCheckin: false` 仅查余额（显示 `无签到接口`），每日赠送 `daily_credits.total_balance >= 100` 判据（`今日登录赠送已到账 ✓` / `今日登录赠送未到账（登录或 00:00 服务端补发）`） |
 | `docs/agent-notes/trae-agent-task.md` | `trae`（`create_agent_task` 主对话协议） | AES-256-GCM pin/at 加密、设备头复用 `traeSOLOHeaders` 避开字面量守卫、`thought` 事件正文在 `d.thought`、工具结果末尾尾注防重调、图片先传 TOS 拿 `image_id`（按 uid 缓存）、无 code 断流抛 `SERVER` 不伪造 4011 |
 | `docs/agent-notes/providers-trae.md` | `trae` | `Cloud-IDE-JWT` 与多身份头、多通道合并档位保护、`code=4006` 映射 `CONTEXT_WINDOW_EXCEEDED` 防 5 次大包重发、`ScreenName` 脱敏与倍率字段解析 |
 | `docs/agent-notes/providers-workbuddy-intl-checkin.md` | `workbuddy` 国际版 | 签到端点与国内版同形、`41000`/`40901` 归 `inactive`、`userId` 必填激活 `/v2/report` 连登、`DSH_WORKBUDDY_INTL_WEB_SESSION` 防污染会话 |

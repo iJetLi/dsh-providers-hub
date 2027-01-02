@@ -83,6 +83,7 @@ export const AUTH_EXEMPT: ReadonlyMap<string, string> = new Map([
   ['aggregate', '它没有账号 / 凭据 / 续期（registry 的 channel: false）'],
   ['doubao', '浏览器 Cookie 导入型渠道，没有 XxxAuth 服务与 refresh 端点'],
   ['teleagent', 'TeleAgent 没有 refresh 端点（JWT 约 30 天，过期只能重新导入），没有 XxxAuth 服务；余额与签到走自由函数'],
+  ['freecode', 'Freecode 只复用本机官方桌面端中继，没有 Jet Hub 账号/凭据与续期服务；登录、额度与设备校验均由官方桌面端负责'],
 ])
 
 /**

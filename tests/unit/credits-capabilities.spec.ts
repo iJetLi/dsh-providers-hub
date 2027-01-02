@@ -345,7 +345,7 @@ describe('模型限流按钮门控（重测 / 重置）', () => {
     //   仍然不写、不换号。
     // - teleagent（2026-12）：请求级失败只在内存内换下一个账号，不写限流标记、
     //   不在 probeById 里 ⇒ 「重测 / 重置」按钮恒为惰性（registry `rateLimit: false`）。
-    expect(disabled).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'doubao', 'gemini', 'loomy', 'magicrew', 'magicrewintl', 'officeace', 'teleagent'])
+    expect(disabled).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'doubao', 'freecode', 'gemini', 'loomy', 'magicrew', 'magicrewintl', 'officeace', 'teleagent'])
   })
 
   it('★ 「产品取舍」那一类也必须被点名（不得悄悄混进「管辖不到」里）', () => {
@@ -1010,4 +1010,38 @@ describe('客户端源码静态检查（防未声明变量崩页面）', () => {
       `客户端源码有未声明变量，会在桌面版运行时抛 ReferenceError 并崩掉整个设置页：\n${undeclared.join('\n')}`,
     ).toEqual([])
   }, 120_000)
+})
+
+describe('qwenworkintl 能力位（issue #363）', () => {
+  it('国际站无签到（dailyCheckin=false）但保留积分余额能力', () => {
+    expect(supportsDailyCheckin('qwenworkintl')).toBe(false)
+    expect(supportsCreditBalance('qwenworkintl')).toBe(true)
+  })
+
+  it('E-L8: qwenwork / qwenworkintl 成对同构——能力表与宿主实现（余额 / 签到 / 预检 / afterClaimNote）成对', () => {
+    const table = createProviderCredits()
+    // 双站余额能力成对：两站能力位均为 balance:true，且宿主两站都注册 fetchBalanceDetailed
+    for (const id of ['qwenwork', 'qwenworkintl'] as const) {
+      expect(CREDITS_CAPABILITIES[id]).toEqual({ balance: true, dailyCheckin: id === 'qwenwork' })
+      expect(table[id]?.fetchBalanceDetailed).toBeTypeOf('function')
+    }
+    // 国内站成对：dailyCheckin:true ⟺ claim + fetchStatus + precheckStatus + afterClaimNote 全部就位
+    const cn = table.qwenwork
+    expect(supportsDailyCheckin('qwenwork')).toBe(true)
+    expect(cn?.claim).toBeTypeOf('function')
+    expect(cn?.fetchStatus).toBeTypeOf('function')
+    expect(cn?.precheckStatus).toBe(true)
+    expect(cn?.afterClaimNote).toBeTypeOf('function')
+    // 国际站成对：dailyCheckin:false ⟺ claim / fetchStatus / precheckStatus / afterClaimNote 全部缺席
+    const intl = table.qwenworkintl
+    expect(supportsDailyCheckin('qwenworkintl')).toBe(false)
+    expect(intl?.claim).toBeUndefined()
+    expect(intl?.fetchStatus).toBeUndefined()
+    expect(intl?.precheckStatus).toBeUndefined()
+    expect(intl?.afterClaimNote).toBeUndefined()
+    // checkinProviders 与国内站能力表一致：含 qwenwork、不含 qwenworkintl
+    const list = checkinProviders()
+    expect(list.includes('qwenwork')).toBe(true)
+    expect(list.includes('qwenworkintl')).toBe(false)
+  })
 })

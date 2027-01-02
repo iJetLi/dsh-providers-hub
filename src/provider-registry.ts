@@ -164,6 +164,32 @@ export interface ProviderDescriptor {
    * ⚠️ 用布尔而不是「有没有 `accountExtras`」来推断：那是**巧合**而非语义。
    */
   readonly channel: boolean
+
+  /**
+   * ★★★ 该渠道**没有 Jet Hub 账号**（登录在外部客户端完成，插件不持有凭据）。
+   *
+   * ## 它解决什么（双审 P0-1 / P0-2 的根因）
+   *
+   * 有两处共享判据默认「`channel: true` ⇒ 池里一定有账号」：
+   *
+   * | 消费者 | 判据 | 本字段为 `true` 时 |
+   * |---|---|---|
+   * | `providerCatalogVisible`（`account-pool.ts`）| `hasEnabledLoggedInAccount` | **跳过账号门控**（恒可见） |
+   * | 聚合 `availableByModel` / `targetAvailableNow`（`aggregate-adapter.ts`）| `getAvailableAccount` | **视为可用**（恒放行） |
+   *
+   * 缺了它，这类渠道的模型**在模型选择器里恒不出现**（目录被门控成 `[]`），
+   * 且聚合候选**恒被剔除** —— 而两条守卫都**不会报错**（`providerCatalogVisible`
+   * 返回空数组、`availableByModel` 只是少一个键），属本仓库反复记录的静默失效形态。
+   *
+   * ## 边界（别拿它当「免死金牌」）
+   *
+   * - 只豁免**账号存在性**。**模型黑名单**与**「关闭整个供应商」**仍然生效
+   *   （它们走 `disabledModelsFor` / `providerClosedFor`，与本字段无关）。
+   * - 与 {@link channel} **不是一回事**：`aggregate` 是 `channel: false`（虚拟路由），
+   *   而 `freecode` 是 `channel: true` + `accountless: true`（真渠道、无账号）。
+   * - **省略 = false**（绝大多数渠道有账号，不该被豁免）。
+   */
+  readonly accountless?: boolean
 }
 
 /**
@@ -1386,7 +1412,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     displayName: '千问办公 (国际版)',
     logoClass: 'qwenwork',
     // settingsNamespace 刻意不写：新渠道不进 ≤0.1.6 老契约 20 家清单（provider-registry.spec.ts 硬断言）
-    credits: { balance: true, dailyCheckin: true },
+    // 国际站无国内站任务中心（端点 404），仅查余额，不声明每日签到（issue #363）。
+    credits: { balance: true, dailyCheckin: false },
     creditPackages: true,
     rateLimit: true,
     channel: true,
@@ -1413,6 +1440,30 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     credits: { balance: true, dailyCheckin: true },
     rateLimit: false,
     channel: true,
+  },
+  {
+    // Freecode（freecode.sh，2026-12 接入）：只复用官方桌面端本机中继。
+    //
+    // ## 能力登记的依据
+    // · `balance: false`：官方中继不暴露用量接口；不读取桌面端私有缓存、不伪造签名查额度。
+    // · `dailyCheckin: false`：无签到端点。
+    // · `rateLimit: false`：不维护账号池、不写 modelRateLimits；额度与设备校验由官方桌面端负责。
+    // · `channel: true`：在模型选择器与设置页占一个渠道；没有 Jet Hub 账号/凭据，登录在官方桌面端完成。
+    // · 省略 `settingsNamespace`：新渠道不进老契约 20 家清单。
+    id: 'freecode',
+    label: 'Freecode',
+    displayName: 'Freecode',
+    logoClass: 'freecode',
+    credits: { balance: false, dailyCheckin: false },
+    rateLimit: false,
+    channel: true,
+    /**
+     * ⚠️ **没有 Jet Hub 账号**：登录、额度与设备校验全在官方 Freecode 桌面端里完成，
+     * 本插件只读它写在本机的中继配置。缺这一位会让它的模型在选择器里**恒不出现**
+     * （`providerCatalogVisible` 按「无已登录账号」隐藏），且聚合候选**恒被剔除**
+     * —— 两处都静默。见 `ProviderDescriptor.accountless` 的说明。
+     */
+    accountless: true,
   },
   {
     // 腾讯 Marvis（2026-11-09 接入）。
@@ -1692,4 +1743,14 @@ export const BALANCE_TIERED_PROVIDERS: readonly string[] = Object.freeze([
 /** 该渠道的选号是否会先按余额到期档位排序（见 {@link BALANCE_TIERED_PROVIDERS}）。 */
 export function isBalanceTieredProvider(provider: string): boolean {
   return BALANCE_TIERED_PROVIDERS.includes(provider)
+}
+
+/**
+ * 该渠道是否**没有 Jet Hub 账号**（见 {@link ProviderDescriptor.accountless}）。
+ *
+ * ⚠️ 用 `Object.hasOwn` 语义而不是下标查表：下标会命中原型链上的键
+ *（与 `provider-runtime.ts` 的 `xxxOf()` 助手同一理由）。
+ */
+export function isAccountlessProvider(provider: string): boolean {
+  return PROVIDER_REGISTRY.some((d) => d.id === provider && d.accountless === true)
 }

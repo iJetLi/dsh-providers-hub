@@ -157,6 +157,29 @@ describe('Jet Hub 渠道代理', () => {
     expect(nodes(geminiHead).some((el) => el.props.className === 'dim-jh-probeNotice')).toBe(false)
   })
 
+  it('opencode 页头顶部常驻通道与额度说明，位于标题行与按钮组之间且不设 data-tone', () => {
+    const rpcCall = vi.fn().mockResolvedValue({ accounts: [] })
+    const tree = mount(__providersPanelForTest, { provider: 'opencode', rpcCall, networkState: network }).render()
+    const head = nodes(tree).find((el) => el.props.className === 'dim-jh-panelHead')!
+    const children = (head.children as Array<Element | null>)
+      .filter((el): el is Element => el !== null && typeof el === 'object' && 'props' in el)
+    const titleIdx = children.findIndex((el) => el.props.className === 'dim-jh-panelTitleRow')
+    const noticeIdx = children.findIndex((el) => el.props.className === 'dim-jh-probeNotice')
+    const actionsIdx = children.findIndex((el) => el.props.className === 'dim-jh-headerActions')
+    expect(titleIdx).toBeGreaterThanOrEqual(0)
+    expect(noticeIdx).toBeGreaterThan(titleIdx)
+    expect(actionsIdx).toBeGreaterThan(noticeIdx)
+    const notice = children[noticeIdx]!
+    expect(notice.props['data-tone']).toBeUndefined()
+    expect(text(notice)).toContain('免费模型在所有通道间自动轮换，收费模型仅「API key 账号」可用。')
+    expect(text(notice)).toContain('匿名通道无需 key，可添加多条、各自配代理；')
+    expect(text(notice)).toContain('注意额度按「出口 IP」计算')
+
+    const geminiTree = mount(__providersPanelForTest, { provider: 'gemini', rpcCall, networkState: network }).render()
+    const geminiHead = nodes(geminiTree).find((el) => el.props.className === 'dim-jh-panelHead')!
+    expect(nodes(geminiHead).some((el) => el.props.className === 'dim-jh-probeNotice')).toBe(false)
+  })
+
   it('测试当前连接、草稿测试连接与保存严格分流；代理 URL 直接明文展示且不再渲染测试清除后按钮', async () => {
     const onSaved = vi.fn()
     const onClose = vi.fn()

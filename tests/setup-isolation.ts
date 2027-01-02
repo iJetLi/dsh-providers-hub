@@ -38,7 +38,7 @@
  * 可能被 `mkdtemp` 意外创建出来。
  */
 
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -46,8 +46,46 @@ import { join } from 'node:path'
 import { setCatalogCacheEnabledForTest } from '../src/model-catalog-cache.js'
 import { setBalanceDiskCacheEnabledForTest } from '../src/balance-disk-cache.js'
 
+/**
+ * 本进程在本 setup 文件内创建的临时目录。
+ *
+ * ⚠️ 不清理的后果（2027-01-01 实测导致 DSH 全端卡死）：
+ * vitest setupFiles 按测试文件在 worker 内重复执行，5 处 `mkdtempSync` 每次各建一个目录，
+ * 数千轮测试后 `%TEMP%` 顶层堆积近 7 万个空目录。DSH 的 chokidar 一旦因监听 `%TEMP%` 下
+ * 某个 `.tmp.js` 而监听整个父目录，就会全量遍历这数万个条目，压垮 `desktop-host` 主线程
+ * （所有会话一起卡、旧会话一直「正在载入中」，重启 DSH 才缓解）。
+ * ⇒ 必须在进程 `exit` 钩子里用**同步** `rmSync` 清掉本进程自建的这几个目录（vitest worker
+ *    退出时异步钩子不会执行）；只删数组里的路径，绝不扫 `tmpdir()` 删别的进程目录。
+ */
+const createdTempDirs: string[] = []
+const makeTrackedTempDir = (prefix: string): string => {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  createdTempDirs.push(dir)
+  return dir
+}
+
+import { afterAll } from 'vitest'
+
+const cleanupTempDirs = (): void => {
+  for (let i = createdTempDirs.length - 1; i >= 0; i--) {
+    const dir = createdTempDirs[i]!
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      createdTempDirs.splice(i, 1)
+    } catch {
+      // 句柄暂未释放：保留在数组里，下一轮 afterEach / 退出时再重试。
+    }
+  }
+}
+
+// ⚠️ vitest 默认在 worker_threads 中运行，worker 线程终止不触发 `process.on('exit')`，
+//    仅靠 exit 钩子无法清理！必须在 afterAll（每个测试文件跑完后、进程仍存活时）同步删除；
+//    exit 钩子仅作 forks 池/直接 node 运行时的额外兜底。
+afterAll(cleanupTempDirs)
+process.once('exit', cleanupTempDirs)
+
 /** 每个测试文件独享的状态目录。 */
-const stateDir = mkdtempSync(join(tmpdir(), 'dsh-jet-hub-'))
+const stateDir = makeTrackedTempDir('dsh-jet-hub-')
 
 process.env.DSH_JET_HUB_STATE_DIR = stateDir
 
@@ -85,7 +123,7 @@ process.env.DSH_JET_HUB_STATE_DIR = stateDir
  * ⇒ 现已收进同源覆盖（`officeAceClientHome()` 复用本变量）。
  */
 if (process.env.DSH_OFFICEACE_HOME === undefined) {
-  process.env.DSH_OFFICEACE_HOME = mkdtempSync(join(tmpdir(), 'dsh-officeace-'))
+  process.env.DSH_OFFICEACE_HOME = makeTrackedTempDir('dsh-officeace-')
 }
 
 /**
@@ -120,7 +158,7 @@ if (process.env.QODER_RUNTIME_INFO === undefined) {
  * 守卫见 `tests/unit/autoclaw-isolation.spec.ts`。
  */
 if (process.env.DSH_AUTOCLAW_APPDATA === undefined) {
-  process.env.DSH_AUTOCLAW_APPDATA = mkdtempSync(join(tmpdir(), 'dsh-autoclaw-'))
+  process.env.DSH_AUTOCLAW_APPDATA = makeTrackedTempDir('dsh-autoclaw-')
 }
 
 /**
@@ -147,7 +185,7 @@ if (process.env.DSH_AUTOCLAW_APPDATA === undefined) {
  * 无条件覆盖会把它的复原目标打歪。
  */
 if (process.env.DSH_CODEARTS_CACHE_DIR === undefined) {
-  process.env.DSH_CODEARTS_CACHE_DIR = mkdtempSync(join(tmpdir(), 'dsh-codearts-cache-'))
+  process.env.DSH_CODEARTS_CACHE_DIR = makeTrackedTempDir('dsh-codearts-cache-')
 }
 
 /**
@@ -186,7 +224,7 @@ if (process.env.DSH_CODEARTS_CACHE_DIR === undefined) {
  *
  * ⇒ 本变量是**唯一**必须无条件覆盖的隔离项（其余几个在测试环境里本来就没设）。
  */
-process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-home-model-catalog-'))
+process.env.DSH_HOME = makeTrackedTempDir('dsh-home-model-catalog-')
 
 const syncIsolationDir = mkdtempSync(join(tmpdir(), 'dsh-sync-isolated-'))
 process.env.PI_CODING_AGENT_DIR = join(syncIsolationDir, 'pi-agent')

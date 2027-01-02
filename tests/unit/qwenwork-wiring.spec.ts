@@ -34,12 +34,13 @@ describe('★ registry 声明', () => {
       expect(d?.channel).toBe(true)
       expect(d?.id).toMatch(/^[a-z]+$/)
     })
-    it(id + ' 能力位：dailyCheckin=true、onboardingTasks 关闭、balance=true', () => {
+    it(id + ' 能力位：dailyCheckin 国内站 true / 国际站 false（issue #363）、onboardingTasks 关闭、balance=true', () => {
       const d = descriptorOf(id)
-      expect(d?.credits.dailyCheckin).toBe(true)
+      const expectedCheckin = id === 'qwenwork'
+      expect(d?.credits.dailyCheckin).toBe(expectedCheckin)
       expect(d?.credits.onboardingTasks).toBeFalsy()
       expect(d?.credits.balance).toBe(true)
-      expect(creditCapabilitiesOf()[id]?.dailyCheckin).toBe(true)
+      expect(creditCapabilitiesOf()[id]?.dailyCheckin).toBe(expectedCheckin)
     })
   }
 })
@@ -58,14 +59,18 @@ describe('★ 聚合通道与表项', () => {
     const block = blockMatch?.[1] ?? ''
     expect(block).toMatch(/['"]qwenwork['"]\s*,\s*['"]qwenworkintl['"]/)
   })
-  it('createProviderCredits 表含两个 key 且实现每日签到 claim 与只读 fetchStatus 预检', () => {
+  it('createProviderCredits 表含两个 key：qwenwork 实现签到与预检，qwenworkintl 仅查余额（issue #363）', () => {
     const credits = createProviderCredits({} as never)
     for (const id of ['qwenwork', 'qwenworkintl']) {
       expect(credits[id]).toBeDefined()
-      expect(typeof credits[id].claim).toBe('function')
-      expect(typeof credits[id].fetchStatus).toBe('function')
-      expect(credits[id].precheckStatus).toBe(true)
+      expect(typeof credits[id].fetchBalanceDetailed).toBe('function')
     }
+    expect(typeof credits['qwenwork'].claim).toBe('function')
+    expect(typeof credits['qwenwork'].fetchStatus).toBe('function')
+    expect(credits['qwenwork'].precheckStatus).toBe(true)
+    expect(credits['qwenworkintl'].claim).toBeUndefined()
+    expect(credits['qwenworkintl'].fetchStatus).toBeUndefined()
+    expect(credits['qwenworkintl'].precheckStatus).toBeUndefined()
   })
   it('createProviderOnboarding 表不含千问（新手任务已迁移每日签到域）', () => {
     const onboarding = createProviderOnboarding()
@@ -302,10 +307,15 @@ describe('F1 index.ts 千问 getAccessToken 与 refresh 回调（行为级）', 
   }, 60000)
 })
 
-describe('★ provider-credits.ts 千问双站开启只读预检', () => {
-  it('qwenwork / qwenworkintl 条目均声明 fetchStatus 与 precheckStatus: true', () => {
+describe('★ provider-credits.ts 千问国内站开启只读预检（国际站无签到，issue #363）', () => {
+  it('qwenwork 声明 fetchStatus 与 precheckStatus: true，qwenworkintl 不声明', () => {
     expect(pcSrc).toMatch(/\bqwenwork:\s*\{[\s\S]*?fetchStatus:\s*async[\s\S]*?precheckStatus:\s*true/)
-    expect(pcSrc).toMatch(/\bqwenworkintl:\s*\{[\s\S]*?fetchStatus:\s*async[\s\S]*?precheckStatus:\s*true/)
+    const start = pcSrc.indexOf('qwenworkintl: {')
+    expect(start).toBeGreaterThan(-1)
+    const block = pcSrc.slice(start, pcSrc.indexOf('\n    },', start))
+    expect(block).toContain('fetchBalanceDetailed')
+    expect(block).not.toContain('fetchStatus')
+    expect(block).not.toContain('precheckStatus')
   })
 })
 

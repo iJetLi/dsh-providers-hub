@@ -3,8 +3,12 @@ import { parseCredentialJson } from './credential-json.js'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { BuddyCredential } from './buddy.js'
 import { identityKey } from './backup.js'
+// ⚠️ 只取一个**纯数据**查询函数：`provider-registry.ts` 零 import，不会成环。
+//    用于「无账号渠道」的目录可见性豁免（见 `providerCatalogVisible`）。
+import { isAccountlessProvider } from './provider-registry.js'
 import type { BuddyProduct } from './product.js'
-import { createJetHubStore, clearRejectionLayer, DEFAULT_PANEL_ENTRY, sanitizeSubagentRotation, isValidResetAtMs, MAX_DATE_MS, mergeLegacyLoomyLock, migrateDisabledModelKey, sanitizeAccounts, sanitizeAggregateAllowed, sanitizeAggregateOrder, sanitizeAggregateOrderMode, sanitizeAggregateRejections, sanitizeDisabledModels, sanitizePanelEntry, sanitizePermanentLocks, sanitizePreferredRotation, sanitizeProviderClosed, sanitizeCreditWindows, sanitizeStrictManualOrder, withAllowed, withoutAllowed } from './jet-hub-store.js'
+import { TELEAGENT } from './teleagent-product.js'
+import { createJetHubStore, clearRejectionLayer, DEFAULT_PANEL_ENTRY, sanitizeSubagentRotation, isValidResetAtMs, MAX_DATE_MS, mergeLegacyLoomyLock, migrateDisabledModelKey, migrateLegacyTeleagentClosedState, sanitizeAccounts, sanitizeAggregateAllowed, sanitizeAggregateOrder, sanitizeAggregateOrderMode, sanitizeAggregateRejections, sanitizeDisabledModels, sanitizePanelEntry, sanitizePermanentLocks, sanitizePreferredRotation, sanitizeProviderClosed, sanitizeCreditWindows, sanitizeStrictManualOrder, withAllowed, withoutAllowed } from './jet-hub-store.js'
 import type { AggregateAllowedMap, AggregateOrderMap, AggregateOrderMode, AggregateRejectionMap, JetHubStore, JetHubState, ModelDisableMap, PanelEntry, PermanentLockMap, PreferredRotationMap, ProviderClosedMap, StrictManualOrderMap } from './jet-hub-store.js'
 import type { CreditWindowMap, CreditWindowSetting, RotationStartTier, SubagentRotationSetting } from './jet-hub-store.js'
 import { markSubagentEnded, nextSubagentSlot, recordSubagentAssignment, sanitizeSubagentAssignments, } from './subagent-rotation.js'
@@ -399,6 +403,7 @@ export class AccountPool {
    * 单独充当 `provider.status.closed` 的权威）。
    */
   private providerClosedCache: ProviderClosedMap = {}
+  private teleagentCatalogMigratedCache = false
   /**
    * 渠道级 / 模型级**主动最小请求间隔**配置的进程内副本（GitHub issue #230）。
    *
@@ -737,6 +742,20 @@ export class AccountPool {
       // 供应商关闭意图同理：老文档没有该键 → 空表（没有任何供应商被关闭，
       // 与升级前行为一致）。**过一遍 sanitize**：老文档里可能有脏值。
       this.providerClosedCache = sanitizeProviderClosed(state.providerClosed)
+      let persistTeleagentMigration = false
+      const teleagentMigration = migrateLegacyTeleagentClosedState(
+        this.modelCache,
+        this.providerClosedCache,
+        state.teleagentCatalogMigrated,
+      )
+      if (teleagentMigration.changed) {
+        this.modelCache = teleagentMigration.disabledModels
+        this.providerClosedCache = teleagentMigration.providerClosed
+        this.teleagentCatalogMigratedCache = true
+        persistTeleagentMigration = this.store.kind !== 'memory'
+      } else {
+        this.teleagentCatalogMigratedCache = state.teleagentCatalogMigrated === true
+      }
       // 请求间隔配置同理：老文档没有该键 → 空表（全部关闭）。
       // **过一遍 sanitize**：老文档 / 手工编辑的备份里可能有脏值。
       this.requestIntervalCache = sanitizeRequestIntervals(state.requestIntervals)
@@ -752,6 +771,13 @@ export class AccountPool {
      */
     this.subagentAssignmentCache = sanitizeSubagentAssignmentMapOf(state.subagentAssignments)
           this.preferredRotationCache = sanitizePreferredRotation(state.preferredRotation)
+    this.loadLocks(state)
+    if (persistTeleagentMigration) {
+      void this.queueStoreSave().catch((error) => {
+        this.ctx.logger?.warn?.(`[jet-hub] TeleAgent 模型关闭状态迁移未能落盘: ${String(error)}`)
+      })
+    }
+    return
     }
     this.loadLocks(state)
   }
@@ -910,6 +936,7 @@ export class AccountPool {
         //    漏键 ⇒ 关闭意图**永不落盘**，且任何账号/黑名单写入都会把它抹掉
         //    ⇒ 重启后供应商静默回到「已打开」（Gitee issue IKP8OF 原样复发）。
         providerClosed: this.providerClosedCache,
+        ...(this.teleagentCatalogMigratedCache ? { teleagentCatalogMigrated: true } : {}),
         // ⚠️ 同一个 `replace` 整体替换陷阱：漏键 ⇒ 用户设的请求间隔在任何一次
         //    其它写入时被抹掉，重启后静默回到「全部关闭」。
         //    ⚠️ 只写**配置**；运行时 lastSentAt 只活在内存里（`src/rate-limit.ts`）。
@@ -1079,6 +1106,7 @@ export class AccountPool {
     if (closed) next[provider] = true
     else delete next[provider]
     this.providerClosedCache = next
+    if (provider === TELEAGENT.id) this.teleagentCatalogMigratedCache = true
     if (this.store.kind === 'memory') {
       this.ctx.logger?.warn?.('[jet-hub] 无持久化后端，供应商关闭状态未落盘')
       return
@@ -2349,7 +2377,7 @@ export class AccountPool {
     else delete perProvider[modelId]
     if (Object.keys(perProvider).length === 0) delete next[provider]
     else next[provider] = perProvider
-    await this.writeModels(next)
+    await this.writeModels(provider, next)
     // ⚠️ **打开任意一个模型 ⇒ 清除「整体关闭」意图**（Gitee issue IKP8OF）。
     // 理由见 {@link clearProviderClosed}：意图为真时全部模型都被过滤掉，
     // 用户此时打开某一个模型若不清意图，会「点了没反应」且零报错。
@@ -2378,7 +2406,7 @@ export class AccountPool {
     const perProvider = { ...(next[provider] ?? {}) }
     for (const id of modelIds) perProvider[id] = true
     next[provider] = perProvider
-    await this.writeModels(next)
+    await this.writeModels(provider, next)
   }
 
   /**
@@ -2432,7 +2460,7 @@ export class AccountPool {
     // 配置文件不随开关操作膨胀。
     if (Object.keys(nextPerProvider).length === 0) delete next[provider]
     else next[provider] = nextPerProvider
-    await this.writeModels(next)
+    await this.writeModels(provider, next)
     // ⚠️ 打开方向 ⇒ 清除「整体关闭」意图（同 {@link setModelDisabled}）。
     await this.clearProviderClosed(provider)
   }
@@ -2520,7 +2548,7 @@ export class AccountPool {
     }
     const next: ModelDisableMap = { ...this.modelCache }
     delete next[provider]
-    await this.writeModels(next)
+    await this.writeModels(provider, next)
     // ⚠️ 打开方向 ⇒ 清除「整体关闭」意图（同 {@link setModelDisabled}）。
     await this.clearProviderClosed(provider)
   }
@@ -2592,6 +2620,7 @@ export class AccountPool {
       next[provider] = perProvider
     }
     this.modelCache = next
+    if (provider === TELEAGENT.id) this.teleagentCatalogMigratedCache = true
     // ⚠️ `'keep'` ⇒ 连 `providerClosedCache` 的浅拷贝都不做，让「不动」可验证
     //（不是「拷一份再写回同一个值」那种看起来没变的实现）。
     if (closed !== 'keep') {
@@ -2646,6 +2675,7 @@ export class AccountPool {
     // 无实际变更不落盘（与 `clearDisabledModels` / `setProviderClosed` 同精神）。
     if (!hadModels && !hadIntent) return
     this.modelCache = next
+    if (provider === TELEAGENT.id) this.teleagentCatalogMigratedCache = true
     this.providerClosedCache = nextClosed
     if (this.store.kind === 'memory') {
       this.ctx.logger?.warn?.('[jet-hub] 无持久化后端，模型黑名单与关闭状态变更未落盘')
@@ -2655,8 +2685,9 @@ export class AccountPool {
   }
 
   /** 持久化模型黑名单（同时更新进程内权威副本）。 */
-  private async writeModels(disabledModels: ModelDisableMap): Promise<void> {
+  private async writeModels(provider: string, disabledModels: ModelDisableMap): Promise<void> {
     this.modelCache = disabledModels
+    if (provider === TELEAGENT.id) this.teleagentCatalogMigratedCache = true
     this.loaded = true
     if (this.store.kind === 'memory') {
       this.ctx.logger?.warn?.('[jet-hub] 无持久化后端，模型黑名单变更未落盘')
@@ -4666,6 +4697,17 @@ export class AccountPool {
      * 且这是**导入备份**这一显式操作的可预期后果，不是日常路径。
      */
     this.providerClosedCache = {}
+    this.teleagentCatalogMigratedCache = false
+    const teleagentMigration = migrateLegacyTeleagentClosedState(
+      this.modelCache,
+      this.providerClosedCache,
+      this.teleagentCatalogMigratedCache,
+    )
+    if (teleagentMigration.changed) {
+      this.modelCache = teleagentMigration.disabledModels
+      this.providerClosedCache = teleagentMigration.providerClosed
+      this.teleagentCatalogMigratedCache = true
+    }
     // 备份文件可能来自不含该字段的旧版本：`undefined` 时**保持当前值**，
     // 而不是重置为空表 —— 否则导入一份老备份会静默解锁用户的永久积分。
     // 给出表时**整体替换**（备份就是完整状态快照），并同样过滤脏值。
@@ -4727,6 +4769,21 @@ export async function providerCatalogVisible(
   provider: string,
 ): Promise<boolean> {
   if (!resolveHideWithoutAccountFlag(process.env.DSH_HIDE_MODELS_WITHOUT_ACCOUNT)) return true
+  /**
+   * ★★★ **无账号渠道恒可见**（双审 P0-1，2026-12）。
+   *
+   * 本函数的前提是「`channel: true` 的渠道都有账号」—— 对 `freecode` 不成立：
+   * 它的登录、额度与设备校验全在官方桌面端里，Jet Hub **按设计永不建账号**
+   *（`account.create` 对该 id 直接早退）。
+   *
+   * 缺这一行时症状是**静默**的：`listModels('freecode')` 恒 `[]` ⇒ 模型选择器里
+   * 一个 Freecode 模型都没有，而设置页 `listAllModels()` 却是非空的（它不走门控）
+   * —— 「设置页有模型、选择器空」这种自相矛盾的状态没有任何报错。
+   *
+   * ⚠️ 豁免**只针对账号存在性**：模型黑名单与「关闭整个供应商」仍由
+   *    `model-catalog.ts` 里 `providerClosedFor` / `disabledModelsFor` 两道判据生效。
+   */
+  if (isAccountlessProvider(provider)) return true
   if (accountPool === undefined) return true
   /**
    * ★★★ **2026-11-20：优先用「已登录**且启用**」判据**（真实启动卡顿修复）。

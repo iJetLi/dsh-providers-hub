@@ -395,7 +395,13 @@ describe('QwenworkAuth 登录与凭据读取', () => {
     const auth = new QwenworkAuth(ctx, { product: QWENWORK, fetchImpl: fetchImpl as unknown as typeof fetch, openBrowser })
     cleanups.push(() => auth.stop())
 
+    const handleFalse = auth.startLogin({ refName: 'QWENWORK_ACCOUNT_WEB_FALSE', openBrowser: () => false })
+    expect(handleFalse.browserOpened).toBe(false)
+    handleFalse.close()
+    await handleFalse.result.catch(() => undefined)
+
     const handle = auth.startLogin({ refName: 'QWENWORK_ACCOUNT_WEB' })
+    expect(handle.browserOpened).toBe(true)
     expect(handle.loginUrl).toContain('https://')
     expect(typeof handle.close).toBe('function')
     const cred = await handle.result
